@@ -43,6 +43,8 @@ version before it. Commits in parentheses.
   device pixels, and a clean console at WebGL start.
 - Web: the app keeps drawing after a failure in the page's own work around a frame (the failure
   is reported in the console).
+- Web: a tap on a text field opens the soft keyboard on iOS and keeps it open; a touch elsewhere
+  leaves a closed keyboard closed.
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
