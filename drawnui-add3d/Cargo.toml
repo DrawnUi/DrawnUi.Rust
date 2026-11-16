@@ -15,7 +15,7 @@ include = ["src/**/*", "README.md", "CHANGELOG.md"]
 [dependencies]
 # The add-on API (Cx::start_frame_loop, Cx::with_control, downcast_state) and the engine.
 # On release: the drawnui version that has it.
-drawnui = { path = "../drawnui", version = "0.1.0-preview.37" }
+drawnui = { path = "../drawnui", version = "0.1.0-preview.38" }
 # The glTF reader without its image decoders (Skia decodes), and the vector math for poses and cameras.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 glam = "0.30"
