@@ -54,6 +54,8 @@ version before it. Commits in parentheses.
   and on phones the page stays in place when a field low on the screen takes the keyboard.
 - Android: the host's warnings (a failed download, an image that would not decode) are in logcat
   under the tag `drawnui`.
+- Screen readers: items scrolled out of a list are hidden from TalkBack and VoiceOver instead of
+  being found over the controls drawn where they would be.
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
