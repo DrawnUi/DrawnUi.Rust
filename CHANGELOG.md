@@ -47,6 +47,9 @@ version before it. Commits in parentheses.
   held a moment; a touch elsewhere leaves a closed keyboard closed.
 - Web on phones: when the soft keyboard opens, the focused text field moves up into the part of
   the page left visible (`App::keyboard_cover`).
+- Phones: the soft keyboard's return key (done, go, search, send) in a single-line field submits
+  and ends editing, closing the keyboard; a physical Enter keeps editing (`App::soft_return`). On
+  the web the keyboard shows the field's return key label (`SkiaEditor::return_key_hint`).
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
