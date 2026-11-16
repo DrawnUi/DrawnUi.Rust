@@ -41,6 +41,8 @@ version before it. Commits in parentheses.
   modal around a named dialog reads as that one dialog.
 - Web: a loading screen while the app downloads and starts, the canvas scale follows its exact
   device pixels, and a clean console at WebGL start.
+- Web: the app keeps drawing after a failure in the page's own work around a frame (the failure
+  is reported in the console).
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
