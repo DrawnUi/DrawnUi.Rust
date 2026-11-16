@@ -45,8 +45,11 @@ version before it. Commits in parentheses.
   is reported in the console).
 - Web: a tap on a text field opens the soft keyboard on iOS and keeps it open, also for a tap
   held a moment; a touch elsewhere leaves a closed keyboard closed.
-- Web on phones: when the soft keyboard opens, the focused text field moves up into the part of
-  the page left visible (`App::keyboard_cover`).
+- Phones: a scroll can follow the soft keyboard (`SkiaScroll::adapt_to_keyboard_auto`, off by
+  default, with `adapt_to_keyboard_gap`): the focused field rises above the keyboard, the last one
+  too, and the page settles back when the keyboard closes. On the web, iOS and Android.
+- Android: a field tapped right after the return key ended editing opens the keyboard at once, and
+  typing in a field that scrolls keeps its text.
 - Phones: the soft keyboard's return key (done, go, search, send) in a single-line field submits
   and ends editing, closing the keyboard; a physical Enter keeps editing (`App::soft_return`). On
   the web the keyboard shows the field's return key label (`SkiaEditor::return_key_hint`).
