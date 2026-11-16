@@ -50,6 +50,8 @@ version before it. Commits in parentheses.
 - Phones: the soft keyboard's return key (done, go, search, send) in a single-line field submits
   and ends editing, closing the keyboard; a physical Enter keeps editing (`App::soft_return`). On
   the web the keyboard shows the field's return key label (`SkiaEditor::return_key_hint`).
+- Web: an input method's candidate window opens next to the focused field also in a scrolled page,
+  and on phones the page stays in place when a field low on the screen takes the keyboard.
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
