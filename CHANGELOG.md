@@ -59,6 +59,8 @@ version before it. Commits in parentheses.
   under the tag `drawnui`.
 - Screen readers: items scrolled out of a list are hidden from TalkBack and VoiceOver instead of
   being found over the controls drawn where they would be.
+- Screen readers: the texts inside a button, radio, switch or tab are read once, as the control's
+  name; a password field is announced as a password input and never reads out its text.
 
 - Images decode at full size; every image on the same source shares one copy, so a picture is
   sharp at every size it is shown at from its first frame (as DrawnUi.Net).
