@@ -77,9 +77,11 @@ props!(@table LayoutProps, LayoutBuild, LayoutSet {
     spacing / set_spacing: f32 = 8.0, MEASURE;
     /// Wrap: a fixed number of columns, a new line after that many children; 0 = as many as fit.
     /// Column: more than 1 lays the children out in rows of that many equal columns. Masonry: the
-    /// columns (at least 1). Grid with
+    /// columns; 0 = as many as `minimum_column_width` allows. Grid with
     /// `items`: the columns, item `i` in column `i % split` of row `i / split`.
     split / set_split: i32 = 0, MEASURE;
+    /// Masonry with `split` 0: as many columns as fit at least this wide (points); 0 = one column.
+    minimum_column_width / set_minimum_column_width: f32 = 0.0, MEASURE;
     /// Wrap or Column with `split`: a last row with fewer children shares the whole width among them.
     dynamic_columns / set_dynamic_columns: bool = false, MEASURE;
     /// Grid with `items` and `split`: the items go down the columns instead of along the rows.
@@ -288,17 +290,14 @@ impl SkiaLayout {
         Size::new(width, bottoms.iter().fold(0.0, |most, (bottom, _)| most.max(*bottom)))
     }
 
-    /// Columns of a masonry: `split` when set; with `split` 0 as many as fit `w` (pixels) at the
-    /// widest `minimum_width_request` of its visible cells, so the count follows the window (C#
-    /// GetMasonryColumns). One column when no cell asks for a minimum width.
+    /// Columns of a masonry: `split` when set; with `split` 0 as many as fit `w` (pixels) at
+    /// `minimum_column_width`, so the count follows the window (C# GetMasonryColumns,
+    /// MinimumColumnWidth). One column without a minimum.
     fn masonry_columns(&self, cx: &LayoutCx, w: f32) -> usize {
         if self.p.split > 0 {
             return self.p.split as usize;
         }
-        let minimum = (0..cx.child_count())
-            .map(|i| &cx.child_base(cx.child(i)).p)
-            .filter(|p| p.is_visible)
-            .fold(0f32, |most, p| most.max(p.minimum_width_request));
+        let minimum = self.p.minimum_column_width;
         if minimum <= 0.0 || !w.is_finite() || w <= 0.0 {
             return 1;
         }

@@ -10,8 +10,9 @@ written for the version before it. Commits in parentheses.
 
 - `Cx::take_screenshot` hands the app the next drawn frame of its window (RGBA pixels);
   `Screenshot::encode_png` turns it into a PNG on a thread of the app's own. (889808d)
-- A masonry with `split(0)` fits as many columns as its cells' `minimum_width_request` allows and
-  follows the window's width; with no minimum it keeps one column. (3f508d4, 21f256a)
+- A masonry with `split(0)` and `minimum_column_width(points)` fits as many columns of at least
+  that width as the window allows and follows its width; without a minimum it keeps one column.
+  (3f508d4)
 
 ### Changed
 

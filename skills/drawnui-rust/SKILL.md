@@ -435,9 +435,11 @@ ones), `spacing` between columns and between items. A `SkiaWrap` with the same `
 in rows instead, each row as tall as its tallest item. Items are measured at the column width with
 no height limit: give the masonry a width, and put long feeds in a vertical `SkiaScroll`.
 
-`split(0)` fits as many columns as the width allows: give the cells a `minimum_width_request` and the
-count follows the window, floor((width + spacing) / (minimum + spacing)), at least one (one column
-when no cell sets a minimum). Cards of at least 312 pt with 16 pt spacing: two columns from 640 pt.
+`split(0)` with `minimum_column_width(points)` fits as many columns of at least that width as the
+window allows, floor((width + spacing) / (minimum + spacing)), at least one, and follows the window;
+the cells fill their column (no minimum on them: a cell's own minimum would make it wider than a
+narrow window). Without `minimum_column_width` it is one column. 312 pt with 16 pt spacing: two
+columns from 640 pt.
 
 Works with children and with `items(count, template, bind)`: recycled views (only the items that
 can be seen have one), taps, `scroll_to_index`, `on_load_more`. Every item is laid out, so the first
