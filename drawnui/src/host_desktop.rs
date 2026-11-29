@@ -212,6 +212,12 @@ struct Desktop {
     /// When the window last changed size.
     resized_at: Option<Instant>,
     cursor: (f32, f32),
+    /// Linux (X11): when a window of ours last got a press, and when a press that reached none of
+    /// them (the window manager's title bar or frame) closes the popup windows (`device_event`).
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    window_pressed_at: Option<Instant>,
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    frame_press_due: Option<Instant>,
     /// macOS: the window of ours the mouse is over (`mac_mouse_moved`).
     #[cfg(target_os = "macos")]
     mac_over: Option<WindowId>,
@@ -465,6 +471,10 @@ impl Desktop {
             cursor: (0.0, 0.0),
             #[cfg(target_os = "macos")]
             mac_over: None,
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            window_pressed_at: None,
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            frame_press_due: None,
             pressed: None,
             modifiers: Modifiers::default(),
             ime_composing: false,
@@ -2266,7 +2276,34 @@ impl ApplicationHandler<Arrived> for Desktop {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        let wake = {
+            if self.frame_press_due.is_some_and(|due| due <= Instant::now()) {
+                self.frame_press_due = None;
+                self.close_popups();
+            }
+            match (wake, self.frame_press_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        };
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    /// Linux (X11): a press on the title bar or frame goes to the window manager, the app sees only
+    /// XInput2's raw press. One that no window of ours got within a moment closes the popup windows,
+    /// as Windows (WM_NCLBUTTONDOWN) and macOS do; a move of the window closes them anyway.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: winit::event::DeviceId, event: winit::event::DeviceEvent) {
+        use winit::event::DeviceEvent;
+        const MOMENT: Duration = Duration::from_millis(80);
+        // Buttons 1 to 3 (left, middle, right); 4 to 7 are the wheel.
+        let DeviceEvent::Button { button: 1..=3, state: ElementState::Pressed } = event else { return };
+        let now = Instant::now();
+        if self.popups.is_empty() || self.window_pressed_at.is_some_and(|at| now - at < MOMENT) {
+            return;
+        }
+        self.frame_press_due = Some(now + MOMENT);
     }
 
     /// A picture or a cache bitmap arrived from a worker.
@@ -2337,6 +2374,11 @@ impl ApplicationHandler<Arrived> for Desktop {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A press one of our windows got (X11: not a press on the title bar, `device_event`).
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let WindowEvent::MouseInput { state: ElementState::Pressed, .. } = event {
+            (self.window_pressed_at, self.frame_press_due) = (Some(Instant::now()), None);
+        }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             if let WindowEvent::Focused(focused) = event {
