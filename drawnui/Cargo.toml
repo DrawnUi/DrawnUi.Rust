@@ -96,7 +96,9 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSRunLoop", "NSString", "NSObject", "NSDate", "NSTimer", "NSBundle", "NSData"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "NSView", "NSResponder", "NSWindow", "NSScreen", "NSPasteboard", "NSApplication", "NSImage"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-quartz-core", "NSView", "NSResponder", "NSWindow", "NSScreen", "NSPasteboard", "NSApplication", "NSImage", "NSEvent"] }
+# The event monitor that hears a press on the window's title bar (`mac_watch_frame_presses`).
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIView", "UIResponder", "UIScreen", "UIGeometry", "UIColor", "UIWindow", "UIPasteboard", "UIScene", "UIWindowScene", "UISceneOptions", "UISceneSession"] }
