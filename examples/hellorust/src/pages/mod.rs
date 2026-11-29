@@ -576,6 +576,17 @@ mod tests {
         assert!(fill.is_some_and(|c| c != drawnui::prelude::Color::TRANSPARENT), "Help lights under the mouse: {fill:?}");
     }
 
+    /// Every dropdown line is the same height, a line that leads further included.
+    #[test]
+    fn app_menu_lines_are_one_height() {
+        let mut host = app_host(1000, 900);
+        open_page(&mut host, "Recycled cells");
+        alt_key(&mut host, "KeyF");
+        let m = &host.ui.state.app_menu;
+        let heights: Vec<f32> = (0..m.line_texts().len()).filter(|i| !m.line_texts()[*i].is_empty()).map(|i| host.rect(m.line_handle(i)).height()).collect();
+        assert!(heights.windows(2).all(|w| w[0] == w[1]), "{:?} {heights:?}", m.line_texts());
+    }
+
     /// Alt + a letter: the app menu bar opens that menu.
     fn alt_key(host: &mut Headless<App>, key: &'static str) {
         host.ui.key(KeyKind::Down, key, "", Modifiers { alt: true, ..Modifiers::default() }, false);

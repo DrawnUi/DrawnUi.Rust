@@ -536,8 +536,9 @@ fn line_view(line: &Line, index: usize, label: String, handle: &mut Handle<SkiaS
                 .text_color(if enabled { Color::WHITE } else { MUTED })
                 .vertical_options(LayoutOptions::Center)
                 .accessibility_role(Aria::PRESENTATION),
+            // The line's text size: every line the same height (an empty label measures 0).
             SkiaLabel::new(if leads { "›" } else { "" })
-                .font_size(16)
+                .font_size(14)
                 .text_color(MUTED)
                 .horizontal_options(LayoutOptions::End)
                 .vertical_options(LayoutOptions::Center)
