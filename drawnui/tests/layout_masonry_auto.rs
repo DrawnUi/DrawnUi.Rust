@@ -70,3 +70,44 @@ fn children_follow_a_split_change() {
     host.settle();
     assert!(columns(&host).1 < 400.0, "two columns again");
 }
+
+#[derive(Default)]
+struct Feed {
+    layout: Handle<SkiaLayout>,
+}
+
+/// Items (a template) too: the template's minimum width decides the columns.
+#[test]
+fn templated_split_0_takes_the_template_minimum() {
+    for (width, want) in [(1000, 3), (700, 2), (500, 1)] {
+        let ui = Ui::new(Feed::default(), |app: &mut Feed| {
+            SkiaScroll::new().fill().content(
+                SkiaLayout::new()
+                    .layout_type(LayoutType::Masonry)
+                    .split(0)
+                    .spacing(16)
+                    .horizontal_options(LayoutOptions::Fill)
+                    .assign(&mut app.layout)
+                    .items(
+                        |_: &Feed| 12,
+                        || {
+                            let mut cell = Handle::<SkiaShape>::default();
+                            (SkiaShape::new().fill_x().minimum_width_request(300).height_request(60).assign(&mut cell), cell)
+                        },
+                        |cell: &Handle<SkiaShape>, _: &Feed, i, cx| {
+                            if let Some(mut c) = cx.get_mut(*cell) {
+                                c.set_height_request(60.0 + (i % 4) as f32 * 10.0);
+                            }
+                        },
+                    ),
+            )
+        });
+        let mut host = Headless::new(ui, width, 900, 1.0);
+        host.settle();
+        let id: ControlId = host.ui.state.layout.into();
+        let mut lefts: Vec<i32> = host.ui.tree.children(id).iter().map(|c| host.rect(*c).left.round() as i32).collect();
+        lefts.sort();
+        lefts.dedup();
+        assert_eq!(lefts.len(), want, "{width} wide");
+    }
+}
