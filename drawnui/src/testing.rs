@@ -52,6 +52,7 @@ impl<S: 'static> Headless<S> {
     pub fn frame(&mut self) {
         let (width, height) = (self.width as f32, self.height as f32);
         self.ui.draw(self.surface.canvas(), &mut self.gpu, width, height, self.scale, self.time_ms);
+        self.ui.deliver_screenshots(&mut self.surface);
         if !self.hold_bakes {
             self.deliver_bakes();
         }

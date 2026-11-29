@@ -83,6 +83,10 @@ enum Arrived {
     /// Windows: the light / dark app mode, read when the system announced a color change.
     #[cfg(windows)]
     Theme(crate::SystemTheme),
+    /// Windows: the title bar or a window edge was pressed (a move or resize may follow, or nothing):
+    /// popup windows close, as native menus do.
+    #[cfg(windows)]
+    FramePressed,
     /// iOS: the soft keyboard's top edge on the screen, points (`f64::INFINITY`: closed).
     #[cfg(target_os = "ios")]
     Keyboard(f64),
@@ -2264,6 +2268,8 @@ impl ApplicationHandler<Arrived> for Desktop {
             }
             #[cfg(windows)]
             Arrived::Theme(theme) => self.app.system_theme(theme),
+            #[cfg(windows)]
+            Arrived::FramePressed => self.close_popups(),
             Arrived::Access(event) => self.access_event(event.window_event),
             // The frame applies the marks.
             Arrived::Wake => {}
@@ -2953,6 +2959,15 @@ mod win {
 
     unsafe extern "system" fn theme_proc(window: isize, msg: u32, wparam: usize, lparam: isize, _id: usize, data: usize) -> isize {
         const WM_SETTINGCHANGE: u32 = 0x1A;
+        const WM_NCLBUTTONDOWN: u32 = 0xA1;
+        const WM_NCRBUTTONDOWN: u32 = 0xA4;
+        // A press on the title bar or an edge: the move / size loop that may follow runs inside the
+        // default procedure, so the event goes out first (a press without a move closes popups too).
+        if msg == WM_NCLBUTTONDOWN || msg == WM_NCRBUTTONDOWN {
+            // SAFETY: `data` is the proxy `watch_theme` leaked for this window.
+            let proxy = unsafe { &*(data as *const winit::event_loop::EventLoopProxy<super::Arrived>) };
+            let _ = proxy.send_event(super::Arrived::FramePressed);
+        }
         if msg == WM_SETTINGCHANGE && lparam != 0 {
             const AREA: &str = "ImmersiveColorSet";
             let name = lparam as *const u16;

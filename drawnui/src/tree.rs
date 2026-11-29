@@ -539,6 +539,8 @@ impl<T: Control> From<Build<T>> for Detached {
 
 /// Work for the start of the next frame, with the app state (`Cx::postpone_before_draw`).
 pub(crate) type Postponed = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
+/// Gets the next drawn frame's picture (`Cx::take_screenshot`).
+pub(crate) type ScreenshotFn = Box<dyn FnOnce(&mut dyn Any, crate::ui::Screenshot, &mut Cx<'_>)>;
 
 // The engine is not generic over the app state: handlers get it as `dyn Any` and downcast here.
 pub(crate) fn wrong_state<S>() -> ! {
@@ -830,6 +832,8 @@ pub struct Tree {
     pub(crate) device_rotation: i32,
     /// Runs at the start of the next frame (`Cx::postpone_before_draw`).
     pub(crate) postponed: Vec<Postponed>,
+    /// Waiting for the picture of the next drawn frame (`Cx::take_screenshot`).
+    pub(crate) screenshots: Vec<ScreenshotFn>,
     /// What is under the mouse may have changed without the mouse moving (controls added,
     /// removed, rebound, hidden, scrolled by a jump): the frame ends with a hover check.
     pub(crate) hover_check: bool,

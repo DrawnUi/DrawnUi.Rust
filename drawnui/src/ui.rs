@@ -100,6 +100,27 @@ pub struct FrameStats {
     pub fps: u32,
 }
 
+/// The picture of a drawn frame of the app's window (`Cx::take_screenshot`, DrawnUI
+/// `TakeScreenShot`): RGBA, 8 bits per channel, not premultiplied, rows `width * 4` bytes.
+/// It can be sent to another thread: encode and write it there.
+#[derive(Clone)]
+pub struct Screenshot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Screenshot {
+    /// The picture as a PNG file's bytes; `None` when it cannot be encoded. Encoding takes a
+    /// while for a big window: call it off the UI thread.
+    pub fn encode_png(&self) -> Option<Vec<u8>> {
+        use skia_safe::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
+        let info = ImageInfo::new((self.width as i32, self.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let image = images::raster_from_data(&info, Data::new_copy(&self.rgba), self.width as usize * 4)?;
+        image.encode(None, EncodedImageFormat::PNG, None).map(|data| data.as_bytes().to_vec())
+    }
+}
+
 /// ARIA role and live-region names for `accessibility_role` / `accessibility_live` (DrawnUI Aria).
 pub struct Aria;
 impl Aria {
@@ -1669,7 +1690,9 @@ impl<S: 'static> Ui<S> {
         }
         // Not over a control that is not shown (C# draws it only where the control was drawn): a
         // page kept under the one pushed over it hides its controls.
-        if !shown(&self.tree, focused) || !self.tree.accessibility.iter().any(|n| n.control == focused && n.can_interact) {
+        // No ring on a menu line either (C#: roles starting with "menuitem"): its lit look is the marker.
+        let Some(node) = self.tree.accessibility.iter().find(|n| n.control == focused && n.can_interact) else { return };
+        if !shown(&self.tree, focused) || node.role.starts_with("menuitem") {
             return;
         }
         let Some(rect) = drawn_rect(&self.tree, focused) else { return };
@@ -1903,6 +1926,26 @@ impl<S: 'static> Ui<S> {
         let event = KeyEvent { kind: KeyKind::Down, key, text: "", repeat: false, keyboard, handled: false };
         key_to_control(tree, state, state_dirty, control, &event);
         self.accessibility_now();
+    }
+
+    /// Hands the frame just drawn on `surface` to the app's `Cx::take_screenshot` requests.
+    pub(crate) fn deliver_screenshots(&mut self, surface: &mut skia_safe::Surface) {
+        if self.tree.screenshots.is_empty() {
+            return;
+        }
+        use skia_safe::{AlphaType, ColorType, ImageInfo};
+        let (width, height) = (surface.width().max(0) as u32, surface.height().max(0) as u32);
+        let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        if !surface.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0)) {
+            rgba.clear();
+        }
+        let shot = Screenshot { width, height, rgba };
+        for f in std::mem::take(&mut self.tree.screenshots) {
+            f(&mut self.state, shot.clone(), &mut Cx { tree: &mut self.tree });
+        }
+        self.state_dirty = true;
+        self.apply_focus_request();
     }
 
     /// The snapshot is rebuilt at the end of the next frame, whatever the interval: a screen reader
@@ -3902,6 +3945,18 @@ impl Cx<'_> {
         self.tree.frame_stats
     }
 
+    /// The picture of the app's window (DrawnUI `TakeScreenShot`): the next frame is drawn, its
+    /// pixels are read right after, and `f` gets them on the UI thread with the app state, before
+    /// the frame is shown. Popup windows of their own are not in it. Encode and write the picture
+    /// off the UI thread (`Screenshot::encode_png` on a thread of the app's).
+    pub fn take_screenshot<S: Any>(&mut self, f: impl FnOnce(&mut S, Screenshot, &mut Cx<'_>) + 'static) {
+        self.tree.screenshots.push(Box::new(move |state, shot, cx| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
+            f(state, shot, cx)
+        }));
+        self.tree.needs_frame = true;
+    }
+
     /// Moves the keyboard focus to a control (`None` clears it), applied right after the current
     /// handler or gesture.
     pub fn focus(&mut self, id: Option<impl Into<ControlId>>) {
@@ -4224,6 +4279,7 @@ impl<S: 'static> App for Ui<S> {
             self.set_accessibility_enabled(frame.host.accessibility_on);
         }
         self.draw(frame.surface.canvas(), frame.gpu, frame.width, frame.height, frame.scale, frame.time_ms);
+        self.deliver_screenshots(frame.surface);
         frame.host.drawn |= self.fonts_pending == 0;
         #[cfg(feature = "designer")]
         if let Some(mut after) = self.after_frame.take() {
