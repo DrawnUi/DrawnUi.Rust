@@ -72,6 +72,12 @@ pub struct SkiaDrawer {
     /// The in-transition state the handlers last heard of, and a stop to report.
     transition_reported: bool,
     stopped: Option<Point>,
+    /// A move toward closed started from an open place (C# ClosingStarted), to report; and whether
+    /// the move under way goes there.
+    closing_started: bool,
+    heading_closed: bool,
+    /// Set directly by the shell: a modal leaves its stack the moment it starts closing.
+    pub(crate) on_closing_started: Option<FlagHandler>,
     on_transition_changed: Option<FlagHandler>,
     on_scrolled: Option<Handler<Point>>,
     on_stopped: Option<Handler<Point>>,
@@ -99,6 +105,9 @@ impl Default for SkiaDrawer {
             on_state_transition_complete: None,
             transition_reported: false,
             stopped: None,
+            closing_started: false,
+            heading_closed: false,
+            on_closing_started: None,
             on_transition_changed: None,
             on_scrolled: None,
             on_stopped: None,
@@ -139,6 +148,18 @@ impl SkiaDrawer {
     }
 
     fn scroll_to_offset(&mut self, target: Point, velocity: Point, animate: bool) {
+        // Whatever started it (code, a swipe released, is_open = false): a move from an open place
+        // toward the hidden anchor starts closing.
+        if let Some(&hidden) = self.s.snap_points.get(1) {
+            let to_hidden = crate::controls::snapping_layout::near(target, hidden);
+            // Not the first layout, which takes a closed drawer from nowhere to its hidden place
+            // (it has rested nowhere yet: `snap` is unset).
+            let rested = self.s.snap != Point::new(-1.0, -1.0);
+            if to_hidden && rested && !self.heading_closed && !crate::controls::snapping_layout::near(self.s.position, hidden) {
+                self.closing_started = true;
+            }
+            self.heading_closed = to_hidden;
+        }
         let tuning = self.tuning();
         if self.s.scroll_to_offset(target, velocity, animate, &self.sp, &tuning) {
             self.moved = true;
@@ -258,6 +279,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     d.update_transition();
     let (moved, position) = (std::mem::take(&mut d.moved), d.s.position);
     let (open_changed, complete, stopped) = (d.open_changed.take(), d.transition_complete.take(), d.stopped.take());
+    let closing = std::mem::take(&mut d.closing_started);
     let transition = (d.s.in_transition != d.transition_reported).then_some(d.s.in_transition);
     d.transition_reported = d.s.in_transition;
     if moved {
@@ -271,6 +293,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     if let Some(value) = transition {
         tick.state_touched |= run(cx, id, state, |d| &mut d.on_transition_changed, value);
     }
+    if closing {
+        tick.state_touched |= run(cx, id, state, |d| &mut d.on_closing_started, true);
+    }
     if let Some(open) = open_changed {
         tick.state_touched |= run(cx, id, state, |d| &mut d.on_is_open_changed, open);
     }
@@ -282,7 +307,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     }
     let Some(mut me) = cx.tree.find_mut::<SkiaDrawer>(id) else { return tick };
     let d = me.control_mut();
-    let pending = d.moved || d.open_changed.is_some() || d.transition_complete.is_some() || d.stopped.is_some()
+    let pending = d.moved || d.closing_started || d.open_changed.is_some() || d.transition_complete.is_some() || d.stopped.is_some()
         || d.s.in_transition != d.transition_reported;
     d.ticking = d.s.is_animating() || pending;
     tick.keep = d.ticking;

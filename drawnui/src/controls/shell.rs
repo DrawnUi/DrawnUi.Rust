@@ -306,6 +306,8 @@ enum Done {
     PopupClosed(ControlId),
     ModalOpened(ControlId),
     ModalClosed(ControlId),
+    /// A modal's drawer started closing: it leaves the stack now, its view when the slide ends.
+    ModalClosing(ControlId),
     ToastDue(ControlId),
     ToastClosed(ControlId),
 }
@@ -335,6 +337,11 @@ pub struct SkiaShell {
     tab_bar: Vec<(Handle<SkiaButton>, ControlId)>,
     popups: Vec<Overlay>,
     modals: Vec<Overlay>,
+    /// Modals off the stack still sliding out (C# LeaveModalStack): removed when the slide ends.
+    leaving: Vec<Overlay>,
+    /// Browser Backs asked for modals that already left (a swipe closed one with a history entry):
+    /// the history move they cause pops nothing more.
+    leaving_backs: u32,
     toasts: Vec<Overlay>,
     requests: VecDeque<Request>,
     ticking: bool,
@@ -464,6 +471,8 @@ impl SkiaShell {
             tab_bar: Vec::new(),
             popups: Vec::new(),
             modals: Vec::new(),
+            leaving: Vec::new(),
+            leaving_backs: 0,
             toasts: Vec::new(),
             requests: VecDeque::new(),
             ticking: false,
@@ -1425,6 +1434,13 @@ fn history_moved(cx: &mut Cx, id: ControlId, state: &mut dyn Any, depth: u32, ha
                     }
                     None => true,
                 },
+                // The Back a modal asked for when it left the stack: nothing more to pop.
+                HistoryKind::Modal if shell(cx.tree, id).is_some_and(|s| s.leaving_backs > 0) => {
+                    if let Some(s) = shell(cx.tree, id) {
+                        s.leaving_backs -= 1;
+                    }
+                    true
+                }
                 HistoryKind::Modal => match shell(cx.tree, id).and_then(|s| s.modals.last_mut()) {
                     Some(top) => {
                         top.history = false;
@@ -1693,7 +1709,7 @@ fn backdrop(color: Color) -> Build<SkiaBackdrop> {
 /// Removes a popup, modal or toast and forgets it.
 fn remove_overlay(cx: &mut Cx, id: ControlId, wrapper: ControlId) {
     if let Some(s) = shell(cx.tree, id) {
-        for list in [&mut s.popups, &mut s.modals, &mut s.toasts] {
+        for list in [&mut s.popups, &mut s.modals, &mut s.leaving, &mut s.toasts] {
             list.retain(|o| o.wrapper != wrapper);
         }
     }
@@ -1727,6 +1743,7 @@ fn push_modal(cx: &mut Cx, id: ControlId, state: &mut dyn Any, content: Detached
     d.on_state_transition_complete = Some(Box::new(move |_, _, cx, open| {
         post(cx, id, if open { Done::ModalOpened(wrapper_id) } else { Done::ModalClosed(wrapper_id) })
     }));
+    d.on_closing_started = Some(Box::new(move |_, _, cx, _| post(cx, id, Done::ModalClosing(wrapper_id))));
     if !o.animated {
         d.on_is_open_changed = Some(Box::new(move |_, _, cx, open| {
             if !open {
@@ -1799,9 +1816,38 @@ fn pop_modal_now(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool
     true
 }
 
+/// A modal's drawer started closing, whatever started it (PopModal, a swipe released, is_open =
+/// false): it leaves the stack now (C# LeaveModalStack): Navigated Pop, the count drops, its drawer
+/// takes no more pans and Tab is no longer kept inside it; a swipe with a browser history entry
+/// goes back through the history. Its view goes when the slide ends (`modal_closed`).
+fn modal_closing(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: ControlId) {
+    let Some(s) = shell(cx.tree, id) else { return };
+    let Some(index) = s.modals.iter().position(|m| m.wrapper == wrapper) else { return };
+    let m = s.modals.remove(index);
+    let (by_code, history, drawer) = (m.closing, m.history, m.content);
+    s.leaving.push(Overlay { closing: true, history: false, ..m });
+    if !by_code && history && s.history_on && s.history.last() == Some(&HistoryKind::Modal) {
+        s.leaving_backs += 1;
+        cx.history(HistoryOp::Back);
+    }
+    if let Some(mut d) = cx.tree.find_mut::<SkiaDrawer>(drawer) {
+        d.set_responds_to_gestures(false);
+    }
+    if let Some(mut w) = cx.any_mut(wrapper) {
+        w.set_accessibility_modal(false);
+    }
+    let route = current_route(cx.tree, id);
+    navigated(cx, id, state, &route, NavigationSource::Pop, None);
+}
+
 /// The drawer of a modal came to rest closed: the end of a pop, or the user dragged it down
 /// (React userClosed: through the history when it has an entry, else it just goes, no events).
 fn modal_closed(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: ControlId) {
+    // It left the stack when it started closing: only its view goes now.
+    if shell(cx.tree, id).is_some_and(|s| s.leaving.iter().any(|m| m.wrapper == wrapper)) {
+        remove_overlay(cx, id, wrapper);
+        return;
+    }
     let Some(m) = shell(cx.tree, id).and_then(|s| s.modals.iter_mut().find(|m| m.wrapper == wrapper)) else { return };
     if m.closing {
         remove_overlay(cx, id, wrapper);
@@ -1931,6 +1977,7 @@ fn finish(cx: &mut Cx, id: ControlId, state: &mut dyn Any, done: Done) {
             navigated(cx, id, state, &route, NavigationSource::Pop, None);
         }
         Done::ModalClosed(wrapper) => modal_closed(cx, id, state, wrapper),
+        Done::ModalClosing(wrapper) => modal_closing(cx, id, state, wrapper),
         Done::ToastDue(toast) => close_toast(cx, id, toast),
         Done::ToastClosed(toast) => remove_overlay(cx, id, toast),
     }

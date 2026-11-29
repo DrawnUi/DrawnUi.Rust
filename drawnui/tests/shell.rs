@@ -795,25 +795,27 @@ fn a_modal_is_dragged_down_to_close_with_use_gestures() {
     host.ui.tree.cx().push_modal(id, page(Color::YELLOW), draggable);
     host.settle();
     taken(&mut host);
-    // Down two thirds and let go: it snaps closed and goes, with no events (React userClosed).
+    // Down two thirds and let go: it snaps closed and goes. It left the stack when it started
+    // closing, with Navigated Pop (C# LeaveModalStack, drawnui-cross 6s).
     host.fling((200.0, 60.0), (200.0, 260.0), 150.0, 10);
     assert_eq!(shell(&host).modals_count(), 0);
     assert!(overlays(&host, 1).is_empty());
-    assert!(taken(&mut host).is_empty());
+    assert_eq!(taken(&mut host), ["Navigated Pop ''"]);
     assert!(idle(&host));
 
-    // With a browser history the drag goes through its Back; the answer removes it.
+    // With a browser history the drag also takes its entry back; the history's answer pops nothing more.
     let mut host = browser("");
     let id = host.ui.state.shell;
     host.ui.tree.cx().push_modal(id, page(Color::YELLOW), draggable);
     host.settle();
+    taken(&mut host);
     host.fling((200.0, 60.0), (200.0, 260.0), 150.0, 10);
     assert_eq!(host.take_history(), [push(1, None), HistoryOp::Back]);
-    assert_eq!(shell(&host).modals_count(), 1);
-    taken(&mut host);
+    assert_eq!(shell(&host).modals_count(), 0, "off the stack when it started closing");
+    assert_eq!(taken(&mut host), ["Navigated Pop ''"]);
     browse(&mut host, "", 0);
     assert_eq!(shell(&host).modals_count(), 0);
-    assert_eq!(taken(&mut host), ["Navigating Pop ''", "Navigated Pop ''"]);
+    assert!(taken(&mut host).is_empty(), "the history's answer pops nothing more");
     assert!(idle(&host));
 }
 
