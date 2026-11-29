@@ -87,6 +87,9 @@ enum Arrived {
     /// nothing): popup windows close, as native menus do.
     #[cfg(any(windows, target_os = "macos"))]
     FramePressed,
+    /// macOS: the mouse moved; the number of the window under it (`mac_watch_mouse`).
+    #[cfg(target_os = "macos")]
+    MouseMoved(isize),
     /// iOS: the soft keyboard's top edge on the screen, points (`f64::INFINITY`: closed).
     #[cfg(target_os = "ios")]
     Keyboard(f64),
@@ -206,6 +209,9 @@ struct Desktop {
     /// When the window last changed size.
     resized_at: Option<Instant>,
     cursor: (f32, f32),
+    /// macOS: the window of ours the mouse is over (`mac_mouse_moved`).
+    #[cfg(target_os = "macos")]
+    mac_over: Option<WindowId>,
     /// The button of the press: one the window may still lose. Other buttons wait for it.
     pressed: Option<MouseButton>,
     modifiers: Modifiers,
@@ -380,7 +386,7 @@ impl Desktop {
         // A press on the title bar closes popup windows, also without a move (Windows hears it in
         // the window subclass above).
         #[cfg(target_os = "macos")]
-        mac_watch_frame_presses(&window, proxy.clone());
+        mac_watch_mouse(&window, proxy.clone());
         // No screen reader until AccessKit hears a client (`access_event`).
         #[cfg(not(target_os = "emscripten"))]
         app.screen_reader_running(false);
@@ -452,6 +458,8 @@ impl Desktop {
             wake: None,
             resized_at: None,
             cursor: (0.0, 0.0),
+            #[cfg(target_os = "macos")]
+            mac_over: None,
             pressed: None,
             modifiers: Modifiers::default(),
             ime_composing: false,
@@ -2274,6 +2282,8 @@ impl ApplicationHandler<Arrived> for Desktop {
             Arrived::Theme(theme) => self.app.system_theme(theme),
             #[cfg(any(windows, target_os = "macos"))]
             Arrived::FramePressed => self.close_popups(),
+            #[cfg(target_os = "macos")]
+            Arrived::MouseMoved(number) => self.mac_mouse_moved(number),
             Arrived::Access(event) => self.access_event(event.window_event),
             // The frame applies the marks.
             Arrived::Wake => {}
@@ -2824,6 +2834,46 @@ impl Desktop {
         self.redraw();
     }
 
+    /// macOS sends mouse moves to the window with the keyboard only, so a popup window (or the app's
+    /// window behind one that has the keyboard) would see no hover. Every move comes here instead
+    /// (`mac_watch_mouse`) and goes to the window of ours under the mouse, as on Windows; the one it
+    /// left gets a Leave.
+    #[cfg(target_os = "macos")]
+    fn mac_mouse_moved(&mut self, number: isize) {
+        let now = self.now_ms();
+        let mut target = mac_cursor_in(&self.window).filter(|t| t.0 == number).map(|(_, x, y)| (None, x, y));
+        if target.is_none() {
+            target = self.popups.iter().enumerate().find_map(|(i, p)| mac_cursor_in(&p.window).filter(|t| t.0 == number).map(|(_, x, y)| (Some(i), x, y)));
+        }
+        let over = target.map(|(i, ..)| i.map_or(self.window.id(), |i| self.popups[i].window.id()));
+        if self.mac_over != over {
+            match self.mac_over {
+                Some(id) if id == self.window.id() => {
+                    if self.pressed.is_none() {
+                        self.app.pointer_button(PointerKind::Leave, MouseButton::Left, self.cursor.0, self.cursor.1, now);
+                    }
+                }
+                Some(id) => self.popup_event(id, WindowEvent::CursorLeft { device_id: winit::event::DeviceId::dummy() }),
+                None => {}
+            }
+            self.mac_over = over;
+        }
+        match target {
+            Some((None, x, y)) => {
+                self.cursor = (x, y);
+                let (kind, button) = self.pressed.map_or((PointerKind::Hover, MouseButton::Left), |b| (PointerKind::Move, b));
+                self.app.pointer_button(kind, button, x, y, now);
+                self.redraw();
+            }
+            Some((Some(i), x, y)) => {
+                let id = self.popups[i].window.id();
+                let position = winit::dpi::PhysicalPosition::new(x as f64, y as f64);
+                self.popup_event(id, WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position });
+            }
+            None => {}
+        }
+    }
+
     /// An event of a popup window: the mouse over it, its size, its scale.
     fn popup_event(&mut self, id: WindowId, event: WindowEvent) {
         let Some(index) = self.popups.iter().position(|p| p.window.id() == id) else { return };
@@ -2938,8 +2988,8 @@ impl Desktop {
 /// as native menus do; AppKit gives the app no event for it, so an app-wide event monitor sees the
 /// press before the window handles it (and passes it on unchanged).
 #[cfg(target_os = "macos")]
-fn mac_watch_frame_presses(window: &Window, proxy: EventLoopProxy<Arrived>) {
-    use objc2_app_kit::{NSEvent, NSEventMask, NSView};
+fn mac_watch_mouse(window: &Window, proxy: EventLoopProxy<Arrived>) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
     // SAFETY: winit's view lives as long as the window; called on the main thread (the event loop).
@@ -2950,8 +3000,15 @@ fn mac_watch_frame_presses(window: &Window, proxy: EventLoopProxy<Arrived>) {
         // SAFETY: AppKit hands the monitor a live event for the length of the call.
         let e = unsafe { event.as_ref() };
         // Local monitors run on the main thread.
-        if let Some(mtm) = objc2::MainThreadMarker::new()
-            && let Some(window) = e.window(mtm)
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return event.as_ptr() };
+        // A move goes to the window under the mouse (`Desktop::mac_mouse_moved`), not to AppKit's
+        // pick (the window with the keyboard).
+        if e.r#type() == NSEventType::MouseMoved {
+            let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(NSEvent::mouseLocation(), 0, mtm);
+            let _ = proxy.send_event(Arrived::MouseMoved(number));
+            return std::ptr::null_mut();
+        }
+        if let Some(window) = e.window(mtm)
             && objc2::rc::Retained::as_ptr(&window) as usize == main
         {
             let (p, content) = (e.locationInWindow(), window.contentLayoutRect());
@@ -2962,10 +3019,25 @@ fn mac_watch_frame_presses(window: &Window, proxy: EventLoopProxy<Arrived>) {
         }
         event.as_ptr()
     });
-    let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown | NSEventMask::MouseMoved;
     // SAFETY: on the main thread; the monitor stays for the app's life.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     std::mem::forget(monitor);
+}
+
+/// The window's number and the mouse in its view's pixels (top-left origin, as winit reports).
+#[cfg(target_os = "macos")]
+fn mac_cursor_in(window: &Window) -> Option<(isize, f32, f32)> {
+    use objc2_app_kit::{NSEvent, NSView};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return None };
+    // SAFETY: winit's view lives as long as the window; called on the main thread (the event loop).
+    let view = unsafe { &*(handle.ns_view.as_ptr() as *const NSView) };
+    let w = view.window()?;
+    let p = view.convertPoint_fromView(w.convertPointFromScreen(NSEvent::mouseLocation()), None);
+    let y = if view.isFlipped() { p.y } else { view.bounds().size.height - p.y };
+    let scale = window.scale_factor();
+    Some((w.windowNumber(), (p.x * scale) as f32, (y * scale) as f32))
 }
 
 #[cfg(target_os = "macos")]
