@@ -2590,6 +2590,10 @@ struct PopupWindow {
     /// Its surface is new (made, resized): the next frame draws it whatever changed.
     stale: bool,
     cursor: (f32, f32),
+    /// The mouse is over the room the window keeps around the popup for its shadow, or a press
+    /// started there: that room is no part of the popup, its input goes to the app's window.
+    through: bool,
+    through_press: bool,
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -2643,7 +2647,7 @@ impl Desktop {
                     let shown = cfg!(target_os = "macos");
                     let window = std::rc::Rc::new(window);
                     self.popup_handles.borrow_mut().push((request.id, std::rc::Rc::downgrade(&window)));
-                    self.popups.push(PopupWindow { id: request.id, surface: None, target, window, request, shown, stale: true, cursor: (0.0, 0.0) });
+                    self.popups.push(PopupWindow { id: request.id, surface: None, target, window, request, shown, stale: true, cursor: (0.0, 0.0), through: false, through_press: false });
                     self.popup_placed(self.popups.len() - 1);
                     changed = true;
                 }
@@ -2787,6 +2791,39 @@ impl Desktop {
         }
     }
 
+    /// A point of a popup window (its pixels) in the app's window pixels.
+    fn popup_to_main(&self, index: usize, x: f32, y: f32) -> Option<(f32, f32)> {
+        let popup = &self.popups[index];
+        let (at, origin) = (popup.window.inner_position().ok()?, self.window.inner_position().ok()?);
+        let (scale, main_scale) = (popup.window.scale_factor(), self.window.scale_factor());
+        Some(if cfg!(target_os = "macos") {
+            // macOS positions are in points times each window's own scale.
+            let (ox, oy) = (at.x as f64 / scale - origin.x as f64 / main_scale, at.y as f64 / scale - origin.y as f64 / main_scale);
+            (((ox + x as f64 / scale) * main_scale) as f32, ((oy + y as f64 / scale) * main_scale) as f32)
+        } else {
+            ((at.x - origin.x) as f32 + x, (at.y - origin.y) as f32 + y)
+        })
+    }
+
+    /// The point lies in the room around the popup's box (the margin it keeps for its shadow).
+    fn in_popup_room(&self, index: usize, x: f32, y: f32) -> bool {
+        let popup = &self.popups[index];
+        let (m, scale, size) = (popup.request.margin, popup.window.scale_factor() as f32, popup.window.inner_size());
+        x < m.left * scale || y < m.top * scale || x >= size.width as f32 - m.right * scale || y >= size.height as f32 - m.bottom * scale
+    }
+
+    /// Input over a popup window's shadow room goes to the app's window at the same screen point,
+    /// as if the room were not there (a menu bar title under it stays hoverable and clickable).
+    fn room_pointer(&mut self, index: usize, kind: PointerKind, button: MouseButton, x: f32, y: f32, now: f64) {
+        let Some((mx, my)) = self.popup_to_main(index, x, y) else { return };
+        self.cursor = (mx, my);
+        self.app.pointer_button(kind, button, mx, my, now);
+        if kind == PointerKind::Up && button == MouseButton::Right {
+            self.app.context_menu(mx, my, ContextMenuSource::Mouse, now);
+        }
+        self.redraw();
+    }
+
     /// An event of a popup window: the mouse over it, its size, its scale.
     fn popup_event(&mut self, id: WindowId, event: WindowEvent) {
         let Some(index) = self.popups.iter().position(|p| p.window.id() == id) else { return };
@@ -2796,17 +2833,50 @@ impl Desktop {
                 let (x, y) = (position.x as f32, position.y as f32);
                 self.popups[index].cursor = (x, y);
                 let (kind, button) = self.pressed.map_or((PointerKind::Hover, MouseButton::Left), |b| (PointerKind::Move, b));
+                // A press keeps its window; without one the mouse goes where it is.
+                let room = if self.pressed.is_some() { self.popups[index].through_press } else { self.in_popup_room(index, x, y) };
+                let was = std::mem::replace(&mut self.popups[index].through, room);
+                if room {
+                    if !was {
+                        self.app.popup_pointer(popup_id, PointerKind::Leave, MouseButton::Left, x, y, now);
+                    }
+                    self.room_pointer(index, kind, button, x, y, now);
+                    return;
+                }
+                if was && self.pressed.is_none() {
+                    self.app.pointer_button(PointerKind::Leave, MouseButton::Left, self.cursor.0, self.cursor.1, now);
+                }
                 self.app.popup_pointer(popup_id, kind, button, x, y, now);
                 self.redraw();
             }
             WindowEvent::CursorLeft { .. } if self.pressed.is_none() => {
                 let (x, y) = self.popups[index].cursor;
-                self.app.popup_pointer(popup_id, PointerKind::Leave, MouseButton::Left, x, y, now);
+                if std::mem::take(&mut self.popups[index].through) {
+                    self.app.pointer_button(PointerKind::Leave, MouseButton::Left, self.cursor.0, self.cursor.1, now);
+                } else {
+                    self.app.popup_pointer(popup_id, PointerKind::Leave, MouseButton::Left, x, y, now);
+                }
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let Some(button) = mouse_button(button) else { return };
                 let (x, y) = self.popups[index].cursor;
+                let pressed = state == ElementState::Pressed;
+                if pressed && self.pressed.is_none() {
+                    self.popups[index].through_press = self.popups[index].through;
+                }
+                if self.popups[index].through_press {
+                    if pressed {
+                        self.pressed.get_or_insert(button);
+                    } else if self.pressed == Some(button) {
+                        self.pressed = None;
+                        self.popups[index].through_press = false;
+                    }
+                    let kind = if pressed { PointerKind::Down } else { PointerKind::Up };
+                    // The press may close this popup: its window goes, nothing of it is used after.
+                    self.room_pointer(index, kind, button, x, y, now);
+                    return;
+                }
                 if state == ElementState::Pressed {
                     self.pressed.get_or_insert(button);
                     self.app.popup_pointer(popup_id, PointerKind::Down, button, x, y, now);
