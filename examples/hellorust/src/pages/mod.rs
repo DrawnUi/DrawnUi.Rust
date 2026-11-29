@@ -560,6 +560,22 @@ mod tests {
         assert_eq!(host.ui.state.app_menu.open_menu(), Some(1), "Right opened Help");
     }
 
+    /// The keyboard on the bar (Alt alone): a real mouse move takes the highlight back, and the title
+    /// under the mouse lights (desktop menu bar rule).
+    #[test]
+    fn app_menu_title_hover_after_the_keyboard() {
+        let mut host = app_host(1000, 900);
+        bar_frames(&mut host);
+        alt_alone(&mut host);
+        let help = on_screen(&host, host.ui.state.app_menu.title_handle(1));
+        host.hover(help.center_x() - 6.0, help.center_y());
+        host.hover(help.center_x(), help.center_y());
+        bar_frames(&mut host);
+        let id: drawnui::ControlId = host.ui.state.app_menu.title_handle(1).into();
+        let fill = host.ui.tree.base(id).unwrap().p.background_color;
+        assert!(fill.is_some_and(|c| c != drawnui::prelude::Color::TRANSPARENT), "Help lights under the mouse: {fill:?}");
+    }
+
     /// Alt + a letter: the app menu bar opens that menu.
     fn alt_key(host: &mut Headless<App>, key: &'static str) {
         host.ui.key(KeyKind::Down, key, "", Modifiers { alt: true, ..Modifiers::default() }, false);
