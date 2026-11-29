@@ -23,6 +23,9 @@ use crate::types::IntoProp;
 pub const WHEEL_LINE_SIZE: f32 = 150.0;
 /// A pan slower than this along the scroll axis (points per second) does not start scrolling.
 const SCROLL_VELOCITY_THRESHOLD: f32 = 5.0;
+/// Points per second a panning press may release at and still tap (C# SkiaScroll.TapMaxVelocity):
+/// wobbling taps release at tens, short flicks at 400 to 1000.
+const TAP_MAX_VELOCITY: f32 = 200.0;
 /// A release slower than this does not fling. Points per second times the scale, as upstream.
 const THRESHOLD_SWIPE_ON_UP: f32 = 20.0;
 const MIN_VELOCITY: f32 = 1.5;
@@ -494,6 +497,9 @@ pub struct SkiaScroll {
     /// Frame time of the last tick: a motion started during layout counts from there.
     tick_ms: f64,
     had_down: bool,
+    /// This press stopped the content moving (a fling, a bounce): it taps no child, as phone
+    /// lists do (C# SkiaScroll `_pannedThisPress`).
+    stopped_motion: bool,
     /// A pointer is down and its pan baseline is set.
     is_user_focused: bool,
     is_user_panning: bool,
@@ -1181,6 +1187,18 @@ impl SkiaScroll {
     /// React SkiaScroll.ProcessGestures, Up: past an edge the content springs back (to
     /// `refresh_show_distance` while it refreshes); a release faster than the swipe threshold on
     /// either axis flings along the axes that scroll; a pan that ends without a fling is snapped.
+    /// The release of a panning press is a swipe: faster than `TAP_MAX_VELOCITY` along the
+    /// scroll's direction, by the velocity samples a fling uses.
+    fn release_is_swipe(&self, cx: &GestureCx) -> bool {
+        let speed = self.accumulator.final_velocity(cx.tree.time_ms, self.p.max_velocity);
+        let along = match self.p.orientation {
+            ScrollOrientation::Vertical => speed.y.abs(),
+            ScrollOrientation::Horizontal => speed.x.abs(),
+            _ => speed.x.abs().max(speed.y.abs()),
+        };
+        along > TAP_MAX_VELOCITY
+    }
+
     fn release(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
         self.had_down = false;
         let was_panning = std::mem::take(&mut self.is_user_panning);
@@ -1672,6 +1690,7 @@ impl Control for SkiaScroll {
         match gesture.kind {
             GestureKind::Down => {
                 (self.had_down, self.snapped, self.chained) = (true, false, false);
+                self.stopped_motion = self.p.responds_to_gestures && self.is_animating();
                 if self.p.responds_to_gestures {
                     // The finger takes over from whatever was moving the content.
                     self.order = None;
@@ -1699,8 +1718,20 @@ impl Control for SkiaScroll {
                 }
                 self.pan(cx, gesture)
             }
-            // A pan never ends in a tap.
-            GestureKind::Tapped => if self.is_user_panning { Handled::Yes } else { by(cx.route_children(gesture)) },
+            // A press that stopped the content moving taps nothing; one the scroll panned in taps
+            // only when its release is slow (a tap that wobbled a pixel or two, C# ReleaseIsSwipe):
+            // the pan then ends there, with no fling.
+            GestureKind::Tapped => {
+                if self.stopped_motion || self.is_user_panning && self.release_is_swipe(cx) {
+                    return Handled::Yes;
+                }
+                if self.is_user_panning {
+                    self.is_user_panning = false;
+                    self.snap_due = false;
+                    self.accumulator.clear();
+                }
+                by(cx.route_children(gesture))
+            }
             GestureKind::Up => {
                 // The children release first (a button lets go).
                 let child = cx.route_children(gesture);

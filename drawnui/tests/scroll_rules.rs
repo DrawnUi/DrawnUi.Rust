@@ -577,18 +577,21 @@ fn a_pan_on_a_button_scrolls_and_does_not_tap() {
     host.settle();
     assert_eq!(host.ui.state.tapped, [1]);
 
-    // A pan shorter than the 16 points of a tap still is not one.
+    // A pan shorter than the 16 points of a tap, released slowly (30 points a second, under
+    // TapMaxVelocity), is a tap on the button under it (C# ReleaseIsSwipe), and the list stays.
     let before = y(&host);
     host.pan((150.0, 250.0), (150.0, 238.0), 400.0, 4);
-    assert!(y(&host) < before);
+    let after = y(&host);
+    assert!(after < before);
     host.settle();
-    assert_eq!(host.ui.state.tapped, [1]);
+    assert_eq!(y(&host), after, "no fling after the tap");
+    assert_eq!(host.ui.state.tapped.len(), 2);
 
     // After all that a tap is a tap again, on the button that is under the pointer now.
     assert!((-300.0..-100.0).contains(&y(&host)));
     host.tap(150.0, 150.0);
-    assert_eq!(host.ui.state.tapped.len(), 2);
-    assert!(host.ui.state.tapped[1] > 1);
+    assert_eq!(host.ui.state.tapped.len(), 3);
+    assert!(host.ui.state.tapped[2] > 1);
 }
 
 /// A horizontal strip inside a vertical scroll.
@@ -1138,3 +1141,55 @@ fn a_wheel_spin_stays_on_the_scroll_it_started_on_and_the_next_spin_moves_the_pa
     host.settle();
     assert!(y(&host) < -50.0, "the next spin moves the page: {}", y(&host));
 }
+
+/// A short fast flick on a row flings the list and taps no row (C# SwipeTapOrderTests): a press
+/// the scroll panned in taps nothing.
+#[test]
+fn a_flick_flings_and_taps_no_child() {
+    let mut host = host_of(300.0, 300.0, 1.0, buttons);
+    host.pan((150.0, 250.0), (150.0, 200.0), 40.0, 4);
+    host.frame_after(16.0);
+    assert!(scroll(&host).is_animating(), "the flick flings");
+    host.settle();
+    assert!(host.ui.state.tapped.is_empty(), "no tap: {:?}", host.ui.state.tapped);
+}
+
+/// A press on a list still flinging stops the fling and taps no row, as phone lists do; the next
+/// press taps.
+#[test]
+fn a_press_on_a_flinging_list_stops_it_and_taps_no_row() {
+    let mut host = host_of(300.0, 300.0, 1.0, buttons);
+    host.pan((150.0, 280.0), (150.0, 120.0), 60.0, 6);
+    for _ in 0..3 {
+        host.frame_after(16.0);
+    }
+    assert!(scroll(&host).is_animating(), "flinging");
+    host.tap(150.0, 150.0);
+    assert!(!scroll(&host).is_animating(), "the press stopped it");
+    assert!(host.ui.state.tapped.is_empty(), "the press tapped no row: {:?}", host.ui.state.tapped);
+    host.tap(150.0, 150.0);
+    assert_eq!(host.ui.state.tapped.len(), 1, "the next press taps");
+}
+
+/// A tap that wobbles a pixel or two (C# DesktopTapWobbleTests): the drag starts at once, the press
+/// still taps the row, and the release neither flings nor keeps panning. A 30 point drag scrolls
+/// and taps nothing.
+#[test]
+fn a_slow_wobble_taps_and_a_drag_does_not() {
+    for wobble in [1.0, 2.0] {
+        let mut host = host_of(200.0, 200.0, 1.0, rows);
+        // A wobble of 1 or 2 points in 120 ms: slow (tens of points a second), but the drag starts.
+        host.pan((100.0, 150.0), (100.0, 150.0 - wobble), 120.0, 4);
+        assert!(y(&host) < 0.0, "{wobble} pt: the drag started at once ({})", y(&host));
+        host.frame_after(16.0);
+        assert!(!scroll(&host).is_animating(), "{wobble} pt: no fling");
+        host.settle();
+        assert_eq!(host.ui.state.tapped, [1], "{wobble} pt: a tap on the row");
+    }
+    let mut host = host_of(200.0, 200.0, 1.0, rows);
+    host.pan((100.0, 180.0), (100.0, 150.0), 600.0, 6);
+    host.settle();
+    assert!(y(&host) < -20.0, "the drag scrolled ({})", y(&host));
+    assert!(host.ui.state.tapped.is_empty(), "a 30 point drag taps nothing");
+}
+
