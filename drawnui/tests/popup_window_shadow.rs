@@ -1,0 +1,39 @@
+//! A popup in a window of its own shows what its content draws outside its box (a menu's shadow,
+//! its edge), as a popup on the canvas does: its window keeps room around the box, and the box
+//! stays where the anchor puts it.
+
+use drawnui::prelude::*;
+use drawnui::testing::Headless;
+
+#[derive(Default)]
+struct App;
+
+#[test]
+fn a_menu_window_keeps_room_for_its_shadow() {
+    let mut host = Headless::new(Ui::new(App, |_| SkiaLayout::new().fill()).background(Color::WHITE), 600, 400, 1.0);
+    host.popup_windows(true);
+    host.settle();
+    let menu = SkiaShape::new()
+        .width_request(200)
+        .height_request(100)
+        .background_color(Color::from_rgb(38, 43, 59))
+        .shadows(SkiaShadow::new(Color::BLACK).x(0).y(4).blur(12).opacity(0.45));
+    host.ui.tree.cx().open_popup_window(menu, Point::new(50.0, 50.0), PopupWindowOptions::default());
+    host.frame_after(16.0);
+    let r = host.popup_window_requests()[0];
+    let m = r.margin;
+    assert!(m.left > 0.0 && m.bottom > m.top, "room around the box for the shadow (lower: it falls 4 down): {m:?}");
+    assert_eq!((r.size.width, r.size.height), (200.0 + m.horizontal(), 100.0 + m.vertical()), "the window: the box and the room");
+    host.place_popup_window(r.id, r.size.width, r.size.height, 1.0, Point::new(50.0 - m.left, 50.0 - m.top));
+    host.frame_after(16.0);
+    let image = host.popup_window_image(r.id).expect("the popup's picture");
+    assert_eq!((image.width(), image.height()), (r.size.width as i32, r.size.height as i32));
+    let info = drawnui::skia::ImageInfo::new((image.width(), image.height()), drawnui::skia::ColorType::RGBA8888, drawnui::skia::AlphaType::Unpremul, None);
+    let mut px = vec![0u8; (image.width() * image.height() * 4) as usize];
+    assert!(image.read_pixels(&info, &mut px, image.width() as usize * 4, (0, 0), drawnui::skia::image::CachingHint::Allow));
+    let alpha = |x: i32, y: i32| px[((y * image.width() + x) * 4 + 3) as usize];
+    let (bx, by) = (m.left as i32, m.top as i32);
+    assert_eq!(alpha(bx + 100, by + 50), 255, "the box at the room's offset");
+    assert!(alpha(bx + 100, by + 100 + 6) > 0, "the shadow under the box is drawn");
+    assert_eq!(alpha(0, 0), 0, "the window's corner stays clear");
+}

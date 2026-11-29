@@ -83,9 +83,9 @@ enum Arrived {
     /// Windows: the light / dark app mode, read when the system announced a color change.
     #[cfg(windows)]
     Theme(crate::SystemTheme),
-    /// Windows: the title bar or a window edge was pressed (a move or resize may follow, or nothing):
-    /// popup windows close, as native menus do.
-    #[cfg(windows)]
+    /// Windows, macOS: the title bar or a window edge was pressed (a move or resize may follow, or
+    /// nothing): popup windows close, as native menus do.
+    #[cfg(any(windows, target_os = "macos"))]
     FramePressed,
     /// iOS: the soft keyboard's top edge on the screen, points (`f64::INFINITY`: closed).
     #[cfg(target_os = "ios")]
@@ -377,6 +377,10 @@ impl Desktop {
         if let Some(theme) = window.theme() {
             app.system_theme(system_theme(theme));
         }
+        // A press on the title bar closes popup windows, also without a move (Windows hears it in
+        // the window subclass above).
+        #[cfg(target_os = "macos")]
+        mac_watch_frame_presses(&window, proxy.clone());
         // No screen reader until AccessKit hears a client (`access_event`).
         #[cfg(not(target_os = "emscripten"))]
         app.screen_reader_running(false);
@@ -2268,7 +2272,7 @@ impl ApplicationHandler<Arrived> for Desktop {
             }
             #[cfg(windows)]
             Arrived::Theme(theme) => self.app.system_theme(theme),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Arrived::FramePressed => self.close_popups(),
             Arrived::Access(event) => self.access_event(event.window_event),
             // The frame applies the marks.
@@ -2678,12 +2682,20 @@ impl Desktop {
             Some(m) => (m.scale_factor(), work_area(m).unwrap_or_else(|| bounds_of(m))),
             None => (main_scale, skia::Rect::from_xywh(anchor.left, anchor.top, 1e6, 1e6)),
         };
-        let size = if cfg!(target_os = "macos") { request.size } else { skia::Size::new(request.size.width * scale as f32, request.size.height * scale as f32) };
+        let to_screen = if cfg!(target_os = "macos") { 1.0 } else { scale as f32 };
+        let size = skia::Size::new(request.size.width * to_screen, request.size.height * to_screen);
         let size = skia::Size::new(size.width.ceil().max(1.0), size.height.ceil().max(1.0));
+        let m = request.margin;
         let rect = match request.passive {
             // A tooltip at its control or the pointer (`place_tooltip`), in the monitor's pixels.
-            true => crate::place_tooltip(anchor, request.tooltip, if cfg!(target_os = "macos") { 1.0 } else { scale as f32 }, size, bounds),
-            false => crate::place_popup(anchor, request.point, size, bounds),
+            true => crate::place_tooltip(anchor, request.tooltip, to_screen, size, bounds),
+            // The visible box goes at the anchor, inside the work area; the window that much further
+            // out on every side for the room around it (a shadow).
+            false => {
+                let inner = skia::Size::new(size.width - m.horizontal() * to_screen, size.height - m.vertical() * to_screen);
+                let r = crate::place_popup(anchor, request.point, inner, bounds);
+                skia::Rect::new(r.left - m.left * to_screen, r.top - m.top * to_screen, r.right + m.right * to_screen, r.bottom + m.bottom * to_screen)
+            }
         };
         if cfg!(target_os = "macos") {
             let position = winit::dpi::LogicalPosition::new(rect.left as f64, rect.top as f64);
@@ -2852,6 +2864,40 @@ impl Desktop {
 /// focus it).
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 /// macOS: a popup window comes and goes at once, as native menus do (no AppKit window animation).
+/// macOS: a press on the app window's title bar (outside its content area) closes popup windows,
+/// as native menus do; AppKit gives the app no event for it, so an app-wide event monitor sees the
+/// press before the window handles it (and passes it on unchanged).
+#[cfg(target_os = "macos")]
+fn mac_watch_frame_presses(window: &Window, proxy: EventLoopProxy<Arrived>) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSView};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    // SAFETY: winit's view lives as long as the window; called on the main thread (the event loop).
+    let view = unsafe { &*(handle.ns_view.as_ptr() as *const NSView) };
+    let Some(main) = view.window() else { return };
+    let main = objc2::rc::Retained::as_ptr(&main) as usize;
+    let block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit hands the monitor a live event for the length of the call.
+        let e = unsafe { event.as_ref() };
+        // Local monitors run on the main thread.
+        if let Some(mtm) = objc2::MainThreadMarker::new()
+            && let Some(window) = e.window(mtm)
+            && objc2::rc::Retained::as_ptr(&window) as usize == main
+        {
+            let (p, content) = (e.locationInWindow(), window.contentLayoutRect());
+            let inside = p.x >= content.origin.x && p.x <= content.origin.x + content.size.width && p.y >= content.origin.y && p.y <= content.origin.y + content.size.height;
+            if !inside {
+                let _ = proxy.send_event(Arrived::FramePressed);
+            }
+        }
+        event.as_ptr()
+    });
+    let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    // SAFETY: on the main thread; the monitor stays for the app's life.
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+    std::mem::forget(monitor);
+}
+
 #[cfg(target_os = "macos")]
 fn mac_no_animation(window: &Window) {
     use objc2_app_kit::{NSView, NSWindowAnimationBehavior};

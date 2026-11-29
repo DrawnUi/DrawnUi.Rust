@@ -312,6 +312,11 @@ impl<S: 'static> Headless<S> {
     }
 
     /// The popup windows a desktop host would show after the last frame.
+    /// Popup `id` as its window shows it (its box and the room around it), drawn now.
+    pub fn popup_window_image(&mut self, id: u32) -> Option<skia_safe::Image> {
+        self.ui.popup_image(id, &mut self.gpu)
+    }
+
     pub fn popup_window_requests(&self) -> Vec<crate::PopupWindowRequest> {
         self.ui.popup_window_requests(self.scale).collect()
     }

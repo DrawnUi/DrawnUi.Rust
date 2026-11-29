@@ -128,8 +128,11 @@ pub struct PopupWindowRequest {
     /// size) or a rect it opens beside. The host places it with [`place_popup`] on the screen.
     pub anchor: Rect,
     pub point: bool,
-    /// The size it wants, in points.
+    /// The size of its window, in points: the visible box and `margin` around it.
     pub size: Size,
+    /// Room around the visible box, in points, for what its content draws outside it (a shadow):
+    /// the host places the visible box at the anchor and the window that much further out.
+    pub margin: crate::types::Thickness,
     /// Drawn on the CPU (`PopupWindowOptions::cpu`).
     pub cpu: bool,
     /// Takes no input: its window lets the mouse through (`PopupWindowOptions::passive`).
@@ -173,6 +176,8 @@ pub(crate) struct Popup {
     pub(crate) scale: f32,
     /// The size its content measured to, in points.
     pub(crate) wanted: Size,
+    /// Room around the visible box in its window, points (`PopupWindowRequest::margin`).
+    pub(crate) margin: crate::types::Thickness,
     /// What its window showed when last painted (`Ui::popup_needs_paint`).
     pub(crate) painted: Option<PaintKey>,
 }
@@ -254,6 +259,7 @@ impl Cx<'_> {
             rect: Rect::default(),
             scale: 1.0,
             wanted: Size::default(),
+            margin: crate::types::Thickness::ZERO,
             painted: None,
         };
         tree.popups.push(popup);

@@ -2168,11 +2168,24 @@ impl<S: 'static> Ui<S> {
             };
             let (w, h) = p.options.size.map_or((f32::INFINITY, f32::INFINITY), |size| (size.width * s, size.height * s));
             let measured = layout::measure(&mut self.tree, &self.fonts, &self.state, p.root, w, h, s);
-            p.wanted = Size::new(measured.width / s, measured.height / s);
+            // In a window of its own the popup keeps room for what its content draws outside its
+            // box (a menu's shadow), as on the canvas: the window would cut it. Tooltips keep their
+            // own room.
+            let room = match windowed && !p.options.passive {
+                true => self.tree.node(p.root).map_or(crate::types::Thickness::ZERO, |n| {
+                    let own = n.kind.as_deref().map_or(crate::types::Thickness::ZERO, |k| k.effects_margin(s));
+                    let all = own.max(crate::effects::margin(&n.base, s));
+                    crate::types::Thickness::new((all.left / s).ceil(), (all.top / s).ceil(), (all.right / s).ceil(), (all.bottom / s).ceil())
+                }),
+                false => crate::types::Thickness::ZERO,
+            };
+            p.margin = room;
+            p.wanted = Size::new(measured.width / s + room.horizontal(), measured.height / s + room.vertical());
             p.scale = s;
+            let inset = |r: Rect| Rect::new(r.left + room.left * s, r.top + room.top * s, r.right - room.right * s, r.bottom - room.bottom * s);
             p.rect = match p.window {
-                Some((size, ..)) if windowed => Rect::from_size(size),
-                _ if windowed => Rect::from_size(measured),
+                Some((size, ..)) if windowed => inset(Rect::from_size(size)),
+                _ if windowed => Rect::from_xywh(room.left * s, room.top * s, measured.width, measured.height),
                 _ => {
                     let (anchor, point) = p.anchor.pixels(&self.tree, scale);
                     match p.options.passive {
@@ -2201,7 +2214,7 @@ impl<S: 'static> Ui<S> {
         let on = self.popup_windows_on;
         self.tree.popups.iter().filter(move |p| p.in_window(on)).map(move |p| {
             let (anchor, point) = p.anchor.pixels(&self.tree, scale);
-            crate::PopupWindowRequest { id: p.id, anchor, point, size: p.wanted, cpu: p.options.cpu, passive: p.options.passive, tooltip: p.options.tooltip }
+            crate::PopupWindowRequest { id: p.id, anchor, point, size: p.wanted, margin: p.margin, cpu: p.options.cpu, passive: p.options.passive, tooltip: p.options.tooltip }
         })
     }
 
@@ -2242,8 +2255,15 @@ impl<S: 'static> Ui<S> {
     /// yet. Its window is not touched.
     #[cfg(feature = "designer")]
     pub fn snapshot_popup(&mut self, id: crate::PopupId, gpu: &mut Gpu) -> Option<skia_safe::Image> {
-        let index = self.tree.popups.iter().position(|p| crate::PopupId(p.id) == id)?;
-        let rect = self.tree.popups[index].rect;
+        self.popup_image(id.0, gpu)
+    }
+
+    /// Popup `id` as its window shows it: its box and the room around it (a shadow), pixels.
+    pub(crate) fn popup_image(&mut self, id: u32, gpu: &mut Gpu) -> Option<skia_safe::Image> {
+        let index = self.tree.popups.iter().position(|p| p.id == id)?;
+        let p = &self.tree.popups[index];
+        let (m, s) = (p.margin, p.scale);
+        let rect = Rect::new(p.rect.left - m.left * s, p.rect.top - m.top * s, p.rect.right + m.right * s, p.rect.bottom + m.bottom * s);
         let mut surface = gpu.offscreen(rect.width().ceil() as i32, rect.height().ceil() as i32)?;
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
