@@ -113,3 +113,23 @@ fn templated_split_0_follows_the_minimum_column_width() {
         assert_eq!(lefts.len(), want, "{width} wide");
     }
 }
+
+/// Measured with an unbounded width (inside a horizontal scroll, a pass before the window has a
+/// size): one column, never an endless count (C# d6ee2d925 threw OutOfMemoryException there).
+#[test]
+fn split_0_with_an_unbounded_width_is_one_column() {
+    let ui = Ui::new(App::default(), |app: &mut App| {
+        SkiaScroll::new().orientation(ScrollOrientation::Horizontal).fill().content(
+            SkiaLayout::new()
+                .layout_type(LayoutType::Masonry)
+                .split(0)
+                .minimum_column_width(300)
+                .spacing(16)
+                .assign(&mut app.layout)
+                .children((0..6).map(|i| SkiaShape::new().width_request(200).height_request(60 + i * 10).background_color(Color::GRAY)).collect::<Vec<_>>()),
+        )
+    });
+    let mut host = Headless::new(ui, 1000, 900, 1.0);
+    host.settle();
+    assert_eq!(columns(&host).0, 1);
+}
