@@ -221,6 +221,10 @@ struct Desktop {
     /// macOS: the window of ours the mouse is over (`mac_mouse_moved`).
     #[cfg(target_os = "macos")]
     mac_over: Option<WindowId>,
+    /// macOS: a press came during a swipe's momentum; its momentum events move nothing more
+    /// until the fingers scroll again (a click stops a coasting list, as a touch does).
+    #[cfg(target_os = "macos")]
+    momentum_cut: bool,
     /// The button of the press: one the window may still lose. Other buttons wait for it.
     pressed: Option<MouseButton>,
     modifiers: Modifiers,
@@ -471,6 +475,8 @@ impl Desktop {
             cursor: (0.0, 0.0),
             #[cfg(target_os = "macos")]
             mac_over: None,
+            #[cfg(target_os = "macos")]
+            momentum_cut: false,
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             window_pressed_at: None,
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -2374,6 +2380,20 @@ impl ApplicationHandler<Arrived> for Desktop {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "macos")]
+        match event {
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.momentum_cut = true,
+            WindowEvent::MouseWheel { .. } => {
+                // `mac_watch_mouse` marked the event: the fingers (or a wheel) end the cut,
+                // momentum after a press is dropped.
+                if !MAC_MOMENTUM.get() {
+                    self.momentum_cut = false;
+                } else if self.momentum_cut {
+                    return;
+                }
+            }
+            _ => {}
+        }
         // A press one of our windows got (X11: not a press on the title bar, `device_event`).
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         if let WindowEvent::MouseInput { state: ElementState::Pressed, .. } = event {
@@ -3048,7 +3068,7 @@ impl Desktop {
 /// press before the window handles it (and passes it on unchanged).
 #[cfg(target_os = "macos")]
 fn mac_watch_mouse(window: &Window, proxy: EventLoopProxy<Arrived>) {
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventPhase, NSEventType, NSView, NSWindow};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
     // SAFETY: winit's view lives as long as the window; called on the main thread (the event loop).
@@ -3067,6 +3087,11 @@ fn mac_watch_mouse(window: &Window, proxy: EventLoopProxy<Arrived>) {
             let _ = proxy.send_event(Arrived::MouseMoved(number));
             return std::ptr::null_mut();
         }
+        // winit reports momentum with the same phases as the fingers: the host reads it here.
+        if e.r#type() == NSEventType::ScrollWheel {
+            MAC_MOMENTUM.set(e.momentumPhase() != NSEventPhase::None);
+            return event.as_ptr();
+        }
         if let Some(window) = e.window(mtm)
             && objc2::rc::Retained::as_ptr(&window) as usize == main
         {
@@ -3078,10 +3103,16 @@ fn mac_watch_mouse(window: &Window, proxy: EventLoopProxy<Arrived>) {
         }
         event.as_ptr()
     });
-    let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown | NSEventMask::MouseMoved;
+    let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown | NSEventMask::MouseMoved | NSEventMask::ScrollWheel;
     // SAFETY: on the main thread; the monitor stays for the app's life.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     std::mem::forget(monitor);
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The scroll event AppKit is about to hand winit is part of a swipe's momentum.
+    static MAC_MOMENTUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The window's number and the mouse in its view's pixels (top-left origin, as winit reports).
