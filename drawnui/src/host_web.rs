@@ -383,6 +383,12 @@ pub extern "C" fn dui_a11y_focus(s: *mut WebState, id: u32, focused: i32) {
     state(s).app.accessibility_focus(id, focused != 0);
 }
 
+/// Animation frames per drawn frame under `set_max_fps` (1: every one).
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_refreshes_per_frame(_s: *mut WebState) -> u32 {
+    crate::refreshes_per_frame()
+}
+
 /// A screen reader asked for the context menu of overlay element `id` ("show menu"): that
 /// control's menu, as the Menu key opens it. Returns 1 when one opened.
 #[unsafe(no_mangle)]

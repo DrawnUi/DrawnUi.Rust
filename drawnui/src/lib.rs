@@ -496,7 +496,8 @@ static MAX_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// The frame-rate cap (DrawnUI `Super.MaxFps`). 0, the default: the display's own rate, 120 Hz
 /// on a ProMotion iPhone. 60 keeps such a phone at 60. A cap the display cannot present is
 /// snapped to a whole divisor of its rate (120 Hz: 120, 60, 40, 30...). Can change at any time.
-/// The iOS host paces its display link with it; the other hosts do not read it yet.
+/// Every host follows it: iOS and macOS pace their display link with it, Windows and Linux hold
+/// frames on the refresh grid, Android skips Choreographer vsyncs, the web skips animation frames.
 pub fn set_max_fps(fps: u32) {
     MAX_FPS.store(fps, std::sync::atomic::Ordering::Relaxed);
 }
@@ -504,6 +505,18 @@ pub fn set_max_fps(fps: u32) {
 /// The frame-rate cap set with [`set_max_fps`]; 0 = none.
 pub fn max_fps() -> u32 {
     MAX_FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Display refreshes per frame under the [`set_max_fps`] cap, a whole number (C#
+/// SnapMaxFpsToDisplay): 1 without a cap or with one at or above the display's rate.
+#[cfg_attr(any(target_os = "ios", target_os = "macos"), allow(dead_code))]
+pub(crate) fn refreshes_per_frame() -> u32 {
+    let display = display_refresh_rate().round().max(1.0) as u32;
+    match max_fps() {
+        0 => 1,
+        cap if cap >= display => 1,
+        cap => display.div_ceil(cap),
+    }
 }
 
 /// The display's refresh rate, millihertz; 0 = not known yet.

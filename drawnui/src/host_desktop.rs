@@ -181,6 +181,9 @@ struct Desktop {
     /// Android: the vsync period, the shortest of the last callback intervals, and those times.
     #[cfg(target_os = "android")]
     vsync: android::VsyncClock,
+    /// Android: the vsync the last frame was drawn for (`set_max_fps` skips the ones between).
+    #[cfg(target_os = "android")]
+    vsync_drawn: i64,
     /// macOS 14+ and iOS: frames come from a display link (C# Super.iOS / Super.Mac), running
     /// while a frame is wanted, at the display's rate (120 Hz on ProMotion) or `crate::max_fps`.
     /// (On iOS winit's `request_redraw` is UIKit's `drawRect`: 60 Hz at most, and a request made
@@ -448,6 +451,8 @@ impl Desktop {
             vsync_ns: None,
             #[cfg(target_os = "android")]
             vsync: android::VsyncClock::new(),
+            #[cfg(target_os = "android")]
+            vsync_drawn: 0,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             ticker,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -2310,8 +2315,18 @@ impl ApplicationHandler<Arrived> for Desktop {
             // after it. With no frame wanted the chain stops; this event never asks for one.
             Arrived::Vsync(ns) => {
                 self.frame_posted = false;
-                if !self.suspended && std::mem::take(&mut self.frame_wanted) {
+                if !self.suspended && self.frame_wanted {
+                    // Under `set_max_fps`: the vsyncs between two frames pass (a whole number of
+                    // refreshes per frame, as C# skips Choreographer callbacks).
+                    let period_ns = 1e9 / crate::display_refresh_rate().max(1.0) as f64;
+                    let per = crate::refreshes_per_frame() as f64;
+                    let since = (ns - self.vsync_drawn) as f64;
                     self.frame_posted = android::post_frame(&self.proxy);
+                    if per > 1.0 && self.vsync_drawn > 0 && since < (per - 0.5) * period_ns {
+                        return;
+                    }
+                    self.frame_wanted = false;
+                    self.vsync_drawn = ns;
                     self.vsync_ns = Some(ns);
                     self.window.request_redraw();
                 }
@@ -4622,15 +4637,26 @@ impl Pacing {
         Self { period, on: None, intervals: Vec::with_capacity(60), last_start: None, slot: None, due: None }
     }
 
+    /// The time between two frames: one refresh, or a whole number of them under `set_max_fps`.
+    fn step(&self) -> Duration {
+        self.period * crate::refreshes_per_frame()
+    }
+
+    /// Frames are held on the grid: the driver ignores vsync, or a frame-rate cap is in force.
+    fn pacing(&self) -> bool {
+        self.on == Some(true) || crate::refreshes_per_frame() > 1
+    }
+
     /// A frame starts: while vsync is not judged yet, its interval counts (frames in a row only).
     /// When pacing, the frame's slot: the one it was held for, else (after a pause, or far behind)
     /// its start.
     fn frame(&mut self, start: Instant) -> Option<Instant> {
         let previous = self.last_start.replace(start);
-        if self.on == Some(true) {
-            let next = self.slot.map(|slot| slot + self.period);
+        if self.pacing() {
+            let step = self.step();
+            let next = self.slot.map(|slot| slot + step);
             let slot = match next {
-                Some(next) if start >= next && start - next < self.period => next,
+                Some(next) if start >= next && start - next < step => next,
                 _ => start,
             };
             self.slot = Some(slot);
@@ -4659,10 +4685,10 @@ impl Pacing {
 
     /// When pacing: the time a frame asked for now may start, if that is later than now.
     fn hold(&self, now: Instant) -> Option<Instant> {
-        if self.on != Some(true) {
+        if !self.pacing() {
             return None;
         }
-        let at = self.slot.or(self.last_start)? + self.period;
+        let at = self.slot.or(self.last_start)? + self.step();
         (at > now).then_some(at)
     }
 }

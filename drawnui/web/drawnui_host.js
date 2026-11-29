@@ -344,6 +344,7 @@ window.DrawnUi = {
       clearTimeout(wakeTimer);
       if (more) return requestFrame();
       last = 0;
+      lastTick = 0;
       // A timer in the app: no frames until its time comes.
       const wake = module._dui_wake(app);
       if (wake >= 0) wakeTimer = setTimeout(requestFrame, Math.max(0, wake - performance.now()));
@@ -360,24 +361,34 @@ window.DrawnUi = {
       const end = performance.now();
       if (stats.frames++ === 0) stats.firstFrameMs = end;
       stats.cpuMs.push(end - start);
-      if (last) {
-        stats.intervalMs.push(time - last);
-        // The display's rate for the app (display_refresh_rate): the median of the first frames
-        // drawn back to back.
-        if (!rateSent && stats.intervalMs.length >= 30 && module._dui_refresh_rate) {
-          const sorted = stats.intervalMs.slice(-30).sort((x, y) => x - y);
-          rateSent = true;
-          module._dui_refresh_rate(1000 / sorted[15]);
-        }
-      }
+      if (last) stats.intervalMs.push(time - last);
       last = time;
       pumpAssets();
       applyOutput();
     };
+    // Animation frames passed since the last one drawn, and the last one's time.
+    let ticks = 0;
+    let lastTick = 0;
+    const tickMs = [];
     const requestFrame = () => {
       if (!pending && !lost)
         pending = requestAnimationFrame((time) => {
           pending = 0;
+          // The display's rate for the app (display_refresh_rate): the median of the first
+          // animation frames back to back, drawn or not.
+          if (lastTick && !rateSent && module._dui_refresh_rate) {
+            tickMs.push(time - lastTick);
+            if (tickMs.length >= 30) {
+              rateSent = true;
+              module._dui_refresh_rate(1000 / tickMs.sort((x, y) => x - y)[15]);
+            }
+          }
+          lastTick = time;
+          // Under set_max_fps: a whole number of animation frames per drawn frame; after a pause
+          // the first one draws at once.
+          const per = module._dui_refreshes_per_frame ? module._dui_refreshes_per_frame(app) : 1;
+          if (per > 1 && last && ++ticks < per) return requestFrame();
+          ticks = 0;
           draw(time);
         });
     };
