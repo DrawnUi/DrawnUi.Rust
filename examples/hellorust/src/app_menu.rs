@@ -87,8 +87,7 @@ static MENUS: [Menu; 2] = [
 fn file_lines(app: &App) -> Vec<Line> {
     let mut lines = vec![
         Line::run("Home", app.route.map(|_| Action::Home)),
-        // Dimmed until a screen was opened (native menus): the arrows skip it, Right goes on to Help.
-        Line { text: Some("Recent".to_owned()), action: None, sub: (!app.app_menu.recent.is_empty()).then_some(recent_lines as fn(&App) -> Vec<Line>) },
+        Line { text: Some("Recent".to_owned()), action: None, sub: Some(recent_lines) },
     ];
     if DESKTOP {
         lines.extend([Line::separator(), Line::run("Save screenshot", Some(Action::Save)), Line::separator(), Line::run("Exit", Some(Action::Exit))]);
@@ -102,6 +101,9 @@ fn help_lines(_app: &App) -> Vec<Line> {
 
 /// The screens opened last, newest first; one dimmed line when there is none.
 fn recent_lines(app: &App) -> Vec<Line> {
+    if app.app_menu.recent.is_empty() {
+        return vec![Line::run("No recent screens", None)];
+    }
     app.app_menu.recent.iter().map(|route| Line::run(title_of(route).unwrap_or(route), Some(Action::Open(route)))).collect()
 }
 
