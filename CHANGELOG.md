@@ -20,6 +20,10 @@ written for the version before it. Commits in parentheses.
   the browser the next key goes to that control. (afd61eb, 19c3ffe)
 - Layouts split into columns (a split Column, a split Wrap, a masonry) round the column width down
   to a whole pixel, so the last column ends inside the layout. (9d31d25)
+- A press on a list still flinging stops it and taps no row, as phone lists do; the next press
+  taps. (10496e5)
+- A tap that wobbles a pixel or two on a list still taps its row, and the list neither flings nor
+  keeps moving; a swipe (a release faster than 200 points a second) taps nothing. (10496e5)
 - Menu lines show their lit look without a keyboard focus ring around them. (889808d)
 - Windows: a press on the title bar or a window edge closes open popup windows, as native menus
   do. (889808d)
