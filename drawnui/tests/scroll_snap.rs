@@ -185,13 +185,15 @@ fn a_slow_pan_lets_its_fling_end_and_then_centers_the_tile() {
 fn a_pan_released_without_a_fling_snaps_at_once() {
     let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
     jump(&mut host, -150.0);
-    // The probe: 4 points left in 640 ms, too slow to fling.
-    host.pan((300.0, 60.0), (296.0, 60.0), 640.0, 4);
-    assert!(close(at(&host), -153.824), "{}", at(&host));
+    // 8 points left in 640 ms, too slow to fling (the probe's 4 points are under the 5 a drag
+    // needs to start: a click now).
+    host.pan((300.0, 60.0), (292.0, 60.0), 640.0, 4);
+    assert!(close(at(&host), -157.565), "{}", at(&host));
     assert!(!scroll(&host).is_user_panning());
     let trace = run(&mut host);
-    assert!(close(trace[0], -151.923) && close(trace[1], -150.111), "{:?}", &trace[..3]);
-    assert_ends(&trace, 38, &[-126.1, -125.5, -124.928, -124.384, -123.865, -123.37, -122.898, -122.449, -122.021, -121.612, -121.223, -120.853, -120.499, -120.162, -120.0]);
+    assert!(close(trace[0], -155.454) && close(trace[1], -153.442), "{:?}", &trace[..3]);
+    assert_eq!(trace.len(), 38);
+    assert_eq!(trace[trace.len() - 1], -120.0, "snapped to the tile");
 }
 
 #[test]

@@ -577,21 +577,18 @@ fn a_pan_on_a_button_scrolls_and_does_not_tap() {
     host.settle();
     assert_eq!(host.ui.state.tapped, [1]);
 
-    // A pan shorter than the 16 points of a tap, released slowly (30 points a second, under
-    // TapMaxVelocity), is a tap on the button under it (C# ReleaseIsSwipe), and the list stays.
+    // A pan shorter than the 16 points of a tap still is not one.
     let before = y(&host);
     host.pan((150.0, 250.0), (150.0, 238.0), 400.0, 4);
-    let after = y(&host);
-    assert!(after < before);
+    assert!(y(&host) < before);
     host.settle();
-    assert_eq!(y(&host), after, "no fling after the tap");
-    assert_eq!(host.ui.state.tapped.len(), 2);
+    assert_eq!(host.ui.state.tapped, [1]);
 
     // After all that a tap is a tap again, on the button that is under the pointer now.
     assert!((-300.0..-100.0).contains(&y(&host)));
     host.tap(150.0, 150.0);
-    assert_eq!(host.ui.state.tapped.len(), 3);
-    assert!(host.ui.state.tapped[2] > 1);
+    assert_eq!(host.ui.state.tapped.len(), 2);
+    assert!(host.ui.state.tapped[1] > 1);
 }
 
 /// A horizontal strip inside a vertical scroll.
@@ -1171,25 +1168,35 @@ fn a_press_on_a_flinging_list_stops_it_and_taps_no_row() {
     assert_eq!(host.ui.state.tapped.len(), 1, "the next press taps");
 }
 
-/// A tap that wobbles a pixel or two (C# DesktopTapWobbleTests): the drag starts at once, the press
-/// still taps the row, and the release neither flings nor keeps panning. A 30 point drag scrolls
-/// and taps nothing.
+
+/// A click whose mouse moves a pixel or two is a click on the row under it (C#
+/// DesktopClickMoveTests, AppoMobi gestures' first-pan threshold of 5 points): no drag is sent
+/// for it, the list stays. A 30 pixel drag scrolls and taps nothing.
 #[test]
-fn a_slow_wobble_taps_and_a_drag_does_not() {
-    for wobble in [1.0, 2.0] {
+fn a_click_that_moves_a_little_taps_and_a_drag_scrolls() {
+    for (dy, tap) in [(1.0, true), (2.0, true), (3.0, true), (30.0, false)] {
         let mut host = host_of(200.0, 200.0, 1.0, rows);
-        // A wobble of 1 or 2 points in 120 ms: slow (tens of points a second), but the drag starts.
-        host.pan((100.0, 150.0), (100.0, 150.0 - wobble), 120.0, 4);
-        assert!(y(&host) < 0.0, "{wobble} pt: the drag started at once ({})", y(&host));
+        let t = host.time_ms();
+        host.ui.pointer(PointerKind::Down, 100.0, 150.0, t);
         host.frame_after(16.0);
-        assert!(!scroll(&host).is_animating(), "{wobble} pt: no fling");
+        for step in 1..=3 {
+            let t = host.time_ms();
+            host.ui.pointer(PointerKind::Move, 100.0, 150.0 - dy * step as f32 / 3.0, t);
+            host.frame_after(16.0);
+        }
+        let t = host.time_ms();
+        host.ui.pointer(PointerKind::Up, 100.0, 150.0 - dy, t);
         host.settle();
-        assert_eq!(host.ui.state.tapped, [1], "{wobble} pt: a tap on the row");
+        match tap {
+            true => {
+                assert_eq!(host.ui.state.tapped, [1], "{dy} px: a tap");
+                assert_eq!(y(&host), 0.0, "{dy} px: the list stays");
+            }
+            false => {
+                assert!(host.ui.state.tapped.is_empty(), "{dy} px: no tap");
+                assert!(y(&host) < -20.0, "{dy} px: it scrolled ({})", y(&host));
+            }
+        }
     }
-    let mut host = host_of(200.0, 200.0, 1.0, rows);
-    host.pan((100.0, 180.0), (100.0, 150.0), 600.0, 6);
-    host.settle();
-    assert!(y(&host) < -20.0, "the drag scrolled ({})", y(&host));
-    assert!(host.ui.state.tapped.is_empty(), "a 30 point drag taps nothing");
 }
 

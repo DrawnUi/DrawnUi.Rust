@@ -158,8 +158,9 @@ fn a_drag_whose_first_move_is_tiny_still_pans_on_retina() {
         host.frame_after(16.0);
     }
     assert!(carousel(&host).is_user_panning());
-    // The move under 2 points is not applied: 158.7 px of the 160 at scale 2.
-    assert!(close(state(&host).0, -79.35), "{:?}", state(&host));
+    // The first drag waits until the pointer went 5 points from the press and carries the whole
+    // move then (FIRST_PAN_THRESHOLD_POINTS): all 160 px at scale 2.
+    assert!(close(state(&host).0, -80.0), "{:?}", state(&host));
 }
 
 #[test]

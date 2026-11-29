@@ -235,6 +235,11 @@ impl Multitouch {
 /// A release closer than this to the press (points, each axis) is a tap.
 pub const TAPPED_CANCEL_MOVE_THRESHOLD_POINTS: f32 = 16.0;
 
+/// How far the pointer goes from the press, in points, before the first drag (Panning) is sent;
+/// under it a click stays a click (AppoMobi gestures TouchEffect.FirstPanThreshold, DrawnUI
+/// Canvas.FirstPanThresholdPoints). Nothing is lost: that first drag carries the whole move.
+pub const FIRST_PAN_THRESHOLD_POINTS: f32 = 5.0;
+
 /// The long press time the app starts with (DrawnUI `TouchEffect.LongPressTimeMsDefault`):
 /// `TouchEffect::set_long_press_time_ms_default` changes it.
 pub const LONG_PRESS_MS: f64 = 750.0;
@@ -348,6 +353,8 @@ struct Pressed {
     touch: bool,
     /// A second finger came down: no tap and no long press from this press.
     multi: bool,
+    /// The first drag of this press was sent (`FIRST_PAN_THRESHOLD_POINTS`).
+    dragging: bool,
 }
 
 /// Single-pointer state machine. Allocates nothing.
@@ -472,17 +479,28 @@ impl Recognizer {
                 let mut trail = Trail::default();
                 trail.push(location, time_ms);
                 self.last_down_ms = time_ms;
-                self.down = Some(Pressed { start, previous, velocity, trail, button, down_ms, long_ms: TouchEffect::long_press_time_ms_default(), long_press_done, long_pressed, touch, multi: false });
+                self.down = Some(Pressed { start, previous, velocity, trail, button, down_ms, long_ms: TouchEffect::long_press_time_ms_default(), long_press_done, long_pressed, touch, multi: false, dragging: false });
                 [Some(gesture(GestureKind::Down, location, location, zero, button)), None]
             }
-            (PointerKind::Move, Some(Pressed { start, previous, velocity, mut trail, button, down_ms, long_ms, long_press_done, long_pressed, multi, .. })) => {
+            (PointerKind::Move, Some(Pressed { start, previous, velocity, mut trail, button, down_ms, long_ms, long_press_done, long_pressed, multi, dragging, .. })) => {
                 let velocity = trail.velocity(location, time_ms, velocity);
                 trail.push(location, time_ms);
                 let total = location - start;
                 // Moved away from the press point: it is a pan, no long press comes (C# CancelDesktopLongPress).
                 let long_press_done = long_press_done || total.x.abs() >= threshold || total.y.abs() >= threshold;
-                self.down = Some(Pressed { start, previous: location, velocity, trail, button, down_ms, long_ms, long_press_done, long_pressed, touch, multi });
-                if location == previous {
+                // The drag filters of AppoMobi gestures (TouchEffect.SendActionPlatform): a move
+                // under a pixel, or with almost no speed, is no drag, and the first drag waits until
+                // the pointer went FIRST_PAN_THRESHOLD_POINTS from the press, so a click whose mouse
+                // moves a pixel or two stays a click. A drag carries the whole move since the last
+                // one sent (`previous`).
+                let (scale, moved) = (scale.max(0.1), location - previous);
+                let micro = moved.x.abs() < 1.0 && moved.y.abs() < 1.0 || (velocity.x / scale).abs() < 1.0 && (velocity.y / scale).abs() < 1.0;
+                let first = FIRST_PAN_THRESHOLD_POINTS * scale;
+                // Two fingers (a pinch, a turn): every move counts.
+                let send = multi || !micro && (dragging || total.x.abs() >= first || total.y.abs() >= first);
+                let sent = if send { location } else { previous };
+                self.down = Some(Pressed { start, previous: sent, velocity, trail, button, down_ms, long_ms, long_press_done, long_pressed, touch, multi, dragging: dragging || send });
+                if !send {
                     return [None, None];
                 }
                 [Some(gesture(GestureKind::Panning, start, previous, velocity, button)), None]
