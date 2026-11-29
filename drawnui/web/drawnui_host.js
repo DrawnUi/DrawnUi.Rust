@@ -866,6 +866,17 @@ window.DrawnUi = {
       const el = document.createElement("div");
       el.className = kind === "t" ? "drawnui-a11y-node drawnui-a11y-text" : "drawnui-a11y-node";
       el.dataset.kind = kind;
+      // A screen reader's "show menu" (VoiceOver VO+Shift+M, the browser's own command on the
+      // element it is on, a text line too): that control's context menu, as the Menu key opens it.
+      // A mouse or finger on selectable text keeps the browser's menu (copy). The Menu key's own
+      // contextmenu never gets here (dropped on the window above).
+      el.addEventListener("contextmenu", (e) => {
+        if (kind !== "i" && ["mouse", "touch", "pen"].includes(e.pointerType)) return;
+        if (module._dui_a11y_context_menu && module._dui_a11y_context_menu(app, Number(id))) {
+          e.preventDefault();
+          requestFrame();
+        }
+      });
       if (kind === "i") {
         el.tabIndex = 0;
         el.style.fontSize = "0";

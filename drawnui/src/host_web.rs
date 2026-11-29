@@ -383,6 +383,13 @@ pub extern "C" fn dui_a11y_focus(s: *mut WebState, id: u32, focused: i32) {
     state(s).app.accessibility_focus(id, focused != 0);
 }
 
+/// A screen reader asked for the context menu of overlay element `id` ("show menu"): that
+/// control's menu, as the Menu key opens it. Returns 1 when one opened.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_a11y_context_menu(s: *mut WebState, id: u32) -> i32 {
+    state(s).app.accessibility_context_menu(id) as i32
+}
+
 /// The URL part of a history entry: nothing keeps the URL, `#` asks for the URL without a hash.
 fn url(hash: Option<String>) -> String {
     match hash {
