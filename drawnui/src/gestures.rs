@@ -77,6 +77,11 @@ pub struct Gesture {
     /// which browsers send as a wheel with Ctrl. Controls that zoom take only these; a plain wheel
     /// goes on to the scroll around them.
     pub wheel_zoom: bool,
+    /// Wheel only: the event came in pixels from a touchpad that scrolls with the fingers (macOS,
+    /// Wayland), `wheel` = pixels / 100 points. A scroll moves by it at once, 1:1, momentum
+    /// included: the system already gives the inertia. Wheel notches and line-based touchpads
+    /// (Windows) leave it false.
+    pub wheel_pixels: bool,
     /// Up only: the press did not end, it was taken away (the browser took the touch, the window
     /// lost the pointer). Nothing may be started from it: no tap came before, no fling follows.
     pub cancelled: bool,
@@ -409,6 +414,7 @@ impl Recognizer {
             wheel: 0.0,
             wheel_horizontal: false,
             wheel_zoom: false,
+            wheel_pixels: false,
             cancelled: false,
             button,
             source: ContextMenuSource::Touch,
@@ -440,6 +446,7 @@ impl Recognizer {
             wheel: 0.0,
             wheel_horizontal: false,
             wheel_zoom: false,
+            wheel_pixels: false,
             cancelled: false,
             button: pressed.button,
             source: ContextMenuSource::Touch,
@@ -464,6 +471,7 @@ impl Recognizer {
             wheel: 0.0,
             wheel_horizontal: false,
             wheel_zoom: false,
+            wheel_pixels: false,
             cancelled: kind == GestureKind::Up && pointer == PointerKind::Cancel,
             button,
             source: ContextMenuSource::Mouse,

@@ -386,6 +386,7 @@ pub struct Ui<S: 'static> {
     pub keyboard: Keyboard,
     /// The host said the next wheel asks to zoom (`App::wheel_zoom`).
     wheel_zoom_next: bool,
+    wheel_pixels_next: bool,
     /// App-level key handlers (React KeyboardManager subscribers), run after the focused control.
     key_down: Vec<UiKeyHandler<S>>,
     key_up: Vec<UiKeyHandler<S>>,
@@ -589,6 +590,7 @@ impl<S: 'static> Ui<S> {
             focus_seen: None,
             keyboard: Keyboard::default(),
             wheel_zoom_next: false,
+            wheel_pixels_next: false,
             key_down: Vec::new(),
             key_up: Vec::new(),
             key_char: Vec::new(),
@@ -1083,6 +1085,7 @@ impl<S: 'static> Ui<S> {
         // or Cmd is held on the keyboard.
         let keys = self.keyboard.modifiers;
         gesture.wheel_zoom = std::mem::take(&mut self.wheel_zoom_next) || keys.ctrl || keys.meta;
+        gesture.wheel_pixels = std::mem::take(&mut self.wheel_pixels_next);
         // A layer that only keeps gestures from the controls below did not use the wheel.
         let consumed = self.process_gesture(gesture);
         self.used(consumed)
@@ -3388,7 +3391,7 @@ fn plain_gesture(kind: GestureKind, location: Point, time_ms: f64) -> Gesture {
     let (start, delta, total, velocity, wheel, cancelled) = (location, zero, zero, zero, 0.0, false);
     let (button, source) = (MouseButton::Left, ContextMenuSource::Mouse);
     let (wheel_horizontal, wheel_zoom, touch, touches, manipulation) = (false, false, false, 0, None);
-    Gesture { kind, location, start, delta, total, time_ms, velocity, wheel, wheel_horizontal, wheel_zoom, cancelled, button, source, touch, touches, manipulation }
+    Gesture { kind, location, start, delta, total, time_ms, velocity, wheel, wheel_horizontal, wheel_zoom, wheel_pixels: false, cancelled, button, source, touch, touches, manipulation }
 }
 
 /// Maps a canvas point into the control's own space, through every ancestor's render transform.
@@ -4144,6 +4147,10 @@ impl<S: 'static> App for Ui<S> {
 
     fn wheel_zoom(&mut self) {
         self.wheel_zoom_next = true;
+    }
+
+    fn wheel_pixels(&mut self) {
+        self.wheel_pixels_next = true;
     }
 
     fn context_menu(&mut self, x: f32, y: f32, source: ContextMenuSource, time_ms: f64) -> bool {

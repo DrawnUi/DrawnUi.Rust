@@ -1265,10 +1265,12 @@ impl SkiaScroll {
             return Handled::No;
         }
         self.order = None;
-        let to = (from + WHEEL_LINE_SIZE * gesture.wheel).clamp(min, 0.0);
+        // A touchpad in pixels follows the fingers 1:1 (100 points a notch); a notch scrolls a line.
+        let size = if gesture.wheel_pixels { 100.0 } else { WHEEL_LINE_SIZE };
+        let to = (from + size * gesture.wheel).clamp(min, 0.0);
         self.stop_scrolling();
         let current = *self.along(horizontal);
-        if gesture.wheel.abs() < 0.5 {
+        if gesture.wheel_pixels || gesture.wheel.abs() < 0.5 {
             // No snap after a move that comes at once (React snaps when a motion comes to rest).
             *self.along(horizontal) = to;
         } else {

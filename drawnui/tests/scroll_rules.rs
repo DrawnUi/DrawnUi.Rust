@@ -308,6 +308,24 @@ fn a_wheel_notch_is_150_points_on_the_csharp_step() {
     assert!(run(&mut host).iter().all(|y| *y == 0.0));
 }
 
+/// A touchpad in pixels (macOS, Wayland: `Gesture::wheel_pixels`) follows the fingers 1:1, at
+/// once, also through the big events macOS momentum opens with: one speed for the whole swipe.
+#[test]
+fn a_touchpad_in_pixels_follows_the_fingers_one_to_one() {
+    let mut host = scene(20000.0, 1.0, true);
+    // The finger phase (small events), then momentum (big, decaying), in notches of 100 points.
+    let mut moved = 0.0;
+    for delta in [-0.05, -0.1, -0.8, -0.6, -0.3, -0.1] {
+        drawnui::App::wheel_pixels(&mut host.ui);
+        let at = host.time_ms();
+        assert!(host.ui.wheel(150.0, 200.0, delta, at));
+        host.frame_after(16.0);
+        moved += delta * 100.0;
+        assert!(close(y(&host), moved), "{} instead of {moved}", y(&host));
+    }
+    assert!(!host.ui.needs_frame(), "nothing glides");
+}
+
 #[test]
 fn touchpad_events_move_the_content_at_once_and_add_up_to_the_fingers() {
     // DrawnUi.React c90cc45: events under half a notch apply at once; their shares add up.

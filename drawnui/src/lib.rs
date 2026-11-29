@@ -443,6 +443,9 @@ pub trait App {
     /// The next `wheel` asks to zoom (Ctrl or Cmd with it, a touchpad pinch): `Gesture::wheel_zoom`.
     fn wheel_zoom(&mut self) {}
 
+    /// The next `wheel` came in pixels from a touchpad that follows the fingers: `Gesture::wheel_pixels`.
+    fn wheel_pixels(&mut self) {}
+
     fn wheel(&mut self, _x: f32, _y: f32, _delta: f32, _horizontal: bool, _time_ms: f64) -> bool {
         false
     }

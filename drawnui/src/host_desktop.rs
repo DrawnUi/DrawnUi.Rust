@@ -2574,10 +2574,12 @@ impl ApplicationHandler<Arrived> for Desktop {
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.ime_composing = !text.is_empty(),
             WindowEvent::Ime(Ime::Disabled) => self.ime_composing = false,
             WindowEvent::MouseWheel { delta, .. } => {
-                // Notches: a line is one; pixels (touchpads) count 100 points to a notch, as browsers do.
+                // Notches: a line is one; pixels (touchpads) count 100 points to a notch, as browsers do,
+                // and a scroll moves by them 1:1 (`Gesture::wheel_pixels`).
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => {
+                        self.app.wheel_pixels();
                         let notch = 100.0 * self.window.scale_factor();
                         ((p.x / notch) as f32, (p.y / notch) as f32)
                     }
