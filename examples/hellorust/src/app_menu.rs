@@ -376,19 +376,16 @@ fn title(index: usize, handle: &mut Handle<SkiaShape>) -> Build<SkiaShape> {
         )
 }
 
-/// The selected look where the keyboard is (one place at a time) and on the open menu's title until
-/// the keyboard lights a line in it, the hover look under the mouse and on an open title.
+/// The selected look where the keyboard is and on the open menu's title, the hover look under the
+/// mouse.
 fn paint_title(me: &mut drawnui::Mut<'_, SkiaShape>, app: &App, index: usize) {
     let state = &app.app_menu;
     let open = state.open == Some(index);
-    // One selection at a time: an open menu's title hands the selected look to the line the
-    // keyboard lit inside it, and keeps the open look until the selection comes back to the bar.
-    let lit_inside = open && state.keys && state.lit.is_some();
-    let strong = !lit_inside && (open || state.title == Some(index));
+    let strong = open || state.title == Some(index);
     let hover = !strong && !state.keys && state.hovered == Some(index);
     me.set_background_color(match () {
         _ if strong => SELECTED,
-        _ if open || hover => HOVER,
+        _ if hover => HOVER,
         _ => Color::TRANSPARENT,
     });
     me.set_accessibility_is_expanded(Some(open));
@@ -398,10 +395,6 @@ fn hover_title(app: &mut App, index: usize, on: bool) {
     let state = &mut app.app_menu;
     if on {
         state.hovered = Some(index);
-        // A real move takes the highlight from the keyboard, as the menu's lines do.
-        if state.mouse_takes_over() {
-            state.keys = false;
-        }
     } else if state.hovered == Some(index) {
         state.hovered = None;
     }
