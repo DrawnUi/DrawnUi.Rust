@@ -6,6 +6,8 @@
 //! BuildWrapLayout takes off every side of its box, as DrawnUi.React has none: the probe's Wrap
 //! overrides MeasureWrap, grows the box by that pixel before the C# build shrinks it back, and
 //! keeps the real box for a side that fills.
+//! The `wrap_split` sections at scales 2 and 3.0123205 carry the column width rounded DOWN, as C#
+//! rounds a split column since net10 ae70630d4 (the dump before had it rounded to the nearest pixel).
 #![allow(dead_code)]
 
 pub const DUMP: &str = r#"## absolute @1 487 391
@@ -494,16 +496,16 @@ pub const DUMP: &str = r#"## absolute @1 487 391
 0.4.0 165 32 195 65 30 33
 ## wrap_split @2 487 391
 0 0 0 487 86 487 86
-0.0 0 0 156 20 156 20
+0.0 0 0 155 20 155 20
 0.0.0 0 0 40 20 40 20
-0.1 166 0 322 26 156 26
-0.1.0 166 0 206 26 40 26
-0.2 332 0 487 32 156 32
-0.2.0 332 0 372 32 40 32
-0.3 0 42 156 80 156 38
+0.1 165 0 320 26 155 26
+0.1.0 165 0 205 26 40 26
+0.2 330 0 485 32 155 32
+0.2.0 330 0 370 32 40 32
+0.3 0 42 155 80 155 38
 0.3.0 0 42 40 80 40 38
-0.4 166 42 322 86 156 44
-0.4.0 166 42 206 86 40 44
+0.4 165 42 320 86 155 44
+0.4.0 165 42 205 86 40 44
 ## wrap_split @2.6357803 489 393
 0 0 0 489 113 489 113
 0.0 0 0 154 26 154 26
@@ -518,16 +520,16 @@ pub const DUMP: &str = r#"## absolute @1 487 391
 0.4.0 167 55 220 113 53 58
 ## wrap_split @3.0123205 489 393
 0 0 0 489 129 489 129
-0.0 0 0 153 30 153 30
+0.0 0 0 152 30 152 30
 0.0.0 0 0 60 30 60 30
-0.1 168 0 321 39 153 39
-0.1.0 168 0 228 39 60 39
-0.2 336 0 489 48 153 48
-0.2.0 336 0 396 48 60 48
-0.3 0 63 153 120 153 57
+0.1 167 0 319 39 152 39
+0.1.0 167 0 227 39 60 39
+0.2 334 0 486 48 152 48
+0.2.0 334 0 394 48 60 48
+0.3 0 63 152 120 152 57
 0.3.0 0 63 60 120 60 57
-0.4 168 63 321 129 153 66
-0.4.0 168 63 228 129 60 66
+0.4 167 63 319 129 152 66
+0.4.0 167 63 227 129 60 66
 ## wrap_split @2.625 630 420
 0 0 0 630 113 630 113
 0.0 0 0 201 26 201 26

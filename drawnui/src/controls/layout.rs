@@ -638,8 +638,9 @@ fn arrange_kid(kids: &mut Kids, cx: &mut LayoutCx, child: ControlId, destination
 
 /// The width of one of `columns` equal columns in `width`, rounded to a pixel as upstream does
 /// (halves go to the even side).
+/// Rounded down (C# 57b92a235 and after): the last column never ends past the layout.
 fn column_width(width: f32, columns: usize, gap: f32) -> f32 {
-    if columns > 1 { snap((width - (columns - 1) as f32 * gap) / columns as f32) } else { width }
+    if columns > 1 { ((width - (columns - 1) as f32 * gap) / columns as f32).floor() } else { width }
 }
 
 /// The size upstream's stack gives the slot of a child (C# LayoutCell desiredWidth /

@@ -48,8 +48,8 @@ fn split_0_fits_as_many_columns_as_the_minimum_column_width_allows() {
         assert_eq!(count, want, "{width} wide, split {split}");
         let expected = (width as f32 - (want as f32 - 1.0) * 16.0) / want as f32;
         assert!((first - expected).abs() <= 1.5, "{width} wide: column {first}, want {expected}");
-        // A column width is rounded to whole pixels (C# the same): the last column may end one past.
-        let outside: Vec<Rect> = cells(&host).into_iter().filter(|r| r.left < 0.0 || r.right > width as f32 + 1.0).collect();
+        // Column widths are rounded down: the last column ends inside the width.
+        let outside: Vec<Rect> = cells(&host).into_iter().filter(|r| r.left < 0.0 || r.right > width as f32).collect();
         assert!(outside.is_empty(), "{width} wide: cells past the width {outside:?}");
     }
 }
