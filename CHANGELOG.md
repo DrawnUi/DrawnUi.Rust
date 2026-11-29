@@ -18,6 +18,8 @@ written for the version before it. Commits in parentheses.
 
 - A menu line that moves the keyboard to another control keeps it there when its menu closes; in
   the browser the next key goes to that control. (afd61eb, 19c3ffe)
+- Layouts split into columns (a split Column, a split Wrap, a masonry) round the column width down
+  to a whole pixel, so the last column ends inside the layout. (9d31d25)
 - Menu lines show their lit look without a keyboard focus ring around them. (889808d)
 - Windows: a press on the title bar or a window edge closes open popup windows, as native menus
   do. (889808d)
