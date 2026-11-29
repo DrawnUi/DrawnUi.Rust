@@ -178,6 +178,23 @@ fn note_pointer(app: &mut App, g: &Gesture) -> bool {
     false
 }
 
+/// A press while the keyboard is on the bar with no menu open: the bar lets go (keyboard back where
+/// it was), and the press goes on to what is under it, as native menu bars do. A press on a title
+/// then opens its menu with the mouse.
+fn note_press(app: &mut App, cx: &mut Cx, g: &Gesture) -> bool {
+    if g.kind == GestureKind::Down && app.menus.bar_title.is_some() && app.menus.open.is_none() {
+        leave_bar(app, cx);
+    }
+    false
+}
+
+/// The app's window lost the keyboard: a bar the keyboard was on lets go.
+pub fn window_unfocused(app: &mut App, cx: &mut Cx) {
+    if app.menus.bar_title.is_some() && app.menus.open.is_none() {
+        leave_bar(app, cx);
+    }
+}
+
 /// Builds the page.
 pub fn build(app: &mut App) -> Build<SkiaLayout> {
     scrolling(column().children((
@@ -303,7 +320,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
         ),
     )))
     // Real mouse moves over the page: the mouse takes the menus back from the keyboard.
-    .consume_gestures(|_me, app: &mut App, _cx, g| note_pointer(app, g))
+    .consume_gestures(|_me, app: &mut App, cx, g| note_pointer(app, g) || note_press(app, cx, g))
     // Right-click anywhere on the page: the Edit menu where it was.
     .on_context_menu(|_me, app: &mut App, cx, at| {
         let items = ["Cut", "Copy", "Paste", "Select all", "Settings…"];

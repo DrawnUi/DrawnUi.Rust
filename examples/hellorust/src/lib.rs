@@ -144,6 +144,12 @@ fn configure(ui: Ui<App>) -> Ui<App> {
             text_color: Color::WHITE,
             ..TooltipStyle::default()
         })
+        // The window lost the keyboard: the menus page's bar lets go of it.
+        .on_window_focus(|app: &mut App, focused, cx| {
+            if !focused && app.route == Some("menus") {
+                pages::menus::window_unfocused(app, cx);
+            }
+        })
         // A menu closed from outside (a press elsewhere, the wheel, the window losing the keyboard).
         .on_popup_window_closed(|app: &mut App, id, cx| pages::menus::popup_closed(app, id, cx))
         // A right click, long press or Menu key that no control took: the versions in a toast.

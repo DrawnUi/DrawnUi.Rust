@@ -542,6 +542,40 @@ mod tests {
         (host.ui.state.menus.bar_title(), host.ui.state.menus_open(), host.ui.state.menus_highlighted())
     }
 
+    /// The keyboard on the bar (Alt alone) lets go on a click off its titles, which still reaches
+    /// what is under it, and when the window loses the keyboard, as native menu bars do.
+    #[test]
+    fn menus_page_a_click_off_the_bar_or_leaving_the_window_takes_the_keyboard_off_it() {
+        let mut host = menus_in_windows();
+        alt_alone(&mut host);
+        assert_eq!(bar_at(&host), (Some(0), None, None));
+        let file = on_screen(&host, host.ui.state.menus.title(0));
+        tap_at(&mut host, file.left + 4.0, file.bottom + 300.0);
+        bar_frames(&mut host);
+        assert_eq!(bar_at(&host), (None, None, None), "a click off the bar");
+        // Keys are the page's again: Left does not light a title.
+        bar_press(&mut host, "ArrowLeft");
+        assert_eq!(bar_at(&host), (None, None, None));
+        alt_alone(&mut host);
+        assert_eq!(bar_at(&host), (Some(0), None, None));
+        drawnui::App::window_focus(&mut host.ui, false);
+        bar_frames(&mut host);
+        assert_eq!(bar_at(&host), (None, None, None), "the window lost the keyboard");
+        drawnui::App::window_focus(&mut host.ui, true);
+        bar_frames(&mut host);
+        assert_eq!(bar_at(&host), (None, None, None));
+        // The click that takes the keyboard off the bar still presses the button under it.
+        alt_alone(&mut host);
+        host.frame_after(drawnui::ACCESSIBILITY_INTERVAL_MS);
+        let fruit = host.ui.accessibility_nodes().iter().find(|n| n.label == "Choose a fruit").map(|n| n.control).expect("the dropdown button");
+        let at = on_screen(&host, fruit);
+        tap_at(&mut host, at.center_x(), at.center_y());
+        bar_frames(&mut host);
+        host.frame_after(drawnui::ACCESSIBILITY_INTERVAL_MS);
+        assert_eq!(bar_at(&host), (None, None, None));
+        assert!(host.ui.accessibility_nodes().iter().any(|n| n.label == "Apple"), "the dropdown opened");
+    }
+
     /// The menu bar works from the keyboard alone, as Windows menus (the designer's menu bar).
     #[test]
     fn menus_page_menu_bar_from_the_keyboard_alone() {
