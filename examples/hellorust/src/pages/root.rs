@@ -78,7 +78,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                         TextSpan::new("github.com/DrawnUi/DrawnUi.Rust")
                             .text_color(hex(0x6EA8FE))
                             .on_tapped(|_me, _app: &mut App, cx| cx.open_url("https://github.com/DrawnUi/DrawnUi.Rust")),
-                        TextSpan::new(format!(" (repo will go public soon) · MIT · Publish {}", crate::PUBLISH)),
+                        TextSpan::new(format!(" · MIT · Publish {}", crate::PUBLISH)),
                     )),
             )),
     ))
