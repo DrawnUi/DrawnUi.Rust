@@ -4,7 +4,7 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## 1.4.0 (crates.io, not published yet)
+## 1.4.0 (crates.io, 2026-11-29)
 
 ### Added
 
@@ -13,6 +13,8 @@ written for the version before it. Commits in parentheses.
 - A masonry with `split(0)` and `minimum_column_width(points)` fits as many columns of at least
   that width as the window allows and follows its width; without a minimum it keeps one column.
   (3f508d4, 731e65a)
+- `Ui::on_accessibility_focus_changed` (DrawnUI `AccessibilityManager.FocusChanged`): the keyboard
+  focus or a screen reader's cursor moved to another control; a menu bar can let go at once. (fdbc1b7)
 
 ### Changed
 
@@ -27,6 +29,26 @@ written for the version before it. Commits in parentheses.
 - Menu lines show their lit look without a keyboard focus ring around them. (889808d)
 - Windows: a press on the title bar or a window edge closes open popup windows, as native menus
   do. (889808d)
+- macOS and Linux (X11): a press on the title bar closes open popup windows too. (eeb1a00, b5459de,
+  bce7d4b)
+- macOS: the mouse reaches the window under it, so menus in their own windows and the window
+  behind them show hover while a menu is open. (95b3362)
+- Popup windows keep room around their content for its shadow and edge, and that room lets the
+  mouse through to the window below. (eeb1a00, 42035bd)
+- Touchpads that report pixels (macOS, Wayland) scroll 1:1 with the fingers at one speed, with the
+  system's own momentum; mouse wheels keep their eased step. (2ad107a)
+- `set_max_fps` caps the frame rate on every platform: Windows, Linux, Android and the web as well
+  as iOS and macOS. (86d0f35)
+- Android draws with OpenGL ES on emulators and where the system UI draws with OpenGL; Vulkan stays
+  the default on devices. (a4a125b)
+- SkiaShell: a modal leaves the navigation stack as soon as it starts closing (Navigated Pop, the
+  count drops), however it closes; its view goes when the slide ends. (54e06c4)
+- Web: a screen reader's "show menu" opens the context menu of the control it is on. (d6ba2ce)
+
+### Fixed
+
+- Fixed a crash when a window was made taller or wider than the GPU can draw; it draws again at a
+  size it can. (772c01b)
 
 ## 1.3.1 (crates.io, 2026-11-28)
 
