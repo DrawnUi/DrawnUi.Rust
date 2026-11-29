@@ -262,7 +262,7 @@ impl SkiaLayout {
     fn measure_masonry(&mut self, cx: &mut LayoutCx, kids: &mut Kids, w: f32) -> Size {
         let scale = cx.scale;
         let gap = snap(self.p.spacing * scale);
-        let columns = self.p.split.max(1) as usize;
+        let columns = self.masonry_columns(cx, w);
         let chunk = column_width(w, columns, self.p.spacing * scale);
         // Per column: where it ends and how many children it holds.
         let mut bottoms = vec![(0f32, 0usize); columns];
@@ -286,6 +286,24 @@ impl SkiaLayout {
         let used = bottoms.iter().filter(|(_, rows)| *rows > 0).count();
         let width = if used > 0 { used as f32 * chunk + (used - 1) as f32 * gap } else { 0.0 };
         Size::new(width, bottoms.iter().fold(0.0, |most, (bottom, _)| most.max(*bottom)))
+    }
+
+    /// Columns of a masonry: `split` when set; with `split` 0 as many as fit `w` (pixels) at the
+    /// widest `minimum_width_request` of its visible cells, so the count follows the window (C#
+    /// GetMasonryColumns). One column when no cell asks for a minimum width.
+    fn masonry_columns(&self, cx: &LayoutCx, w: f32) -> usize {
+        if self.p.split > 0 {
+            return self.p.split as usize;
+        }
+        let minimum = (0..cx.child_count())
+            .map(|i| &cx.child_base(cx.child(i)).p)
+            .filter(|p| p.is_visible)
+            .fold(0f32, |most, p| most.max(p.minimum_width_request));
+        if minimum <= 0.0 || !w.is_finite() || w <= 0.0 {
+            return 1;
+        }
+        let spacing = self.p.spacing * cx.scale;
+        (((w + spacing) / (minimum * cx.scale + spacing)).floor() as usize).max(1)
     }
 
     /// Column with `split` > 1: rows of that many equal columns, each row as tall as its tallest
