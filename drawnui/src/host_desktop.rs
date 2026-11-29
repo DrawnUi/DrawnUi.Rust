@@ -3338,7 +3338,8 @@ mod win {
 
 /// Android: Vulkan (the default) or OpenGL ES, chosen when the window is made: the app's
 /// `gpu_backend`, overridden by the system property `debug.drawnui.gpu` (`gl` / `vulkan`); OpenGL
-/// ES also where Vulkan cannot be made on the window.
+/// ES on emulators and where the system UI draws with OpenGL, and where Vulkan cannot be made on the
+/// window.
 #[cfg(target_os = "android")]
 mod android_gpu {
     use winit::event_loop::ActiveEventLoop;
@@ -3355,9 +3356,16 @@ mod android_gpu {
 
     impl Presenter {
         pub(super) fn new_active(event_loop: &ActiveEventLoop, attributes: WindowAttributes, backend: GpuBackend) -> (Window, Self) {
-            let backend = match android::system_property("debug.drawnui.gpu").as_deref() {
+            // No Vulkan where the system draws its own UI with OpenGL or on an emulator (drawnui-cross
+            // 6j): the emulator's Vulkan passes every call and then writes past its mapped memory
+            // on the first image upload, which no fallback can catch.
+            let property = |name: &str| android::system_property(name);
+            let emulator = ["ro.kernel.qemu", "ro.boot.qemu"].iter().any(|p| property(p).as_deref() == Some("1"));
+            let system_gl = matches!(property("debug.hwui.renderer").as_deref(), Some("skiagl" | "opengl"));
+            let backend = match property("debug.drawnui.gpu").as_deref() {
                 Some("gl" | "opengl") => GpuBackend::OpenGl,
                 Some("vulkan" | "vk") => GpuBackend::Vulkan,
+                _ if emulator || system_gl => GpuBackend::OpenGl,
                 _ => backend,
             };
             if backend == GpuBackend::OpenGl {
