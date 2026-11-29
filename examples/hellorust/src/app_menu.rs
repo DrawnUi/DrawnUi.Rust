@@ -45,7 +45,6 @@ enum Action {
     Save,
     Exit,
     About,
-    Back,
 }
 
 /// A menu line. `text` `None`: a separator. `sub`: it leads to more lines. No action and no sub:
@@ -123,10 +122,20 @@ pub struct State {
     /// The open menu (`HAMBURGER`: the drawer) and the popup of a title's menu.
     open: Option<usize>,
     popup: Option<PopupId>,
-    /// The levels walked into (the first is the menu itself) and the lines on show.
-    levels: Vec<(String, Vec<Line>)>,
+    /// The open menu's lines and the 1 pt marks submenus open below (set on lines that lead
+    /// further), its lit line.
     lines: Vec<(Handle<SkiaShape>, Line)>,
+    marks: Vec<Handle<SkiaShape>>,
     lit: Option<usize>,
+    /// The open submenu, in its own popup window beside its line: the menu line it belongs to, its
+    /// popup, its lines, its lit line, whether the keyboard is in it, and whether the canvas'
+    /// Escape just closed it (the menu stays).
+    sub_line: Option<usize>,
+    sub_popup: Option<PopupId>,
+    sub_lines: Vec<(Handle<SkiaShape>, Line)>,
+    sub_lit: Option<usize>,
+    in_sub: bool,
+    sub_escaped: bool,
 
     /// The keyboard on the bar: the title it is on, where it came from.
     title: Option<usize>,
@@ -201,6 +210,23 @@ impl State {
 
     pub(crate) fn line_handle(&self, index: usize) -> ControlId {
         self.lines[index].0.into()
+    }
+
+    /// The open submenu's lines, its lit line, whether the keyboard is in it.
+    pub(crate) fn sub_texts(&self) -> Option<Vec<String>> {
+        self.sub_popup.map(|_| self.sub_lines.iter().map(|(_, l)| l.text.clone().unwrap_or_default()).collect())
+    }
+
+    pub(crate) fn sub_lit(&self) -> Option<usize> {
+        self.sub_lit
+    }
+
+    pub(crate) fn in_sub(&self) -> bool {
+        self.in_sub
+    }
+
+    pub(crate) fn sub_line_handle(&self, index: usize) -> ControlId {
+        self.sub_lines[index].0.into()
     }
 
     /// Plays the screenshot thread: its answer in the inbox, the mailbox woken.
@@ -488,10 +514,43 @@ fn separator() -> Build<SkiaShape> {
     SkiaShape::new().height_request(1).fill_x().background_color(EDGE).margin((8, 4)).accessibility_role(Aria::SEPARATOR)
 }
 
-/// A menu line; `index` among the lines on show.
-fn line_view(line: &Line, index: usize, label: String, handle: &mut Handle<SkiaShape>) -> Build<SkiaShape> {
+/// A menu line; `index` among the lines on show at its `level` (0 the menu, 1 its submenu). A line
+/// that leads further (Recent ›) holds `mark`: a 1 pt shape at its top-right corner, as high above it
+/// as the submenu's padding and edge, so the submenu opens below it with its first line level with
+/// this one, beside the menu (DrawnCPC menu.rs, C# AppMenuBar).
+fn line_view(line: &Line, index: usize, label: String, level: u8, handle: &mut Handle<SkiaShape>, mark: Option<&mut Handle<SkiaShape>>) -> Build<SkiaShape> {
     let enabled = line.enabled();
     let leads = line.sub.is_some();
+    let mark = mark.map(|handle| {
+        SkiaShape::new()
+            .width_request(1)
+            .height_request(1)
+            .background_color(Color::TRANSPARENT)
+            .horizontal_options(LayoutOptions::End)
+            .vertical_options(LayoutOptions::Start)
+            // Out of the line's padding (12, 7) to its right edge, and above it by the submenu's
+            // padding 4, its 1 px edge and the mark itself: its first line level with this one.
+            .margin((0, -13, -12, 0))
+            .accessibility_role(Aria::PRESENTATION)
+            .assign(handle)
+    });
+    let mut children: Vec<Detached> = vec![
+        SkiaLabel::new(line.text.clone().unwrap_or_default())
+            .font_size(14)
+            .text_color(if enabled { Color::WHITE } else { MUTED })
+            .vertical_options(LayoutOptions::Center)
+            .accessibility_role(Aria::PRESENTATION)
+            .into(),
+        // The line's text size: every line the same height (an empty label measures 0).
+        SkiaLabel::new(if leads { "›" } else { "" })
+            .font_size(14)
+            .text_color(MUTED)
+            .horizontal_options(LayoutOptions::End)
+            .vertical_options(LayoutOptions::Center)
+            .accessibility_role(Aria::PRESENTATION)
+            .into(),
+    ];
+    children.extend(mark.map(Detached::from));
     SkiaShape::new()
         .fill_x()
         .padding((12, 7))
@@ -502,87 +561,82 @@ fn line_view(line: &Line, index: usize, label: String, handle: &mut Handle<SkiaS
         .assign(handle)
         .observe(move |me, app: &App| {
             let state = &app.app_menu;
-            let lit = state.lit == Some(index);
+            // One selection at a time: the keyboard's place is blue; the submenu's own line keeps
+            // the light look while its submenu is open (and has the keyboard).
+            let (lit, keys_here) = match level {
+                0 => (state.lit == Some(index) || (leads && state.sub_line == Some(index)), state.keys && !state.in_sub),
+                _ => (state.sub_lit == Some(index), state.keys && state.in_sub),
+            };
             me.set_background_color(match () {
-                _ if lit && state.keys => SELECTED,
+                _ if lit && keys_here => SELECTED,
                 _ if lit => LINE_HOVER,
                 _ => Color::TRANSPARENT,
             });
+            if leads {
+                me.set_accessibility_is_expanded(Some(state.sub_line == Some(index)));
+            }
         })
         .on_hovered(move |_me, app: &mut App, cx, on| {
             let state = &mut app.app_menu;
             if !on {
-                // The mouse left the line it lit: none is lit (a line the keyboard lit stays).
-                if !state.keys && state.lit == Some(index) {
+                // The mouse left the line it lit: none is lit (a line the keyboard lit stays, and
+                // the line whose submenu is open).
+                if level == 0 && !state.keys && state.lit == Some(index) && state.sub_line != Some(index) {
                     state.lit = None;
+                } else if level == 1 && !state.keys && state.sub_lit == Some(index) {
+                    state.sub_lit = None;
                 }
                 return;
             }
             // A menu opening under a resting mouse leaves the keyboard's line lit; a real move takes over.
-            if !state.mouse_takes_over() || !enabled {
+            if !state.mouse_takes_over() {
                 return;
             }
             state.keys = false;
-            light(app, cx, Some(index));
-        })
-        .on_tapped(move |_me, app: &mut App, cx| {
-            if primary(cx) {
-                pick(app, cx, index);
+            if level == 1 {
+                state.in_sub = true;
+                if enabled {
+                    state.sub_lit = Some(index);
+                }
+                return;
+            }
+            state.in_sub = false;
+            // The mouse on a line that leads further opens its submenu; on another line, an open one closes.
+            if leads {
+                light(app, cx, Some(index));
+                open_sub(app, cx, index, false);
+                return;
+            }
+            close_sub(app, cx);
+            if enabled {
+                light(app, cx, Some(index));
             }
         })
-        .children((
-            SkiaLabel::new(line.text.clone().unwrap_or_default())
-                .font_size(14)
-                .text_color(if enabled { Color::WHITE } else { MUTED })
-                .vertical_options(LayoutOptions::Center)
-                .accessibility_role(Aria::PRESENTATION),
-            // The line's text size: every line the same height (an empty label measures 0).
-            SkiaLabel::new(if leads { "›" } else { "" })
-                .font_size(14)
-                .text_color(MUTED)
-                .horizontal_options(LayoutOptions::End)
-                .vertical_options(LayoutOptions::Center)
-                .accessibility_role(Aria::PRESENTATION),
-        ))
+        .on_tapped(move |_me, app: &mut App, cx| {
+            if !primary(cx) {
+                return;
+            }
+            match level {
+                0 => pick(app, cx, index),
+                _ => pick_sub(app, cx, index),
+            }
+        })
+        .children(children)
 }
 
-/// Opens a title's menu (or the drawer) at its first level.
-fn open_menu(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
-    close_menu(app, cx);
-    app.app_menu.levels.clear();
-    if index == HAMBURGER {
-        open_drawer(app, cx, keyboard, 0);
-        return;
-    }
-    let lines = (MENUS[index].lines)(app);
-    app.app_menu.levels.push((MENUS[index].title.to_owned(), lines));
-    open_popup(app, cx, index, keyboard);
-}
-
-/// The popup of a menu, showing its deepest level: a "‹" line first below the first level.
-fn open_popup(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
-    let state = &mut app.app_menu;
-    state.open = Some(index);
-    state.title = None;
-    state.lines.clear();
-    state.lit = None;
-    let (title, lines) = state.levels.last().cloned().unwrap_or_default();
+/// A menu's panel (`level` 0) or a submenu's (1), its lines, and the marks of its lines that lead further.
+fn panel(title: &str, lines: Vec<Line>, level: u8) -> (Build<SkiaShape>, Vec<(Handle<SkiaShape>, Line)>, Vec<Handle<SkiaShape>>) {
     let mut children: Vec<Detached> = Vec::new();
-    if state.levels.len() > 1 {
-        let parent = state.levels[state.levels.len() - 2].0.clone();
-        let back = Line::run(&format!("‹  {parent}"), Some(Action::Back));
-        let mut handle = Handle::default();
-        children.push(line_view(&back, 0, format!("Back to {parent}"), &mut handle).into());
-        state.lines.push((handle, back));
-        children.push(separator().into());
-    }
+    let (mut shown, mut marks) = (Vec::new(), Vec::new());
     for line in lines {
         match &line.text {
             None => children.push(separator().into()),
             Some(text) => {
-                let mut handle = Handle::default();
-                children.push(line_view(&line, state.lines.len(), text.clone(), &mut handle).into());
-                state.lines.push((handle, line));
+                let (mut handle, mut mark) = (Handle::default(), Handle::default());
+                let leads = line.sub.is_some() && level == 0;
+                children.push(line_view(&line, shown.len(), text.clone(), level, &mut handle, leads.then_some(&mut mark)).into());
+                shown.push((handle, line));
+                marks.push(mark);
             }
         }
     }
@@ -599,17 +653,86 @@ fn open_popup(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
         .children(SkiaScroll::new().fill_x().content(
             SkiaStack::new().spacing(0).accessibility_role(Aria::MENU).accessibility_label(title).keyboard_wrap(true).children(children),
         ));
+    (content, shown, marks)
+}
+
+/// Opens a title's menu (or the drawer).
+fn open_menu(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
+    close_menu(app, cx);
+    if index == HAMBURGER {
+        open_drawer(app, cx, keyboard, 0);
+        return;
+    }
+    open_popup(app, cx, index, keyboard);
+}
+
+/// The popup of a title's menu below its title.
+fn open_popup(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
+    let lines = (MENUS[index].lines)(app);
+    let (content, shown, marks) = panel(MENUS[index].title, lines, 0);
+    let state = &mut app.app_menu;
+    state.open = Some(index);
+    state.title = None;
+    (state.lines, state.marks, state.lit) = (shown, marks, None);
     let anchor = state.title_node(index);
     state.popup = Some(cx.open_popup_window(content, anchor, PopupWindowOptions { cpu: true, ..Default::default() }));
     if keyboard {
         state.keys_on();
-        // The first line of the level, past its "‹" line (that one stays an Up away).
-        let first = step(app, None, "Home");
-        let first = match app.app_menu.levels.len() > 1 {
-            true => step(app, first, "ArrowDown").or(first),
-            false => first,
-        };
+        let first = step(&app.app_menu.lines, None, "Home");
         light(app, cx, first);
+    }
+}
+
+/// Opens the submenu of menu line `line` in its own popup window beside it; the menu stays open.
+/// `keyboard`: the keyboard goes in, on its first line. A submenu with nothing to pick opens nothing.
+fn open_sub(app: &mut App, cx: &mut Cx, line: usize, keyboard: bool) {
+    let Some((_, Line { text, sub: Some(sub), .. })) = app.app_menu.lines.get(line).cloned() else { return };
+    if app.app_menu.sub_line == Some(line) && app.app_menu.sub_popup.is_some() {
+        if keyboard {
+            enter_sub(app, cx);
+        }
+        return;
+    }
+    close_sub(app, cx);
+    let lines = sub(app);
+    if !lines.iter().any(Line::enabled) {
+        return;
+    }
+    let Some(&mark) = app.app_menu.marks.get(line) else { return };
+    let (content, shown, _) = panel(&text.unwrap_or_default(), lines, 1);
+    let state = &mut app.app_menu;
+    state.sub_popup = Some(cx.open_popup_window(content, mark, PopupWindowOptions { cpu: true, ..Default::default() }));
+    (state.sub_line, state.sub_lines, state.sub_lit) = (Some(line), shown, None);
+    if keyboard {
+        enter_sub(app, cx);
+    }
+}
+
+/// The keyboard goes into the open submenu, on its first usable line.
+fn enter_sub(app: &mut App, cx: &mut Cx) {
+    let state = &mut app.app_menu;
+    state.in_sub = true;
+    state.keys_on();
+    let first = step(&state.sub_lines, None, "Home");
+    light_sub(app, cx, first);
+}
+
+/// Closes the open submenu; the menu stays.
+fn close_sub(app: &mut App, cx: &mut Cx) {
+    let state = &mut app.app_menu;
+    if let Some(popup) = state.sub_popup.take() {
+        cx.close_popup_window(popup);
+    }
+    (state.sub_line, state.sub_lit, state.in_sub) = (None, None, false);
+    state.sub_lines.clear();
+}
+
+/// The keyboard lights line `index` of the open submenu; screen readers follow it.
+fn light_sub(app: &mut App, cx: &mut Cx, index: Option<usize>) {
+    let state = &mut app.app_menu;
+    state.sub_lit = index;
+    if let Some((view, _)) = index.and_then(|i| state.sub_lines.get(i)) {
+        cx.set_accessibility_focus(*view);
     }
 }
 
@@ -621,6 +744,7 @@ fn open_drawer(app: &mut App, cx: &mut Cx, keyboard: bool, section: usize) {
     state.open = Some(HAMBURGER);
     state.title = None;
     state.lines.clear();
+    state.marks.clear();
     state.lit = None;
     state.drawer_open = true;
     let stack = state.drawer_stack;
@@ -672,7 +796,7 @@ fn open_drawer(app: &mut App, cx: &mut Cx, keyboard: bool, section: usize) {
         state.keys_on();
         let start = section_start[section.min(1)];
         let first = (start..state.lines.len()).find(|i| state.lines[*i].1.enabled());
-        let first = first.or_else(|| step(app, None, "Home"));
+        let first = first.or_else(|| step(&app.app_menu.lines, None, "Home"));
         light(app, cx, first);
     }
 }
@@ -680,8 +804,9 @@ fn open_drawer(app: &mut App, cx: &mut Cx, keyboard: bool, section: usize) {
 fn add_drawer_line(app: &mut App, cx: &mut Cx, stack: Handle<SkiaLayout>, line: Line, text: String, indent: i32) {
     let state = &mut app.app_menu;
     let mut handle = Handle::default();
-    let view = line_view(&line, state.lines.len(), text, &mut handle).margin((indent, 0, 0, 0));
+    let view = line_view(&line, state.lines.len(), text, 0, &mut handle, None).margin((indent, 0, 0, 0));
     state.lines.push((handle, line));
+    state.marks.push(Handle::default());
     cx.add_child(stack, view);
 }
 
@@ -709,6 +834,13 @@ fn close_drawer(app: &mut App, cx: &mut Cx) {
 /// A popup closed from outside (a click elsewhere, the window moving or losing the keyboard): the
 /// bar lets go. Escape is the key handler's (`key`); a menu closed here took its popup first.
 pub fn popup_closed(app: &mut App, id: PopupId, cx: &mut Cx) {
+    // The submenu alone closed (the canvas' Escape, a press on its menu): the menu stays.
+    if app.app_menu.sub_popup == Some(id) {
+        app.app_menu.sub_popup = None;
+        app.app_menu.sub_escaped = true;
+        close_sub(app, cx);
+        return;
+    }
     let state = &mut app.app_menu;
     if state.popup != Some(id) {
         return;
@@ -721,7 +853,9 @@ pub fn popup_closed(app: &mut App, id: PopupId, cx: &mut Cx) {
 
 /// Closes the open menu; the keyboard stays where it is.
 fn close_menu(app: &mut App, cx: &mut Cx) {
+    close_sub(app, cx);
     let state = &mut app.app_menu;
+    state.sub_escaped = false;
     // First: a menu closed here is no menu closed from outside.
     let open = state.open.take();
     state.lit = None;
@@ -739,43 +873,22 @@ fn close_menu(app: &mut App, cx: &mut Cx) {
 /// A line picked by a click, Enter or a screen reader: it runs, or leads to its lines.
 fn pick(app: &mut App, cx: &mut Cx, index: usize) {
     let Some((_, line)) = app.app_menu.lines.get(index).cloned() else { return };
-    if let Some(sub) = line.sub {
-        // A submenu with nothing to pick (Recent before any screen was opened) does not open.
-        let lines = sub(app);
-        if !lines.iter().any(Line::enabled) {
-            return;
-        }
-        let Some(open) = app.app_menu.open.filter(|o| *o != HAMBURGER) else { return };
-        app.app_menu.levels.push((line.text.unwrap_or_default(), lines));
+    if line.sub.is_some() {
+        // Beside the line; the keyboard goes in when it picked it (Enter).
         let keys = app.app_menu.keys;
-        reopen(app, cx, open, keys);
+        open_sub(app, cx, index, keys);
         return;
     }
     let Some(action) = line.action else { return };
-    if action == Action::Back {
-        go_back(app, cx);
-        return;
-    }
     leave_bar(app, cx);
     run(app, cx, action);
 }
 
-/// The open title menu shows its levels again (one went in or out).
-fn reopen(app: &mut App, cx: &mut Cx, open: usize, keyboard: bool) {
-    if let Some(popup) = app.app_menu.popup.take() {
-        cx.close_popup_window(popup);
-    }
-    open_popup(app, cx, open, keyboard);
-}
-
-fn go_back(app: &mut App, cx: &mut Cx) {
-    if app.app_menu.levels.len() < 2 {
-        return;
-    }
-    app.app_menu.levels.pop();
-    let Some(open) = app.app_menu.open.filter(|o| *o != HAMBURGER) else { return };
-    let keys = app.app_menu.keys;
-    reopen(app, cx, open, keys);
+/// A submenu line picked by a click, Enter or a screen reader: it runs, the bar lets go.
+fn pick_sub(app: &mut App, cx: &mut Cx, index: usize) {
+    let Some(action) = app.app_menu.sub_lines.get(index).and_then(|(_, line)| line.action) else { return };
+    leave_bar(app, cx);
+    run(app, cx, action);
 }
 
 fn run(app: &mut App, cx: &mut Cx, action: Action) {
@@ -790,7 +903,6 @@ fn run(app: &mut App, cx: &mut Cx, action: Action) {
         Action::Save => save_screenshot(app, cx),
         Action::Exit => cx.close_app(),
         Action::About => show_about(app, cx),
-        Action::Back => {}
     }
 }
 
@@ -1011,8 +1123,8 @@ fn light(app: &mut App, cx: &mut Cx, index: Option<usize>) {
 }
 
 /// The usable line a key moves to: round past either end, dimmed lines skipped.
-fn step(app: &App, from: Option<usize>, key: &str) -> Option<usize> {
-    let usable: Vec<usize> = (0..app.app_menu.lines.len()).filter(|i| app.app_menu.lines[*i].1.enabled()).collect();
+fn step(lines: &[(Handle<SkiaShape>, Line)], from: Option<usize>, key: &str) -> Option<usize> {
+    let usable: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].1.enabled()).collect();
     let (first, last) = (*usable.first()?, *usable.last()?);
     let at = from.and_then(|f| usable.iter().position(|u| *u == f));
     Some(match key {
@@ -1064,12 +1176,12 @@ pub fn focus_moved(app: &mut App, on: Option<ControlId>, cx: &mut Cx) {
     cx.set_accessibility_focus(on);
 }
 
-/// The bar's titles, the hamburger and the lines on show.
+/// The bar's titles, the hamburger and the lines on show, the submenu's included.
 fn is_menu_node(app: &App, control: ControlId) -> bool {
     let state = &app.app_menu;
     (0..MENUS.len()).any(|i| state.title_node(i) == control)
         || state.title_node(HAMBURGER) == control
-        || state.lines.iter().any(|(h, _)| ControlId::from(*h) == control)
+        || state.lines.iter().chain(&state.sub_lines).any(|(h, _)| ControlId::from(*h) == control)
 }
 
 /// The bar's keys, before the pages'. True = used. While the Tooltips & Menus page is open, its
@@ -1114,28 +1226,37 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
         enter_bar(app, cx);
         if app.app_menu.narrow {
             close_menu(app, cx);
-            app.app_menu.levels.clear();
             open_drawer(app, cx, true, index);
         } else {
             open_menu(app, cx, index, true);
         }
         return true;
     }
-    // Escape: the canvas closed the open title menu already; one level back.
+    // Escape: the canvas closed the top popup already. The submenu: it alone, the keyboard back on
+    // its line. The menu: the keyboard back on its title.
+    if event.key == "Escape" && std::mem::take(&mut app.app_menu.sub_escaped) && app.app_menu.open.is_some() {
+        app.app_menu.keys_on();
+        let lit = app.app_menu.lit;
+        light(app, cx, lit);
+        return true;
+    }
     if event.key == "Escape"
         && event.handled
         && let Some(open) = app.app_menu.open.filter(|o| *o != HAMBURGER)
     {
-        app.app_menu.popup = None;
-        if app.app_menu.levels.len() > 1 {
-            app.app_menu.levels.pop();
-            open_popup(app, cx, open, true);
-        } else {
-            close_menu(app, cx);
-            app.app_menu.title = Some(open);
-            let node = app.app_menu.title_node(open);
-            cx.set_accessibility_focus(node);
+        // The submenu was on top: it alone went.
+        if app.app_menu.sub_popup.take().is_some() {
+            close_sub(app, cx);
+            app.app_menu.keys_on();
+            let lit = app.app_menu.lit;
+            light(app, cx, lit);
+            return true;
         }
+        app.app_menu.popup = None;
+        close_menu(app, cx);
+        app.app_menu.title = Some(open);
+        let node = app.app_menu.title_node(open);
+        cx.set_accessibility_focus(node);
         return true;
     }
     // The canvas' navigation already pressed the control the keyboard is on.
@@ -1163,12 +1284,31 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
     }
     // A menu the mouse opened: the keyboard comes along.
     enter_bar(app, cx);
+    // In the submenu: its lines; Left (or Escape) closes it alone, the keyboard back on its line.
+    if app.app_menu.in_sub && app.app_menu.sub_popup.is_some() {
+        match event.key {
+            "ArrowLeft" | "Escape" => {
+                close_sub(app, cx);
+                let lit = app.app_menu.lit;
+                light(app, cx, lit);
+            }
+            "Enter" | "NumpadEnter" | "Space" => {
+                if let Some(l) = app.app_menu.sub_lit {
+                    pick_sub(app, cx, l);
+                }
+            }
+            "ArrowRight" => {}
+            key => {
+                let to = step(&app.app_menu.sub_lines, app.app_menu.sub_lit, key);
+                light_sub(app, cx, to);
+            }
+        }
+        return true;
+    }
     let lit = app.app_menu.lit;
     let leads = lit.and_then(|l| app.app_menu.lines.get(l)).is_some_and(|(_, line)| line.sub.is_some());
-    let deeper = app.app_menu.levels.len() > 1;
     match event.key {
-        "ArrowRight" if leads => pick(app, cx, lit.unwrap_or(0)),
-        "ArrowLeft" if deeper => go_back(app, cx),
+        "ArrowRight" if leads => open_sub(app, cx, lit.unwrap_or(0), true),
         "ArrowLeft" | "ArrowRight" => {
             if open != HAMBURGER {
                 let to = app.app_menu.neighbour(open, if event.key == "ArrowLeft" { -1 } else { 1 });
@@ -1181,9 +1321,7 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
             }
         }
         "Escape" => {
-            if deeper {
-                go_back(app, cx);
-            } else if open == HAMBURGER {
+            if open == HAMBURGER {
                 leave_bar(app, cx);
             } else {
                 close_menu(app, cx);
@@ -1193,8 +1331,10 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
             }
         }
         key => {
+            // A submenu the mouse opened closes: the keyboard moves in its menu now.
+            close_sub(app, cx);
             app.app_menu.keys_on();
-            let to = step(app, lit, key);
+            let to = step(&app.app_menu.lines, lit, key);
             light(app, cx, to);
         }
     }

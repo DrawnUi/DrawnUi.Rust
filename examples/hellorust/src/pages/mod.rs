@@ -625,15 +625,85 @@ mod tests {
         }
         assert_eq!(host.ui.state.app_menu.recent(), ["uneven", "cells"]);
         alt_key(&mut host, "KeyF");
+        assert_eq!(host.ui.state.app_menu.lit(), Some(1), "Recent, Home dimmed on the catalog");
         bar_press(&mut host, "ArrowRight");
         let menu = &host.ui.state.app_menu;
-        assert_eq!(menu.line_texts(), ["‹  File", "Uneven cells", "Recycled cells"], "newest first, a back line on top");
-        assert_eq!(menu.lit(), Some(1));
+        assert_eq!(menu.sub_texts().as_deref(), Some(&["Uneven cells".to_owned(), "Recycled cells".to_owned()][..]), "newest first, beside the menu");
+        assert_eq!((menu.open_menu(), menu.in_sub(), menu.sub_lit()), (Some(0), true, Some(0)), "the menu stays, the keyboard in the submenu");
         bar_press(&mut host, "ArrowDown");
         bar_press(&mut host, "Enter");
         deliver(&mut host);
         assert_eq!(host.ui.state.route, Some("cells"));
+        assert_eq!((host.ui.state.app_menu.open_menu(), host.ui.state.app_menu.sub_texts()), (None, None), "the bar let go");
+    }
+
+    /// Recent's submenu opens beside its line in its own popup, on a real mouse move, and the menu
+    /// stays open; a move onto another line closes it; a click opens it too (C# AppMenuBar,
+    /// DrawnCPC menu.rs).
+    #[test]
+    fn app_menu_submenu_opens_beside_its_line_under_the_mouse() {
+        let mut host = app_host(1000, 900);
+        for title in ["Recycled cells", "Uneven cells"] {
+            open_page(&mut host, title);
+            alt_key(&mut host, "KeyF");
+            bar_press(&mut host, "Enter");
+            deliver(&mut host);
+        }
+        let file = on_screen(&host, host.ui.state.app_menu.title_handle(0));
+        tap_at(&mut host, file.center_x(), file.center_y());
+        bar_frames(&mut host);
+        let recent = on_screen(&host, host.ui.state.app_menu.line_handle(1));
+        host.hover(recent.center_x() - 6.0, recent.center_y());
+        host.hover(recent.center_x(), recent.center_y());
+        bar_frames(&mut host);
+        let menu = &host.ui.state.app_menu;
+        assert_eq!(menu.sub_texts().map(|t| t.len()), Some(2), "the submenu opened under the mouse");
+        assert_eq!(menu.open_menu(), Some(0), "the menu stays open");
+        let first = on_screen(&host, menu.sub_line_handle(0));
+        assert!((first.left - recent.right).abs() <= 1.5, "beside the menu: submenu line {first:?}, its line {recent:?}");
+        assert!((first.top - recent.top).abs() <= 0.5, "level with its line: {first:?} {recent:?}");
+        // The mouse onto another line: the submenu closes, the menu stays.
+        let exit = on_screen(&host, host.ui.state.app_menu.line_handle(3));
+        host.hover(exit.center_x(), exit.center_y());
+        bar_frames(&mut host);
+        assert_eq!((host.ui.state.app_menu.sub_texts(), host.ui.state.app_menu.open_menu()), (None, Some(0)));
+        // A click on Recent opens it as well.
+        tap_at(&mut host, recent.center_x(), recent.center_y());
+        bar_frames(&mut host);
+        assert!(host.ui.state.app_menu.sub_texts().is_some(), "a click opened it");
+        // A click on a submenu line runs it; the bar lets go.
+        let line = on_screen(&host, host.ui.state.app_menu.sub_line_handle(1));
+        host.hover(line.center_x(), line.center_y());
+        tap_at(&mut host, line.center_x(), line.center_y());
+        deliver(&mut host);
+        assert_eq!(host.ui.state.route, Some("cells"));
         assert_eq!(host.ui.state.app_menu.open_menu(), None);
+    }
+
+    /// In the submenu: Left and Escape close it alone, the keyboard back on its line; one selection
+    /// at a time (its lit line blue, the owner line light, the File title gray).
+    #[test]
+    fn app_menu_submenu_keys_and_one_selection() {
+        let mut host = app_host(1000, 900);
+        open_page(&mut host, "Recycled cells");
+        alt_key(&mut host, "KeyF");
+        bar_press(&mut host, "ArrowDown");
+        assert_eq!(host.ui.state.app_menu.lit(), Some(1), "Recent");
+        let color = |host: &Headless<App>, id: ControlId| host.ui.tree.base(id).and_then(|b| b.p.background_color);
+        for close in ["ArrowLeft", "Escape"] {
+            bar_press(&mut host, "ArrowRight");
+            let m = &host.ui.state.app_menu;
+            assert_eq!((m.in_sub(), m.sub_lit()), (true, Some(0)), "Right went in");
+            let (title, owner, lit) = (m.title_handle(0), m.line_handle(1), m.sub_line_handle(0));
+            assert_eq!(color(&host, lit), Some(crate::hex(0x0D6EFD)), "the lit submenu line is blue");
+            assert_eq!(color(&host, owner), Some(crate::hex(0x343B52)), "the owner line light");
+            assert_ne!(color(&host, title), Some(crate::hex(0x0D6EFD)), "the title gives up the blue");
+            bar_press(&mut host, close);
+            let m = &host.ui.state.app_menu;
+            assert_eq!((m.sub_texts(), m.open_menu(), m.lit(), m.in_sub()), (None, Some(0), Some(1), false), "{close} closed the submenu alone");
+        }
+        bar_press(&mut host, "Escape");
+        assert_eq!(host.ui.state.app_menu.open_menu(), None, "Escape on the menu closes it");
     }
 
     /// Help › About: the dialog shows, Enter on its OK closes it.
