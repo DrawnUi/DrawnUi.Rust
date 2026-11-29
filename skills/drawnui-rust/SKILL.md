@@ -435,6 +435,10 @@ ones), `spacing` between columns and between items. A `SkiaWrap` with the same `
 in rows instead, each row as tall as its tallest item. Items are measured at the column width with
 no height limit: give the masonry a width, and put long feeds in a vertical `SkiaScroll`.
 
+`split(0)` fits as many columns as the width allows: give the cells a `minimum_width_request` and the
+count follows the window, floor((width + spacing) / (minimum + spacing)), at least one (one column
+when no cell sets a minimum). Cards of at least 312 pt with 16 pt spacing: two columns from 640 pt.
+
 Works with children and with `items(count, template, bind)`: recycled views (only the items that
 can be seen have one), taps, `scroll_to_index`, `on_load_more`. Every item is laid out, so the first
 layout costs time in proportion to the number of items. After that only what changed is measured:
@@ -460,6 +464,12 @@ Keyboard (a masonry with `accessibility_role(Aria::GRID)` is one Tab stop): Up /
 column, Left / Right to the nearest tile of the next column, PageUp / PageDown one screen along the
 column. The item under a point (drag and drop): `layout.item_at(x, y)`, pixels from the layout's
 top left corner; it works for every templated layout with items side by side.
+
+## Loading the next page of a list
+
+Start the next page from `on_load_more` on the scroll, or from `visible_items()` on the list (the
+first and last item on screen). Never from the cell's `bind`: a MeasureVisible list binds rows
+ahead of the screen to measure them, so a check in `bind` fires a page too early.
 
 ## Images: one full copy per source
 
@@ -793,6 +803,16 @@ later with `cx.close_app()` (it closes without asking again). Without a handler 
 once. Phones and the browser have no closing step: the system pauses or ends those apps, and
 `close_app` does nothing there. Tests: `Headless::request_close()` plays the close button,
 `take_close_app()` tells whether the app ended itself.
+
+## A picture of the window (Save screenshot)
+
+`cx.take_screenshot(|app: &mut App, shot, cx| ..)` hands the app the next drawn frame of its window:
+`shot.width`, `shot.height` in pixels, `shot.rgba` (8 bits per channel, not premultiplied).
+`shot.encode_png()` gives the PNG file's bytes; it takes a while for a big window, so encode and
+write on a thread of your own, and show the result (a toast) back on the UI thread (see "Data from
+other threads"). Close the menu that
+asked for it first (a ~300 ms animation, then the call), so the picture shows the screen alone.
+Popup windows of their own are not in it.
 
 ## Window focus (the app in front or not)
 
