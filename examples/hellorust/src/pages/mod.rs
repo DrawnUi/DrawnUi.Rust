@@ -716,6 +716,23 @@ mod tests {
         assert_eq!(host.ui.state.app_menu.bar_title(), None, "the window lost the keyboard");
     }
 
+    /// A screen reader moving its cursor off the bar (no key pressed) lets the bar go at once; the
+    /// cursor stays where it went (C# OnFocusMoved).
+    #[test]
+    fn app_menu_bar_lets_go_when_a_screen_reader_moves_off_it() {
+        let mut host = app_host(1000, 900);
+        host.ui.set_accessibility_enabled(true);
+        alt_alone(&mut host);
+        assert_eq!(host.ui.state.app_menu.bar_title(), Some(0));
+        host.frame_after(drawnui::ACCESSIBILITY_INTERVAL_MS);
+        let titles: Vec<ControlId> = (0..2).map(|i| host.ui.state.app_menu.title_handle(i).into()).collect();
+        let node = host.ui.accessibility_nodes().iter().find(|n| n.can_interact && !titles.contains(&n.control)).map(|n| (n.id, n.control)).expect("a page control");
+        drawnui::App::accessibility_focus(&mut host.ui, node.0, true);
+        bar_frames(&mut host);
+        assert_eq!(host.ui.state.app_menu.bar_title(), None, "the bar let go");
+        assert_eq!(host.ui.accessibility_focused(), Some(node.1), "the cursor stays where it went");
+    }
+
     /// The keyboard on the bar (Alt alone) lets go on a click off its titles, which still reaches
     /// what is under it, and when the window loses the keyboard, as native menu bars do.
     #[test]

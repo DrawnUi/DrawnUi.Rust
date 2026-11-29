@@ -1050,6 +1050,19 @@ fn give_back(app: &mut App, cx: &mut Cx) {
     }
 }
 
+/// Tab or a screen reader moved the keyboard off the bar and its menus (C# OnFocusMoved): the bar
+/// lets go at once, the keyboard stays where it went.
+pub fn focus_moved(app: &mut App, on: Option<ControlId>, cx: &mut Cx) {
+    let Some(on) = on else { return };
+    if !app.app_menu.on_bar || is_menu_node(app, on) {
+        return;
+    }
+    app.app_menu.back = None;
+    app.app_menu.on_bar = false;
+    leave_bar(app, cx);
+    cx.set_accessibility_focus(on);
+}
+
 /// The bar's titles, the hamburger and the lines on show.
 fn is_menu_node(app: &App, control: ControlId) -> bool {
     let state = &app.app_menu;
@@ -1091,17 +1104,6 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
             return true;
         }
         return false;
-    }
-    // Tab or a screen reader moved the keyboard off the bar and its menus: the bar lets go, the
-    // keyboard stays where it went.
-    if app.app_menu.on_bar
-        && let Some(on) = cx.accessibility_focused()
-        && !is_menu_node(app, on)
-    {
-        app.app_menu.back = None;
-        app.app_menu.on_bar = false;
-        leave_bar(app, cx);
-        cx.set_accessibility_focus(on);
     }
     let modifiers = event.modifiers();
     app.app_menu.alt_alone = alt && !modifiers.ctrl && !modifiers.shift && !modifiers.meta;

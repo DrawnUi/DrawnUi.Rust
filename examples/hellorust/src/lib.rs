@@ -175,6 +175,7 @@ fn configure(ui: Ui<App>) -> Ui<App> {
             app_menu::popup_closed(app, id, cx);
         })
         // A right click, long press or Menu key that no control took: the versions in a toast.
+        .on_accessibility_focus_changed(app_menu::focus_moved)
         .on_context_menu(|app: &mut App, _menu, cx| {
             let text = format!("drawnui {} · Skia m{}", drawnui::VERSION, drawnui::skia::MILESTONE);
             cx.show_toast(app.shell, &text, 3000.0);

@@ -379,6 +379,9 @@ pub struct Ui<S: 'static> {
     fps: Fps,
     /// DrawnUI `Super.InsetsChanged`: the host reported another safe area.
     insets_handler: Option<Box<dyn FnMut(&mut S, crate::types::Thickness, &mut Cx<'_>)>>,
+    /// DrawnUI `AccessibilityManager.FocusChanged`, and the focus it last reported.
+    focus_handler: Option<Box<dyn FnMut(&mut S, Option<ControlId>, &mut Cx<'_>)>>,
+    focus_seen: Option<ControlId>,
     /// The modifiers and held keys (React KeyboardManager).
     pub keyboard: Keyboard,
     /// The host said the next wheel asks to zoom (`App::wheel_zoom`).
@@ -582,6 +585,8 @@ impl<S: 'static> Ui<S> {
             scale: 1.0,
             fps: Fps::default(),
             insets_handler: None,
+            focus_handler: None,
+            focus_seen: None,
             keyboard: Keyboard::default(),
             wheel_zoom_next: false,
             key_down: Vec::new(),
@@ -733,6 +738,15 @@ impl<S: 'static> Ui<S> {
     /// navigation bar changed). Runs before the frame's layout; `Cx::safe_insets` has the new one.
     pub fn on_safe_insets_changed(mut self, f: impl FnMut(&mut S, crate::types::Thickness, &mut Cx<'_>) + 'static) -> Self {
         self.insets_handler = Some(Box::new(f));
+        self
+    }
+
+    /// DrawnUI `AccessibilityManager.FocusChanged`: the keyboard focus (Tab, arrows) or a screen
+    /// reader's cursor moved to another control, or off every control (`None`). Runs before the
+    /// next frame's layout, once per change; `Cx::accessibility_focused` has the new one. A menu bar
+    /// lets go here when the focus leaves it.
+    pub fn on_accessibility_focus_changed(mut self, f: impl FnMut(&mut S, Option<ControlId>, &mut Cx<'_>) + 'static) -> Self {
+        self.focus_handler = Some(Box::new(f));
         self
     }
 
@@ -2535,6 +2549,14 @@ impl<S: 'static> Ui<S> {
                 handler(&mut self.state, self.tree.safe_insets, &mut Cx { tree: &mut self.tree });
             }
             self.state_dirty = true;
+        }
+        let focused = self.accessibility_focused();
+        if focused != self.focus_seen {
+            self.focus_seen = focused;
+            if let Some(handler) = self.focus_handler.as_mut() {
+                handler(&mut self.state, focused, &mut Cx { tree: &mut self.tree });
+                self.state_dirty = true;
+            }
         }
         if canvas_size != self.tree.canvas_size || insets_changed {
             self.tree.canvas_size = canvas_size;
