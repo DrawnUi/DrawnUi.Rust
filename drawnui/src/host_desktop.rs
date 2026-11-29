@@ -3950,8 +3950,10 @@ mod gl {
             width: u32,
             height: u32,
         ) -> Option<&'a mut skia::Surface> {
+            // Skia makes none for a window larger than the GPU can render to (a window dragged past
+            // the screen many times over): no frame until it is smaller again, never a crash.
             if surface.is_none() {
-                *surface = Some(gpu.window_surface(width as i32, height as i32, self.samples, self.stencil).expect("no window surface"));
+                *surface = gpu.window_surface(width as i32, height as i32, self.samples, self.stencil);
             }
             surface.as_mut()
         }

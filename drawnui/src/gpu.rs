@@ -129,6 +129,13 @@ impl Gpu {
     /// Wraps the default framebuffer of the current GL context.
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub(crate) fn window_surface(&mut self, width: i32, height: i32, samples: usize, stencil: usize) -> Option<Surface> {
+        // Larger than the GPU renders to (a window stretched far past the screen): no surface, no
+        // frame, until it is smaller again. Wrapping the window's framebuffer does not check it,
+        // and drawing past the limit ended the app inside the driver.
+        let max = self.ctx.as_mut()?.max_render_target_size();
+        if width > max || height > max {
+            return None;
+        }
         let fb = FramebufferInfo {
             fboid: 0,
             format: gpu::gl::Format::RGBA8.into(),
