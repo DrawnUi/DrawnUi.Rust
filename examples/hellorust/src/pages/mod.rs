@@ -629,6 +629,39 @@ mod tests {
         assert!(host.ui.state.app_menu.about());
     }
 
+    /// Save screenshot's answer comes from its writing thread through the mailbox: a toast with the
+    /// path (backslashes kept), and no frames asked for while waiting.
+    #[test]
+    fn app_menu_screenshot_answer_shows_a_toast() {
+        let mut host = app_host(1000, 900);
+        host.settle();
+        assert!(!host.ui.needs_frame(), "nothing waits");
+        let waker = host.ui.waker();
+        host.ui.state.app_menu.answer_from_a_thread(r"Screenshot saved to C:\Pictures\DrawnUI_b.png", &waker);
+        assert!(host.ui.needs_frame(), "the thread's answer wakes a frame");
+        for _ in 0..3 {
+            host.frame_after(16.0);
+        }
+        let shell = host.ui.tree.find::<SkiaShell>(host.ui.state.shell).unwrap();
+        assert_eq!(shell.toasts_count(), 1, "the toast shows");
+    }
+
+    /// On a phone the bar sits under the status bar (the top safe area): a press on the bar keeps
+    /// the keyboard on it, a press under it lets go.
+    #[test]
+    fn app_menu_press_on_the_bar_under_a_safe_area_keeps_it() {
+        let mut host = app_host(400, 800);
+        drawnui::App::safe_insets(&mut host.ui, Thickness::new(0.0, 24.0, 0.0, 0.0));
+        bar_frames(&mut host);
+        alt_alone(&mut host);
+        assert!(host.ui.state.app_menu.bar_title().is_some());
+        // On the bar, 20 points below its top (24 + 20): the bar keeps the keyboard.
+        tap_at(&mut host, 300.0, 44.0);
+        assert!(host.ui.state.app_menu.bar_title().is_some(), "a press on the bar");
+        tap_at(&mut host, 300.0, 400.0);
+        assert_eq!(host.ui.state.app_menu.bar_title(), None, "a press under it");
+    }
+
     /// The keyboard on the app bar (Alt alone) lets go on a press off it, on Tab, and when the
     /// window loses the keyboard.
     #[test]

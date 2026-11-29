@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use drawnui::{Detached, FrameTick};
+use drawnui::Detached;
 use drawnui::prelude::*;
 
 use crate::catalog::SAMPLES;
@@ -152,6 +152,7 @@ pub struct State {
     about: bool,
     /// A screenshot being written: its toast text once the thread is done.
     shot: Arc<Mutex<Option<String>>>,
+    mailbox: Handle<Mailbox>,
 }
 
 #[cfg(test)]
@@ -203,6 +204,12 @@ impl State {
     pub(crate) fn line_handle(&self, index: usize) -> ControlId {
         self.lines[index].0.into()
     }
+
+    /// Plays the screenshot thread: its answer in the inbox, the mailbox woken.
+    pub(crate) fn answer_from_a_thread(&self, text: &str, waker: &Waker) {
+        *self.shot.lock().unwrap() = Some(text.to_owned());
+        waker.invalidate(self.mailbox, Dirty::APPLY);
+    }
 }
 
 impl State {
@@ -250,7 +257,10 @@ fn note_pointer(app: &mut App, g: &Gesture) -> bool {
 /// off it; the press goes on to what is under it.
 /// `scale`: pixels per point.
 pub fn note_press(app: &mut App, cx: &mut Cx, g: &Gesture, scale: f32) -> bool {
-    if g.kind == GestureKind::Down && app.app_menu.on_bar && app.app_menu.open.is_none() && g.location.y > HEIGHT * scale {
+    // The bar's bottom on the canvas: under the top safe area the root keeps out of (a phone's
+    // status bar), unless the app draws under it.
+    let bar_bottom = (cx.safe_insets().top - cx.content_insets().top + HEIGHT) * scale;
+    if g.kind == GestureKind::Down && app.app_menu.on_bar && app.app_menu.open.is_none() && g.location.y > bar_bottom {
         leave_bar(app, cx);
     }
     note_pointer(app, g)
@@ -331,6 +341,7 @@ pub fn bar(app: &mut App) -> Build<SkiaShape> {
                 .children(SkiaSvg::from_string(HAMBURGER_ICON).width_request(20).height_request(20).center().accessibility_role(Aria::PRESENTATION)),
             // The line under the bar.
             SkiaShape::new().height_request(1).fill_x().vertical_options(LayoutOptions::End).background_color(hex(0x343A40)).margin((-8, 0)),
+            Build::new(Mailbox { inbox: app.app_menu.shot.clone() }).assign(&mut app.app_menu.mailbox),
         ))
 }
 
@@ -779,40 +790,40 @@ fn run(app: &mut App, cx: &mut Cx, action: Action) {
 
 /// The window's picture as a PNG in Pictures/DrawnUI: the menu or the drawer leaves first, the
 /// pixels are read after the next frame, the file is encoded and written off the UI thread, and a
-/// toast says where it went.
+/// toast says where it went (the thread's answer comes back through the mailbox).
 fn save_screenshot(app: &mut App, cx: &mut Cx) {
     let wait = cx.animate(app.shell, 300.0, easing::linear, |_, _| {});
     cx.on_finished(wait, |_app: &mut App, cx| {
         cx.take_screenshot(|app: &mut App, shot, cx| {
-            let result = app.app_menu.shot.clone();
-            let waker = cx.waker();
-            let shell = app.shell;
+            let (inbox, waker, mailbox) = (app.app_menu.shot.clone(), cx.waker(), app.app_menu.mailbox);
             std::thread::spawn(move || {
                 let text = match write_screenshot(&shot) {
                     Ok(path) => format!("Screenshot saved to {}", path.display()),
                     Err(e) => format!("Screenshot not saved: {e}"),
                 };
-                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
-                waker.invalidate(shell, Dirty::DRAW);
+                *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                waker.invalidate(mailbox, Dirty::APPLY);
             });
-            // The toast once the file is written: checked each frame until then.
-            cx.start_frame_loop(app.shell, screenshot_done);
         });
     });
 }
 
-/// The writing thread's answer as a toast, then the frame loop ends.
-fn screenshot_done(_control: ControlId, _time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) -> FrameTick {
-    let Some(app) = state.downcast_mut::<App>() else { return FrameTick { keep: false, state_touched: false } };
-    let text = app.app_menu.shot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match text {
-        Some(text) => {
-            // The toast reads markdown: the path's backslashes and underscores stay as they are.
-            let text: String = text.chars().flat_map(|c| ("\\`*_[]#<>~|".contains(c).then_some('\\')).into_iter().chain([c])).collect();
-            cx.show_toast(app.shell, &text, 4000.0);
-            FrameTick { keep: false, state_touched: false }
-        }
-        None => FrameTick { keep: true, state_touched: false },
+/// Where another thread's answer reaches the UI thread: the thread puts its text in `inbox` and
+/// wakes this control (`Waker::invalidate(.., Dirty::APPLY)`); it shows the text as a toast.
+pub struct Mailbox {
+    inbox: Arc<Mutex<Option<String>>>,
+}
+
+impl Control for Mailbox {
+    fn measure(&mut self, _cx: &mut LayoutCx, _width: f32, _height: f32) -> Size {
+        Size::default()
+    }
+
+    fn on_props_changed(&mut self, cx: &mut Cx) {
+        let Some(text) = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        // The toast reads markdown: the path's backslashes and underscores stay as they are.
+        let text: String = text.chars().flat_map(|c| ("\\`*_[]#<>~|".contains(c).then_some('\\')).into_iter().chain([c])).collect();
+        cx.postpone_before_draw(move |app: &mut App, cx| cx.show_toast(app.shell, &text, 4000.0));
     }
 }
 
