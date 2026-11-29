@@ -1758,10 +1758,28 @@ impl<S: 'static> Ui<S> {
         self.tree.put_back(node);
     }
 
-    /// Applies a focus claimed or given up by a control or a handler during routing.
+    /// Applies a focus claimed or given up by a control or a handler during routing. The
+    /// screen-reader focus (in the browser, the page focus) follows a control the app or a tap put
+    /// the keyboard on, with the ring as it was (none after the mouse): onto its node when it has
+    /// one, else off the node it was on, so no other control stays lit or takes the keys. Either
+    /// way a popup closing in the same frame does not give it back to its opener (drawnui-cross).
     fn apply_focus_request(&mut self) {
         if let Some(request) = self.tree.focus_request.take() {
             self.focus(request);
+            if let Some(control) = request.filter(|c| self.focused() == Some(*c))
+                && self.tree.accessibility_focused != Some(control)
+            {
+                let ring = self.focus_ring;
+                if self.tree.accessibility.iter().any(|n| n.control == control && n.can_interact) {
+                    self.keyboard_focus(control);
+                } else {
+                    self.tree.accessibility_focused = None;
+                    self.keyboard_moved = Some(control.index);
+                    self.tree.accessibility_focus_request = Some((None, self.tree.time_ms));
+                    self.tree.needs_frame = true;
+                }
+                self.focus_ring = ring;
+            }
         }
     }
 

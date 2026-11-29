@@ -1045,7 +1045,11 @@ window.DrawnUi = {
             // focus follows, with an outline only when the engine draws its ring.
             const [id, ring] = rest.split(" ");
             overlay.dataset.ring = ring === "0" ? "0" : "1";
-            a11yNodes.get(id)?.focus({ preventScroll: true });
+            const node = a11yNodes.get(id);
+            if (node) node.focus({ preventScroll: true });
+            // A control with no node of its own (a game field, an emulator screen): the node that
+            // had the page focus lets go, so keys and the outline do not stay on it.
+            else if (overlay.contains(document.activeElement)) document.activeElement.blur();
             break;
           }
           case "p":
