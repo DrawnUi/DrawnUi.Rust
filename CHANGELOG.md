@@ -4,6 +4,23 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.4.0 (crates.io, not published yet)
+
+### Added
+
+- `Cx::take_screenshot` hands the app the next drawn frame of its window (RGBA pixels);
+  `Screenshot::encode_png` turns it into a PNG on a thread of the app's own. (889808d)
+- A masonry with `split(0)` fits as many columns as its cells' `minimum_width_request` allows and
+  follows the window's width; with no minimum it keeps one column. (3f508d4, 21f256a)
+
+### Changed
+
+- A menu line that moves the keyboard to another control keeps it there when its menu closes; in
+  the browser the next key goes to that control. (afd61eb, 19c3ffe)
+- Menu lines show their lit look without a keyboard focus ring around them. (889808d)
+- Windows: a press on the title bar or a window edge closes open popup windows, as native menus
+  do. (889808d)
+
 ## 1.3.1 (crates.io, 2026-11-28)
 
 ### Changed
