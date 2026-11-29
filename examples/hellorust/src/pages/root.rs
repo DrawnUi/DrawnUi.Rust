@@ -49,6 +49,8 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                     .font_family("FontTextBold")
                     .text_color(Color::WHITE)
                     .horizontal_options(LayoutOptions::Center)
+                    // A title wrapped on a phone stays centered (every hello app).
+                    .horizontal_text_alignment(TextAlignment::Center)
                     .accessibility_role(Aria::HEADING),
                 SkiaLabel::new("A UI rendering engine on top of Skia: layouts, controls, gestures, effects and animations")
                     .font_size(16)
