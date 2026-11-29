@@ -542,6 +542,24 @@ mod tests {
         (host.ui.state.menus.bar_title(), host.ui.state.menus_open(), host.ui.state.menus_highlighted())
     }
 
+    /// Recent with nothing in it is dimmed (native menus): the arrows pass it and Right on the
+    /// menu goes on to Help.
+    #[test]
+    fn app_menu_right_passes_an_empty_recent() {
+        let mut host = app_host(1000, 900);
+        host.popup_windows(true);
+        bar_frames(&mut host);
+        let file = on_screen(&host, host.ui.state.app_menu.title_handle(0));
+        tap_at(&mut host, file.center_x(), file.center_y());
+        bar_frames(&mut host);
+        assert_eq!(host.ui.state.app_menu.open_menu(), Some(0));
+        bar_press(&mut host, "ArrowDown");
+        let menu = &host.ui.state.app_menu;
+        assert_eq!(menu.lit().map(|i| menu.line_texts()[i].clone()).as_deref(), Some("Save screenshot"), "Down skips the dimmed Recent");
+        bar_press(&mut host, "ArrowRight");
+        assert_eq!(host.ui.state.app_menu.open_menu(), Some(1), "Right opened Help");
+    }
+
     /// Alt + a letter: the app menu bar opens that menu.
     fn alt_key(host: &mut Headless<App>, key: &'static str) {
         host.ui.key(KeyKind::Down, key, "", Modifiers { alt: true, ..Modifiers::default() }, false);
@@ -557,7 +575,7 @@ mod tests {
     }
 
     /// File: Home, Recent, Save screenshot, Exit. Recent lists the screens opened, newest first;
-    /// before any, one dimmed line, and Recent opens nothing. Home goes back to the catalog.
+    /// before any it is dimmed, and Right goes on to Help. Home goes back to the catalog.
     #[test]
     fn app_menu_file_recent_and_home() {
         let mut host = app_host(1000, 900);
@@ -565,10 +583,9 @@ mod tests {
         let menu = &host.ui.state.app_menu;
         assert_eq!(menu.open_menu(), Some(0));
         assert_eq!(menu.line_texts(), ["Home", "Recent", "Save screenshot", "Exit"]);
-        assert_eq!(menu.lit(), Some(1), "Home is dimmed on the catalog: Recent is lit");
+        assert_eq!(menu.lit(), Some(2), "Home and an empty Recent are dimmed on the catalog");
         bar_press(&mut host, "ArrowRight");
-        assert_eq!(host.ui.state.app_menu.line_texts(), ["Home", "Recent", "Save screenshot", "Exit"], "no recent screens: Recent opens nothing");
-        bar_press(&mut host, "Escape");
+        assert_eq!(host.ui.state.app_menu.open_menu(), Some(1), "Right went on to Help");
         bar_press(&mut host, "Escape");
         for title in ["Recycled cells", "Uneven cells"] {
             open_page(&mut host, title);
@@ -619,7 +636,7 @@ mod tests {
         deliver(&mut host);
         let menu = &host.ui.state.app_menu;
         assert!(menu.drawer_open());
-        assert_eq!(menu.line_texts(), ["Home", "No recent screens", "Save screenshot", "Exit", "About"]);
+        assert_eq!(menu.line_texts(), ["Home", "Recent", "Save screenshot", "Exit", "About"]);
         let drawer = host.rect(menu.drawer_handle());
         assert_eq!((drawer.top, drawer.height()), (0.0, 800.0), "the window's full height");
         let about = on_screen(&host, host.ui.state.app_menu.line_handle(4));
