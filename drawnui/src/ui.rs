@@ -1758,27 +1758,13 @@ impl<S: 'static> Ui<S> {
         self.tree.put_back(node);
     }
 
-    /// Applies a focus claimed or given up by a control or a handler during routing. The
-    /// screen-reader focus (in the browser, the page focus) follows a control the app or a tap put
-    /// the keyboard on, with the ring as it was (none after the mouse): onto its node when it has
-    /// one, else off the node it was on, so no other control stays lit or takes the keys. Either
-    /// way a popup closing in the same frame does not give it back to its opener (drawnui-cross).
+    /// Applies a focus claimed or given up by a control or a handler during routing.
     fn apply_focus_request(&mut self) {
         if let Some(request) = self.tree.focus_request.take() {
             self.focus(request);
-            if let Some(control) = request.filter(|c| self.focused() == Some(*c))
-                && self.tree.accessibility_focused != Some(control)
-            {
-                let ring = self.focus_ring;
-                if self.tree.accessibility.iter().any(|n| n.control == control && n.can_interact) {
-                    self.keyboard_focus(control);
-                } else {
-                    self.tree.accessibility_focused = None;
-                    self.keyboard_moved = Some(control.index);
-                    self.tree.accessibility_focus_request = Some((None, self.tree.time_ms));
-                    self.tree.needs_frame = true;
-                }
-                self.focus_ring = ring;
+            if let Some(control) = request {
+                self.tree.app_focus_serial = self.tree.app_focus_serial.wrapping_add(1);
+                self.tree.app_focused = Some(control);
             }
         }
     }
@@ -4498,6 +4484,26 @@ impl<S: 'static> Ui<S> {
             let inside = |tree: &Tree, control: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == popup.root);
             let keyboard = self.tree.accessibility_focused;
             if keyboard.is_some_and(|k| self.tree.node(k).is_some() && !inside(&self.tree, k)) {
+                continue;
+            }
+            // The app put the keyboard on a control outside the popup while it was open (a menu
+            // line focusing the control it acts on, also one that had it already): the
+            // screen-reader focus (in the browser, the page focus) follows it, ring as it was,
+            // onto its node or, with none, off the closed popup's node; never back to the opener
+            // (drawnui-cross 6ct).
+            let asked = (self.tree.app_focus_serial != popup.focus_serial).then_some(self.tree.app_focused).flatten();
+            if let Some(moved) = asked.filter(|f| self.focused() == Some(*f) && self.tree.node(*f).is_some() && !inside(&self.tree, *f)) {
+                let ring = self.focus_ring;
+                self.accessibility_stale = true;
+                self.fresh_accessibility();
+                if self.tree.accessibility.iter().any(|n| n.control == moved && n.can_interact) {
+                    self.keyboard_focus(moved);
+                } else {
+                    self.tree.accessibility_focused = None;
+                    self.keyboard_moved = Some(moved.index);
+                    self.tree.needs_frame = true;
+                }
+                self.focus_ring = ring;
                 continue;
             }
             let Some(opener) = popup.opener.filter(|o| self.tree.node(*o).is_some() && !inside(&self.tree, *o)) else { continue };

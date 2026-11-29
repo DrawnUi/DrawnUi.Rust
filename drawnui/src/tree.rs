@@ -849,6 +849,10 @@ pub struct Tree {
     /// roots of this tree besides `root`.
     pub(crate) popups: Vec<crate::popups::Popup>,
     pub(crate) popup_next_id: u32,
+    /// Counts the app's requests to put the keyboard on a control (`Cx::focus`), with the last
+    /// one: a popup closing after one does not give the focus back to its opener.
+    pub(crate) app_focus_serial: u32,
+    pub(crate) app_focused: Option<ControlId>,
     /// Popups closed since `Ui::on_popup_window_closed` last heard (passive ones not counted).
     pub(crate) popups_closed: Vec<crate::popups::Closed>,
     /// The host's way to take a popup window off the screen at once (`App::popup_window_hider`).

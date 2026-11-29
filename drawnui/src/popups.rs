@@ -150,6 +150,7 @@ pub(crate) struct Closed {
     pub(crate) id: PopupId,
     pub(crate) root: ControlId,
     pub(crate) opener: Option<ControlId>,
+    pub(crate) focus_serial: u32,
 }
 
 pub(crate) struct Popup {
@@ -160,6 +161,8 @@ pub(crate) struct Popup {
     /// Where the keyboard goes back when it closes: the control it opened from, else the control
     /// the keyboard was on as it opened.
     pub(crate) opener: Option<ControlId>,
+    /// `Tree::app_focus_serial` as it opened.
+    pub(crate) focus_serial: u32,
     /// In a window of its own, as the host placed it: its size in pixels, its scale, and its
     /// corner relative to the app window's canvas, in the canvas's pixels. `None`: on the canvas,
     /// or the window is not made yet.
@@ -246,6 +249,7 @@ impl Cx<'_> {
             anchor,
             options,
             opener,
+            focus_serial: tree.app_focus_serial,
             window: None,
             rect: Rect::default(),
             scale: 1.0,
@@ -285,7 +289,7 @@ impl crate::tree::Tree {
             hide(popup.id);
         }
         if !popup.options.passive {
-            self.popups_closed.push(crate::popups::Closed { id: PopupId(popup.id), root: popup.root, opener: popup.opener });
+            self.popups_closed.push(crate::popups::Closed { id: PopupId(popup.id), root: popup.root, opener: popup.opener, focus_serial: popup.focus_serial });
         }
         self.removals.push(popup.root);
         self.needs_frame = true;
