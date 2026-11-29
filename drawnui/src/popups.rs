@@ -65,14 +65,14 @@ impl PopupAnchor {
             PopupAnchor::Control(id) => {
                 let rect = crate::ui::drawn_rect(tree, id).unwrap_or_default();
                 // A control inside a popup with a window of its own is drawn in that window's
-                // pixels at its own scale: brought to the canvas from the window's corner.
-                let Some((root, (_, own, offset))) = tree.popup_of(id).and_then(|p| Some((p.root, p.window?))) else {
+                // pixels at its own scale (its box inside the room the window keeps for the
+                // shadow): brought to the canvas from the window's corner.
+                let Some((_, own, offset)) = tree.popup_of(id).and_then(|p| p.window) else {
                     return (rect, false);
                 };
                 let k = scale / own.max(0.01);
-                let origin = crate::ui::drawn_rect(tree, root).unwrap_or_default();
-                let left = offset.x + (rect.left - origin.left) * k;
-                let top = offset.y + (rect.top - origin.top) * k;
+                let left = offset.x + rect.left * k;
+                let top = offset.y + rect.top * k;
                 (Rect::from_xywh(left, top, rect.width() * k, rect.height() * k), false)
             }
         }

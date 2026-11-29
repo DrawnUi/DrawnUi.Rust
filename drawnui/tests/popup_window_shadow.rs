@@ -37,3 +37,37 @@ fn a_menu_window_keeps_room_for_its_shadow() {
     assert!(alpha(bx + 100, by + 100 + 6) > 0, "the shadow under the box is drawn");
     assert_eq!(alpha(0, 0), 0, "the window's corner stays clear");
 }
+
+#[derive(Default)]
+struct Sub {
+    mark: Handle<SkiaShape>,
+}
+
+/// A popup anchored to a control inside a popup window (a submenu beside its line) opens at that
+/// control on screen: the room the window keeps for the shadow is part of the window, not an offset
+/// to take off again.
+#[test]
+fn a_popup_anchored_inside_a_menu_window_opens_at_its_control() {
+    let mut host = Headless::new(Ui::new(Sub::default(), |_| SkiaLayout::new().fill()), 800, 600, 1.0);
+    host.popup_windows(true);
+    host.settle();
+    let mut mark = Handle::<SkiaShape>::default();
+    let menu = SkiaShape::new()
+        .width_request(200)
+        .height_request(100)
+        .background_color(Color::GRAY)
+        .shadows(SkiaShadow::new(Color::BLACK).x(0).y(4).blur(12).opacity(0.45))
+        .children(SkiaShape::new().width_request(1).height_request(1).margin((150, 30, 0, 0)).assign(&mut mark));
+    host.ui.state.mark = mark;
+    host.ui.tree.cx().open_popup_window(menu, Point::new(50.0, 50.0), PopupWindowOptions::default());
+    host.frame_after(16.0);
+    let r = host.popup_window_requests()[0];
+    // The host puts the box at the anchor: the window that much further up and left.
+    host.place_popup_window(r.id, r.size.width, r.size.height, 1.0, Point::new(50.0 - r.margin.left, 50.0 - r.margin.top));
+    host.frame_after(16.0);
+    let mark = host.ui.state.mark;
+    host.ui.tree.cx().open_popup_window(SkiaShape::new().width_request(80).height_request(40), mark, PopupWindowOptions::default());
+    host.frame_after(16.0);
+    let sub = host.popup_window_requests()[1];
+    assert_eq!((sub.anchor.left, sub.anchor.top), (50.0 + 150.0, 50.0 + 30.0), "at the mark on screen: {:?}", sub.anchor);
+}
