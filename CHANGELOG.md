@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.4.2 (crates.io, 2026-11-29)
+
+### Fixed
+
+- Popups that open from inside a menu window (submenus) open beside their line again on the
+  desktop. (8deee0a)
+
 ## 1.4.1 (crates.io, 2026-11-29)
 
 ### Fixed
