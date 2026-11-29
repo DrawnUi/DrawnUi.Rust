@@ -599,6 +599,19 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
     if event.kind != KeyKind::Down {
         return false;
     }
+    // The canvas's keyboard navigation moved the keyboard off the bar (Tab, Shift+Tab): the bar lets
+    // go and the keyboard stays where it went, no give-back.
+    if app.menus.bar_title.is_some()
+        && app.menus.open.is_none()
+        && let Some(on) = cx.accessibility_focused()
+        && !app.menus.titles.iter().any(|t| ControlId::from(*t) == on)
+    {
+        app.menus.bar_return = None;
+        if cx.focused().is_some_and(|f| app.menus.titles.iter().any(|t| ControlId::from(*t) == f)) {
+            cx.focus(None::<ControlId>);
+        }
+        leave_bar(app, cx);
+    }
     // The canvas's keyboard navigation already pressed the control the keyboard is on (a title,
     // a line): nothing more to do with this Enter or Space.
     if event.handled && matches!(event.key, "Enter" | "NumpadEnter" | "Space") {

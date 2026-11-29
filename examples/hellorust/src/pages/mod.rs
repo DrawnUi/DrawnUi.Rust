@@ -576,6 +576,22 @@ mod tests {
         assert!(host.ui.accessibility_nodes().iter().any(|n| n.label == "Apple"), "the dropdown opened");
     }
 
+    /// Tab from the bar (Alt alone) takes the keyboard off it to the next control, which keeps it:
+    /// no title stays lit, no give-back; Enter there presses that control.
+    #[test]
+    fn menus_page_tab_takes_the_keyboard_off_the_bar_to_the_next_control() {
+        let mut host = menus_in_windows();
+        alt_alone(&mut host);
+        assert_eq!(bar_at(&host), (Some(0), None, None));
+        bar_press(&mut host, "Tab");
+        assert_eq!(bar_at(&host), (None, None, None), "Tab left the bar");
+        let titles: Vec<ControlId> = (0..4).map(|i| host.ui.state.menus.title(i).into()).collect();
+        let on = host.ui.accessibility_focused().expect("the keyboard is on the next control");
+        assert!(!titles.contains(&on), "not on a title");
+        bar_press(&mut host, "Enter");
+        assert_eq!(bar_at(&host), (None, None, None), "Enter pressed that control, the bar stayed off");
+    }
+
     /// The menu bar works from the keyboard alone, as Windows menus (the designer's menu bar).
     #[test]
     fn menus_page_menu_bar_from_the_keyboard_alone() {
