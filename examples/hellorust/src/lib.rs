@@ -3,6 +3,7 @@
 
 use drawnui::prelude::*;
 
+mod app_menu;
 mod catalog;
 mod pages;
 
@@ -32,8 +33,6 @@ pub struct App {
     pushing: bool,
     /// Where the shell is, for the Shell page: route, stack, popups, modals, toasts.
     shell_info: String,
-    /// Catalog columns: two when the canvas is wide enough, one otherwise.
-    columns: i32,
     cells: pages::cells::State,
     uneven: pages::uneven::State,
     scroll: pages::scroll::State,
@@ -50,6 +49,8 @@ pub struct App {
     reorder: pages::reorder::State,
     shell_page: pages::shell::State,
     menus: pages::menus::State,
+    /// The app's menu bar above the shell (every Hello app).
+    app_menu: app_menu::State,
     snapping: pages::snapping::State,
     pong: pages::pong::State,
     editor: pages::editor::State,
@@ -80,6 +81,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
         .on_route_changed(|_me, app: &mut App, cx, route| {
             let name = split_route(route).0;
             app.route = SAMPLES.iter().find(|sample| sample.route == name).map(|sample| sample.route);
+            app_menu::route_changed(app, app.route);
             // The arrows start keyboard navigation on menu screens, never while a game plays: its first
             // arrow is the game's (DrawnUI ArrowsStartKeyboardNavigation).
             cx.set_arrows_start_keyboard_navigation(!matches!(app.route, Some("pong" | "sprites")));
@@ -95,7 +97,10 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             pages::start(app, cx);
             pages::shell::navigated(app, e);
         })
-        .on_changed(|me, app: &mut App, _cx| app.shell_info = pages::shell::describe(me.control_mut()))
+        .on_changed(|me, app: &mut App, _cx| {
+            app.shell_info = pages::shell::describe(me.control_mut());
+            app_menu::shell_changed(app, me.control_mut().popups_count());
+        })
         .root(pages::root::build(app));
     let shell = SAMPLES
         .iter()
@@ -116,7 +121,18 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
         ],
         false => Vec::new(),
     };
-    SkiaLayer::new().fill().children((shell, fps))
+    // The menu bar on top, the shell under it, the narrow window's drawer over everything.
+    let shell = shell.margin((0, app_menu::HEIGHT as i32, 0, 0));
+    let bar = app_menu::bar(app);
+    let drawer = app_menu::drawer_layer(app);
+    SkiaLayer::new()
+        .fill()
+        // A press off the bar takes the keyboard off it (Alt alone, then a click on the page).
+        .consume_gestures(|me, app: &mut App, cx, g| {
+            let scale = me.base().scale;
+            app_menu::note_press(app, cx, g, scale)
+        })
+        .children((shell, bar, drawer, fps))
 }
 
 /// The FPS counter's margin: the .NET samples' (4 from the right, 24 from the bottom), inside the
@@ -130,8 +146,8 @@ fn fps_margin(insets: Thickness) -> Thickness {
 /// The Images page's photo loads while the catalog shows, so the page opens with it.
 fn configure(ui: Ui<App>) -> Ui<App> {
     ui.preload_images([pages::images::PHOTO])
-        .on_key_down(pages::key)
-        .on_key_up(pages::key)
+        .on_key_down(|app: &mut App, event, cx| app_menu::key(app, event, cx) || pages::key(app, event, cx))
+        .on_key_up(|app: &mut App, event, cx| app_menu::key(app, event, cx) || pages::key(app, event, cx))
         .on_key_char(pages::key)
         // With nothing on the keyboard, the first arrow key starts keyboard navigation (as Tab).
         .arrows_start_keyboard_navigation(true)
@@ -149,9 +165,15 @@ fn configure(ui: Ui<App>) -> Ui<App> {
             if !focused && app.route == Some("menus") {
                 pages::menus::window_unfocused(app, cx);
             }
+            if !focused {
+                app_menu::window_unfocused(app, cx);
+            }
         })
         // A menu closed from outside (a press elsewhere, the wheel, the window losing the keyboard).
-        .on_popup_window_closed(|app: &mut App, id, cx| pages::menus::popup_closed(app, id, cx))
+        .on_popup_window_closed(|app: &mut App, id, cx| {
+            pages::menus::popup_closed(app, id, cx);
+            app_menu::popup_closed(app, id, cx);
+        })
         // A right click, long press or Menu key that no control took: the versions in a toast.
         .on_context_menu(|app: &mut App, _menu, cx| {
             let text = format!("drawnui {} · Skia m{}", drawnui::VERSION, drawnui::skia::MILESTONE);
@@ -159,7 +181,7 @@ fn configure(ui: Ui<App>) -> Ui<App> {
             true
         })
         .on_canvas_resized(|app: &mut App, size, cx| {
-            app.columns = pages::root::columns(size.width);
+            app_menu::resized(app, cx, size.width);
             // The shell follows the safe area by itself; the FPS counter is the app's (zero
             // unless mobile_fullscreen: the root is inside the safe area already).
             let insets = cx.content_insets();

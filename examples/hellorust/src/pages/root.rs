@@ -21,11 +21,8 @@ pub(super) const TITLE_GRADIENTS: [[u32; 2]; 6] = [
     [0x0DCAF0, 0x6EA8FE],
 ];
 
-/// Catalog columns for a canvas this wide (points): two when the inner width reaches 640.
-pub fn columns(width: f32) -> i32 {
-    let inner = width.min(MAX_WIDTH as f32) - (PAGE_PADDING * 2) as f32;
-    if inner >= 640.0 { 2 } else { 1 }
-}
+/// A card's minimum width: two columns once the inner width reaches 640 points.
+const CARD_MINIMUM: f32 = (640 - GAP) as f32 / 2.0;
 
 /// Builds the page.
 pub fn build(app: &mut App) -> Build<SkiaLayout> {
@@ -59,13 +56,12 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                     .horizontal_options(LayoutOptions::Center)
                     .horizontal_text_alignment(TextAlignment::Center)
                     .margin((0, -12, 0, 0)),
-                // Two columns on wide screens, one on phones (React computes the card width from the
-                // window): a masonry, each card going to the shorter column.
+                // As many columns as the cards' minimum width allows (two on wide screens, one on
+                // phones): a masonry, each card going to the shorter column.
                 SkiaMasonry::new()
                     .spacing(GAP)
-                    .split(2)
+                    .split(0)
                     .use_cache(CacheType::ImageComposite)
-                    .observe(|me, app: &App| me.set_split(app.columns))
                     .children(SAMPLES.iter().enumerate().map(|(i, sample)| card(i, sample)).collect::<Vec<_>>()),
                 // The React footer: one centered label, the repository fragment a colored span.
                 SkiaLabel::new("")
@@ -98,6 +94,7 @@ fn card(index: usize, sample: &'static Sample) -> Build<SkiaShape> {
         .stroke_color(hex(0x373B3E))
         .stroke_width(1)
         .fill_x()
+        .minimum_width_request(CARD_MINIMUM)
         .accessibility_role(Aria::BUTTON)
         .accessibility_label(sample.title)
         .accessibility_hint(sample.text)

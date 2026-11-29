@@ -542,6 +542,114 @@ mod tests {
         (host.ui.state.menus.bar_title(), host.ui.state.menus_open(), host.ui.state.menus_highlighted())
     }
 
+    /// Alt + a letter: the app menu bar opens that menu.
+    fn alt_key(host: &mut Headless<App>, key: &'static str) {
+        host.ui.key(KeyKind::Down, key, "", Modifiers { alt: true, ..Modifiers::default() }, false);
+        host.ui.key(KeyKind::Up, key, "", Modifiers::default(), false);
+        bar_frames(host);
+    }
+
+    fn app_host(width: i32, height: i32) -> Headless<App> {
+        let mut host = host_sized(width, height);
+        host.ui.set_accessibility_enabled(true);
+        host.ui.set_keyboard_navigation(true);
+        host
+    }
+
+    /// File: Home, Recent, Save screenshot, Exit. Recent lists the screens opened, newest first;
+    /// before any, one dimmed line, and Recent opens nothing. Home goes back to the catalog.
+    #[test]
+    fn app_menu_file_recent_and_home() {
+        let mut host = app_host(1000, 900);
+        alt_key(&mut host, "KeyF");
+        let menu = &host.ui.state.app_menu;
+        assert_eq!(menu.open_menu(), Some(0));
+        assert_eq!(menu.line_texts(), ["Home", "Recent", "Save screenshot", "Exit"]);
+        assert_eq!(menu.lit(), Some(1), "Home is dimmed on the catalog: Recent is lit");
+        bar_press(&mut host, "ArrowRight");
+        assert_eq!(host.ui.state.app_menu.line_texts(), ["Home", "Recent", "Save screenshot", "Exit"], "no recent screens: Recent opens nothing");
+        bar_press(&mut host, "Escape");
+        bar_press(&mut host, "Escape");
+        for title in ["Recycled cells", "Uneven cells"] {
+            open_page(&mut host, title);
+            // File › Home.
+            alt_key(&mut host, "KeyF");
+            assert_eq!(host.ui.state.app_menu.lit(), Some(0), "Home usable on a screen");
+            bar_press(&mut host, "Enter");
+            deliver(&mut host);
+            assert_eq!(host.ui.state.route, None, "Home: the catalog");
+        }
+        assert_eq!(host.ui.state.app_menu.recent(), ["uneven", "cells"]);
+        alt_key(&mut host, "KeyF");
+        bar_press(&mut host, "ArrowRight");
+        let menu = &host.ui.state.app_menu;
+        assert_eq!(menu.line_texts(), ["‹  File", "Uneven cells", "Recycled cells"], "newest first, a back line on top");
+        assert_eq!(menu.lit(), Some(1));
+        bar_press(&mut host, "ArrowDown");
+        bar_press(&mut host, "Enter");
+        deliver(&mut host);
+        assert_eq!(host.ui.state.route, Some("cells"));
+        assert_eq!(host.ui.state.app_menu.open_menu(), None);
+    }
+
+    /// Help › About: the dialog shows, Enter on its OK closes it.
+    #[test]
+    fn app_menu_about() {
+        let mut host = app_host(1000, 900);
+        alt_key(&mut host, "KeyH");
+        assert_eq!(host.ui.state.app_menu.line_texts(), ["About"]);
+        bar_press(&mut host, "Enter");
+        deliver(&mut host);
+        assert!(host.ui.state.app_menu.about());
+        host.frame_after(drawnui::ACCESSIBILITY_INTERVAL_MS);
+        assert!(host.ui.accessibility_nodes().iter().any(|n| n.label == "OK"), "the dialog's OK");
+        bar_press(&mut host, "Enter");
+        deliver(&mut host);
+        assert!(!host.ui.state.app_menu.about(), "Enter closed it");
+    }
+
+    /// A narrow window: the hamburger opens a drawer over the window's full height with every
+    /// menu's lines in one list; a picked line closes it.
+    #[test]
+    fn app_menu_drawer_on_a_narrow_window() {
+        let mut host = app_host(400, 800);
+        assert!(host.ui.state.app_menu.narrow());
+        let burger = on_screen(&host, host.ui.state.app_menu.hamburger_handle());
+        tap_at(&mut host, burger.center_x(), burger.center_y());
+        deliver(&mut host);
+        let menu = &host.ui.state.app_menu;
+        assert!(menu.drawer_open());
+        assert_eq!(menu.line_texts(), ["Home", "No recent screens", "Save screenshot", "Exit", "About"]);
+        let drawer = host.rect(menu.drawer_handle());
+        assert_eq!((drawer.top, drawer.height()), (0.0, 800.0), "the window's full height");
+        let about = on_screen(&host, host.ui.state.app_menu.line_handle(4));
+        tap_at(&mut host, about.center_x(), about.center_y());
+        deliver(&mut host);
+        assert!(!host.ui.state.app_menu.drawer_open(), "a picked line closes it");
+        assert!(host.ui.state.app_menu.about());
+    }
+
+    /// The keyboard on the app bar (Alt alone) lets go on a press off it, on Tab, and when the
+    /// window loses the keyboard.
+    #[test]
+    fn app_menu_bar_lets_go_of_the_keyboard() {
+        let mut host = app_host(1000, 900);
+        alt_alone(&mut host);
+        assert_eq!(host.ui.state.app_menu.bar_title(), Some(0));
+        tap_at(&mut host, 500.0, 600.0);
+        assert_eq!(host.ui.state.app_menu.bar_title(), None, "a press off the bar");
+        alt_alone(&mut host);
+        bar_press(&mut host, "Tab");
+        assert_eq!(host.ui.state.app_menu.bar_title(), None, "Tab");
+        let on = host.ui.accessibility_focused().expect("the keyboard went on");
+        assert_ne!(on, host.ui.state.app_menu.title_handle(0));
+        assert_ne!(on, host.ui.state.app_menu.title_handle(1));
+        alt_alone(&mut host);
+        drawnui::App::window_focus(&mut host.ui, false);
+        bar_frames(&mut host);
+        assert_eq!(host.ui.state.app_menu.bar_title(), None, "the window lost the keyboard");
+    }
+
     /// The keyboard on the bar (Alt alone) lets go on a click off its titles, which still reaches
     /// what is under it, and when the window loses the keyboard, as native menu bars do.
     #[test]
@@ -1098,7 +1206,6 @@ mod tests {
         let second = on_screen(&two, showing(&two, "Uneven cells"));
         assert_eq!(first.top, second.top, "side by side");
         let one = host_sized(390, 800);
-        assert_eq!(one.ui.state.columns, 1);
         let first = on_screen(&one, showing(&one, "Recycled cells"));
         let second = on_screen(&one, showing(&one, "Uneven cells"));
         assert!(second.top > first.bottom, "one under the other");
