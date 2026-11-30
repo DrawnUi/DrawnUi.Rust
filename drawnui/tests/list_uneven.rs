@@ -223,3 +223,28 @@ fn the_time_budget_measures_until_the_time_is_up_and_at_least_one_row() {
     assert_eq!(layout(&usual, list).measured_items(), ROWS);
     assert_eq!(content_height(&usual, list), top(ROWS) - GAP);
 }
+
+/// Measuring ahead waits while the list scrolls (here an offset set from code every frame): the
+/// frames go to the rows coming on screen, and only they are bound. At rest it goes on.
+#[test]
+fn measuring_ahead_waits_while_the_list_scrolls() {
+    let mut host = host(MeasureBudget::Items(25), false);
+    let (list, viewport) = (host.ui.state.list, host.ui.state.viewport);
+    host.frame();
+    let measured = layout(&host, list).measured_items();
+    let mut seen = std::collections::BTreeSet::new();
+    let binds = host.ui.state.counters.binds.get();
+    for step in 1..=60 {
+        scroll_to(&mut host, viewport, step as f32 * 40.0);
+        host.frame();
+        seen.extend(rows(&host, viewport, list).iter().map(|r| r.0));
+    }
+    let bound = host.ui.state.counters.binds.get() - binds;
+    assert!(bound as usize <= seen.len() + 4, "{bound} binds while scrolling past {} rows: rows ahead were measured", seen.len());
+    // At rest the rows ahead are measured again, 25 a frame.
+    let before = layout(&host, list).measured_items();
+    host.frame();
+    host.frame();
+    assert!(layout(&host, list).measured_items() >= before + 25, "measuring ahead goes on at rest");
+    assert!(measured < before + 25);
+}

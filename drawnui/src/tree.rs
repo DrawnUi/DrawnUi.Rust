@@ -758,6 +758,12 @@ pub struct Tree {
     /// The frame clock is synthetic (the headless host): work budgets count work, not time, so a
     /// test gives the same frames on every machine.
     pub(crate) synthetic_clock: bool,
+    /// When this frame's layout must be done for the frame to keep its deadline: its start plus a
+    /// display refresh, less what the last frame spent after its layout (paint, present). Work a
+    /// list does ahead of time (MeasureVisible) uses only the time left before it.
+    pub(crate) frame_deadline: Option<std::time::Instant>,
+    /// What the last frame spent after its layout, milliseconds.
+    pub(crate) after_layout_ms: f32,
     /// Controls that arrange by what is visible (`LayoutCx::track_viewport`).
     pub(crate) trackers: Vec<ControlId>,
     /// The frame time of the first shader frame (`Cx::animate_shaders`): iTime counts from it.

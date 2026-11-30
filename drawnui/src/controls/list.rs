@@ -229,18 +229,28 @@ impl Work {
         Self { budget, started: None, rows: 0 }
     }
 
-    /// Whether one more row fits in the frame. A time budget takes at least one row; under a
-    /// synthetic clock (the headless host) a row counts as a millisecond, so a test gives the same
-    /// frames on every machine.
-    fn fits(&mut self, synthetic: bool) -> bool {
+    /// Whether one more row fits in the frame. A time budget takes at least one row and stops at
+    /// the budget, and uses only what the frame has left before its deadline
+    /// (`Tree::frame_deadline`): a frame already late measures nothing ahead. Under a synthetic
+    /// clock (the headless host) a row counts as a millisecond and there is no deadline, so a test
+    /// gives the same frames on every machine.
+    fn fits(&mut self, synthetic: bool, deadline: Option<Instant>) -> bool {
         match self.budget {
             MeasureBudget::Items(items) => self.rows < items,
-            MeasureBudget::Millis(_) if self.rows == 0 => {
-                self.started = Some(Instant::now());
-                true
+            MeasureBudget::Millis(ms) => {
+                let now = Instant::now();
+                if !synthetic && deadline.is_some_and(|d| now >= d) {
+                    return false;
+                }
+                if self.rows == 0 {
+                    self.started = Some(now);
+                    return true;
+                }
+                match synthetic {
+                    true => (self.rows as f32) < ms,
+                    false => self.started.is_none_or(|at| (now - at).as_secs_f32() * 1000.0 < ms),
+                }
             }
-            MeasureBudget::Millis(ms) if synthetic => (self.rows as f32) < ms,
-            MeasureBudget::Millis(ms) => self.started.is_none_or(|at| at.elapsed().as_secs_f32() * 1000.0 < ms),
         }
     }
 }
@@ -384,6 +394,9 @@ pub(crate) struct Items {
     frontier: usize,
     /// What this frame measured so far besides the rows on screen.
     work: Work,
+    /// The part of the list shown at the last arrange: when it moves (a finger, a fling, the
+    /// wheel, an offset set from code), measuring ahead waits until it rests.
+    shown: Option<(f32, f32)>,
     /// A realized cell may need its measure: the list was measured since the last arrange.
     cells_dirty: bool,
     /// Pixels the anchor row moved by since the scroll last took the shift.
@@ -642,6 +655,8 @@ impl Items {
     }
 
     fn apply(&mut self, cx: &mut LayoutCx, change: Change, anchor: &mut Option<(usize, f32)>) {
+        // The rows changed: the window the list shows next moves with them, which is no scrolling.
+        self.shown = None;
         if self.slotted {
             return self.apply_to_slots(cx, change);
         }
@@ -657,7 +672,7 @@ impl Items {
                 // screen stay where they are either way.
                 if above && self.list && self.key.is_some_and(|k| k.2 == MeasuringStrategy::MeasureVisible) {
                     for row in index..index + count {
-                        if !self.work.fits(cx.tree.synthetic_clock) {
+                        if !self.work.fits(cx.tree.synthetic_clock, cx.tree.frame_deadline) {
                             break;
                         }
                         self.measure_item(cx, row);
@@ -879,8 +894,16 @@ impl Items {
             self.realize(cx, first, last);
             debug_assert!(self.fresh.is_empty(), "every row met on the way is in the window");
             self.trim_pool(cx, self.cells.len(), p.item_template_pool_size);
-            self.measure_ahead(cx);
+            // Scrolling: rows ahead wait, the frames go to the rows coming on screen. The list's own
+            // shift (rows above got their sizes, rows came in) moves the window too: after a frame
+            // that shifted, a moved window is no scrolling.
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            let scrolling = self.shown.is_some_and(|(t, b)| !near(t, top) || !near(b, bottom));
+            if !scrolling {
+                self.measure_ahead(cx);
+            }
             shift += self.sizes.offset(anchor, gap) - before;
+            self.shown = (shift == 0.0).then_some((top, bottom));
         } else {
             self.release_all(cx);
         }
@@ -945,7 +968,7 @@ impl Items {
         }
         while self.frontier < self.sizes.len {
             if !self.sizes.known(self.frontier) {
-                if !self.work.fits(cx.tree.synthetic_clock) {
+                if !self.work.fits(cx.tree.synthetic_clock, cx.tree.frame_deadline) {
                     break;
                 }
                 self.measure_item(cx, self.frontier);
@@ -1363,6 +1386,7 @@ impl<T: Control> Build<T> {
             fresh: Vec::new(),
             frontier: 0,
             work: Work::new(MeasureBudget::Items(0)),
+            shown: None,
             cells_dirty: false,
             shift: 0.0,
             total: 0.0,

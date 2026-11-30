@@ -404,6 +404,8 @@ pub struct Ui<S: 'static> {
     /// What `prepare` left for the paint of the same frame: its time, the content rect, when the
     /// frame's work started, whether a tree was laid out.
     prepared: Option<(f64, Rect, std::time::Instant, bool)>,
+    /// When the frame being drawn finished its layout (`prepare`).
+    laid_out_at: Option<std::time::Instant>,
     /// The controls under the mouse, root first (DrawnUI IsPointerOver), and the list being
     /// collected by the current hover route; swapped, never reallocated.
     over: Vec<ControlId>,
@@ -600,6 +602,7 @@ impl<S: 'static> Ui<S> {
             insets_changed: false,
             frame_times: VecDeque::with_capacity(256),
             prepared: None,
+            laid_out_at: None,
             over: Vec::with_capacity(32),
             over_next: Vec::with_capacity(32),
             hovered: Vec::with_capacity(8),
@@ -2533,6 +2536,11 @@ impl<S: 'static> Ui<S> {
         }
 
         let started = std::time::Instant::now();
+        // The time this frame has for its layout: a display refresh from its start, less what the
+        // last frame spent after its layout, less 1 ms to spare.
+        let period_ms = 1000.0 / crate::display_refresh_rate().max(1.0);
+        let left_ms = (period_ms - self.tree.after_layout_ms - 1.0).max(0.0);
+        self.tree.frame_deadline = Some(started + std::time::Duration::from_secs_f32(left_ms / 1000.0));
         self.apply_woken();
         self.run_postponed();
         // Not fullscreen: the root's place is the canvas less the safe area.
@@ -2616,6 +2624,7 @@ impl<S: 'static> Ui<S> {
             }
         }
         self.prepared = Some((time_ms, content, started, root.is_some()));
+        self.laid_out_at = Some(std::time::Instant::now());
     }
 
     /// Draws a frame at `time_ms`: `prepare`, unless the host ran it for this time already, then
@@ -2675,6 +2684,9 @@ impl<S: 'static> Ui<S> {
             self.frame_times.pop_front();
         }
         let frame_time_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if let Some(at) = self.laid_out_at.take() {
+            self.tree.after_layout_ms = at.elapsed().as_secs_f32() * 1000.0;
+        }
         self.tree.frame_stats = FrameStats { frame_time_ms, fps: self.frame_times.len() as u32 };
         self.draw_focus_ring(canvas, scale, None);
         self.fps.measure(time_ms);
