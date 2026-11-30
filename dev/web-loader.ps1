@@ -4,6 +4,7 @@
 # app's first drawn frame. A page can recolor it with the --drawnui-loader-* variables in its own
 # style, and name it with <meta name="drawnui-loader-title" content="...">; without that the title
 # is og:site_name, else <title>.
+# A page that starts faster without it opts out with <meta name="drawnui-loader" content="off"> (HelloRust).
 
 $script:LoaderStyle = @'
     <style>

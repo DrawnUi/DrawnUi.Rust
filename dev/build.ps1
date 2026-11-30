@@ -81,8 +81,10 @@ try {
         # Links to app files (a preload of the fonts) take the stamp the app's own fetch uses, so
         # the browser serves that fetch from what it preloaded.
         foreach ($file in $versions.Keys) { $html = $html.Replace("href=`"$file`"", "href=`"$($file)?v=$($versions[$file])`"") }
-        # The loading screen while the app downloads and starts (dev\web-loader.ps1).
-        if ($html.Contains("src=`"$Example.js?v=")) { $html = Add-WebLoader $html (Get-Item "$out\$Example.wasm").Length }
+        # The loading screen while the app downloads and starts (dev\web-loader.ps1); a page that
+        # starts faster without it says <meta name="drawnui-loader" content="off">.
+        $noLoader = $html.Contains('<meta name="drawnui-loader" content="off"')
+        if ($html.Contains("src=`"$Example.js?v=") -and -not $noLoader) { $html = Add-WebLoader $html (Get-Item "$out\$Example.wasm").Length }
         Set-Content $page.FullName $html -NoNewline
     }
 
