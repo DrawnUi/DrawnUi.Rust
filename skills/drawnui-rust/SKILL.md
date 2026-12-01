@@ -303,6 +303,33 @@ fn android_main(app: drawnui::AndroidApp) {
   Judge frame pacing in the device (logcat, SurfaceFlinger), not by eye on the emulator window:
   the host monitor's refresh rate beats against the emulator's 60 Hz.
 
+### Java of your own (services, system dialogs, clipboard)
+
+For what only Java reaches (a `VpnService`, `startActivityForResult` dialogs, the clipboard, links
+opened with the app), subclass GameActivity and name it in the manifest instead of
+`com.google.androidgamesdk.GameActivity` (keep the `android.app.lib_name` meta-data):
+- Gradle: `java.srcDirs = ['java']`, an AAR with `implementation files('libs/x.aar')`.
+- Rust to Java: the `jni` crate on `AndroidApp::vm_as_ptr()` / `activity_as_ptr()`
+  (`JavaVM::from_raw`, `attach_current_thread_permanently`, `env.call_method(activity, ...)`).
+  Calling the activity's own methods needs no `FindClass`, so the thread's class loader does not matter.
+- Java to Rust: a `static native` method on the activity, exported as
+  `#[unsafe(no_mangle)] extern "system" fn Java_<package>_<Class>_<method>`; it runs on Java's thread,
+  so queue the event and wake a mailbox control (`Waker::invalidate(id, Dirty::APPLY)`); its
+  `on_props_changed` hands each event to the app state with `cx.postpone_before_draw::<App>(...)`.
+  Events from before the app was built: queue them and wake once the waker exists. Wrap the Java
+  call in `try { } catch (UnsatisfiedLinkError)`: a service can run in a process without the library.
+- R8 (`minifyEnabled true`): keep every method Rust calls by name, `native` methods,
+  `com.google.androidgamesdk.**`, and the AAR's JNI classes (gomobile: `go.**` plus its package).
+- `strip = true` in `[profile.release]` keeps the exported JNI entry points.
+
+### SkiaShell in a localized app
+
+The shell's own nav bar has fixed English captions ("Back", "Home") and the route's title as built.
+For an app in several languages hide it with `.nav_bar_height(0.0)` and give each page its own header
+(a back icon calling `cx.go_back(shell, true)`, a title label that observes the language). Android's
+Back key still pops the shell. Layout builders (`SkiaStack::new()`, `SkiaRow::new()`,
+`SkiaGrid::new()`, `SkiaLayer::new()`) return `Build<SkiaLayout>`: write that as the return type.
+
 ## App icon (every app ships one)
 
 Desktop: embed `icon.ico` (multi-size, 16 to 256 px) as icon resource 1; the drawnui desktop host
@@ -418,6 +445,14 @@ title with a `fill_x()` divider under it is as wide as the title. A child that f
 content of its own (a divider) only adds its own size requests. Give the column a width, or make
 it fill, when it should take all the room.
 
+## A label beside a button in a row
+
+In a `SkiaRow`, a label with no `fill_x()` is as wide as its text: a long one runs past the row's
+end and is cut there, it never wraps. Give the label `fill_x()`: it then takes what the row has
+left after the button and wraps in it (measured: a 95-character label after a 120 pt button in a
+420 pt column ends at 685 pt plain, wraps in two lines inside 420 with `fill_x()`). Lists of
+"button + its name" lines need it on every name.
+
 ## A child wider than its parent
 
 A child gets at most the room its parent gives it: a `width_request` larger than that room is
@@ -472,6 +507,11 @@ top left corner; it works for every templated layout with items side by side.
 Start the next page from `on_load_more` on the scroll, or from `visible_items()` on the list (the
 first and last item on screen). Never from the cell's `bind`: a MeasureVisible list binds rows
 ahead of the screen to measure them, so a check in `bind` fires a page too early.
+
+Rows of different heights (MeasureVisible) are measured ahead of the screen in each frame's spare
+time, the rows next to the screen first, so a fast scroll finds them ready; far rows get their
+sizes when the list rests. `measure_budget` caps that work per frame (4 ms by default);
+`MeasureBudget::Items(0)` measures only what comes on screen.
 
 ## Images: one full copy per source
 
@@ -1109,7 +1149,9 @@ While a handler of a control runs (`on_tapped`, `on_hovered`, `on_key_down` ...)
 out of the tree: `cx.get_mut(its handle)` returns `None` for it. A shared "restyle every button"
 function called from the tapped button's handler therefore restyles all the others and silently
 skips the tapped one. Set the tapped control's own look through `me` in its handler (or let a frame
-tick restyle from state afterwards).
+tick restyle from state afterwards). When the change comes from a function that other paths call
+too (a Send button and Enter in its field both "send"), make the change in
+`cx.postpone_before_draw(move |_app, cx| ...)`: it runs after the handler, with the control back.
 
 ## Toast, popup and tab bar looks for the whole app
 
