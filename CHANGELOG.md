@@ -4,6 +4,15 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.4.3 (crates.io, 2026-12-01)
+
+### Changed
+
+- Lists with rows of different heights scroll smoothly in the browser and on slow devices: rows
+  are measured ahead only in each frame's spare time, the rows next to the screen first. Sizes of
+  rows far from the screen, and the exact scroll length, settle when the list rests.
+  (af9578e, 38aa624)
+
 ## 1.4.2 (crates.io, 2026-11-29)
 
 ### Fixed
