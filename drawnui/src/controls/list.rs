@@ -894,12 +894,13 @@ impl Items {
             self.realize(cx, first, last);
             debug_assert!(self.fresh.is_empty(), "every row met on the way is in the window");
             self.trim_pool(cx, self.cells.len(), p.item_template_pool_size);
-            // Scrolling: rows ahead wait, the frames go to the rows coming on screen. The list's own
-            // shift (rows above got their sizes, rows came in) moves the window too: after a frame
-            // that shifted, a moved window is no scrolling.
-            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
-            let scrolling = self.shown.is_some_and(|(t, b)| !near(t, top) || !near(b, bottom));
-            if !scrolling {
+            // Rows next to the screen first, on the side it moves to (the list's own shift, rows
+            // above that got their sizes or came in, is no move: after it the window is not
+            // compared), so the rows about to come on screen are measured before they are needed
+            // and no frame measures several of them at once. Far rows only at rest.
+            let moved = self.shown.map(|(t, _)| top - t).filter(|d| d.abs() >= 0.5);
+            self.measure_near(cx, first, last, moved.is_none_or(|d| d > 0.0), bottom - top);
+            if moved.is_none() {
                 self.measure_ahead(cx);
             }
             shift += self.sizes.offset(anchor, gap) - before;
@@ -957,6 +958,29 @@ impl Items {
             && let Some(cell) = self.pool.pop()
         {
             cx.tree.remove_now(cell.id);
+        }
+    }
+
+    /// MeasureVisible: measures the rows within one screen (`view`) past each edge of rows
+    /// `first`..=`last` on screen, the side it moves to (`down`) first, inside the frame's budget.
+    fn measure_near(&mut self, cx: &mut LayoutCx, first: usize, last: usize, down: bool, view: f32) {
+        if self.key.is_none_or(|k| k.2 != MeasuringStrategy::MeasureVisible) {
+            return;
+        }
+        let gap = self.gap;
+        for side in if down { [true, false] } else { [false, true] } {
+            let mut row = if side { last + 1 } else { first.wrapping_sub(1) };
+            let edge = if side { self.sizes.offset(last + 1, gap) } else { self.sizes.offset(first, gap) };
+            while row < self.sizes.len && (self.sizes.offset(row, gap) - edge).abs() < view {
+                if !self.sizes.known(row) {
+                    if !self.work.fits(cx.tree.synthetic_clock, cx.tree.frame_deadline) {
+                        return;
+                    }
+                    self.measure_item(cx, row);
+                    self.work.rows += 1;
+                }
+                row = if side { row + 1 } else { row.wrapping_sub(1) };
+            }
         }
     }
 

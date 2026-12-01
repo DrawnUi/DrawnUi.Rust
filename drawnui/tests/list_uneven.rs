@@ -224,27 +224,28 @@ fn the_time_budget_measures_until_the_time_is_up_and_at_least_one_row() {
     assert_eq!(content_height(&usual, list), top(ROWS) - GAP);
 }
 
-/// Measuring ahead waits while the list scrolls (here an offset set from code every frame): the
-/// frames go to the rows coming on screen, and only they are bound. At rest it goes on.
+/// While the list scrolls (an offset set from code every frame), the rows measured ahead are the
+/// ones within a screen past the rows on screen, on the side it moves to: the rows about to come
+/// in are ready, the far rows wait for rest. At rest the far rows are measured again.
 #[test]
-fn measuring_ahead_waits_while_the_list_scrolls() {
+fn while_scrolling_rows_next_to_the_screen_are_measured_and_far_rows_wait() {
     let mut host = host(MeasureBudget::Items(25), false);
     let (list, viewport) = (host.ui.state.list, host.ui.state.viewport);
     host.frame();
-    let measured = layout(&host, list).measured_items();
-    let mut seen = std::collections::BTreeSet::new();
-    let binds = host.ui.state.counters.binds.get();
+    let mut last_seen = 0;
     for step in 1..=60 {
         scroll_to(&mut host, viewport, step as f32 * 40.0);
         host.frame();
-        seen.extend(rows(&host, viewport, list).iter().map(|r| r.0));
+        let rows = rows(&host, viewport, list);
+        last_seen = last_seen.max(rows.last().unwrap().0);
+        // The next rows below are measured before they come on screen.
+        assert!((last_seen + 1..last_seen + 4).all(|r| layout(&host, list).is_item_measured(r)), "step {step}: rows below not ready");
     }
-    let bound = host.ui.state.counters.binds.get() - binds;
-    assert!(bound as usize <= seen.len() + 4, "{bound} binds while scrolling past {} rows: rows ahead were measured", seen.len());
-    // At rest the rows ahead are measured again, 25 a frame.
-    let before = layout(&host, list).measured_items();
+    // Nothing far ahead: within a screen (at most VIEW / 32 rows) past the last row seen.
+    let measured = layout(&host, list).measured_items();
+    assert!(measured <= last_seen + 1 + (VIEW / 32.0) as usize + 1, "{measured} rows measured, last seen {last_seen}");
+    // At rest the far rows are measured again, 25 a frame.
     host.frame();
     host.frame();
-    assert!(layout(&host, list).measured_items() >= before + 25, "measuring ahead goes on at rest");
-    assert!(measured < before + 25);
+    assert!(layout(&host, list).measured_items() >= measured + 25, "measuring ahead goes on at rest");
 }
