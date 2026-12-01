@@ -123,6 +123,14 @@ impl<S: 'static> Headless<S> {
         panic!("the tree did not settle in 600 frames");
     }
 
+    /// The bitmap of a control's Image, ImageDoubleBuffered or ImageComposite cache, as drawn now.
+    pub fn cache_image(&self, id: impl Into<ControlId>) -> Option<skia_safe::Image> {
+        match &self.ui.tree.render.get(id.into().index as usize)?.cache.as_ref()?.content {
+            crate::paint::CachedContent::Image(image) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     /// How many times the cache of a control was recorded.
     pub fn cache_records(&self, id: impl Into<ControlId>) -> u32 {
         self.ui.tree.render.get(id.into().index as usize).map_or(0, |slot| slot.records)

@@ -25,7 +25,7 @@ use crate::types::{CacheType, GradientType, SkiaGradient, SkiaShadow, Thickness}
 
 /// What a cached control replays instead of painting again.
 pub(crate) struct CachedObject {
-    content: CachedContent,
+    pub(crate) content: CachedContent,
     /// What was recorded, canvas pixels at recording time: the control's rect grown by `margin`
     /// (DrawnUI keeps the two apart as RecordingArea and Bounds). Only the blit uses it; layout
     /// and hit testing know the control's own rect alone.
@@ -46,7 +46,7 @@ pub(crate) struct CachedObject {
     picture_image: Option<Image>,
 }
 
-enum CachedContent {
+pub(crate) enum CachedContent {
     Picture(Picture),
     Image(Image),
 }
@@ -403,6 +403,12 @@ fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
 #[allow(clippy::too_many_arguments)]
 fn record_stale(cx: &mut PaintCx, id: ControlId, base: &Base, cache_type: CacheType, r: Rect, margin: Thickness, offset: Point) {
     let slot = id.index as usize;
+    // ImageComposite draws into the surface its last bitmap was taken from: that bitmap goes first,
+    // so the surface is drawn on without copying its pixels (Skia copy-on-write: a raster surface
+    // would keep the copy as long as it lives, a GPU one copy its texture every record; 6cw).
+    if cache_type == CacheType::ImageComposite {
+        drop(cx.render[slot].cache.take());
+    }
     let recorded = record(cx, id, base, cache_type, r, margin, offset);
     match recorded {
         // DrawnUI ImageDoubleBuffered: while a new cache cannot be made, the last one is drawn.
