@@ -513,6 +513,15 @@ time, the rows next to the screen first, so a fast scroll finds them ready; far 
 sizes when the list rests. `measure_budget` caps that work per frame (4 ms by default);
 `MeasureBudget::Items(0)` measures only what comes on screen.
 
+## Scrolling from code
+
+`cx.scroll_to(scroll, x, y, ms)` goes to a viewport offset (animated when `ms` > 0);
+`cx.set_viewport_offset_y(scroll, y)` jumps there. To move by a step every frame (an auto-scroll,
+a ticker, an animation of the app), call `cx.scroll_by(scroll, dx, dy)`: points from where the
+content is, positive toward the end (down, right), kept inside the content. Calls frame after frame
+count as scrolling, as a fling does: `SkiaScroll::is_scrolling()` stays true and hover waits until a
+frame passes without a call.
+
 ## Images: one full copy per source
 
 A `SkiaImage` decodes the whole file, and every control showing the same source shares that one

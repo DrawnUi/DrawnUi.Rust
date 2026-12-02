@@ -493,6 +493,8 @@ pub struct SkiaScroll {
     y: Axis,
     /// Frame time of the last tick: a motion started during layout counts from there.
     tick_ms: f64,
+    /// Frames left that count as scrolling after the last `Cx::scroll_by` (DrawnUI ScrollBy).
+    scroll_by_frames: u8,
     had_down: bool,
     /// This press stopped the content moving (a fling, a bounce): it taps no child, as phone
     /// lists do (C# SkiaScroll `_pannedThisPress`).
@@ -608,6 +610,11 @@ impl SkiaScroll {
     /// A fling, a bounce, a wheel step or an animated `scroll_to` is running.
     pub fn is_animating(&self) -> bool {
         self.x.motion.is_some() || self.y.motion.is_some()
+    }
+    /// The content moves (DrawnUI IsScrolling): a motion runs, a finger pans it, or a
+    /// `Cx::scroll_by` came within the last two frames.
+    pub fn is_scrolling(&self) -> bool {
+        self.is_animating() || self.is_user_panning || self.scroll_by_frames > 0
     }
     /// Points the offset is past an edge: positive past the start, negative past the end.
     pub fn overscroll_distance(&self) -> Point {
@@ -1380,6 +1387,8 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let scroll = me.control_mut();
     let before = scroll.offset;
     scroll.tick_ms = time_ms;
+    // `scroll_by` frame after frame scrolls too; one frame without a call ends it.
+    scroll.scroll_by_frames = scroll.scroll_by_frames.saturating_sub(1);
     scroll.animate(true, time_ms);
     scroll.animate(false, time_ms);
     scroll.scrolled |= scroll.offset != before;
@@ -1464,7 +1473,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         scroll.on_refresh = on_refresh;
     }
     let snaps = scroll.snap_due && !scroll.is_user_focused;
-    let awake = scroll.is_animating() || scroll.check_edges || scroll.order.is_some() || snaps;
+    let awake = scroll.is_animating() || scroll.scroll_by_frames > 0 || scroll.check_edges || scroll.order.is_some() || snaps;
     // The frame animator lives as long as the scroll, asleep when nothing is to do: no frames,
     // and the scroll keeps its place before the timers and animations started after it. So its
     // edges are looked at before app code of the same frame changes the content by a timer (React
@@ -1493,7 +1502,7 @@ impl Has<ScrollProps> for SkiaScroll {
 
 impl Control for SkiaScroll {
     fn moves_content(&self) -> Option<bool> {
-        Some(self.is_animating() || self.is_user_panning)
+        Some(self.is_scrolling())
     }
     /// A node of its own in a screen reader's tree, which pages it (`Ui::accessibility_scroll`);
     /// the browser overlay leaves it out.
@@ -1955,6 +1964,21 @@ impl Cx<'_> {
         self.scroll_with(scroll.into(), |scroll| {
             scroll.order = None;
             scroll.scroll_to(Point::new(x, y), ms);
+        })
+    }
+
+    /// Moves the content by `dx`, `dy` points from where it is, at once, kept inside the content
+    /// (DrawnUI ScrollBy). Positive values move toward the end (down, right), as a finger dragging
+    /// up or left. Calls made frame after frame (an auto-scroll, a ticker, an animation of the app)
+    /// count as scrolling, as a fling does: `SkiaScroll::is_scrolling` stays true until a frame
+    /// passes without a call.
+    pub fn scroll_by(&mut self, scroll: impl Into<ControlId>, dx: f32, dy: f32) {
+        self.scroll_with(scroll.into(), |scroll| {
+            scroll.order = None;
+            let to = scroll.inside(scroll.offset - Point::new(dx, dy));
+            scroll.scroll_to(to, 0.0);
+            // This frame and one more: a call per frame keeps it scrolling.
+            scroll.scroll_by_frames = 2;
         })
     }
 
