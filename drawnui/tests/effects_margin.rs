@@ -177,15 +177,17 @@ fn shadow_variants() {
     let right = SkiaShadow { x: 10.0, y: 0.0, blur: 2.0, opacity: 1.0, ..shadow() };
     let left = SkiaShadow { x: -10.0, color: Color::RED, ..right };
     let mut host = shot(1.0, at(70, 70, shadowed(CacheType::None).shadows(vec![right, left])));
+    // Small blurs: the mask's true Gaussian (C# 5eb55954e draws the same), a few levels from the
+    // box-blur filter both engines used before.
     assert_pixels(
         "two shadows, left side",
         row(&mut host, 100, 52, 70, 2),
-        "FFFFFFFF FFFFFFFF FFFFF2F2 FFFFBFBF FFFF6969 FFFF2020 FFFF0303 FFFF0000 FFFF0000 FF0000FF",
+        "FFFFFFFF FFFFFEFE FFFFF4F4 FFFFC2C2 FFFF6767 FFFF1C1C FFFF0202 FFFF0000 FFFF0000 FF0000FF",
     );
     assert_pixels(
         "two shadows, right side",
         row(&mut host, 100, 130, 148, 2),
-        "FF000000 FF000000 FF000000 FF0D0D0D FF404040 FF969696 FFDFDFDF FFFCFCFC FFFFFFFF FFFFFFFF",
+        "FF000000 FF000000 FF000000 FF0A0A0A FF3C3C3C FF979797 FFE2E2E2 FFFCFCFC FFFFFFFF FFFFFFFF",
     );
 }
 
@@ -282,8 +284,10 @@ fn a_shape_clips_its_children_but_not_its_own_shadow() {
     let child = SkiaShape::new().width_request(60).height_request(60).background_color(Color::RED).translation_y(30).shadows(shadow());
     for cache in [CacheType::None, CacheType::Operations, CacheType::Image] {
         let mut host = shot(1.0, at(70, 70, shadowed(cache).children(child_clone(&child))));
-        // Inside the shape: the child from 100 points down.
-        assert_eq!(host.pixel(100, 99), Color::BLUE, "{cache:?}");
+        // Inside the shape: the child from 100 points down. Right above the child its own
+        // shadow's Gaussian tail may darken the blue by a level or two.
+        let above = host.pixel(100, 99);
+        assert!(above.r() == 0 && above.g() == 0 && above.b() >= 252, "{cache:?}: {above:?}");
         assert_eq!(host.pixel(100, 101), Color::RED, "{cache:?}");
         // Below the shape: its own shadow, exactly as without the child.
         let mut alone = shot(1.0, at(70, 70, shadowed(CacheType::None)));

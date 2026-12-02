@@ -1236,11 +1236,16 @@ pub(crate) fn background_paint(cx: &mut PaintCx, rect: Rect, angles: (f32, f32))
 
 /// DrawnUI CreateShadow: the drop-shadow filter of a shadow. A fully opaque color takes the
 /// shadow's `opacity`; a color with its own alpha keeps it.
-pub(crate) fn create_shadow(shadow: &SkiaShadow, scale: f32) -> Option<ImageFilter> {
-    let color = match shadow.color.a() {
+/// The color a shadow is drawn in: its color, or with its opacity as alpha when the color is opaque.
+pub(crate) fn shadow_color(shadow: &SkiaShadow) -> Color {
+    match shadow.color.a() {
         255 => shadow.color.with_a((shadow.opacity.clamp(0.0, 1.0) * 255.0).round() as u8),
         _ => shadow.color,
-    };
+    }
+}
+
+pub(crate) fn create_shadow(shadow: &SkiaShadow, scale: f32) -> Option<ImageFilter> {
+    let color = shadow_color(shadow);
     let (offset, sigma) = ((shadow.x * scale, shadow.y * scale), (shadow.blur * scale, shadow.blur * scale));
     if shadow.shadow_only {
         image_filters::drop_shadow_only(offset, sigma, color, None, None, None)

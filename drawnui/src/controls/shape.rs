@@ -4,7 +4,7 @@
 // ponytail: no SmoothPoints, Squircle (upstream draws none either).
 
 use skia_safe::{
-    BlendMode, Canvas, ClipOp, Color, ContourMeasureIter, ImageFilter, Matrix, Paint, PaintCap, PaintJoin, PaintStyle,
+    BlendMode, BlurStyle, Canvas, ClipOp, Color, ContourMeasureIter, ImageFilter, MaskFilter, Matrix, Paint, PaintCap, PaintJoin, PaintStyle,
     Path, PathBuilder, PathEffect, Point, RRect, Rect, Size, Vector, matrix::ScaleToFit,
 };
 
@@ -586,17 +586,46 @@ impl Control for SkiaShape {
         let cache = self.take_cache(cx, g.outline);
         let path = cache.as_ref().map(|cache| &cache.path);
         match &cache {
-            // As upstream, the fill is drawn once per shadow with the shadow's filter on its paint.
+            // As upstream, the fill is drawn once per shadow, its shadow under it. A solid fill takes
+            // a blurred copy of its shape (a mask filter, Skia's fast path for rects and rounded
+            // rects); the drop-shadow image filter gives the same pixels but blurs a whole layer
+            // the size of the shape. Gradient, blend-mode and color-filter fills keep the image
+            // filter: their shadow follows the fill's alpha (C# 5eb55954e).
             Some(cache) if !cache.shadows.is_empty() => {
-                for filter in &cache.shadows {
-                    paint.set_image_filter(filter.clone());
-                    if self.p.clip_background_color {
-                        canvas.save();
+                let solid = paint.shader().is_none()
+                    && paint.as_blend_mode().is_none_or(|b| b == BlendMode::SrcOver)
+                    && paint.color_filter().is_none();
+                let clip = self.p.clip_background_color;
+                // The fill (or its shadow, `moved` by the shadow's offset), cut to outside the
+                // shape when the background is clipped.
+                let draw = |paint: &Paint, moved: Option<(f32, f32)>| {
+                    canvas.save();
+                    if clip {
                         self.clip(canvas, &g, scale, path, ClipOp::Difference);
-                        self.fill(canvas, &g, scale, path, &paint);
-                        canvas.restore();
-                    } else {
-                        self.fill(canvas, &g, scale, path, &paint);
+                    }
+                    if let Some(by) = moved {
+                        canvas.translate(by);
+                    }
+                    self.fill(canvas, &g, scale, path, paint);
+                    canvas.restore();
+                };
+                for (filter, shadow) in cache.shadows.iter().zip(&self.p.shadows) {
+                    if !solid {
+                        paint.set_image_filter(filter.clone());
+                        draw(&paint, None);
+                        continue;
+                    }
+                    let color = paint::shadow_color(shadow);
+                    let alpha = (color.a() as f32 * paint.alpha() as f32 / 255.0).round() as u8;
+                    let mut under = paint.clone();
+                    under.set_color(color.with_a(alpha));
+                    let sigma = shadow.blur * scale;
+                    if sigma > 0.0 {
+                        under.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, false));
+                    }
+                    draw(&under, Some((shadow.x * scale, shadow.y * scale)));
+                    if !shadow.shadow_only {
+                        draw(&paint, None);
                     }
                 }
             }
