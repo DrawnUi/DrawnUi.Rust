@@ -42,6 +42,7 @@ Linux, icons, assets) is in the `drawnui-rust` skill: load both.
 | `Super.MaxFps` | `drawnui::set_max_fps(fps)` |
 | `Super.DeviceRotationSnap`, `OrientationChanged` | `cx.device_rotation()`, `Build::listen_device_rotation` + `Control::on_device_rotation` |
 | `Super.OnNativeAppPaused` / `OnNativeAppResumed` | `Ui::on_visibility_changed`, `Control::on_app_visibility` |
+| `Super.OnFrame` (a tick every screen refresh while the app shows) | no global tick: frames come only when something asks for one. Work every frame: `cx.action_on_tick(control, \|time_ms, cx\| ...)` while it runs; a timer: `cx.after(control, ms, ...)` |
 | `Canvas.RenderingMode` | `Ui::rendering_mode(...)` |
 
 ## Composition

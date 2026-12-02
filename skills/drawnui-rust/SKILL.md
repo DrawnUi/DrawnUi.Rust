@@ -1135,6 +1135,16 @@ A `SkiaLabel` folds a run of spaces into one, so columns built with spaces lose 
 (a hex dump's double gap, a disassembly's indent). Put no-break spaces (`'\u{A0}'`) where the
 spacing must hold; with a monospaced font registered by `Ui::font` the columns then line up exactly.
 
+## When frames are drawn
+
+A frame is drawn only when something asks for one: a control marked dirty, an input event, a
+running animator or `cx.action_on_tick` loop, `Waker::invalidate` from another thread. A still
+screen asks for no frames, and neither does a phone app in the background (on Android no vsync
+callback is requested). DrawnUI for .NET also has `Super.OnFrame`, a tick every refresh while the
+app shows; there is no such global tick here. Work that must run every frame is an
+`action_on_tick` loop, a timer is `cx.after`, and app-wide pause / resume is
+`Ui::on_visibility_changed`.
+
 ## A loop that must run under SkiaShell pages (emulators, simulations, audio)
 
 The frame loop of a hidden control pauses (`DrawnGame`, animators: C# `IsHiddenInViewTree`), and
