@@ -164,6 +164,23 @@ impl Gpu {
     /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
     /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
     /// DrawnUI's Image cache, a bitmap of any size).
+    /// A decoded picture as a texture of this context, mipmaps included, so the cache keeps no CPU
+    /// copy of it. `None` on the CPU raster, for a picture larger than the largest texture, or
+    /// when the upload fails: the picture stays in memory as it came.
+    pub(crate) fn upload(&mut self, image: &Image) -> Option<Image> {
+        let ctx = self.ctx.as_mut()?;
+        if image.is_texture_backed() {
+            return None;
+        }
+        gpu::images::texture_from_image(ctx, image, gpu::Mipmapped::Yes, Budgeted::Yes)
+    }
+
+    /// A CPU copy of a texture picture, for a target the GPU does not draw into (a bitmap baked on
+    /// a worker, a cache larger than the largest texture).
+    pub(crate) fn read_back(&mut self, image: &Image) -> Option<Image> {
+        image.make_raster_image(self.ctx.as_mut(), skia_safe::image::CachingHint::Disallow)
+    }
+
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {

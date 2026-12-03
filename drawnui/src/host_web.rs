@@ -578,6 +578,8 @@ pub extern "C" fn dui_image(
         let alpha = if opaque != 0 { skia::AlphaType::Opaque } else { skia::AlphaType::Premul };
         let info = skia::ImageInfo::new((width, height), skia::ColorType::RGBA8888, alpha, None);
         let image = skia::images::raster_from_data(&info, s.pixels.swap_remove(at), info.min_row_bytes())?;
+        // The picture goes to the GPU once: the cache keeps the texture, not the pixels.
+        let image = s.gpu.upload(&image).unwrap_or(image);
         Some(Decoded { image, source_size: skia::ISize::new(source_width, source_height), frames: None })
     });
     s.app.image(id, decoded);

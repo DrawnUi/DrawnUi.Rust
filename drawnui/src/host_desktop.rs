@@ -2345,8 +2345,14 @@ impl ApplicationHandler<Arrived> for Desktop {
     /// A picture or a cache bitmap arrived from a worker.
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, arrived: Arrived) {
         match arrived {
-            Arrived::Image(id, decoded) => {
+            Arrived::Image(id, mut decoded) => {
                 let started = Instant::now();
+                // A still picture goes to the GPU once: the cache keeps the texture, not the pixels.
+                if let Some(d) = decoded.as_mut().filter(|d| d.frames.is_none())
+                    && let Some(texture) = self.gpu.upload(&d.image)
+                {
+                    d.image = texture;
+                }
                 self.app.image(id, decoded);
                 self.stats.image_ms.push(started.elapsed().as_secs_f32() * 1000.0);
             }

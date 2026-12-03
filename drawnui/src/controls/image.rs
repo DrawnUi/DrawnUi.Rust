@@ -209,6 +209,32 @@ pub struct SkiaImage {
     pub(crate) remeasure_on_arrival: bool,
     pub(crate) on_success: Option<Loaded>,
     pub(crate) on_error: Option<Loaded>,
+    /// A CPU copy of a texture picture, read back once for targets the GPU does not draw into,
+    /// and the picture it was made from (`Image::unique_id`).
+    raster: RefCell<Option<(u32, Image)>>,
+}
+
+/// The GPU context was lost: a control showing a texture of it asks the manager again.
+pub(crate) fn gpu_lost(tree: &mut crate::tree::Tree, id: crate::tree::ControlId) {
+    fn forget(it: &mut SkiaImage) -> bool {
+        if !it.image.as_ref().is_some_and(|i| i.is_texture_backed()) {
+            return false;
+        }
+        (it.image, it.loading) = (None, true);
+        it.resolved.clear();
+        *it.raster.get_mut() = None;
+        true
+    }
+    if let Some(mut me) = tree.find_mut::<SkiaImage>(id) {
+        if forget(me.control_mut()) {
+            me.mark(Dirty::MEASURE);
+        }
+    } else if let Some(mut me) = tree.find_mut::<SkiaImageTiles>(id)
+        && forget(&mut me.control_mut().image)
+    {
+        me.control_mut().tile = None;
+        me.mark(Dirty::MEASURE);
+    }
 }
 
 /// The paint of a SkiaImage and what it was built for.
@@ -436,6 +462,32 @@ impl SkiaImage {
         self.image.as_ref().filter(|_| self.resolved == self.p.source)
     }
 
+    /// The picture to draw into this paint's target. The cache keeps pictures as GPU textures on
+    /// a GPU host; a target the GPU does not draw into (a bitmap baked on a worker, a CPU cache
+    /// larger than the largest texture) gets a CPU copy, read back once and kept with the control.
+    fn for_target(&self, image: &Image, cx: &mut PaintCx) -> Image {
+        // A picture recording has no context and no pixels (Unknown color type): played on the
+        // GPU later, it keeps the texture. A bitmap baked on a worker is recorded `offthread`.
+        let cpu_target = cx.offthread
+            || (cx.canvas.recording_context().is_none() && cx.canvas.image_info().color_type() != skia_safe::ColorType::Unknown);
+        if !image.is_texture_backed() || !cpu_target {
+            return image.clone();
+        }
+        let mut raster = self.raster.borrow_mut();
+        if let Some((made_from, copy)) = raster.as_ref()
+            && *made_from == image.unique_id()
+        {
+            return copy.clone();
+        }
+        match cx.gpu.read_back(image) {
+            Some(copy) => {
+                *raster = Some((image.unique_id(), copy.clone()));
+                copy
+            }
+            None => image.clone(),
+        }
+    }
+
     /// Pixel size of the file shown (DrawnUI SourceImageSize).
     pub fn source_size(&self) -> Option<ISize> {
         self.image().map(|_| self.source_size)
@@ -471,6 +523,7 @@ impl SkiaImage {
         images.release(&self.resolved, cx.id);
         self.resolved.clone_from(&self.p.source);
         (self.image, self.error) = (Option::None, false);
+        *self.raster.get_mut() = None;
         if !self.resolved.is_empty()
             && let Some((image, source_size)) = images.request(&self.resolved, cx.id, FULL)
         {
@@ -535,6 +588,7 @@ impl Control for SkiaImage {
 
     fn paint(&self, cx: &mut PaintCx) {
         let (Some(image), Some(display)) = (self.image(), self.display_rect(cx.rect, cx.scale)) else { return };
+        let image = &self.for_target(image, cx);
         let built = self.effect_paint(cx);
         let enlarging = display.width() > image.width() as f32 || display.height() > image.height() as f32;
         // What sticks out of the box is cropped (C# ClipSource); a filter spreads past its picture.
@@ -636,6 +690,19 @@ impl SkiaImageTiles {
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
+        // A picture kept as a GPU texture cannot be drawn into a CPU bitmap: the tile is a picture
+        // of it instead, drawn on the GPU when the tiles are.
+        if bitmap.is_texture_backed() {
+            let mut recorder = skia_safe::PictureRecorder::new();
+            let canvas = recorder.begin_recording(dest, false);
+            canvas.clip_rect(dest, ClipOp::Intersect, true);
+            canvas.draw_image_rect_with_sampling_options(bitmap, None, display, sampling, &paint);
+            let tile = recorder.finish_recording_as_picture(None).and_then(|picture| {
+                skia_safe::images::deferred_from_picture(picture, (tw, th), None, None, skia_safe::images::BitDepth::U8, skia_safe::ColorSpace::new_srgb(), None)
+            });
+            self.tile = tile.map(|tile| (tile, key));
+            return;
+        }
         surface.canvas().clip_rect(dest, ClipOp::Intersect, true);
         surface.canvas().draw_image_rect_with_sampling_options(bitmap, None, display, sampling, &paint);
         self.tile = Some((surface.image_snapshot(), key));

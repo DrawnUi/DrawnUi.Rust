@@ -604,6 +604,12 @@ pub(crate) fn gpu_changed(tree: &mut Tree) {
             effect.gpu_lost();
         }
     }
+    // Pictures kept as textures of the old context load again.
+    tree.images.forget_textures();
+    for index in 0..tree.nodes.len() {
+        let Some(id) = tree.nodes[index].as_ref().map(|n| n.id) else { continue };
+        crate::controls::image::gpu_lost(tree, id);
+    }
     tree.needs_frame = true;
 }
 

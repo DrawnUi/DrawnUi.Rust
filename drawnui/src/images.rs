@@ -304,6 +304,18 @@ impl Images {
         self.trim();
     }
 
+    /// The GPU context was lost: textures of its pictures are dead. They are forgotten and loaded
+    /// again (from the disk cache for web pictures) when a control asks.
+    pub(crate) fn forget_textures(&mut self) {
+        let used = &mut self.used;
+        self.entries.retain(|_, entry| {
+            if entry.bitmap.as_ref().is_some_and(|b| b.image.is_texture_backed()) {
+                *used -= entry.bitmap.take().map_or(0, |b| b.bytes);
+            }
+            entry.bitmap.is_some() || entry.frames.is_some() || entry.loading.is_some()
+        });
+    }
+
     /// Forgets every loaded bitmap. Controls showing one keep it; the next control asking loads again.
     pub fn clear(&mut self) {
         self.entries.retain(|_, entry| {
@@ -540,7 +552,9 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     match &decoded {
         Some(Decoded { image, source_size, frames }) => {
             let full = image.width() >= source_size.width && image.height() >= source_size.height;
-            let bytes = image.image_info().compute_min_byte_size();
+            // A texture holds its mipmaps too: a third more.
+            let pixels = image.image_info().compute_min_byte_size();
+            let bytes = if image.is_texture_backed() { pixels + pixels / 3 } else { pixels };
             let good_for = if full { FULL } else { loading.want };
             let (image, source_size, shown, loaded_ms) = (image.clone(), *source_size, images.tick, images.now_ms);
             let old = entry.bitmap.replace(Bitmap { image, source_size, good_for, bytes, shown, loaded_ms });
