@@ -546,7 +546,7 @@ and loaded from there, on every platform except the browser (which has its own H
 original files in a `drawnui-images` folder of the platform's cache folder, 250 MB, the least
 recently used deleted first, nothing expires. Settings: `Images::set_use_disk_cache(false)` turns it
 off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before the first picture
-loads), `Images::clear_disk_cache()`.
+loads), `Images::clear_disk_cache()` (all on `drawnui::Images`).
 
 ## Cache types
 
