@@ -161,6 +161,17 @@ impl Gpu {
         }
     }
 
+    /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
+    /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
+    /// DrawnUI's Image cache, a bitmap of any size).
+    pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
+        let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
+        if width > max || height > max {
+            return surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None);
+        }
+        self.offscreen(width, height)
+    }
+
     pub fn snapshot(&mut self, surface: &mut Surface, subset: Option<IRect>) -> Option<Image> {
         match subset {
             Some(rect) => surface.image_snapshot_with_bounds(rect),

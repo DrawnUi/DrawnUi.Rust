@@ -672,7 +672,7 @@ fn record(
         }
         CacheType::Image | CacheType::ImageDoubleBuffered => {
             let (w, h) = ((r.width().round() as i32).max(1), (r.height().round() as i32).max(1));
-            let mut offscreen = cx.gpu.offscreen(w, h)?;
+            let mut offscreen = cx.gpu.cache_surface(w, h)?;
             let canvas = offscreen.canvas();
             canvas.clear(Color::TRANSPARENT);
             canvas.translate((-r.left, -r.top));
@@ -892,7 +892,7 @@ fn record_composite(cx: &mut PaintCx, id: ControlId, base: &Base, r: Rect, margi
         kept => {
             let (bounds, drawn, rects, deep, areas, changed) =
                 kept.map_or_else(Default::default, |k| (k.bounds, k.drawn, k.rects, k.deep, k.areas, k.changed));
-            let surface = cx.gpu.offscreen(w, h)?;
+            let surface = cx.gpu.cache_surface(w, h)?;
             Composite { surface, scale: cx.scale, margin, dirty: Vec::new(), deep, full: true, bounds, partial: false, drawn, rects, areas, changed }
         }
     };
