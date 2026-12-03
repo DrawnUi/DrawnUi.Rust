@@ -467,6 +467,21 @@ fn show(cx: &mut LayoutCx, id: ControlId, index: Option<usize>) {
     }
 }
 
+/// A cell waiting hidden in the pool keeps no cache bitmap (Image and its kinds, GPU or CPU):
+/// shown again it records anew, as a rebind makes it do anyway, and meanwhile the memory is free.
+/// Picture caches (Operations) are small and stay.
+fn drop_bitmap_caches(tree: &mut Tree, id: ControlId) {
+    let slot = id.index as usize;
+    let bitmap = tree.render.get(slot).and_then(|r| r.cache.as_ref()).is_some_and(|c| !matches!(c.kind, crate::types::CacheType::Operations | crate::types::CacheType::OperationsFull));
+    if bitmap && let Some(cache) = tree.render[slot].cache.take() {
+        tree.drops.push(cache);
+    }
+    for at in 0..tree.children(id).len() {
+        let child = tree.children(id)[at];
+        drop_bitmap_caches(tree, child);
+    }
+}
+
 impl Items {
     fn recycles(&self) -> bool {
         self.key.is_none_or(|k| k.3 == RecyclingTemplate::Enabled)
@@ -548,6 +563,7 @@ impl Items {
     fn release(&mut self, cx: &mut LayoutCx, cell: Cell) {
         self.touched = true;
         show(cx, cell.id, None);
+        drop_bitmap_caches(cx.tree, cell.id);
         // An overlay effect still playing on the cell (a ripple) belongs to the row that left.
         let mut at = 0;
         while let Some(animator) = cx.tree.animators.get(at) {

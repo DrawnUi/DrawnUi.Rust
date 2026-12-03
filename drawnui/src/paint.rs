@@ -34,7 +34,7 @@ pub(crate) struct CachedObject {
     margin: Thickness,
     scale: f32,
     /// The `use_cache` it was recorded for.
-    kind: CacheType,
+    pub(crate) kind: CacheType,
     /// A picture recorded to be drawn distorted: the image caches in it took smooth sampling
     /// (DrawnUI PlaybackDistorted).
     playback_distorted: bool,
