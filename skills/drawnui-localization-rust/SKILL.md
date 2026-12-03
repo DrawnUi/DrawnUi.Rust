@@ -108,6 +108,26 @@ letters (Alt + letter) must be distinct per menu in every language.
 - Menu access letters: one letter per menu item, in every language.
 - Tests that switch the language set it back to "en" at the end: it is thread-local state.
 
+## Traps found in practice
+
+- **Never slice a translated text by bytes.** `&text[..1]` (an underlined access letter) panics on
+  "Órdenes" or "Éditeur". Work with `char_indices()`, and underline the letter the access key really
+  uses, not always the first one.
+- **Access letters per language:** take the first ASCII letter of each title that no earlier title took
+  (accented letters have no key code); keep a test that every language gives each title its own letter.
+- **Fixed-width menus and buttons cut other languages.** French and Portuguese lines run 30-60 % longer:
+  size a menu panel from its longest line (a parent with `fill_x` lines takes its maximum width, so set
+  the width yourself; without a font in `Cx`, estimate about 7.6 pt per character at 14 pt and clamp).
+- **Check the font has every character the translations use.** A subset font may lack U+00A0: French
+  non-breaking spaces before `:` `;` `?` `!` then draw as boxes. Plain spaces are the safe default.
+- **Engine texts:** `SkiaShell`'s pushed-page bar draws "‹ Back" and "Home" itself, and a touch selection's
+  Copy button says "Copy" (drawnui 1.5.0): an app cannot translate them yet; list them as an open gap.
+- **Headless tests:** the app's constructor sets the saved language (System = English in tests), so set a
+  language after the host is built through the app's own switch, not with `i18n::set` before it. The
+  accessibility snapshot is built only when enabled: `h.ui.set_accessibility_enabled(true)` and run about
+  a second of frames before reading `accessibility_nodes()`.
+- **Keys in settings files stay English** (`Screenshot=F12`); translate only what is shown.
+
 ## Writing the translations
 
 - English is the source: write it in plain words a person would say. Titles and short labels without
