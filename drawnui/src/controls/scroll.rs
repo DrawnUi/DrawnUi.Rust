@@ -398,6 +398,7 @@ impl Axis {
 type Scrolled = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, Point)>;
 type LoadMore = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>)>;
 type IndexChanged = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, Option<usize>)>;
+type VisibleChanged = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, Option<(usize, usize)>)>;
 
 /// Which child is what, by the order they were given in: the ids are not known while the scroll
 /// is built.
@@ -513,6 +514,8 @@ pub struct SkiaScroll {
     /// The child of the content at the tracked point (DrawnUI CurrentIndexHit): its index, and
     /// its start and end along the scroll axis, pixels, as `tracked` sees them.
     current: Option<(usize, f32, f32)>,
+    /// The first and last item with a row in the viewport, as last reported (`visible_items`).
+    visible: Option<(usize, usize)>,
     /// The offset `current` was looked up for; `None`: it must be looked up again.
     index_at: Option<Point>,
     /// Something moved the content: when all of it comes to rest, a snap is looked at.
@@ -547,6 +550,7 @@ pub struct SkiaScroll {
     on_load_more: Option<LoadMore>,
     on_load_more_top: Option<LoadMore>,
     on_index_changed: Option<IndexChanged>,
+    on_visible_items_changed: Option<VisibleChanged>,
     on_refresh: Option<LoadMore>,
     /// Room at the content end while a soft keyboard covers the viewport, points
     /// (`adapt_to_keyboard_auto`); 0 without a keyboard.
@@ -631,6 +635,19 @@ impl SkiaScroll {
     /// children.
     pub fn current_index(&self) -> Option<usize> {
         self.current.map(|(index, ..)| index)
+    }
+
+    /// The first and last item of the list in the content that have a row in the viewport, a
+    /// row partly shown included (DrawnUI FirstVisibleIndex and LastVisibleIndex). Kept up to
+    /// date with `track_index_position` or `on_visible_items_changed`; `None` before the first
+    /// layout and without a list.
+    pub fn visible_items(&self) -> Option<(usize, usize)> {
+        self.visible
+    }
+
+    /// Whether the visible items are looked at on every frame that moves or lays out the list.
+    fn reports_visible(&self) -> bool {
+        self.p.track_index_position != RelativePositionType::None || self.on_visible_items_changed.is_some()
     }
 
     /// A point of the viewport, pixels from its start along the scroll axis (React GetIndexHit):
@@ -1307,6 +1324,30 @@ fn find_list(tree: &Tree, content: ControlId) -> Option<ControlId> {
     tree.trackers.iter().copied().find(|tracker| tree.is_ancestor(content, *tracker) && is_list(*tracker))
 }
 
+/// The first and last item of the list in `content` whose row is in `viewport` (the scroll's own
+/// pixels), a row partly shown included (DrawnUI GetVisibleIndexes); `None` without a list or rows.
+fn visible_range(tree: &Tree, id: ControlId, content: ControlId, viewport: Rect) -> Option<(usize, usize)> {
+    let list = find_list(tree, content)?;
+    let shown = |cell: ControlId| {
+        let Some(mut rect) = tree.base(cell).map(|base| base.rect) else { return false };
+        // To the scroll's pixels: the offsets of the ancestors up to the scroll, its own included.
+        let mut current = tree.parent(cell);
+        while let Some(ancestor) = current {
+            let Some(base) = tree.base(ancestor) else { return false };
+            rect.offset(base.content_offset);
+            if ancestor == id {
+                break;
+            }
+            current = tree.parent(ancestor);
+        }
+        rect.right > viewport.left && rect.left < viewport.right && rect.bottom > viewport.top && rect.top < viewport.bottom
+    };
+    let layout = tree.find::<SkiaLayout>(list)?;
+    let mut seen = layout.cells_in_use().filter(|(_, cell)| shown(*cell)).map(|(index, _)| index);
+    let first = seen.next()?;
+    Some(seen.fold((first, first), |(low, high), index| (low.min(index), high.max(index))))
+}
+
 /// The item count of the list a scroll with an end handler looks into, as the list was last laid
 /// out for; `None` without a handler or a list.
 fn list_items(tree: &Tree, id: ControlId) -> Option<usize> {
@@ -1409,10 +1450,19 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let current = look_at.map(|offset| (offset, tracked(cx.tree, id, track_position)));
     let snap_hit = if snap_check { tracked(cx.tree, id, snap_position) } else { None };
     let items = list_items(cx.tree, id);
+    let visible = cx.tree.find::<SkiaScroll>(id).filter(|scroll| scroll.reports_visible()).map(|scroll| {
+        let content = slot(cx.tree, id, scroll.slots.content);
+        let viewport = cx.tree.base(id).map(|base| layout::content_rect(base, scroll.scale));
+        content.zip(viewport).and_then(|(content, viewport)| visible_range(cx.tree, id, content, viewport))
+    });
 
     let Some(mut me) = cx.tree.find_mut::<SkiaScroll>(id) else { return tick };
     let scroll = me.control_mut();
     scroll.pursue(aim);
+    let visible = visible.filter(|now| *now != scroll.visible);
+    if let Some(now) = visible {
+        scroll.visible = now;
+    }
     let index = scroll.current_index();
     if let Some((offset, current)) = current {
         (scroll.current, scroll.index_at) = (current, Some(offset));
@@ -1432,6 +1482,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let mut on_load_more = if more { scroll.on_load_more.take() } else { None };
     let mut on_load_more_top = if more_top { scroll.on_load_more_top.take() } else { None };
     let mut on_index_changed = if index.is_some() { scroll.on_index_changed.take() } else { None };
+    let mut on_visible_items_changed = if visible.is_some() { scroll.on_visible_items_changed.take() } else { None };
     let mut on_refresh = if std::mem::take(&mut scroll.refresh_due) { scroll.on_refresh.take() } else { None };
     placement.write(cx.tree, id);
     // Shown while something changes, hidden some time after: the frame time the bars need next.
@@ -1453,7 +1504,11 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     if let (Some(on_index_changed), Some(index)) = (&mut on_index_changed, index) {
         fire(cx, id, |me, cx| on_index_changed(me, &mut *state, cx, index));
     }
+    if let (Some(on_visible_items_changed), Some(visible)) = (&mut on_visible_items_changed, visible) {
+        fire(cx, id, |me, cx| on_visible_items_changed(me, &mut *state, cx, visible));
+    }
     tick.state_touched = on_scrolled.is_some() || on_load_more.is_some() || on_load_more_top.is_some() || on_index_changed.is_some();
+    tick.state_touched |= on_visible_items_changed.is_some();
     tick.state_touched |= on_refresh.is_some();
 
     let Some(mut me) = cx.tree.find_mut::<SkiaScroll>(id) else { return tick };
@@ -1469,6 +1524,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     }
     if on_index_changed.is_some() {
         scroll.on_index_changed = on_index_changed;
+    }
+    if on_visible_items_changed.is_some() {
+        scroll.on_visible_items_changed = on_visible_items_changed;
     }
     if on_refresh.is_some() {
         scroll.on_refresh = on_refresh;
@@ -1651,7 +1709,9 @@ impl Control for SkiaScroll {
         }
 
         let tracks = self.p.track_index_position != RelativePositionType::None;
-        if tracks || self.refresh_due || self.check_edges && (self.on_load_more.is_some() || self.on_load_more_top.is_some() || self.bars != [None; 2]) {
+        // Other rows in the viewport after this layout (the first one included): the tick reports them.
+        let visible_moved = self.reports_visible() && visible_range(cx.tree, id, child, viewport) != self.visible;
+        if tracks || visible_moved || self.refresh_due || self.check_edges && (self.on_load_more.is_some() || self.on_load_more_top.is_some() || self.bars != [None; 2]) {
             self.start_ticking(cx.tree, id);
         }
     }
@@ -1840,6 +1900,21 @@ impl<T: Has<ScrollProps>> Build<T> {
         scroll_part(self.control_mut()).on_index_changed = Some(Box::new(move |me, state, cx, index| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
             f(&mut me.typed(), state, cx, index)
+        }));
+        self
+    }
+
+    /// Runs after a layout or a move shows other items of the list in the content: the first and
+    /// last item with a row in the viewport, a row partly shown included (DrawnUI
+    /// FirstVisibleIndex and LastVisibleIndex changing). The first time after the first layout,
+    /// with no scroll needed; `None` when no row is in the viewport.
+    pub fn on_visible_items_changed<S: Any>(
+        mut self,
+        mut f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, Option<(usize, usize)>) + 'static,
+    ) -> Self {
+        scroll_part(self.control_mut()).on_visible_items_changed = Some(Box::new(move |me, state, cx, range| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
+            f(&mut me.typed(), state, cx, range)
         }));
         self
     }
