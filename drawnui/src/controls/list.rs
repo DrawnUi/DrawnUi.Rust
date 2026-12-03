@@ -1279,8 +1279,11 @@ impl Items {
         {
             return base.measured;
         }
-        // MeasureFirst: every item has the size of the first one measured for these constraints.
+        // MeasureFirst: every item has the size of the first one measured for these constraints. A
+        // slot with a view on screen is measured all the same: what changed inside the view (a
+        // child shown or hidden) is laid out.
         if self.measure_first
+            && self.slots[index].view.is_none()
             && let Some((_, measured, size)) = self.uniform.filter(|(at, ..)| *at == key)
         {
             if let Some(n) = cx.tree.node_mut(node) {

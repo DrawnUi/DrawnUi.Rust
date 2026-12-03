@@ -63,3 +63,44 @@ fn measure_first_inserts_below_the_screen_bind_nothing() {
     // Same items, same size: the content is as tall either way.
     assert_eq!(first_height, all_height);
 }
+
+/// A child of a shown cell that becomes visible after the layout (a cover shown when a picture
+/// fails) is laid out and drawn, under MeasureFirst too.
+#[test]
+fn a_child_shown_later_in_a_shown_cell_is_laid_out() {
+    #[derive(Default)]
+    struct Cards;
+    let covers: Rc<std::cell::RefCell<Vec<Handle<SkiaShape>>>> = Rc::default();
+    let bound = covers.clone();
+    let ui = Ui::new(Cards, move |_app| {
+        let bound = bound.clone();
+        SkiaScroll::new().fill().content(
+            SkiaStack::new()
+                .split(2)
+                .spacing(10)
+                .recycling_template(RecyclingTemplate::Enabled)
+                .measure_items_strategy(MeasuringStrategy::MeasureFirst)
+                .items(
+                    |_: &Cards| 40,
+                    || {
+                        let mut cover = Handle::default();
+                        let cell = SkiaShape::new().fill_x().height_request(100).children(
+                            SkiaLayer::new().fill().children((SkiaShape::new().fill().background_color(Color::RED).is_visible(false).assign(&mut cover),)),
+                        );
+                        (cell, cover)
+                    },
+                    move |cover: &Handle<SkiaShape>, _: &Cards, _, _| bound.borrow_mut().push(*cover),
+                ),
+        )
+    });
+    let mut host = Headless::new(ui.background(Color::BLACK), 300, 400, 1.0);
+    host.settle();
+    // The first cell's cover is shown now, after the layout.
+    let cover = covers.borrow()[0];
+    host.ui.tree.cx().get_mut(cover).unwrap().set_is_visible(true);
+    host.settle();
+    let rect = host.ui.tree.base(cover).unwrap().rect;
+    assert!(rect.width() > 0.0 && rect.height() > 0.0, "the cover is laid out: {rect:?}");
+    let (x, y) = (rect.center_x() as i32, rect.center_y() as i32);
+    assert_eq!(host.pixel(x, y), Color::RED, "and drawn");
+}
