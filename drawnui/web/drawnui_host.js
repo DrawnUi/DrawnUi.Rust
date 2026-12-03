@@ -308,7 +308,9 @@ window.DrawnUi = {
           .catch((e) => {
             // A dropped load: the engine forgot it already.
             if (String(e).includes("AbortError") || String(e).includes("dropped")) return;
-            console.error("drawnui image", e);
+            // The engine reports a failure the app does not handle (on_error); the reason stays
+            // in the console's verbose level.
+            console.debug("drawnui image", e);
             module._dui_image(app, Number(id), 0, 0, 0, 0, 0, 0); // no pixels = failed
             requestFrame();
           });

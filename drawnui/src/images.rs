@@ -605,7 +605,6 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             }
         }
         None => {
-            eprintln!("drawnui: image {source} did not load");
             if entry.bitmap.is_none() {
                 images.entries.remove(&source);
             }
@@ -652,6 +651,10 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             }
             None => {}
         }
+    }
+    // A failure the app handles (`on_error`) is the app's: only an unhandled one is reported.
+    if decoded.is_none() && !events.iter().any(|(_, _, ok)| !ok) {
+        eprintln!("drawnui: image {source} did not load");
     }
     let images = &mut tree.images;
     images.events.append(&mut events);
