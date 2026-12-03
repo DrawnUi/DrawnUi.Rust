@@ -1034,11 +1034,15 @@ impl SkiaScroll {
     /// where it is with the speed it has, against the content as it is now: rows that came in above
     /// the start are flung into, not stopped at (DrawnUI _replanFlingY).
     fn replan_fling(&mut self) {
-        if let Some(Motion::Fling(Fling { edge: Some(_), velocity, .. })) = self.y.motion {
-            self.y.motion = None;
-            if velocity.abs() > MIN_VELOCITY && self.start_fling(false, velocity) {
-                // It has this speed since the last tick.
-                self.y.start_ms = Some(self.tick_ms);
+        for horizontal in [false, true] {
+            let axis = if horizontal { &mut self.x } else { &mut self.y };
+            if let Some(Motion::Fling(Fling { edge: Some(_), velocity, .. })) = axis.motion {
+                axis.motion = None;
+                if velocity.abs() > MIN_VELOCITY && self.start_fling(horizontal, velocity) {
+                    // It has this speed since the last tick.
+                    let axis = if horizontal { &mut self.x } else { &mut self.y };
+                    axis.start_ms = Some(self.tick_ms);
+                }
             }
         }
     }
@@ -1646,7 +1650,7 @@ impl Control for SkiaScroll {
         // Another scale: the same points are other pixels, and a list below arranges by them.
         self.placement().write(cx.tree, id);
 
-        let mut shifted = false;
+        let (mut shifted, min_before) = (false, self.min);
         // Twice at most: again when the sizes of this arrange pulled the offset back inside the
         // content, so that a list below shows its rows for where the viewport is.
         for _ in 0..2 {
@@ -1682,7 +1686,9 @@ impl Control for SkiaScroll {
             }
             cx.tree.set_content_offset(id, self.pixel_offset());
         }
-        if shifted {
+        // Rows above moved, or the content got longer or shorter (a load-more while a fling runs
+        // to the old end): a fling cut at an edge is planned again for the content now there.
+        if shifted || self.min != min_before {
             self.replan_fling();
         }
         for bar in self.bars.into_iter().flatten() {
