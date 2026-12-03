@@ -223,6 +223,11 @@ build with its link flags and web page, Android, icons, accessibility.
 - **Coming from Slint:** [`skills/drawnui-from-slint/SKILL.md`](skills/drawnui-from-slint/SKILL.md),
   also at https://hellorust.drawnui.net/skills/drawnui-from-slint/SKILL.md: Slint concepts mapped to
   DrawnUI for Rust (properties, callbacks, layouts, models, animations, timers) and the rules that differ.
+- **Languages and a live language switch:**
+  [`skills/drawnui-localization-rust/SKILL.md`](skills/drawnui-localization-rust/SKILL.md), also at
+  https://hellorust.drawnui.net/skills/drawnui-localization-rust/SKILL.md: translating an app, the
+  Language menu, switching while it runs, texts outside the drawn UI, and tests that keep every
+  language complete.
 - **For any LLM:** https://hellorust.drawnui.net/llms.txt and
   https://hellorust.drawnui.net/llms-full.txt (every skill in one file).
 - **DrawnUI framework skill** (controls, layouts, caching across all DrawnUI engines):
