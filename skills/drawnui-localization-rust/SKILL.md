@@ -120,8 +120,10 @@ letters (Alt + letter) must be distinct per menu in every language.
   the width yourself; without a font in `Cx`, estimate about 7.6 pt per character at 14 pt and clamp).
 - **Check the font has every character the translations use.** A subset font may lack U+00A0: French
   non-breaking spaces before `:` `;` `?` `!` then draw as boxes. Plain spaces are the safe default.
-- **Engine texts:** `SkiaShell`'s pushed-page bar draws "‹ Back" and "Home" itself, and a touch selection's
-  Copy button says "Copy" (drawnui 1.5.0): an app cannot translate them yet; list them as an open gap.
+- **Engine texts:** set them with the rest of the language. `SkiaShell`'s pushed-page bar:
+  `.back_text(tr("‹  Back"))` and `.home_text(tr("Home"))` on the shell (read when a page is built, so
+  the rebuild on a language switch picks them up); a touch selection's Copy button:
+  `SkiaLabel::set_copy_button_text(tr("Copy"))` (one caption for every label, drawn from the next paint).
 - **Headless tests:** the app's constructor sets the saved language (System = English in tests), so set a
   language after the host is built through the app's own switch, not with `i18n::set` before it. The
   accessibility snapshot is built only when enabled: `h.ui.set_accessibility_enabled(true)` and run about

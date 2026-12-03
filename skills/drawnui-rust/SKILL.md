@@ -324,10 +324,14 @@ opened with the app), subclass GameActivity and name it in the manifest instead 
 
 ### SkiaShell in a localized app
 
-The shell's own nav bar has fixed English captions ("Back", "Home") and the route's title as built.
-For an app in several languages hide it with `.nav_bar_height(0.0)` and give each page its own header
-(a back icon calling `cx.go_back(shell, true)`, a title label that observes the language). Android's
-Back key still pops the shell. Layout builders (`SkiaStack::new()`, `SkiaRow::new()`,
+The shell's own nav bar shows the route's title as built and two buttons whose captions the app
+sets: `.back_text("‹  Retour")` and `.home_text("Accueil")` (English "‹  Back" and "Home" by
+default; a screen reader gets the Back caption without its arrow). They are read when a page is
+built, so set them for the language the app is built in. The Copy button of a touch selection is one
+caption for every label: `SkiaLabel::set_copy_button_text("Copier")` ("Copy" by default), drawn from
+the next paint. For a header of your own instead, hide the bar with `.nav_bar_height(0.0)` and give
+each page a back icon calling `cx.go_back(shell, true)` and a title label that observes the
+language. Android's Back key still pops the shell. Layout builders (`SkiaStack::new()`, `SkiaRow::new()`,
 `SkiaGrid::new()`, `SkiaLayer::new()`) return `Build<SkiaLayout>`: write that as the return type.
 
 ## App icon (every app ships one)

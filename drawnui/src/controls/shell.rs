@@ -210,6 +210,11 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     nav_bar_height / set_nav_bar_height: f32 = 56.0, NONE;
     /// Nav bar background.
     nav_bar_color / set_nav_bar_color: Color = PAGE, NONE;
+    /// The nav bar's Back button text; screen readers get it without the leading arrow. Read when
+    /// a page is built: set it in another language and pages pushed after show it.
+    back_text / set_back_text: String = String::from("‹  Back"), NONE;
+    /// The nav bar's Home button text. Read when a page is built.
+    home_text / set_home_text: String = String::from("Home"), NONE;
     /// Milliseconds a page takes to slide in or out (DrawnUI SkiaViewSwitcher.PagesAnimationSpeed).
     pages_animation_speed / set_pages_animation_speed: f32 = 200.0, NONE;
     /// Background of pushed pages: they slide over what is below.
@@ -698,7 +703,7 @@ impl SkiaShell {
                 .padding(nav_padding)
                 .use_cache(CacheType::Image)
                 .children((
-                    tapped(nav_button("‹  Back").margin((8, 0)), move |cx| cx.go_back(me, true)),
+                    tapped(nav_button(&p.back_text).margin((8, 0)), move |cx| cx.go_back(me, true)),
                     SkiaLabel::new(title)
                         .font_size(18)
                         .font_family("FontTextBold")
@@ -709,7 +714,7 @@ impl SkiaShell {
                         .max_lines(1)
                         .margin((96, 0))
                         .accessibility_role(Aria::HEADING),
-                    tapped(nav_button("Home").horizontal_options(LayoutOptions::End).margin((0, 0, 8, 0)), move |cx| {
+                    tapped(nav_button(&p.home_text).horizontal_options(LayoutOptions::End).margin((0, 0, 8, 0)), move |cx| {
                         cx.pop_to_root(me)
                     }),
                     SkiaLayer::new().height_request(1).vertical_options(LayoutOptions::End).background_color(LINE),

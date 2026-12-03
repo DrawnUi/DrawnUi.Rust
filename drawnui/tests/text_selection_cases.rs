@@ -127,3 +127,36 @@ fn a_tap_on_the_drawn_copy_button_copies() {
     host.tap(bx, by);
     assert_eq!(host.take_clipboard().as_deref(), Some("Left"));
 }
+
+/// Width of the drawn Copy pill over a long-pressed word, pixels.
+fn copy_pill_width() -> i32 {
+    let mut host = scene(false);
+    host.use_touch(true);
+    let r = host.rect(host.ui.state.left[1]);
+    let (x, y) = (r.left + 20.0, r.center_y());
+    host.ui.pointer_touch(PointerKind::Down, x, y, host.time_ms());
+    host.frame();
+    host.frame_after(TouchEffect::long_press_time_ms_default() + 16.0);
+    host.ui.pointer_touch(PointerKind::Up, x, y, host.time_ms());
+    host.frame_after(16.0);
+    let pill = Color::from_rgb(30, 34, 38);
+    let near = |c: Color| (c.r() as i32 - pill.r() as i32).abs() < 6 && (c.g() as i32 - pill.g() as i32).abs() < 6 && (c.b() as i32 - pill.b() as i32).abs() < 6;
+    (((r.top - 60.0).max(0.0) as i32)..((r.bottom + 60.0) as i32).min(300))
+        .map(|py| (0..640).filter(|px| near(host.pixel(*px, py))).count() as i32)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The Copy button's caption is the app's, for its language (C# static SkiaLabel.CopyButtonText):
+/// a longer caption makes a wider button.
+#[test]
+fn the_copy_button_caption_is_settable() {
+    assert_eq!(SkiaLabel::copy_button_text(), "Copy");
+    let short = copy_pill_width();
+    SkiaLabel::set_copy_button_text("Kopieren und behalten");
+    assert_eq!(SkiaLabel::copy_button_text(), "Kopieren und behalten");
+    let long = copy_pill_width();
+    SkiaLabel::set_copy_button_text("");
+    assert_eq!(SkiaLabel::copy_button_text(), "Copy");
+    assert!(short > 0 && long > short + 40, "pill {short} px with Copy, {long} px with the longer caption");
+}

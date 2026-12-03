@@ -434,8 +434,18 @@ pub const TEXT_SELECTION_COLOR: Color = Color::from_argb(90, 13, 110, 253);
 /// The selection color of every label (C# static SkiaLabel.TextSelectionColor).
 static SELECTION_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x5A0D_6EFD);
 
-/// The caption of the Copy button over a touch selection (C# SkiaLabel.CopyButtonText).
+/// The caption of the Copy button over a touch selection by default (C# SkiaLabel.CopyButtonText);
+/// `SkiaLabel::set_copy_button_text` changes it.
 pub const COPY_BUTTON_TEXT: &str = "Copy";
+
+/// The Copy button caption of every label; empty = `COPY_BUTTON_TEXT`.
+static COPY_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// The Copy button caption now, for one measure or paint.
+fn with_copy_text<R>(f: impl FnOnce(&str) -> R) -> R {
+    let text = COPY_TEXT.read().unwrap_or_else(|e| e.into_inner());
+    f(if text.is_empty() { COPY_BUTTON_TEXT } else { &text })
+}
 
 /// The selection of a label with `accessibility_text_selectable` (C# SkiaLabel TEXT SELECTION).
 /// Indices count characters of `SkiaLabel::selection_source`.
@@ -774,7 +784,7 @@ impl SkiaLabel {
     fn copy_button(&self, rects: &[Rect], bounds: Rect, scale: f32) -> Option<(Rect, Font)> {
         let (first, last) = (rects.first().filter(|_| self.selection.touch && !self.selection.copy_hidden)?, rects.last()?);
         let font = self.layout.fonts.first()?.with_size(14.0 * scale)?;
-        let text_width = font.measure_str(COPY_BUTTON_TEXT, None).0;
+        let text_width = with_copy_text(|text| font.measure_str(text, None).0);
         let (height, width, gap) = (32.0 * scale, text_width + 28.0 * scale, 6.0 * scale);
         let centered = (first.center_x() - width / 2.0).clamp(bounds.left, bounds.left.max(bounds.right - width));
         let middle = (first.center_y() - height / 2.0).clamp(bounds.top, bounds.top.max(bounds.bottom - height));
@@ -797,6 +807,18 @@ impl SkiaLabel {
         let (bounds, (inner, scale)) = (cx.base().rect, self.hit_area);
         let (_, starts) = self.selection_source();
         self.copy_button(&self.selection_rects(inner, scale, &starts), bounds, scale).map(|(r, _)| r)
+    }
+
+    /// The caption of the Copy button drawn over a touch selection in every label (C# static
+    /// SkiaLabel.CopyButtonText; "Copy" by default, `COPY_BUTTON_TEXT`). Labels draw it from their
+    /// next paint: set it in the app's language.
+    pub fn set_copy_button_text(text: impl Into<String>) {
+        *COPY_TEXT.write().unwrap_or_else(|e| e.into_inner()) = text.into();
+    }
+
+    /// The caption of the Copy button drawn over a touch selection in every label.
+    pub fn copy_button_text() -> String {
+        with_copy_text(str::to_owned)
     }
 
     /// The color drawn over selected text in every label (C# SkiaLabel.TextSelectionColor; a
@@ -977,9 +999,11 @@ impl SkiaLabel {
         paint.set_color(Color::from_argb(235, 33, 37, 41));
         canvas.draw_round_rect(button, radius, radius, &paint);
         paint.set_color(Color::WHITE);
-        let (text_width, metrics) = (font.measure_str(COPY_BUTTON_TEXT, None).0, font.metrics().1);
-        let origin = (button.center_x() - text_width / 2.0, button.center_y() - (metrics.ascent + metrics.descent) / 2.0);
-        canvas.draw_str(COPY_BUTTON_TEXT, origin, &font, &paint);
+        with_copy_text(|text| {
+            let (text_width, metrics) = (font.measure_str(text, None).0, font.metrics().1);
+            let origin = (button.center_x() - text_width / 2.0, button.center_y() - (metrics.ascent + metrics.descent) / 2.0);
+            canvas.draw_str(text, origin, &font, &paint);
+        });
     }
 
     /// The span with a tap handler under a point in the label's own space, pixels.

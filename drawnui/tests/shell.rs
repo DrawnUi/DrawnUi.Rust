@@ -1025,3 +1025,21 @@ fn the_app_sets_the_looks_of_toasts_and_popups_for_every_shell() {
     assert_frames(&frames, &expected);
     SkiaShell::set_defaults(ShellDefaults::default());
 }
+
+/// The nav bar's Back and Home texts are the app's, for its language; a screen reader gets Back
+/// without its arrow.
+#[test]
+fn nav_bar_texts_are_settable() {
+    let mut host =
+        host_of(|app| events(routes(SkiaShell::new().assign(&mut app.shell).back_text("‹  Retour").home_text("Accueil"))).root(page(Color::BLUE)));
+    host.ui.set_accessibility_enabled(true);
+    let id = host.ui.state.shell;
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    let labels: Vec<String> = host.ui.accessibility_nodes().iter().map(|n| n.label.clone()).collect();
+    assert!(labels.iter().any(|l| l == "Retour") && labels.iter().any(|l| l == "Accueil"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "Back" || l == "Home"), "{labels:?}");
+    // Still the same buttons.
+    host.tap(40.0, 28.0);
+    assert_eq!(stack(&host), Vec::<String>::new());
+}
