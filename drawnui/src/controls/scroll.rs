@@ -96,6 +96,10 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     change_velocity_scrolled / set_change_velocity_scrolled: f32 = 1.33, NONE;
     /// Multiplies the distance a pan moves the content.
     change_distance_panned / set_change_distance_panned: f32 = 1.0, NONE;
+    /// Points per second above which a fling holds new picture loads back (DrawnUI
+    /// VelocityImageLoaderLock): cells that fly by start no downloads; the ones where it slows below
+    /// this or stops load then. A finger drag never holds them.
+    velocity_image_loader_lock / set_velocity_image_loader_lock: f32 = 2500.0, NONE;
     /// Limit of the release velocity, points per second (8000: Android's limit for a fling).
     max_velocity / set_max_velocity: f32 = 8000.0, NONE;
     /// Limit of the velocity a bounce starts with, points per second.
@@ -217,6 +221,9 @@ impl Deceleration {
         ((1.0 + self.k * distance / self.velocity.abs()).ln() / self.k) as f32
     }
 }
+
+/// The window the wheel's speed is measured over (`velocity_image_loader_lock`), milliseconds.
+const WHEEL_SPEED_MS: f64 = 100.0;
 
 /// The deceleration rate of a scroll's friction (React 1 - DecelerationRatio).
 fn rate(friction: f32) -> f64 {
@@ -532,6 +539,10 @@ pub struct SkiaScroll {
     indicator_height: f32,
     /// The frame animator of this scroll is registered.
     ticking: bool,
+    /// This scroll holds new picture loads back: it flings faster than `velocity_image_loader_lock`.
+    holds_images: bool,
+    /// Wheel and touchpad moves of the last `WHEEL_SPEED_MS`: event time and points moved.
+    wheel_moves: Vec<(f64, f32)>,
     /// A pan or an animation moved the offset since the last tick: `on_scrolled` is due.
     scrolled: bool,
     /// The offset or the bounds changed since the edges were last looked at.
@@ -920,6 +931,24 @@ impl SkiaScroll {
         self.panning_offset = self.offset;
     }
 
+    /// Points per second the wheel or a touchpad moved the content over the last `WHEEL_SPEED_MS`
+    /// at `now_ms`; the older moves are forgotten.
+    fn wheel_speed(&mut self, now_ms: f64) -> f32 {
+        self.wheel_moves.retain(|(at, _)| now_ms - at < WHEEL_SPEED_MS);
+        self.wheel_moves.iter().map(|(_, points)| points).sum::<f32>() * 1000.0 / WHEEL_SPEED_MS as f32
+    }
+
+    /// Points per second the fling moves the content at now, the faster axis; 0 without a fling.
+    fn fling_speed(&self) -> f32 {
+        [&self.x, &self.y]
+            .into_iter()
+            .filter_map(|axis| match &axis.motion {
+                Some(Motion::Fling(fling)) => Some(fling.curve.velocity_at(axis.last_secs).abs()),
+                _ => None,
+            })
+            .fold(0.0, f32::max)
+    }
+
     fn start_ticking(&mut self, tree: &mut Tree, id: ControlId) {
         if !std::mem::replace(&mut self.ticking, true) {
             animators::start_frame(tree, id, tick);
@@ -1297,6 +1326,7 @@ impl SkiaScroll {
         // A touchpad in pixels follows the fingers 1:1 (100 points a notch); a notch scrolls a line.
         let size = if gesture.wheel_pixels { 100.0 } else { WHEEL_LINE_SIZE };
         let to = (from + size * gesture.wheel).clamp(min, 0.0);
+        self.wheel_moves.push((gesture.time_ms.max(cx.tree.time_ms), (to - from).abs()));
         self.stop_scrolling();
         let current = *self.along(horizontal);
         if gesture.wheel_pixels || gesture.wheel.abs() < 0.5 {
@@ -1479,6 +1509,10 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     }
     scroll.check_edges |= scroll.offset != before;
     let (offset, placement) = (scroll.offset, scroll.placement());
+    // DrawnUI UpdateLoadingLock: a fling faster than the limit holds picture loads back, and so do
+    // a wheel or a touchpad moving the content that fast.
+    let holds = scroll.fling_speed().max(scroll.wheel_speed(time_ms)) >= scroll.p.velocity_image_loader_lock;
+    let hold_changed = (holds != std::mem::replace(&mut scroll.holds_images, holds)).then_some(holds);
     let (bars, bars_state, keep) = (scroll.bars, scroll.bars_state(), scroll.p.keep_scroll_bars_visible);
     let (more, more_top) = scroll.edges_due(time_ms, items);
     // The handlers leave the control while they run.
@@ -1489,6 +1523,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let mut on_visible_items_changed = if visible.is_some() { scroll.on_visible_items_changed.take() } else { None };
     let mut on_refresh = if std::mem::take(&mut scroll.refresh_due) { scroll.on_refresh.take() } else { None };
     placement.write(cx.tree, id);
+    if let Some(holds) = hold_changed {
+        cx.tree.images.hold_for(id, holds);
+    }
     // Shown while something changes, hidden some time after: the frame time the bars need next.
     let mut bars_wake: Option<f64> = None;
     if let Some((changed, scrolling, travels)) = bars_state {
@@ -1536,7 +1573,8 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         scroll.on_refresh = on_refresh;
     }
     let snaps = scroll.snap_due && !scroll.is_user_focused;
-    let awake = scroll.is_animating() || scroll.scroll_by_frames > 0 || scroll.check_edges || scroll.order.is_some() || snaps;
+    // A hold on picture loads is looked at every frame until it ends.
+    let awake = scroll.is_animating() || scroll.scroll_by_frames > 0 || scroll.check_edges || scroll.order.is_some() || snaps || scroll.holds_images;
     // The frame animator lives as long as the scroll, asleep when nothing is to do: no frames,
     // and the scroll keeps its place before the timers and animations started after it. So its
     // edges are looked at before app code of the same frame changes the content by a timer (React

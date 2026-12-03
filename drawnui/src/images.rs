@@ -116,6 +116,10 @@ pub struct Images {
     flying: HashMap<u32, String>,
     /// Requests the host has that no control waits for anymore: it drops them (`take_cancels`).
     cancels: Vec<u32>,
+    /// Loading held back by the app (`set_loading_locked`).
+    locked: bool,
+    /// Scrolls flinging faster than their `velocity_image_loader_lock`: no load starts meanwhile.
+    holds: Vec<crate::tree::ControlId>,
     next_id: u32,
     /// Requests the host did not get yet.
     outbox: Vec<ImageRequest>,
@@ -141,6 +145,8 @@ impl Default for Images {
             normal: 0,
             flying: HashMap::new(),
             cancels: Vec::new(),
+            locked: false,
+            holds: Vec::new(),
             next_id: 0,
             outbox: Vec::new(),
             events: Vec::new(),
@@ -270,6 +276,10 @@ impl Images {
     /// with `App::image`. A source leaves the queue only here, so every control that asked for it
     /// during the frame is in its one request: the box is the largest any of them needs.
     pub fn take_requests(&mut self) -> Vec<ImageRequest> {
+        // A fast fling: the cells flying by start nothing; the ones where it slows or stops load then.
+        if self.is_loading_locked() {
+            return std::mem::take(&mut self.outbox);
+        }
         while self.flying.len() < Self::MAX_IN_FLIGHT
             && let Some(source) = self.queue.pop_front()
         {
@@ -283,6 +293,34 @@ impl Images {
             self.flying.insert(id, source);
         }
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Whether new loads wait (DrawnUI SkiaImageManager.IsLoadingLocked): the app locked loading, or
+    /// a scroll flings faster than its `velocity_image_loader_lock`. Loads already out go on.
+    pub fn is_loading_locked(&self) -> bool {
+        self.locked || !self.holds.is_empty()
+    }
+
+    /// Holds new loads back until set false again; a scroll's own hold during a fast fling is
+    /// separate, and neither releases the other.
+    pub fn set_loading_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    /// A scroll takes or releases its hold on loading (a fast fling).
+    pub(crate) fn hold_for(&mut self, scroll: crate::tree::ControlId, on: bool) {
+        match (on, self.holds.iter().position(|s| *s == scroll)) {
+            (true, None) => self.holds.push(scroll),
+            (false, Some(at)) => {
+                self.holds.swap_remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// The holds of scrolls that are gone (removed mid-fling) are released.
+    pub(crate) fn release_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
+        self.holds.retain(|s| alive(*s));
     }
 
     /// Requests the host should drop: no control waits for them anymore. `Ui` sends them with the

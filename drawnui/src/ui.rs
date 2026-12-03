@@ -4371,6 +4371,11 @@ impl<S: 'static> App for Ui<S> {
             // The hook may have set a new one.
             self.after_frame.get_or_insert(after);
         }
+        // A scroll removed in the middle of a fast fling releases its hold on loading.
+        {
+            let (images, nodes) = (&mut self.tree.images, &self.tree.nodes);
+            images.release_gone(|id| nodes.get(id.index as usize).and_then(|n| n.as_ref()).is_some_and(|n| n.id == id));
+        }
         // Image loads nobody waits for anymore are dropped first: their slots go to new ones.
         for id in self.tree.images.take_cancels() {
             frame.host.cancel_image(id);
