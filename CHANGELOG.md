@@ -4,6 +4,21 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.5.0 (crates.io, 2026-12-03)
+
+### Added
+
+- `Cx::scroll_by(scroll, dx, dy)` moves a scroll by a step from where it is, kept inside the
+  content. Calls made frame after frame count as scrolling, as a fling does:
+  `SkiaScroll::is_scrolling()` stays true and hover waits until a frame passes without a call.
+  (f5d5ed8)
+
+### Changed
+
+- Shapes with a solid fill draw their shadows much faster, with the same look. (5952725)
+- ImageComposite caches redraw into their kept surface without an extra copy of it: less memory,
+  less copying. (a3523e9)
+
 ## 1.4.3 (crates.io, 2026-12-01)
 
 ### Changed

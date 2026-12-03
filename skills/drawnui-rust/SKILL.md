@@ -31,7 +31,7 @@ browser need no `[patch]`.
 ```toml
 [dependencies]
 # The newest 1.x; `cargo update` moves a project to a newer one.
-drawnui = "1.4"
+drawnui = "1.5"
 
 [profile.release]
 lto = "thin"
