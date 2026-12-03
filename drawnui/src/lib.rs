@@ -315,6 +315,12 @@ pub trait App {
     /// What the next `frame` at `time_ms` does that does not draw (input, animators, layout),
     /// ahead of it: a host that must wait for its drawing target runs it before waiting.
     fn prepare(&mut self, _width: f32, _height: f32, _scale: f32, _time_ms: f64) {}
+    /// The window cannot show a frame (hidden, minimized, fully covered, the app in the
+    /// background): the app's timers and animators that came due run at `time_ms` all the same,
+    /// nothing is laid out or drawn. Returns when something is due next (frame clock, ms).
+    fn run_due(&mut self, _time_ms: f64) -> Option<f64> {
+        None
+    }
     /// GPU or CPU; the host asks once, before the first frame.
     fn rendering_mode(&self) -> RenderingModeType {
         RenderingModeType::Accelerated

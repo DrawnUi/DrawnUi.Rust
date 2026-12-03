@@ -2260,9 +2260,23 @@ impl ApplicationHandler<Arrived> for Desktop {
                 self.window.request_redraw();
                 return;
             }
+            // The app's deadline is spent: the frame it brings sets the next one. Kept until then, a
+            // deadline in the past made the loop wake again at once, over and over, while no frame
+            // came (a hidden or covered window gets no display-link ticks on macOS and iOS).
+            let due = self.wake.is_some_and(|at| at <= Instant::now());
+            if due {
+                self.wake = None;
+                // No frame can come (hidden, minimized, fully covered, in the background): the
+                // app's timers run all the same, without drawing.
+                if self.occluded || self.suspended {
+                    let next = self.app.run_due(self.now_ms());
+                    self.wake = next.map(|ms| self.start + Duration::from_secs_f64(ms / 1000.0));
+                    return;
+                }
+            }
             // Android: only the soft keyboard's inset was due (read in `about_to_wait`): no frame.
             #[cfg(target_os = "android")]
-            if self.wake.is_none_or(|at| at > Instant::now()) {
+            if !due {
                 return;
             }
             self.redraw();

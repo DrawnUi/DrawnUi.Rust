@@ -2521,6 +2521,25 @@ impl<S: 'static> Ui<S> {
     /// drawing target makes it wait (Metal's next drawable, about a vsync) runs it before taking
     /// the target, so the wait does not add to the frame (drawnui-cross 6k); `draw` at the same
     /// time then only paints. `draw` runs it by itself otherwise.
+    /// While the window cannot show a frame (hidden, minimized, fully covered, the app in the
+    /// background): the timers (`Cx::after`) and animators that came due run at their time, as a
+    /// timer of the platform would, and the app's observers see the changes; nothing is laid out
+    /// or drawn until the window shows again. Returns when something is due next.
+    pub fn run_due(&mut self, time_ms: f64) -> Option<f64> {
+        self.tree.time_ms = time_ms;
+        self.tree.images.now_ms = time_ms;
+        self.apply_woken();
+        self.run_postponed();
+        if animators::tick(&mut self.tree, &mut self.state, time_ms) {
+            self.state_dirty = true;
+        }
+        if self.state_dirty {
+            self.state_dirty = false;
+            self.tree.run_observers(&self.state);
+        }
+        self.wake_at()
+    }
+
     pub fn prepare(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) {
         self.tree.needs_frame = false;
         self.tree.time_ms = time_ms;
@@ -4080,6 +4099,10 @@ impl<S: 'static> App for Ui<S> {
 
     fn prepare(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) {
         Ui::prepare(self, width, height, scale, time_ms)
+    }
+
+    fn run_due(&mut self, time_ms: f64) -> Option<f64> {
+        Ui::run_due(self, time_ms)
     }
 
     fn page_font(&mut self, alias: &str, url: &str, weight: i32, host: &mut Host) {
