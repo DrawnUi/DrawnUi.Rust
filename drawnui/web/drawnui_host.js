@@ -346,8 +346,17 @@ window.DrawnUi = {
       last = 0;
       lastTick = 0;
       // A timer in the app: no frames until its time comes.
-      const wake = module._dui_wake(app);
-      if (wake >= 0) wakeTimer = setTimeout(requestFrame, Math.max(0, wake - performance.now()));
+      wakeAt(module._dui_wake(app));
+    };
+    // A background tab gets no animation frames: the app's timers still run at their time,
+    // without drawing, and the frame comes when the tab shows again.
+    const wakeAt = (wake) => {
+      clearTimeout(wakeTimer);
+      if (wake < 0) return;
+      wakeTimer = setTimeout(() => {
+        if (document.hidden && module._dui_run_due) wakeAt(module._dui_run_due(app, performance.now()));
+        else requestFrame();
+      }, Math.max(0, wake - performance.now()));
     };
     // What a frame hands the page: the CPU pixels, the loader, stats, assets, the app's output.
     const afterFrame = (time, start) => {

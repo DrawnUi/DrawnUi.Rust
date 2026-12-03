@@ -203,6 +203,13 @@ pub extern "C" fn dui_wake(s: *mut WebState) -> f64 {
     state(s).host.wake_ms.take().unwrap_or(-1.0)
 }
 
+/// A background tab (no animation frames): the app's timers and animators that came due run at
+/// `time_ms` without drawing (`App::run_due`). Returns when the next one is due, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_run_due(s: *mut WebState, time_ms: f64) -> f64 {
+    state(s).app.run_due(time_ms).unwrap_or(-1.0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_resize(s: *mut WebState, width: i32, height: i32, scale: f32) {
     let s = state(s);
