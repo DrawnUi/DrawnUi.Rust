@@ -14,7 +14,7 @@ buttons, text and lists.
 
 ```toml
 [dependencies]
-drawnui = "1.5"
+drawnui = "1.6"
 drawnui-add3d = "1.0"
 ```
 

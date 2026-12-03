@@ -4,6 +4,42 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.6.0 (crates.io, 2026-12-03)
+
+### Added
+
+- `SkiaScroll::visible_items()` and `.on_visible_items_changed(...)`: the first and last item of
+  the list with a row in the viewport, reported from the first layout on. (e5924f6)
+- The engine's own texts are settable for apps in other languages: `SkiaShell`'s
+  `.back_text(...)` / `.home_text(...)` and `SkiaLabel::set_copy_button_text(...)`; English stays
+  the default. (8109a73)
+- Pictures downloaded from the web stay on disk between app starts (feature `http`, every platform
+  with a file system): the original files by address, 250 MB, the least recently used deleted
+  first. Settings: `Images::set_use_disk_cache`, `set_disk_cache_max_bytes`,
+  `set_disk_cache_folder`, `clear_disk_cache`. (0cf1a89)
+
+### Changed
+
+- Flings travel like a native list: `friction_scrolled` 0.27 and `max_velocity` 8000 points per
+  second by default (0.3 and 3000 before); set them on a scroll for the earlier feel.
+  (9407823, 60ee39d, 2afae34)
+- A fling into rows that a load-more adds goes on into them. (a2d06bf)
+- Recycled stacks with MeasureFirst give every item the first item's size: items added below the
+  screen cost nothing until they show. (325539d)
+- A hidden, minimized or fully covered window, and an app in the background, uses no CPU between
+  the app's timers, and the timers keep firing on time without drawing; a background browser tab
+  keeps them too. (5936033, 635f362)
+- A picture load that no control waits for anymore is dropped also while it loads: after a fast
+  scroll, the pictures where it stops load first. A control asking again loads it again.
+  (f011aad)
+- While a scroll flings, or a wheel or touchpad moves it, faster than
+  `velocity_image_loader_lock` (2500 points per second), new picture loads wait: the cells that
+  fly by start no downloads, and the pictures where it slows or stops load then. Apps can hold
+  loading themselves with `Images::set_loading_locked`. (5689cf0, 15d4e5e)
+- A picture that fails to load is reported in the log only when the app has no `on_error` for it.
+  (80bceab)
+- Image caches larger than the GPU's largest texture are kept as bitmaps in memory. (ab8942b)
+
 ## 1.5.0 (crates.io, 2026-12-03)
 
 ### Added

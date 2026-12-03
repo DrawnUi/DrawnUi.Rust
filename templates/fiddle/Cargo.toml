@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 # The engine; Skia comes with it, prebuilt for your platform, used as drawnui::skia.
-drawnui = "1.5"
+drawnui = "1.6"
 
 [build-dependencies]
 embed-resource = "3"
