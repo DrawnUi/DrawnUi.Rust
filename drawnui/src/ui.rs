@@ -4371,6 +4371,10 @@ impl<S: 'static> App for Ui<S> {
             // The hook may have set a new one.
             self.after_frame.get_or_insert(after);
         }
+        // Image loads nobody waits for anymore are dropped first: their slots go to new ones.
+        for id in self.tree.images.take_cancels() {
+            frame.host.cancel_image(id);
+        }
         // Image loads asked for during the frame go to the host.
         for request in self.tree.images.take_requests() {
             frame.host.fetch_image(request);

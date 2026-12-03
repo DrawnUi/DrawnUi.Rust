@@ -164,6 +164,8 @@ pub enum PointerKind {
 pub struct Host {
     requests: Vec<(u32, String)>,
     images: Vec<ImageRequest>,
+    /// Image requests to drop: no control waits for them anymore.
+    pub(crate) image_cancels: Vec<u32>,
     /// Frame time the app wants a frame at when it asked for none (a timer, a sleeping animator).
     wake_ms: Option<f64>,
     /// The mouse cursor changed.
@@ -267,6 +269,17 @@ impl Host {
     /// through [`App::image`].
     pub fn fetch_image(&mut self, request: ImageRequest) {
         self.images.push(request);
+    }
+
+    /// Drops an image request no control waits for anymore (DrawnUI CancelLoading): its download
+    /// and decode can stop; an answer to it is ignored.
+    pub fn cancel_image(&mut self, id: u32) {
+        // Not sent yet: it never goes out.
+        if let Some(at) = self.images.iter().position(|r| r.id == id) {
+            self.images.remove(at);
+        } else {
+            self.image_cancels.push(id);
+        }
     }
 
     /// Asks for a mouse cursor; the host keeps it until the next request.

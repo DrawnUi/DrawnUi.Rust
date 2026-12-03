@@ -535,6 +535,12 @@ over it, the pictures no control shows go, shown longest ago first) and are serv
 (`cx.images().set_max_age(Duration)`): after that the next control showing one loads it again, so a
 picture updated on its server shows. `cx.images().clear_source(url)` drops one at once.
 
+At most 5 pictures load at once (`Images::MAX_IN_FLIGHT`); the rest wait in line, the ones a
+control shows first, preloads last. A load nobody waits for anymore (a recycled cell moved on to
+another item while its picture loaded) is dropped: taken out of the line, or, if it is already
+loading, stopped, its slot going at once to the next picture; the picture loads again if a control
+asks for it later. Preloads are kept.
+
 With the `http` feature, pictures downloaded from the web are also kept on disk between app starts
 and loaded from there, on every platform except the browser (which has its own HTTP cache): the
 original files in a `drawnui-images` folder of the platform's cache folder, 250 MB, the least

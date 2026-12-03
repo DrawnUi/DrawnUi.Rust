@@ -555,6 +555,14 @@ pub extern "C" fn dui_poll_image(s: *mut WebState) -> *const c_char {
     s.request.as_ref().map_or(std::ptr::null(), |r| r.as_ptr())
 }
 
+/// Next image request to drop (no control waits for it anymore), or -1: its download stops and its
+/// answer is ignored.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_poll_image_cancel(s: *mut WebState) -> f64 {
+    let s = state(s);
+    if s.host.image_cancels.is_empty() { -1.0 } else { s.host.image_cancels.remove(0) as f64 }
+}
+
 /// Memory for the pixels of a decoded image. It is Skia's own, so `dui_image` makes an image of
 /// it without another copy.
 #[unsafe(no_mangle)]

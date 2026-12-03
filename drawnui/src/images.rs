@@ -114,6 +114,8 @@ pub struct Images {
     normal: usize,
     /// Request id to source, for the loads the host has.
     flying: HashMap<u32, String>,
+    /// Requests the host has that no control waits for anymore: it drops them (`take_cancels`).
+    cancels: Vec<u32>,
     next_id: u32,
     /// Requests the host did not get yet.
     outbox: Vec<ImageRequest>,
@@ -138,6 +140,7 @@ impl Default for Images {
             queue: VecDeque::new(),
             normal: 0,
             flying: HashMap::new(),
+            cancels: Vec::new(),
             next_id: 0,
             outbox: Vec::new(),
             events: Vec::new(),
@@ -282,6 +285,12 @@ impl Images {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Requests the host should drop: no control waits for them anymore. `Ui` sends them with the
+    /// requests after each frame; an answer to one of them is ignored.
+    pub fn take_cancels(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.cancels)
+    }
+
     /// The decoded bitmap of a source, if it is loaded and younger than `max_age` (DrawnUI
     /// GetFromCache).
     pub fn get(&self, source: &str) -> Option<&Image> {
@@ -408,12 +417,19 @@ impl Images {
     }
 
     /// The control shows something else now (DrawnUI CancelLoading): a load nobody waits for
-    /// leaves the queue, unless it is a preload or the host has it already.
+    /// leaves the queue, unless it is a preload. One the host has already is dropped there
+    /// (`take_cancels`): its slot is free at once for the next source, and a late answer is ignored.
     pub(crate) fn release(&mut self, source: &str, control: ControlId) {
         let Some(entry) = self.entries.get_mut(source) else { return };
         let Some(loading) = &mut entry.loading else { return };
         loading.waiting.retain(|waiting| waiting.0 != control);
-        if loading.waiting.is_empty() && !loading.preload && !loading.flying {
+        if loading.waiting.is_empty() && !loading.preload {
+            if loading.flying
+                && let Some(id) = self.flying.iter().find(|(_, s)| s.as_str() == source).map(|(id, _)| *id)
+            {
+                self.flying.remove(&id);
+                self.cancels.push(id);
+            }
             entry.loading = None;
             if entry.bitmap.is_none() {
                 self.entries.remove(source);

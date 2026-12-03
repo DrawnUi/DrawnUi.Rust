@@ -108,6 +108,8 @@ struct Desktop {
     host: Host,
     /// Image requests go to the workers through it.
     images: Sender<ImageRequest>,
+    /// The image requests the workers have, each with whether it was dropped (no control waits).
+    image_loads: ImageLoads,
     /// ImageDoubleBuffered pictures go to the bake workers through it.
     bakes: Sender<BakeRequest>,
     /// The popup windows open (`Cx::open_popup_window`), drawn in the frames of the app's window.
@@ -407,6 +409,7 @@ impl Desktop {
         let size = window.inner_size();
         let cpu = (app.rendering_mode() == RenderingModeType::Default).then(|| CpuFrames { gpu: Gpu::raster(), surface: None });
 
+        let image_loads = ImageLoads::default();
         let mut desktop = Desktop {
             app,
             host,
@@ -418,7 +421,8 @@ impl Desktop {
             ime_read: None,
             #[cfg(target_os = "android")]
             ime_next: None,
-            images: image_workers(proxy.clone()),
+            images: image_workers(proxy.clone(), image_loads.clone()),
+            image_loads,
             bakes: bake_workers(proxy.clone()),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             popups: Vec::new(),
@@ -717,7 +721,7 @@ macro_rules! warn {
 #[cfg(feature = "http")]
 fn download(id: u32, url: String, proxy: EventLoopProxy<Arrived>) {
     std::thread::spawn(move || {
-        let bytes = fetch(&url).unwrap_or_else(|e| {
+        let bytes = fetch(&url, &|| false).unwrap_or_else(|e| {
             warn!("asset {url}: {e}");
             Vec::new()
         });
@@ -725,20 +729,37 @@ fn download(id: u32, url: String, proxy: EventLoopProxy<Arrived>) {
     });
 }
 
-/// The bytes at a web address (redirects followed, 256 MB at most), on the calling thread.
+/// What a dropped load reports instead of its bytes.
+const DROPPED: &str = "dropped: no control waits for it";
+
+/// The bytes at a web address (redirects followed, 256 MB at most), on the calling thread. A
+/// download that is `dropped` meanwhile stops between two chunks.
 #[cfg(feature = "http")]
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    ureq::get(url).call().and_then(|mut response| response.body_mut().with_config().limit(256 << 20).read_to_vec()).map_err(|e| e.to_string())
+fn fetch(url: &str, dropped: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let mut reader = response.body_mut().with_config().limit(256 << 20).reader();
+    let (mut bytes, mut chunk) = (Vec::new(), vec![0u8; 64 << 10]);
+    loop {
+        if dropped() {
+            return Err(DROPPED.into());
+        }
+        match reader.read(&mut chunk).map_err(|e| e.to_string())? {
+            0 => return Ok(bytes),
+            n => bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
 }
 
 /// An image source's bytes: a web address is downloaded (feature `http`), anything else is a file
 /// of the app.
-fn read_image_source(path: &str) -> Result<Vec<u8>, String> {
+fn read_image_source(path: &str, dropped: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     let web = path.starts_with("http://") || path.starts_with("https://");
     #[cfg(feature = "http")]
     if web {
-        return fetch(path);
+        return fetch(path, dropped);
     }
+    let _ = dropped;
     #[cfg(not(feature = "http"))]
     if web {
         return Err("a web address needs drawnui's \"http\" feature".into());
@@ -749,7 +770,7 @@ fn read_image_source(path: &str) -> Result<Vec<u8>, String> {
 /// A picture decoded, and the downloaded bytes the disk cache should keep. A picture from the web
 /// comes from the disk cache when it holds it (a cached file that no longer decodes is deleted
 /// and downloaded again); a download that decodes is returned for saving (feature `http`).
-pub(crate) fn load_image(path: &str, decode: impl Fn(&[u8]) -> Option<Decoded>) -> (Option<Decoded>, Option<Vec<u8>>) {
+pub(crate) fn load_image(path: &str, dropped: &dyn Fn() -> bool, decode: impl Fn(&[u8]) -> Option<Decoded>) -> (Option<Decoded>, Option<Vec<u8>>) {
     #[cfg(feature = "http")]
     let web = crate::image_disk_cache::enabled() && (path.starts_with("http://") || path.starts_with("https://"));
     #[cfg(not(feature = "http"))]
@@ -761,40 +782,55 @@ pub(crate) fn load_image(path: &str, decode: impl Fn(&[u8]) -> Option<Decoded>) 
             None => crate::image_disk_cache::forget(path),
         }
     }
-    match read_image_source(path) {
+    match read_image_source(path, dropped) {
+        // Dropped while it downloaded: not decoded either.
+        Ok(_) if dropped() => (None, None),
         Ok(bytes) => {
             let decoded = decode(&bytes);
             let save = (web && decoded.is_some()).then_some(bytes);
             (decoded, save)
         }
         Err(e) => {
-            warn!("image {path}: {e}");
+            if e != DROPPED {
+                warn!("image {path}: {e}");
+            }
             (None, None)
         }
     }
 }
 
+/// The image requests the workers have, each with whether it was dropped (`Host::cancel_image`):
+/// a dropped one still waiting is skipped, one downloading stops, and none is answered.
+type ImageLoads = Arc<Mutex<std::collections::HashMap<u32, bool>>>;
+
 /// The threads that read and decode image files, so the frame thread never does: one per spare
 /// core, at most as many as the manager has requests out (`Images::MAX_IN_FLIGHT`), which also
 /// keeps the queue that short. Every answer wakes the event loop: an idle app gets the frame
 /// that shows the picture.
-fn image_workers(proxy: EventLoopProxy<Arrived>) -> Sender<ImageRequest> {
+fn image_workers(proxy: EventLoopProxy<Arrived>, loads: ImageLoads) -> Sender<ImageRequest> {
     let (requests, queue) = mpsc::channel::<ImageRequest>();
     let queue = Arc::new(Mutex::new(queue));
     let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get() - 1);
     for _ in 0..spare.clamp(1, Images::MAX_IN_FLIGHT) {
-        let (queue, proxy) = (queue.clone(), proxy.clone());
+        let (queue, proxy, loads) = (queue.clone(), proxy.clone(), loads.clone());
         std::thread::spawn(move || {
             loop {
                 // The sender is gone with the window.
                 let Ok(request) = queue.lock().expect("an image worker panicked").recv() else { break };
+                let id = request.id;
+                let dropped = || loads.lock().map(|l| l.get(&id).copied().unwrap_or(false)).unwrap_or(false);
+                if dropped() {
+                    loads.lock().map(|mut l| l.remove(&id)).ok();
+                    continue;
+                }
                 // A source is a URL: what follows `#` is not part of the file name.
                 let path = request.source.split('#').next().unwrap_or_default();
-                let (decoded, save) = load_image(path, |bytes| match request.frames {
+                let (decoded, save) = load_image(path, &dropped, |bytes| match request.frames {
                     true => Images::decode_frames(bytes),
                     false => Images::decode(bytes, request.width, request.height),
                 });
-                if proxy.send_event(Arrived::Image(request.id, decoded)).is_err() {
+                let was_dropped = loads.lock().map(|mut l| l.remove(&id)).ok().flatten().unwrap_or(false);
+                if !was_dropped && proxy.send_event(Arrived::Image(id, decoded)).is_err() {
                     break;
                 }
                 // Saved after the picture went to the frame: the write never delays it.
@@ -851,6 +887,16 @@ impl Desktop {
                 }
             }
             self.redraw();
+        }
+        if let Ok(mut loads) = self.image_loads.lock() {
+            for id in self.host.image_cancels.drain(..) {
+                if let Some(dropped) = loads.get_mut(&id) {
+                    *dropped = true;
+                }
+            }
+            for request in &self.host.images {
+                loads.insert(request.id, false);
+            }
         }
         for request in std::mem::take(&mut self.host.images) {
             // The workers end only with the window.
@@ -5013,11 +5059,11 @@ mod image_source_tests {
     /// without it; any other source is an app file.
     #[test]
     fn an_image_source_is_a_web_address_or_an_app_file() {
-        let web = read_image_source("https://example.invalid/a.png");
+        let web = read_image_source("https://example.invalid/a.png", &|| false);
         #[cfg(not(feature = "http"))]
         assert_eq!(web, Err("a web address needs drawnui's \"http\" feature".to_string()));
         #[cfg(feature = "http")]
         assert!(web.is_err(), "no such host");
-        assert!(read_image_source("no-such-file.png").is_err());
+        assert!(read_image_source("no-such-file.png", &|| false).is_err());
     }
 }

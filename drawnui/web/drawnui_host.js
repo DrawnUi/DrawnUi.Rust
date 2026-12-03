@@ -29,14 +29,15 @@
 // buffer of frames plus their durations in ms. The browser decodes and resizes off the thread that
 // calls this (createImageBitmap); what runs on it is the copy out of the bitmap. It runs in a
 // worker, so it must not use anything outside itself.
-async function drawnUiDecodeImage(url, width, height, frames) {
+async function drawnUiDecodeImage(url, width, height, frames, signal) {
   // A canvas to read pixels from: an OffscreenCanvas (also in a worker), else a page canvas
   // (browsers without OffscreenCanvas, such as Safari before 16.4, decode on the page).
   const canvas2d = (w, h) =>
     (typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h })).getContext("2d", { willReadFrequently: true });
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const blob = await response.blob();
+  if (signal?.aborted) throw new DOMException("dropped", "AbortError");
   const started = performance.now();
   if (frames && typeof ImageDecoder === "function") {
     // A server that names no type most likely sent a GIF: this is a request to play frames.
@@ -237,13 +238,21 @@ window.DrawnUi = {
     // Pictures are decoded and read back in a worker; the main thread only copies the pixels
     // into the engine's memory. Without workers the read back runs here too.
     let decodeImage = drawnUiDecodeImage;
+    // The way to stop each image load in flight, by request id (`dui_poll_image_cancel`).
+    const dropLoad = new Map();
     if (imageWorker && window.Worker && window.OffscreenCanvas) {
+      // A load no control waits for anymore is aborted ([key] alone): its download stops.
       const source = `${drawnUiDecodeImage}
-        onmessage = ({ data: [key, url, width, height, frames] }) =>
-          drawnUiDecodeImage(url, width, height, frames).then(
+        const loads = new Map();
+        onmessage = ({ data: [key, url, width, height, frames] }) => {
+          if (url === undefined) return loads.get(key)?.abort();
+          const abort = new AbortController();
+          loads.set(key, abort);
+          drawnUiDecodeImage(url, width, height, frames, abort.signal).then(
             (image) => postMessage([key, image], [image.pixels.buffer]),
             (error) => postMessage([key, null, String(error)]),
-          );`;
+          ).finally(() => loads.delete(key));
+        };`;
       const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
       const waiting = new Map();
       let keys = 0;
@@ -253,20 +262,34 @@ window.DrawnUi = {
         if (image) resolve({ ...image, copyMs: 0 });
         else reject(new Error(error));
       };
-      decodeImage = (url, width, height, frames) =>
+      decodeImage = (url, width, height, frames, id) =>
         new Promise((resolve, reject) => {
-          waiting.set(++keys, [resolve, reject]);
-          worker.postMessage([keys, url, width, height, frames]);
+          const key = ++keys;
+          waiting.set(key, [resolve, reject]);
+          dropLoad.set(id, () => worker.postMessage([key]));
+          worker.postMessage([key, url, width, height, frames]);
         });
+    } else {
+      decodeImage = (url, width, height, frames, id) => {
+        const abort = new AbortController();
+        dropLoad.set(id, () => abort.abort());
+        return drawnUiDecodeImage(url, width, height, frames, abort.signal);
+      };
     }
 
     // Where a file the app named is loaded from: the page's own answer, else the url with its stamp.
     const address = (url) => resolveAsset?.(url) ?? drawnUiVersioned(url);
     const pumpAssets = () => {
+      // Loads no control waits for anymore stop first; their answers are ignored by the engine.
+      for (let id; module._dui_poll_image_cancel && (id = module._dui_poll_image_cancel(app)) >= 0; ) {
+        dropLoad.get(String(id))?.();
+        dropLoad.delete(String(id));
+      }
       for (let p; (p = module._dui_poll_image(app)); ) {
         const [id, width, height, frames, ...url] = module.UTF8ToString(p).split(" ");
         // The worker has no page to resolve a relative url against.
-        decodeImage(new URL(address(url.join(" ")), document.baseURI).href, Number(width), Number(height), frames === "1")
+        decodeImage(new URL(address(url.join(" ")), document.baseURI).href, Number(width), Number(height), frames === "1", id)
+          .finally(() => dropLoad.delete(id))
           .then((image) => {
             const started = performance.now();
             const ptr = module._dui_alloc_pixels(app, image.pixels.length);
@@ -283,6 +306,8 @@ window.DrawnUi = {
             requestFrame();
           })
           .catch((e) => {
+            // A dropped load: the engine forgot it already.
+            if (String(e).includes("AbortError") || String(e).includes("dropped")) return;
             console.error("drawnui image", e);
             module._dui_image(app, Number(id), 0, 0, 0, 0, 0, 0); // no pixels = failed
             requestFrame();

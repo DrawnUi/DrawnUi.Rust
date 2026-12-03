@@ -168,6 +168,44 @@ fn a_queued_load_nobody_waits_for_is_dropped() {
     assert!(host.ui.tree.images.get("6.png").is_none());
 }
 
+/// DrawnUI CancelLoading: a load the host has already, which no control waits for anymore (a
+/// recycled cell moved on to another item), is dropped there; its slot goes at once to the next
+/// source in line, and a late answer to it changes nothing.
+#[test]
+fn a_flying_load_nobody_waits_for_is_dropped_and_frees_its_slot() {
+    let sources = |requests: &[ImageRequest]| requests.iter().map(|r| r.source.clone()).collect::<Vec<_>>();
+    let mut host = gallery(&["0.png", "1.png", "2.png", "3.png", "4.png", "5.png", "6.png"], plain);
+    let flying = host.ui.tree.images.take_requests();
+    assert_eq!(sources(&flying), ["0.png", "1.png", "2.png", "3.png", "4.png"]);
+    assert_eq!((host.ui.tree.images.in_flight(), host.ui.tree.images.queued()), (5, 2));
+    // Image 1 shows another item while its load flies.
+    set_source(&mut host, 1, "9.png");
+    host.settle();
+    let dropped = flying.iter().find(|r| r.source == "1.png").unwrap();
+    assert_eq!(host.ui.tree.images.take_cancels(), [dropped.id], "the host is told to drop it");
+    // Its slot went to the next one in line at once.
+    let next = host.ui.tree.images.take_requests();
+    assert_eq!(sources(&next), ["5.png"]);
+    assert_eq!(host.ui.tree.images.in_flight(), 5);
+    // A late answer to the dropped load is ignored: nothing cached, image 1 still waits for 9.png.
+    host.ui.image(dropped.id, decode(dropped, numbered));
+    host.settle();
+    assert!(host.ui.tree.images.get("1.png").is_none());
+    assert!(image(&host, 1).image().is_none());
+    // The other loads answer.
+    for request in flying.iter().filter(|r| r.id != dropped.id).chain(&next) {
+        host.ui.image(request.id, decode(request, numbered));
+    }
+    host.settle();
+    deliver_all(&mut host, numbered);
+    // A control asking for it again later loads it again.
+    set_source(&mut host, 1, "1.png");
+    host.settle();
+    let answered = deliver_all(&mut host, numbered);
+    assert!(answered.contains(&"1.png".to_string()), "{answered:?}");
+    assert_eq!(shows(&mut host, 1), color(1));
+}
+
 #[test]
 fn a_new_source_clears_the_picture_at_once() {
     let mut host = gallery(&["1.png"], plain);
@@ -182,7 +220,8 @@ fn a_new_source_clears_the_picture_at_once() {
     assert_eq!(shows(&mut host, 0), Color::BLACK);
     assert!(image(&host, 0).image().is_none() && image(&host, 0).is_loading());
 
-    // It moves on again before "2.png" arrived: the late bitmap is cached, not shown.
+    // It moves on again before "2.png" arrived: that load is dropped (DrawnUI CancelLoading), and
+    // its late answer is neither shown nor cached.
     set_source(&mut host, 0, "3.png");
     host.frame();
     requests.extend(host.ui.tree.images.take_requests());
@@ -190,7 +229,7 @@ fn a_new_source_clears_the_picture_at_once() {
     host.ui.image(requests[0].id, decode(&requests[0], numbered));
     host.settle();
     assert_eq!(shows(&mut host, 0), Color::BLACK);
-    assert!(host.ui.tree.images.get("2.png").is_some());
+    assert!(host.ui.tree.images.get("2.png").is_none());
     host.ui.image(requests[1].id, decode(&requests[1], numbered));
     host.settle();
     assert_eq!(shows(&mut host, 0), color(3));
@@ -244,8 +283,11 @@ fn a_failed_load_is_reported_once_and_tried_again_only_when_asked() {
     }
     host.settle();
     assert_eq!(host.ui.state.log[3..], ["error missing.png"]);
-    // "1.png" arrived for nobody: no handler ran, but it is cached and reported when shown.
+    // "1.png" was dropped when the control moved on: its answer ran no handler and was not
+    // cached; shown again, it loads again and reports.
     set_source(&mut host, 0, "1.png");
+    host.settle();
+    deliver_all(&mut host, numbered);
     host.settle();
     assert_eq!(host.ui.state.log[4..], ["ok 1.png"]);
     assert!(!image(&host, 0).has_error());
