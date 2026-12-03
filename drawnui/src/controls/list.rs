@@ -422,6 +422,11 @@ pub(crate) struct Items {
     /// What the template decided for the item measured last: what a slot not measured yet is
     /// laid out with.
     model: Option<Placement>,
+    /// Slots under MeasureFirst: the constraints the first measured item was measured for and
+    /// the size it took, which every other slot takes without a view (C# MeasureFirst, firstCell);
+    /// a slot's view is measured when it is shown.
+    uniform: Option<((u32, u32, u32), Size, Size)>,
+    measure_first: bool,
     /// A slot measured in this pass took other layout properties than the layout read for it.
     props_changed: bool,
     /// Slots: measured since the last arrange, and the layout's rect at that arrange.
@@ -819,6 +824,10 @@ impl Items {
             self.sizes.reset(self.sizes.len, true);
         }
         self.slotted = slots && p.recycling_template == RecyclingTemplate::Enabled;
+        self.measure_first = p.measure_items_strategy == MeasuringStrategy::MeasureFirst;
+        if !self.measure_first {
+            self.uniform = None;
+        }
         if self.slotted {
             return self.realize_slots(cx);
         }
@@ -1207,6 +1216,7 @@ impl Items {
                     }
                 }
                 remap(&mut self.pool, &|_| None);
+                self.uniform = None;
                 self.sizes.reset((self.count_of)(cx.state), true);
             }
         }
@@ -1269,6 +1279,16 @@ impl Items {
         {
             return base.measured;
         }
+        // MeasureFirst: every item has the size of the first one measured for these constraints.
+        if self.measure_first
+            && let Some((_, measured, size)) = self.uniform.filter(|(at, ..)| *at == key)
+        {
+            if let Some(n) = cx.tree.node_mut(node) {
+                (n.base.measured, n.base.scale, n.base.need_measure) = (measured, cx.scale, false);
+            }
+            self.slots[index].measured_for = Some(key);
+            return size;
+        }
         let (cell, spare) = match self.slots[index].view.take() {
             Some(cell) => (cell, false),
             None => (self.acquire(cx, index), true),
@@ -1284,6 +1304,9 @@ impl Items {
             (n.base.measured, n.base.scale, n.base.need_measure) = (measured, scale, false);
         }
         self.model = Some(placement);
+        if self.measure_first {
+            self.uniform = Some((key, measured, size));
+        }
         self.slots[index].measured_for = Some(key);
         match spare {
             true => self.release(cx, cell),
@@ -1422,6 +1445,8 @@ impl<T: Control> Build<T> {
             slotted: false,
             slots: Vec::new(),
             model: None,
+            uniform: None,
+            measure_first: false,
             props_changed: false,
             relaid: false,
             arranged_at: Rect::default(),

@@ -1,0 +1,65 @@
+//! A recycled split stack (slots, not a list) under MeasureFirst: every item takes the size of
+//! the first one measured (C# SkiaLayout.ColumnRow firstCell), so items inserted below the screen
+//! are neither bound nor measured until they are shown. MeasureAll measures each of them.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use drawnui::controls::layout::MeasuringStrategy;
+use drawnui::prelude::*;
+use drawnui::testing::Headless;
+
+#[derive(Default)]
+struct App {
+    shown: usize,
+    grid: Handle<SkiaLayout>,
+}
+
+fn binds_for_an_insert(strategy: MeasuringStrategy) -> (u32, f32) {
+    let binds = Rc::new(Cell::new(0u32));
+    let counted = binds.clone();
+    let ui = Ui::new(App { shown: 20, ..Default::default() }, move |app| {
+        let counted = counted.clone();
+        SkiaScroll::new().fill().content(
+            SkiaStack::new()
+                .split(2)
+                .spacing(10)
+                .recycling_template(RecyclingTemplate::Enabled)
+                .measure_items_strategy(strategy)
+                .assign(&mut app.grid)
+                .items(
+                    |app: &App| app.shown,
+                    || {
+                        let mut label = Handle::default();
+                        let cell = SkiaShape::new().fill_x().padding(8).children(SkiaLabel::new("").fill_x().assign(&mut label));
+                        (cell, label)
+                    },
+                    move |label: &Handle<SkiaLabel>, _: &App, index, cx| {
+                        counted.set(counted.get() + 1);
+                        if let Some(mut label) = cx.get_mut(*label) {
+                            label.set_text(format!("Item {index}"));
+                        }
+                    },
+                ),
+        )
+    });
+    let mut host = Headless::new(ui, 300, 400, 1.0);
+    host.settle();
+    binds.set(0);
+    host.ui.state.shown = 80;
+    let grid = host.ui.state.grid;
+    host.ui.tree.cx().items_inserted(grid, 20, 60);
+    host.settle();
+    let height = host.ui.tree.base(grid).unwrap().rect.height();
+    (binds.get(), height)
+}
+
+#[test]
+fn measure_first_inserts_below_the_screen_bind_nothing() {
+    let (first, first_height) = binds_for_an_insert(MeasuringStrategy::MeasureFirst);
+    let (all, all_height) = binds_for_an_insert(MeasuringStrategy::MeasureAll);
+    assert_eq!(first, 0, "MeasureFirst binds no item for an insert below the screen");
+    assert!(all >= 60, "MeasureAll measures every new item: {all} binds");
+    // Same items, same size: the content is as tall either way.
+    assert_eq!(first_height, all_height);
+}
