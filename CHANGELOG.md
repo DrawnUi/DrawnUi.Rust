@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.6.1 (crates.io, 2026-12-03)
+
+### Changed
+
+- In a recycled list or grid with MeasureFirst, a cell on screen is measured again when something
+  inside it changes after the layout (a child shown or hidden, a text that grows): it shows the
+  change at once. (5c4d457)
+
 ## 1.6.0 (crates.io, 2026-12-03)
 
 ### Added
