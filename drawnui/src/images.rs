@@ -175,6 +175,62 @@ impl Images {
         self.max_age = age;
     }
 
+    /// Whether pictures downloaded from the web are kept on disk between app starts and loaded
+    /// from there (DrawnUi.Net SkiaImageManager.UseDiskCache): the original files by address, the
+    /// least recently used deleted above `disk_cache_max_bytes`, nothing expires. Default true
+    /// with the `http` feature; false in the browser, which keeps its own HTTP cache.
+    pub fn use_disk_cache() -> bool {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        return crate::image_disk_cache::enabled();
+        #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+        false
+    }
+
+    pub fn set_use_disk_cache(on: bool) {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::set_enabled(on);
+        let _ = on;
+    }
+
+    /// Size limit of the disk cache in bytes: 250 MB. Above it the least recently used files are
+    /// deleted in the background down to 90% of it.
+    pub fn disk_cache_max_bytes() -> u64 {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        return crate::image_disk_cache::max_bytes();
+        #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+        0
+    }
+
+    pub fn set_disk_cache_max_bytes(bytes: u64) {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::set_max_bytes(bytes);
+        let _ = bytes;
+    }
+
+    /// The disk cache folder: `drawnui-images` in the platform's cache folder (the app's cache
+    /// folder on Android, Library/Caches on Apple systems, the local app data on Windows,
+    /// `$XDG_CACHE_HOME` or ~/.cache on Linux). `None` where there is no disk cache.
+    pub fn disk_cache_folder() -> Option<std::path::PathBuf> {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        return Some(crate::image_disk_cache::folder());
+        #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+        None
+    }
+
+    /// Puts the disk cache in another folder; set it before the first picture loads.
+    pub fn set_disk_cache_folder(path: impl Into<std::path::PathBuf>) {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::set_folder(path);
+        #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+        let _ = path.into();
+    }
+
+    /// Deletes every file of the disk cache.
+    pub fn clear_disk_cache() {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::clear();
+    }
+
     /// Forgets the bitmap and frames of `source` when they are older than `max_age`.
     fn expire(&mut self, source: &str) {
         let Some(entry) = self.entries.get_mut(source) else { return };

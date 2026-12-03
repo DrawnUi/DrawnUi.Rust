@@ -116,6 +116,10 @@ pub mod prelude {
 mod host_access;
 #[cfg(not(target_os = "emscripten"))]
 mod host_desktop;
+/// Pictures downloaded from the web are kept on disk between app starts (feature `http`); the
+/// settings are on `Images` (`use_disk_cache`, `disk_cache_max_bytes`, ...).
+#[cfg(all(feature = "http", not(target_os = "emscripten")))]
+mod image_disk_cache;
 #[cfg(target_os = "ios")]
 mod ios_scene;
 #[cfg(target_os = "emscripten")]

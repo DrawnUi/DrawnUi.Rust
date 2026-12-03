@@ -531,6 +531,13 @@ over it, the pictures no control shows go, shown longest ago first) and are serv
 (`cx.images().set_max_age(Duration)`): after that the next control showing one loads it again, so a
 picture updated on its server shows. `cx.images().clear_source(url)` drops one at once.
 
+With the `http` feature, pictures downloaded from the web are also kept on disk between app starts
+and loaded from there, on every platform except the browser (which has its own HTTP cache): the
+original files in a `drawnui-images` folder of the platform's cache folder, 250 MB, the least
+recently used deleted first, nothing expires. Settings: `Images::set_use_disk_cache(false)` turns it
+off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before the first picture
+loads), `Images::clear_disk_cache()`.
+
 ## Cache types
 
 `use_cache`: `Operations`, `OperationsFull` (records the canvas clip, for a control that paints

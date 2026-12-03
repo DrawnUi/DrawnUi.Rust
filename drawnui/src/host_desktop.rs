@@ -51,7 +51,7 @@ pub(crate) fn set_android_app(app: crate::AndroidApp) {
 
 /// Android: the current activity (image workers read assets through it too).
 #[cfg(target_os = "android")]
-fn android_app() -> Option<crate::AndroidApp> {
+pub(crate) fn android_app() -> Option<crate::AndroidApp> {
     ANDROID_APP.lock().unwrap().clone()
 }
 
@@ -746,6 +746,34 @@ fn read_image_source(path: &str) -> Result<Vec<u8>, String> {
     read_app_file(path).map_err(|e| e.to_string())
 }
 
+/// A picture decoded, and the downloaded bytes the disk cache should keep. A picture from the web
+/// comes from the disk cache when it holds it (a cached file that no longer decodes is deleted
+/// and downloaded again); a download that decodes is returned for saving (feature `http`).
+pub(crate) fn load_image(path: &str, decode: impl Fn(&[u8]) -> Option<Decoded>) -> (Option<Decoded>, Option<Vec<u8>>) {
+    #[cfg(feature = "http")]
+    let web = crate::image_disk_cache::enabled() && (path.starts_with("http://") || path.starts_with("https://"));
+    #[cfg(not(feature = "http"))]
+    let web = false;
+    #[cfg(feature = "http")]
+    if web && let Some(bytes) = crate::image_disk_cache::load(path) {
+        match decode(&bytes) {
+            Some(decoded) => return (Some(decoded), None),
+            None => crate::image_disk_cache::forget(path),
+        }
+    }
+    match read_image_source(path) {
+        Ok(bytes) => {
+            let decoded = decode(&bytes);
+            let save = (web && decoded.is_some()).then_some(bytes);
+            (decoded, save)
+        }
+        Err(e) => {
+            warn!("image {path}: {e}");
+            (None, None)
+        }
+    }
+}
+
 /// The threads that read and decode image files, so the frame thread never does: one per spare
 /// core, at most as many as the manager has requests out (`Images::MAX_IN_FLIGHT`), which also
 /// keeps the queue that short. Every answer wakes the event loop: an idle app gets the frame
@@ -762,17 +790,19 @@ fn image_workers(proxy: EventLoopProxy<Arrived>) -> Sender<ImageRequest> {
                 let Ok(request) = queue.lock().expect("an image worker panicked").recv() else { break };
                 // A source is a URL: what follows `#` is not part of the file name.
                 let path = request.source.split('#').next().unwrap_or_default();
-                let decoded = match read_image_source(path) {
-                    Ok(bytes) if request.frames => Images::decode_frames(&bytes),
-                    Ok(bytes) => Images::decode(&bytes, request.width, request.height),
-                    Err(e) => {
-                        warn!("image {path}: {e}");
-                        None
-                    }
-                };
+                let (decoded, save) = load_image(path, |bytes| match request.frames {
+                    true => Images::decode_frames(bytes),
+                    false => Images::decode(bytes, request.width, request.height),
+                });
                 if proxy.send_event(Arrived::Image(request.id, decoded)).is_err() {
                     break;
                 }
+                // Saved after the picture went to the frame: the write never delays it.
+                #[cfg(feature = "http")]
+                if let Some(bytes) = save {
+                    crate::image_disk_cache::store(path, &bytes);
+                }
+                let _ = save;
             }
         });
     }
