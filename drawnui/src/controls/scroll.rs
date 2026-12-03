@@ -89,9 +89,9 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     orientation / set_orientation: ScrollOrientation = ScrollOrientation::Vertical, MEASURE;
     /// The content can be pulled past its edges and springs back.
     bounces / set_bounces: bool = true, NONE;
-    /// How fast a fling slows down: 0.1 and up, lower = longer. 0.2 slows by 0.998 per millisecond,
-    /// a native iOS list's normal rate.
-    friction_scrolled / set_friction_scrolled: f32 = 0.2, NONE;
+    /// How fast a fling slows down: 0.1 and up, lower = longer. 0.24 travels as far as a native
+    /// Android list for the same swipes.
+    friction_scrolled / set_friction_scrolled: f32 = 0.24, NONE;
     /// Multiplies the release velocity of a fling.
     change_velocity_scrolled / set_change_velocity_scrolled: f32 = 1.33, NONE;
     /// Multiplies the distance a pan moves the content.
