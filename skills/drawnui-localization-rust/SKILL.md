@@ -53,6 +53,7 @@ the app must follow the OS when the user kept System.
   a check-mark slot that keeps its width when empty so the names line up, hover like every menu item.
 - The button's screen-reader label: "Language: Deutsch".
 - Keyboard: the open menu focuses the checked item, arrows move, Enter picks.
+- Escape with the menu open closes the menu first, and the window's `Ui::on_key_down` still receives that key with `KeyEvent::handled == true`. A handler that closes a panel on Escape returns early when `e.handled`, or one Escape closes both the menu and the panel.
 
 ## The switch
 
@@ -115,4 +116,6 @@ letters (Alt + letter) must be distinct per menu in every language.
 - Keep each translation about as long as the English, or check the layout in that language: German and
   Russian run 30-40% longer. Render each language headless and look at the pictures before calling it
   done.
+- A window or bar of fixed width (a toolbar window sized before it shows) takes its width from the
+  current language's texts, measured, never from a constant fitted to English; English is the minimum.
 - A comment at the top of each `.ftl` names its source (`# Source: en.ftl, same keys`).
