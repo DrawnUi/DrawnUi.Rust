@@ -222,8 +222,10 @@ impl Deceleration {
     }
 }
 
-/// The window the wheel's speed is measured over (`velocity_image_loader_lock`), milliseconds.
-const WHEEL_SPEED_MS: f64 = 100.0;
+/// The longest gap between two wheel moves that still makes one scroll (`velocity_image_loader_lock`),
+/// milliseconds: a fast-spun mouse wheel sends its notches 50 to 150 ms apart, a busy browser later
+/// still. A hold ends this long after the wheel stops.
+const WHEEL_SPEED_MS: f64 = 250.0;
 
 /// The deceleration rate of a scroll's friction (React 1 - DecelerationRatio).
 fn rate(friction: f32) -> f64 {
@@ -541,8 +543,9 @@ pub struct SkiaScroll {
     ticking: bool,
     /// This scroll holds new picture loads back: it flings faster than `velocity_image_loader_lock`.
     holds_images: bool,
-    /// Wheel and touchpad moves of the last `WHEEL_SPEED_MS`: event time and points moved.
-    wheel_moves: Vec<(f64, f32)>,
+    /// The last wheel or touchpad move: its time, and its speed in points per second (its distance
+    /// over the time since the move before it; 0 after a pause of `WHEEL_SPEED_MS` or more).
+    wheel_move: Option<(f64, f32)>,
     /// A pan or an animation moved the offset since the last tick: `on_scrolled` is due.
     scrolled: bool,
     /// The offset or the bounds changed since the edges were last looked at.
@@ -931,11 +934,10 @@ impl SkiaScroll {
         self.panning_offset = self.offset;
     }
 
-    /// Points per second the wheel or a touchpad moved the content over the last `WHEEL_SPEED_MS`
-    /// at `now_ms`; the older moves are forgotten.
-    fn wheel_speed(&mut self, now_ms: f64) -> f32 {
-        self.wheel_moves.retain(|(at, _)| now_ms - at < WHEEL_SPEED_MS);
-        self.wheel_moves.iter().map(|(_, points)| points).sum::<f32>() * 1000.0 / WHEEL_SPEED_MS as f32
+    /// Points per second the wheel or a touchpad moves the content at `now_ms`: the speed of its
+    /// last move while the next one may still come (`WHEEL_SPEED_MS`), else 0.
+    fn wheel_speed(&self, now_ms: f64) -> f32 {
+        self.wheel_move.filter(|(at, _)| now_ms - at < WHEEL_SPEED_MS).map_or(0.0, |(_, speed)| speed)
     }
 
     /// Points per second the fling moves the content at now, the faster axis; 0 without a fling.
@@ -1326,7 +1328,12 @@ impl SkiaScroll {
         // A touchpad in pixels follows the fingers 1:1 (100 points a notch); a notch scrolls a line.
         let size = if gesture.wheel_pixels { 100.0 } else { WHEEL_LINE_SIZE };
         let to = (from + size * gesture.wheel).clamp(min, 0.0);
-        self.wheel_moves.push((gesture.time_ms.max(cx.tree.time_ms), (to - from).abs()));
+        let at = gesture.time_ms.max(cx.tree.time_ms);
+        let speed = match self.wheel_move {
+            Some((last, _)) if at - last < WHEEL_SPEED_MS => (to - from).abs() * 1000.0 / ((at - last).max(1.0) as f32),
+            _ => 0.0,
+        };
+        self.wheel_move = Some((at, speed));
         self.stop_scrolling();
         let current = *self.along(horizontal);
         if gesture.wheel_pixels || gesture.wheel.abs() < 0.5 {

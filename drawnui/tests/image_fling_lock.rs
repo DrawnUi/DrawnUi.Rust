@@ -103,3 +103,36 @@ fn a_fast_wheel_starts_no_loads_until_it_stops() {
     assert!(!host.ui.tree.images.is_loading_locked());
     assert!(!host.ui.tree.images.take_requests().is_empty(), "the rows where it stopped load");
 }
+
+/// A fast-spun wheel whose notches come 120 ms apart (a busy browser) holds loads through the
+/// gaps: no load starts between two notches.
+#[test]
+fn a_fast_wheel_with_gaps_between_notches_keeps_the_hold() {
+    let mut host = list();
+    for request in host.ui.tree.images.take_requests() {
+        host.ui.image(request.id, None);
+    }
+    // One notch alone gives no speed yet: the rows shown after it may start; from the second notch
+    // on the wheel is fast and nothing starts in the gaps.
+    let mut started_between = 0;
+    for notch in 0..12 {
+        host.wheel(100.0, 200.0, -3.0);
+        // 120 ms until the next notch, frames 16 ms apart.
+        for _ in 0..7 {
+            host.frame_after(16.0);
+            let requests = host.ui.tree.images.take_requests();
+            if notch > 0 {
+                started_between += requests.len();
+            }
+            for request in requests {
+                host.ui.image(request.id, None);
+            }
+        }
+    }
+    assert_eq!(started_between, 0, "no load started between the notches");
+    for _ in 0..30 {
+        host.frame_after(16.0);
+    }
+    assert!(!host.ui.tree.images.is_loading_locked());
+    assert!(!host.ui.tree.images.take_requests().is_empty(), "the rows where it stopped load");
+}
