@@ -90,3 +90,14 @@ fn viewport_offset_set_from_code_jumps_inside_the_content() {
     host.settle();
     assert_eq!(offset_y(&host, scroll), -2700.0, "the other axis stays");
 }
+
+/// A fling travels as on a native list: friction 0.2 slows it by 0.998 per millisecond (iOS
+/// UIScrollView's normal rate), and a release speed up to 8000 points per second (Android's
+/// fling limit) counts.
+#[test]
+fn fling_defaults_are_the_native_ones() {
+    let ui = Ui::new(Handle::<SkiaScroll>::default(), |h| SkiaScroll::new().fill().assign(h));
+    let host = Headless::new(ui, 100, 100, 1.0);
+    let p = &host.ui.tree.find::<SkiaScroll>(host.ui.state).unwrap().p;
+    assert_eq!((p.friction_scrolled, p.max_velocity, p.change_velocity_scrolled), (0.2, 8000.0, 1.33));
+}

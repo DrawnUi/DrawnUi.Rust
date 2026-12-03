@@ -10,6 +10,9 @@
 //! scroll from code, once per press, over 600 ms on the ScrollTo curve, and not for 2 points or
 //! less. React reads the child under the point one scroll step late (the rects of the frame before);
 //! here it is the child under the point where the content is.
+//!
+//! The fling numbers here are the React and C# reference curves, made with the earlier defaults:
+//! every scroll sets them (friction 0.3, 3000 points per second); the defaults have their own test.
 
 use drawnui::prelude::*;
 use drawnui::testing::Headless;
@@ -36,7 +39,7 @@ fn host_of(width: f32, height: f32, scale: f32, scroll: Build<SkiaScroll>) -> Ho
 /// row with a padding of 8. The tiles stand at 8, 220, 432, ...; 1724 points of travel.
 fn strip(snap: SnapToChildrenType, track: RelativePositionType, scale: f32) -> Host {
     let tiles: Vec<Build<SkiaShape>> = (0..10).map(|_| SkiaShape::new().width_request(200).height_request(100).background_color(Color::RED)).collect();
-    let scroll = SkiaScroll::new().orientation(ScrollOrientation::Horizontal).fill_x().height_request(120);
+    let scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).orientation(ScrollOrientation::Horizontal).fill_x().height_request(120);
     host_of(400.0, 200.0, scale, scroll.snap_to_children(snap).track_index_position(track).content(SkiaLayout::row().spacing(12).padding(8).children(tiles)))
 }
 
@@ -44,7 +47,7 @@ fn strip(snap: SnapToChildrenType, track: RelativePositionType, scale: f32) -> H
 /// a padding of 8. The rows stand at 8, 54, 100, ...; 566 points of travel.
 fn column(snap: SnapToChildrenType, track: RelativePositionType, scale: f32) -> Host {
     let rows: Vec<Build<SkiaShape>> = (0..16).map(|_| SkiaShape::new().fill_x().height_request(40).background_color(Color::RED)).collect();
-    let scroll = SkiaScroll::new().fill_x().height_request(180);
+    let scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(180);
     let content = SkiaLayout::column().spacing(6).padding(8).fill_x().children(rows);
     host_of(300.0, 300.0, scale, scroll.snap_to_children(snap).track_index_position(track).content(content))
 }

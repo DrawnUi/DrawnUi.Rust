@@ -9,6 +9,9 @@
 //! opacity the pull as a share of it. When the app ends the refresh the content goes back over
 //! 600 ms on the ScrollTo curve. (React runs that curve through the rubber band, the content
 //! jumping from 50 to 24.4 in the first frame; not ported.)
+//!
+//! The scrolls here keep the earlier fling values (friction 0.3, 3000 points per second): the
+//! positions were measured with them; the defaults have their own test (scroll_props).
 
 use drawnui::PointerKind;
 use drawnui::prelude::*;
@@ -29,7 +32,7 @@ fn scene(limit: f32, handler: bool, scale: f32) -> Host {
     let ui = Ui::new(App::default(), move |app: &mut App| {
         let rows: Vec<Build<SkiaShape>> = (0..12).map(|_| SkiaShape::new().fill_x().height_request(40).background_color(Color::BLUE)).collect();
         let indicator = SkiaShape::new().fill_x().height_request(50).background_color(GREEN).assign(&mut app.indicator);
-        let mut scroll = SkiaScroll::new().fill_x().height_request(220).background_color(Color::WHITE);
+        let mut scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(220).background_color(Color::WHITE);
         scroll = scroll.refresh_enabled(true).refresh_distance_limit(limit).refresh_indicator(indicator);
         if handler {
             scroll = scroll.on_refresh(|_me, app: &mut App, _cx| app.refreshes += 1);
@@ -267,7 +270,7 @@ fn content_that_changes_during_a_refresh_stays_pulled() {
 fn a_scroll_that_does_not_refresh_has_the_same_rubber_band() {
     let ui = Ui::new(App::default(), |app: &mut App| {
         let content = SkiaShape::new().fill_x().height_request(480).background_color(Color::BLUE);
-        let scroll = SkiaScroll::new().fill_x().height_request(220).assign(&mut app.scroll).content(content);
+        let scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(220).assign(&mut app.scroll).content(content);
         SkiaLayout::new().fill().children((scroll,))
     });
     let mut host = Headless::new(ui, 300, 300, 1.0);

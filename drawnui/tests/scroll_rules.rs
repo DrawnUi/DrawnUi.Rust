@@ -2,6 +2,9 @@
 //! its Canvas frame loop and pointer handling copied, the robot of `Headless`, same scenes, 16 ms
 //! frames): where the React engine and the C# one differ, the React rules. And the rules of this
 //! port: what a scroll frame touches, who gets a gesture, when the handlers run.
+//!
+//! The fling numbers here are the React and C# reference curves, made with the earlier defaults:
+//! every scroll sets them (friction 0.3, 3000 points per second); the defaults have their own test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -59,7 +62,7 @@ fn host_of<B: Into<drawnui::Detached>>(width: f32, height: f32, scale: f32, buil
 fn scene(content_height: f32, scale: f32, bounces: bool) -> Host {
     host_of(400.0, 600.0, scale, |app| {
         let content = SkiaLayout::column().height_request(content_height).background_color(Color::YELLOW);
-        SkiaScroll::new().fill().bounces(bounces).assign(&mut app.scroll).content(content)
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().bounces(bounces).assign(&mut app.scroll).content(content)
     })
 }
 
@@ -229,7 +232,7 @@ fn the_rubber_band_holds_a_pull_past_the_start_and_the_spring_brings_it_back() {
 fn scroll_to_animates_clamps_and_jumps() {
     let mut host = host_of(400.0, 600.0, 1.0, |app| {
         let content = SkiaLayout::column().height_request(3000).background_color(Color::YELLOW);
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill()
             .on_scrolled(|_me, app: &mut App, _cx, offset| app.scrolled.push(offset.y))
             .assign(&mut app.scroll)
@@ -267,7 +270,7 @@ fn scroll_to_animates_clamps_and_jumps() {
 fn a_horizontal_scroll_flings_the_same_and_ignores_a_vertical_pan() {
     let mut host = host_of(400.0, 600.0, 1.0, |app| {
         let content = SkiaLayout::row().width_request(3000).fill_y().background_color(Color::YELLOW);
-        SkiaScroll::new().orientation(ScrollOrientation::Horizontal).fill().assign(&mut app.scroll).content(content)
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).orientation(ScrollOrientation::Horizontal).fill().assign(&mut app.scroll).content(content)
     });
     host.pan((300.0, 300.0), (100.0, 300.0), 60.0, 6);
     assert!(close(scroll(&host).viewport_offset_x(), -194.118));
@@ -382,7 +385,7 @@ fn the_wheel_is_used_only_by_a_scroll_that_takes_gestures() {
     // A scroll in the left half of the canvas.
     let mut host = host_of(400.0, 600.0, 1.0, |app| {
         let content = SkiaLayout::column().height_request(3000).background_color(Color::YELLOW);
-        SkiaLayout::new().fill().children((SkiaScroll::new().width_request(200).fill_y().assign(&mut app.scroll).content(content),))
+        SkiaLayout::new().fill().children((SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).width_request(200).fill_y().assign(&mut app.scroll).content(content),))
     });
     // Outside the scroll nobody uses the wheel: a browser page would scroll.
     assert!(!host.wheel(300.0, 200.0, -1.0));
@@ -434,7 +437,7 @@ fn rows(app: &mut App) -> Build<SkiaLayout> {
         .collect();
     let counter = Build::new(Counter { measures: app.measures.clone(), arranges: app.arranges.clone() });
     let content = SkiaLayout::column().spacing(0).assign(&mut app.content).children((boxes, counter));
-    SkiaLayout::new().fill().children((SkiaScroll::new().width_request(200).height_request(200).assign(&mut app.scroll).content(content),))
+    SkiaLayout::new().fill().children((SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).width_request(200).height_request(200).assign(&mut app.scroll).content(content),))
 }
 
 #[test]
@@ -480,7 +483,7 @@ fn a_fling_with_header_bars_tracking_and_indicator_allocates_nothing_and_lays_no
         let rows: Vec<Build<SkiaShape>> = (0..300).map(|i| SkiaShape::new().fill_x().height_request(100).background_color(COLORS[i % 4])).collect();
         let counter = Build::new(Counter { measures: app.measures.clone(), arranges: app.arranges.clone() });
         let content = SkiaLayout::column().spacing(0).fill_x().children((rows, counter));
-        let scroll = SkiaScroll::new().fill().header_sticky(true).header(SkiaShape::new().fill_x().height_request(50));
+        let scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().header_sticky(true).header(SkiaShape::new().fill_x().height_request(50));
         let scroll = scroll.scroll_bars_visibility(ScrollBarVisibility::Vertical).track_index_position(RelativePositionType::Start);
         let scroll = scroll.refresh_enabled(true).refresh_indicator(SkiaShape::new().fill_x().height_request(50));
         scroll.assign(&mut app.scroll).content(content)
@@ -580,7 +583,7 @@ fn buttons(app: &mut App) -> Build<SkiaScroll> {
     let buttons: Vec<Build<SkiaButton>> = (0..6)
         .map(|i| SkiaButton::new("Go").fill_x().height_request(100).on_tapped(move |_me, app: &mut App, _cx| app.tapped.push(i)))
         .collect();
-    SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children(buttons))
+    SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children(buttons))
 }
 
 #[test]
@@ -612,14 +615,14 @@ fn a_pan_on_a_button_scrolls_and_does_not_tap() {
 /// A horizontal strip inside a vertical scroll.
 fn nested(ignore_wrong_direction: bool) -> Host {
     host_of(400.0, 600.0, 1.0, |app| {
-        let strip = SkiaScroll::new()
+        let strip = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .orientation(ScrollOrientation::Horizontal)
             .fill_x()
             .height_request(200)
             .assign(&mut app.inner)
             .content(SkiaLayout::row().width_request(2000).height_request(200).background_color(Color::GREEN));
         let rest = SkiaShape::new().fill_x().height_request(2800).background_color(Color::YELLOW);
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill()
             .ignore_wrong_direction(ignore_wrong_direction)
             .assign(&mut app.scroll)
@@ -686,12 +689,12 @@ fn ignore_wrong_direction_of_the_page_changes_nothing_for_the_strip_inside() {
 /// A 300 point tall list scroll (900 points of content) inside the 600 point page, 100 points down.
 fn list_in_page() -> Host {
     host_of(400.0, 600.0, 1.0, |app| {
-        let list = SkiaScroll::new()
+        let list = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill_x()
             .height_request(300)
             .assign(&mut app.inner)
             .content(SkiaLayout::column().fill_x().height_request(900).background_color(Color::GREEN));
-        SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((
             SkiaShape::new().fill_x().height_request(100).background_color(Color::BLUE),
             list,
             SkiaShape::new().fill_x().height_request(2000).background_color(Color::YELLOW),
@@ -751,7 +754,7 @@ fn loading(rows: usize, grow_by: usize) -> Host {
     let mut host = host_of(100.0, 200.0, 1.0, |app| {
         app.grow_by = grow_by;
         let content = SkiaLayout::column().spacing(0).assign(&mut app.content).children((0..rows).map(|_| row()).collect::<Vec<_>>());
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill()
             .on_load_more(|_me, app: &mut App, cx| {
                 app.loads += 1;
@@ -882,7 +885,7 @@ fn a_cancelled_press_does_not_tap() {
 fn the_handlers_get_the_scroll_as_me() {
     let mut host = host_of(100.0, 200.0, 1.0, |app| {
         let content = SkiaLayout::column().height_request(1000).background_color(Color::YELLOW);
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill()
             .bounces(false)
             .on_scrolled(|me, app: &mut App, _cx, offset| {
@@ -922,7 +925,7 @@ fn the_handlers_get_the_scroll_as_me() {
 fn page_with_a_list(filler: f32) -> Host {
     host_of(400.0, 600.0, 1.0, move |app| {
         let rows: Vec<Build<SkiaShape>> = (0..14).map(|_| SkiaShape::new().fill_x().height_request(40).background_color(Color::BLUE)).collect();
-        let list = SkiaScroll::new()
+        let list = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill_x()
             .height_request(240)
             .ignore_wrong_direction(true)
@@ -930,7 +933,7 @@ fn page_with_a_list(filler: f32) -> Host {
             .content(SkiaLayout::column().spacing(6).padding(8).children(rows));
         let top = SkiaShape::new().fill_x().height_request(100).background_color(Color::WHITE);
         let below = SkiaShape::new().fill_x().height_request(filler).background_color(Color::YELLOW);
-        SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((top, list, below)))
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((top, list, below)))
     })
 }
 
@@ -1042,11 +1045,11 @@ fn scroll_page(inner: usize) -> Host {
             SkiaLayout::column().spacing(6).padding(8).fill_x().children(rows)
         };
         let block = |height: f32| SkiaShape::new().fill_x().height_request(height);
-        let mut card1 = SkiaScroll::new().fill_x().height_request(240).ignore_wrong_direction(true);
+        let mut card1 = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(240).ignore_wrong_direction(true);
         card1 = card1.header(block(70.0)).footer(block(50.0));
         let tiles: Vec<Build<SkiaShape>> = (0..14).map(|_| SkiaShape::new().width_request(120).height_request(50)).collect();
-        let mut card4 = SkiaScroll::new().orientation(ScrollOrientation::Horizontal).fill_x().height_request(70);
-        let mut card7 = SkiaScroll::new().fill_x().height_request(180).ignore_wrong_direction(true);
+        let mut card4 = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).orientation(ScrollOrientation::Horizontal).fill_x().height_request(70);
+        let mut card7 = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(180).ignore_wrong_direction(true);
         match inner {
             0 => card1 = card1.assign(&mut app.inner),
             1 => card4 = card4.assign(&mut app.inner),
@@ -1055,7 +1058,7 @@ fn scroll_page(inner: usize) -> Host {
         let (card1, card7) = (card1.content(rows(14)), card7.content(rows(16)));
         let card4 = card4.content(SkiaLayout::row().spacing(8).padding(8).children(tiles));
         let page = (block(102.0), card1, block(904.0), card4, block(605.0), card7, block(28.0));
-        SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).fill_x().children(page))
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).fill_x().children(page))
     })
 }
 

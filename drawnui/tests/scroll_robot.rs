@@ -2,6 +2,9 @@
 //! LoadMoreDistanceTests (with a plain stack as the content). The pan and fling numbers are the
 //! React engine's (a probe on DrawnUi.React `dist` in node with this robot); the wheel is the C#
 //! one, with its numbers.
+//!
+//! The fling numbers here are the React and C# reference curves, made with the earlier defaults:
+//! every scroll sets them (friction 0.3, 3000 points per second); the defaults have their own test.
 
 use drawnui::prelude::*;
 use drawnui::testing::Headless;
@@ -16,7 +19,7 @@ struct App {
 fn scene(width: i32, height: i32, content_height: f32) -> Headless<App> {
     let ui = Ui::new(App::default(), |app: &mut App| {
         let content = SkiaLayout::column().height_request(content_height).background_color(Color::YELLOW);
-        SkiaScroll::new().fill().assign(&mut app.scroll).content(content)
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(content)
     });
     let mut host = Headless::new(ui.background(Color::WHITE), width, height, 1.0);
     host.frame_after(16.0);
@@ -158,7 +161,7 @@ fn mouse_notches_one_line_each_fast_spin_adds_up() {
 fn load_more_scene(scale: f32) -> Headless<App> {
     let ui = Ui::new(App::default(), |app: &mut App| {
         let rows: Vec<Build<SkiaShape>> = (0..12).map(|_| SkiaShape::new().fill_x().height_request(50).background_color(Color::BLUE)).collect();
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .fill()
             .bounces(false)
             .load_more_offset(150)
