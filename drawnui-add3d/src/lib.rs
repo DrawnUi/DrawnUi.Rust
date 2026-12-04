@@ -60,7 +60,7 @@ use scene::{MaterialOverride, Scene};
 use shaders::{ShaderState, Slot};
 use lights::Light;
 
-/// A model's light space: its own axes renamed to the lights' (x right, y toward the front, z up).
+/// The lights' axes from a model's (x right, y toward the front, z up); see `light_space`.
 const MODEL_LIGHT_SPACE: Mat4 = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
 
 /// Where a point of the scene is on screen (`screen_position`): in the control's points from its
@@ -373,6 +373,20 @@ impl SkiaModel3D {
     /// The file could not be read, or an SkSL slot did not compile: why (`None` when all is well).
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref().or(self.shaders.error())
+    }
+
+    /// The lights' space: the model as framed (`camera`), its center at 0 and the sphere around it
+    /// of radius 1, whatever units the file uses; x right, y toward its front, z up.
+    fn light_space(&self) -> Mat4 {
+        self.framing.borrow().as_ref().map_or(MODEL_LIGHT_SPACE, |f| {
+            let radius = ((f.max - f.min).length() * 0.5).max(1e-6);
+            MODEL_LIGHT_SPACE * Mat4::from_scale(Vec3::splat(1.0 / radius)) * Mat4::from_translation(-(f.min + f.max) * 0.5)
+        })
+    }
+
+    /// The material overrides with their names from the file, for messages.
+    fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
+        self.scene.iter().flat_map(|s| s.materials.iter()).map(|m| format!("material '{}'", m.name)).zip(&self.materials)
     }
 
     /// A slot moves with time: its SkSL reads `iTime`.
@@ -697,9 +711,10 @@ impl SkiaModel3D {
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
-        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field: MODEL_LIGHT_SPACE }];
+        let field = if self.shaders.lit() { self.light_space() } else { Mat4::IDENTITY };
+        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
-        self.shaders.drawn(self.materials.iter());
+        self.shaders.drawn(self.labeled_materials());
         let image = image?;
         self.gpu_ready.set(true);
         Some(image)
@@ -731,7 +746,8 @@ impl Control for SkiaModel3D {
             self.update_ticking(&mut cx.cx());
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
-        if !self.gpu_ready.get() && !self.prefetch_queued {
+        // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -741,10 +757,16 @@ impl Control for SkiaModel3D {
         // The slots' programs are built after the first frames, wherever the model is, as games
         // build their shaders while loading: not in the frame that first shows the model (a cold
         // compile takes 70-230 ms on desktop GL, which compiles in the call).
-        if self.shaders.prepare(cx.gpu, self.materials.iter()) {
+        if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
         }
         if self.gpu_ready.get() {
+            // Slots or lights set later (an object added, a material given a slot) are built
+            // after a frame too: such a control keeps being asked.
+            if self.shaders.in_use(self.materials.iter()) {
+                return IdleGpu::Wait;
+            }
+            self.prefetch_queued = false;
             return IdleGpu::Done;
         }
         if self.scene.is_none() || !prefetch_near(cx) {
@@ -948,9 +970,11 @@ pub trait Model3DBuild: Sized {
     fn shader_size(self, width: f32, height: f32) -> Self;
 
     /// Lit by the app's lights (`Light`, at most 8 plus a sky) in place of the look's own light, the
-    /// same light math as lit 2D effects (`LIGHTS_SKSL`). Space: the model's own, x right, y toward
-    /// its front, z up, in model units. Lit: sky, diffuse and highlights; Toon: two tones from the
-    /// strongest light; Flat ignores them. No lights = the look's own light. OpenGL only so far.
+    /// same light math as lit 2D effects (`LIGHTS_SKSL`). Space: the model as framed, its center at
+    /// 0 and radius 1 (a light at [1.5, 1.5, 2.0] is above, right and in front of any model, a range
+    /// of 3 reaches past it), x right, y toward its front, z up. Lit: sky, diffuse and highlights;
+    /// Toon: two tones from the strongest light; Flat ignores them. No lights = the look's own
+    /// light. OpenGL only so far.
     fn lights(self, lights: &[Light]) -> Self;
 
     /// A custom uniform of the slots, as `SkiaShaderEffect::uniform`: 1 float for `float`, 2 for

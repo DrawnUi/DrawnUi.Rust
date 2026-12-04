@@ -131,6 +131,12 @@ impl SkiaScene3D {
         &self.errors
     }
 
+    /// Why SkSL slots or lights did not compile: one line per program, named by its object and
+    /// material (the layer's own slots unnamed). Known once the programs are built.
+    pub fn shader_error(&self) -> Option<&str> {
+        self.shaders.error()
+    }
+
     /// The main animation of an object, by name.
     pub fn current_animation(&self, object: &str) -> Option<&str> {
         let o = self.objects.iter().find(|o| o.name == object)?;
@@ -208,6 +214,14 @@ impl SkiaScene3D {
             * Mat4::from_quat(Quat::from_rotation_x(self.tilt.to_radians()) * Quat::from_rotation_y(o.facing.to_radians()))
             * Mat4::from_scale(Vec3::splat(scale))
             * Mat4::from_translation(-model.anchor)
+    }
+
+    /// Every object's material overrides with the object's and the material's names, for messages.
+    fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
+        self.objects.iter().flat_map(|o| {
+            let names = self.models[o.model].scene.materials.iter().map(move |m| format!("object '{}', material '{}'", o.name, m.name));
+            names.zip(&o.materials)
+        })
     }
 
     /// World to field space around an object (see `lights`): its tilted frame back to the ground,
@@ -304,7 +318,8 @@ impl Control for SkiaScene3D {
             self.update_ticking(&mut cx.cx());
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
-        if !self.gpu_ready.get() && !self.prefetch_queued {
+        // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials))) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -312,10 +327,16 @@ impl Control for SkiaScene3D {
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
-        if self.shaders.prepare(cx.gpu, self.objects.iter().flat_map(|o| &o.materials)) {
+        if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
         }
         if self.gpu_ready.get() {
+            // Slots or lights set later (an object added, a material given a slot) are built
+            // after a frame too: such a control keeps being asked.
+            if self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) {
+                return IdleGpu::Wait;
+            }
+            self.prefetch_queued = false;
             return IdleGpu::Done;
         }
         if self.objects.is_empty() || !super::prefetch_near(cx) {
@@ -379,7 +400,7 @@ impl SkiaScene3D {
             .collect();
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
-        self.shaders.drawn(self.objects.iter().flat_map(|o| &o.materials));
+        self.shaders.drawn(self.labeled_materials());
         let image = image?;
         self.gpu_ready.set(true);
         Some(image)

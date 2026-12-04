@@ -62,15 +62,15 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     let _ = (gpu, slots);
 }
 
-/// Why the program of these slots did not compile on this GPU context (`None`: it did, or it was
-/// not tried yet).
-pub(super) fn slots_error(slots: &Slots) -> Option<String> {
+/// The program of these slots on this GPU context: `None` = not built yet, `Some(Err)` = why it
+/// did not compile. Backends without slots have nothing to build: `Some(Ok)`.
+pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    return gl::slots_error(slots);
+    return gl::slots_state(slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let _ = slots;
-        None
+        Some(Ok(()))
     }
 }
 
@@ -425,6 +425,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         };
     }
 
+    /// glGenSamplers and glSamplerParameteri.
+    #[cfg(not(target_os = "emscripten"))]
+    type MakeSampler = (unsafe extern "system" fn(i32, *mut u32), unsafe extern "system" fn(u32, u32, i32));
+
     #[cfg(not(target_os = "emscripten"))]
     thread_local! {
         /// The GL functions of the current context, and that context's epoch.
@@ -432,6 +436,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         static API_EPOCH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
         /// glBindSampler of the current context, when it has sampler objects (GL 3.3+, GL ES 3).
         static BIND_SAMPLER: std::cell::Cell<Option<unsafe extern "system" fn(u32, u32)>> = const { std::cell::Cell::new(None) };
+        /// glGenSamplers and glSamplerParameteri of the current context, when it has them.
+        static MAKE_SAMPLER: std::cell::Cell<Option<MakeSampler>> = const { std::cell::Cell::new(None) };
     }
 
     /// Loads the GL functions for `gpu`'s context when it is another one than last time; false
@@ -447,6 +453,14 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         let at = gpu.gl_proc_address("glBindSampler");
         // SAFETY: the context's glBindSampler(unit, sampler), when it has one.
         BIND_SAMPLER.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at) }));
+        let (make, set) = (gpu.gl_proc_address("glGenSamplers"), gpu.gl_proc_address("glSamplerParameteri"));
+        // SAFETY: the context's glGenSamplers(n, out) and glSamplerParameteri(sampler, name, value).
+        MAKE_SAMPLER.set((!make.is_null() && !set.is_null()).then(|| unsafe {
+            (
+                std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(i32, *mut u32)>(make),
+                std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32, i32)>(set),
+            )
+        }));
         API.get().is_some()
     }
 
@@ -455,25 +469,63 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         true
     }
 
+    /// The sampler slots read their children with: linear, no mipmaps, clamped, as 2D effects
+    /// sample (a texture shared with a material keeps its own mipmaps and repeat). 0 when the
+    /// context has no sampler objects. Makes no binding.
+    fn child_sampler() -> u32 {
+        const PARAMS: [(u32, i32); 4] = [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)];
+        let mut sampler = 0;
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn glGenSamplers(n: i32, out: *mut u32);
+                fn glSamplerParameteri(sampler: u32, name: u32, value: i32);
+            }
+            // SAFETY: WebGL2 has sampler objects; one made and set up.
+            unsafe {
+                glGenSamplers(1, &mut sampler);
+                for (name, value) in PARAMS {
+                    glSamplerParameteri(sampler, name, value);
+                }
+            }
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some((make, set)) = MAKE_SAMPLER.get() {
+            // SAFETY: loaded with this context's functions (`load_api`); one made and set up.
+            unsafe {
+                make(1, &mut sampler);
+                for (name, value) in PARAMS {
+                    set(sampler, name, value);
+                }
+            }
+        }
+        sampler
+    }
+
+    /// Binds `sampler` on texture unit `unit` (0 = none), when the context has sampler objects.
+    fn bind_sampler(unit: u32, sampler: u32) {
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn glBindSampler(unit: u32, sampler: u32);
+            }
+            // SAFETY: WebGL2 has sampler objects; a sampler of this context or none.
+            unsafe { glBindSampler(unit, sampler) };
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some(bind) = BIND_SAMPLER.get() {
+            // SAFETY: loaded with this context's functions (`load_api`); a sampler of this context or none.
+            unsafe { bind(unit, sampler) };
+        }
+    }
+
     /// Unbinds the sampler object on texture unit `unit`: Skia draws its images through
     /// sampler objects and leaves one bound, and a bound sampler overrides the texture's own
     /// filtering, so the models' mipmaps, trilinear filter and anisotropy were ignored (Skia's
     /// nearest sampling: stepped edges inside textures). Skia binds its own again after our pass.
     /// A context without sampler objects (GL before 3.3) has nothing bound.
     fn unbind_sampler(unit: u32) {
-        #[cfg(target_os = "emscripten")]
-        {
-            unsafe extern "C" {
-                fn glBindSampler(unit: u32, sampler: u32);
-            }
-            // SAFETY: WebGL2 has sampler objects; no sampler.
-            unsafe { glBindSampler(unit, 0) };
-        }
-        #[cfg(not(target_os = "emscripten"))]
-        if let Some(bind) = BIND_SAMPLER.get() {
-            // SAFETY: loaded with this context's functions (`load_api`); no sampler.
-            unsafe { bind(unit, 0) };
-        }
+        bind_sampler(unit, 0);
     }
 
     gl_api! {
@@ -717,6 +769,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
         /// Images put on materials from code (`set_material_image`), by their pixels' address.
         images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, u32)>,
+        /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
+        /// (a texture shared with a material keeps its own mipmaps and repeat).
+        child_sampler: u32,
     }
 
     thread_local! {
@@ -853,7 +908,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         }
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
-            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
+            let child_sampler = child_sampler();
+            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler }
         })
     }
 
@@ -874,9 +930,13 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         CONTEXT.with_borrow_mut(|slot| ensure_slots(context(slot, epoch), slots));
     }
 
-    /// Why the program of these slots did not compile on the current context.
-    pub(in super::super) fn slots_error(slots: &Slots) -> Option<String> {
-        CONTEXT.with_borrow(|c| c.as_ref()?.slotted.get(slots)?.as_ref().err().cloned())
+    /// The program of these slots on the current context (`super::slots_state`); no GL context
+    /// at all (Android on Vulkan) has nothing to build.
+    pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
+        CONTEXT.with_borrow(|c| match c {
+            None => Some(Ok(())),
+            Some(c) => c.slotted.get(slots).map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
+        })
     }
 
     /// How sharp a texture stays seen at a slant (anisotropic filtering, up to 8 samples); 0 when the
@@ -1167,7 +1227,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 let units = shaders.images.len() as u32;
                 for k in (0..=units).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
-                    unbind_sampler(1 + k);
+                    bind_sampler(1 + k, context.child_sampler);
                     let texture = shaders.images.get(k as usize).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
                     glBindTexture(TEXTURE_2D, texture);
                 }
@@ -1281,6 +1341,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 for k in (0..=units).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     glBindTexture(TEXTURE_2D, 0);
+                    bind_sampler(1 + k, 0);
                 }
                 glActiveTexture(TEXTURE0);
                 glBindTexture(TEXTURE_2D, 0);

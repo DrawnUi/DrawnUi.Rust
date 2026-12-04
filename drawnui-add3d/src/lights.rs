@@ -7,7 +7,8 @@
 //! Field space, in points: x right, y down the field (toward the viewer: nearer), z = height above
 //! the ground. A `SkiaScene3D` places its objects in its own points, so its field space is its
 //! layer's points; 2D layers over the same field use the same numbers. A `SkiaModel3D` takes its
-//! lights in its model's space with the same axes: x right, y toward the front, z up.
+//! lights around the model as framed (center 0, radius 1) with the same axes: x right, y toward its
+//! front, z up.
 
 use drawnui::prelude::*;
 use drawnui::skia::Color;

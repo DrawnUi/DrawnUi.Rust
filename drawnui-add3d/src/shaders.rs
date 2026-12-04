@@ -65,7 +65,7 @@ pub(super) struct ShaderState {
     pub(super) time: f32,
     pub(super) uniforms: Vec<(String, Vec<f32>)>,
     pub(super) images: Vec<(String, Texture3D)>,
-    /// Why a program did not compile (filled after a draw or `prepare` tried it).
+    /// Why programs did not compile (filled after a draw or `prepare` tried them).
     error: OnceCell<String>,
     /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
     ready: Cell<bool>,
@@ -133,16 +133,17 @@ impl ShaderState {
         }
     }
 
-    /// The slots of every surface drawn: the model's, and each material's over them.
-    fn programs<'a>(&self, materials: impl Iterator<Item = &'a MaterialOverride>) -> Vec<Slots> {
-        let mut all = Vec::new();
+    /// The slots of every surface drawn: the model's, and each material's over them, with who
+    /// asked for them first (`None` = the control).
+    fn programs<'a>(&self, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) -> Vec<(Slots, Option<String>)> {
+        let mut all: Vec<(Slots, Option<String>)> = Vec::new();
         if !self.slots.is_empty() {
-            all.push(self.slots.clone());
+            all.push((self.slots.clone(), None));
         }
-        for m in materials.filter(|m| !m.shaders.is_empty()) {
+        for (label, m) in materials.filter(|(_, m)| !m.shaders.is_empty()) {
             let slots = self.slots.with(&m.shaders);
-            if !all.contains(&slots) {
-                all.push(slots);
+            if !all.iter().any(|(s, _)| *s == slots) {
+                all.push((slots, Some(label)));
             }
         }
         all
@@ -152,35 +153,54 @@ impl ShaderState {
         self.slots.animates() || materials.any(|m| m.shaders.animates())
     }
 
+    /// Slots or lights on the control or a material: its programs are watched for after frames.
+    pub(super) fn in_use<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+        !self.slots.is_empty() || materials.any(|m| !m.shaders.is_empty())
+    }
+
     /// Every program not built yet is built now; true when one was.
-    pub(super) fn prepare<'a>(&self, gpu: &mut Gpu, materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+    pub(super) fn prepare<'a>(&self, gpu: &mut Gpu, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) -> bool {
         if self.ready.get() {
             return false;
         }
         let programs = self.programs(materials);
-        for slots in &programs {
+        for (slots, _) in &programs {
             render::prepare_slots(gpu, slots);
         }
         self.checked(&programs);
         !programs.is_empty()
     }
 
-    /// After a draw: the programs exist on the GPU now; a compile error is kept for `error`.
-    pub(super) fn drawn<'a>(&self, materials: impl Iterator<Item = &'a MaterialOverride>) {
+    /// After a draw: the programs it built exist on the GPU now; the compile errors are kept for
+    /// `error`. Programs of surfaces not drawn (hidden objects) are left to `prepare`.
+    pub(super) fn drawn<'a>(&self, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) {
         if !self.ready.get() {
             self.checked(&self.programs(materials));
         }
     }
 
-    fn checked(&self, programs: &[Slots]) {
+    /// Ready once every program is built; then the errors of all that failed, each named.
+    fn checked(&self, programs: &[(Slots, Option<String>)]) {
+        let states: Vec<_> = programs.iter().map(|(slots, _)| render::slots_state(slots)).collect();
+        if !states.iter().all(Option::is_some) {
+            return;
+        }
         self.ready.set(true);
-        if self.error.get().is_none()
-            && let Some(why) = programs.iter().find_map(render::slots_error)
-        {
-            let _ = self.error.set(why);
+        let why: Vec<String> = programs
+            .iter()
+            .zip(&states)
+            .filter_map(|((_, label), state)| match state {
+                Some(Err(log)) => Some(label.as_ref().map_or_else(|| log.trim().to_string(), |l| format!("{l}: {}", log.trim()))),
+                _ => None,
+            })
+            .collect();
+        if !why.is_empty() {
+            let _ = self.error.set(why.join("
+"));
         }
     }
 
+    /// Why programs did not compile: one line per program, named by its material.
     pub(super) fn error(&self) -> Option<&str> {
         self.error.get().map(String::as_str)
     }
