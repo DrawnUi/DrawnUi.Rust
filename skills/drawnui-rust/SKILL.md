@@ -190,6 +190,16 @@ Runs started by scripts or test tools while someone works at the machine: set
 without taking the keyboard or flashing in the taskbar, and draws as usual. Without it an app
 takes the foreground when it opens, as any app does.
 
+Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was drawn, as Chrome
+runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
+changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
+record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
+
+Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was drawn, as Chrome
+runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
+changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
+record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
+
 ## Linux build
 
 The desktop host of Windows: winit (X11 and Wayland) + glutin, OpenGL. Packages (Ubuntu names):
@@ -1036,7 +1046,13 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   (the page's thread in the browser): short, no locks, no allocation. Drop the handle to remove it.
 - Streams and generators run at `audio.sample_rate()`; `audio.speakers()` is the output's channel
   count. `audio.set_volume` is the master volume.
-- Pause in the background: `.on_visibility_changed(|app: &mut App, visible, _cx| app.audio.set_paused(!visible))`.
+- Sound plays on its own thread and needs no frames: it keeps playing while the window is minimized,
+  covered or in a hidden tab, where DrawnUI draws no frames and the CPU rests. Work that must go on
+  then (a player moving to the next track, an emulator making its sound) runs off the frame loop, on a
+  thread or inside a generator; frame loops and game loops stop with the frames.
+- Visibility reports a minimized desktop window too, so pausing there silences a music player.
+  Pause where the platform expects it (phones), e.g.
+  `.on_visibility_changed(|app: &mut App, visible, _cx| if cfg!(any(target_os = "android", target_os = "ios")) { app.audio.set_paused(!visible) })`.
   When the playing device goes away (headphones unplugged), the output opens the default device again.
 - Browser: sound may start only after the user's first click, tap or key on the page. The output
   opens its audio inside that gesture, at 48000 Hz stereo, with a clean console; until then

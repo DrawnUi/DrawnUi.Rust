@@ -342,6 +342,11 @@ pub trait App {
     fn gpu_backend(&self) -> GpuBackend {
         GpuBackend::Auto
     }
+    /// Desktop OpenGL: let Skia reorder the frame's GPU work (`Ui::gpu_reorder`); the host asks
+    /// once, before it makes its GPU context.
+    fn gpu_reorder(&self) -> bool {
+        false
+    }
     /// The canvas background (`Ui::background`): a host that owns a native window paints the
     /// surface behind the canvas with it, so nothing of another color shows before the first frame.
     fn background(&self) -> skia::Color {

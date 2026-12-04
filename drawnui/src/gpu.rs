@@ -74,6 +74,12 @@ pub struct VulkanHandles {
 // ponytail: one counter for the process (one window); a serial travels as the finished proc's
 // context pointer, 32 bits on 32-bit targets (two years of frames at 60 Hz).
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+/// `Ui::gpu_reorder`: desktop GL contexts made from now on let Skia reorder GPU work.
+static GL_REORDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_gl_reorder(on: bool) {
+    GL_REORDER.store(on, Ordering::Relaxed);
+}
 static COMPLETED_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Skia's finished proc: the GPU ran the frame whose serial is `context`.
@@ -120,10 +126,11 @@ impl Gpu {
         #[allow(unused_mut)]
         let mut options = gpu::ContextOptions::new();
         // Desktop GL (Windows, Linux): Skia keeps its GPU work in the order it was drawn, as Chrome
-        // runs it. Reordered, a desktop GL driver left stale pixels in Image caches recorded in the
-        // same frame while their size kept changing.
+        // runs it, unless the app asked for reordering (`Ui::gpu_reorder`). Reordered, a desktop GL
+        // driver left stale pixels in Image caches recorded in the same frame while their size
+        // kept changing.
         #[cfg(not(any(target_os = "android", target_os = "emscripten")))]
-        {
+        if !GL_REORDER.load(Ordering::Relaxed) {
             options.reduce_ops_task_splitting = skia_safe::gpu::ganesh::context_options::Enable::No;
         }
         let ctx = gpu::direct_contexts::make_gl(interface, Some(&options))?;

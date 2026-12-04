@@ -358,6 +358,8 @@ pub struct Ui<S: 'static> {
     rendering_mode: RenderingModeType,
     /// The GPU API, read by the host before its window has a surface.
     gpu_backend: GpuBackend,
+    /// Desktop OpenGL: Skia may reorder the frame's GPU work (`gpu_reorder`).
+    gpu_reorder: bool,
     /// DrawnUI `Canvas.Gestures`, read by the browser host at start.
     gestures: GesturesMode,
     input: VecDeque<PointerInput>,
@@ -576,6 +578,7 @@ impl<S: 'static> Ui<S> {
             background: Color::TRANSPARENT,
             rendering_mode: RenderingModeType::Accelerated,
             gpu_backend: GpuBackend::Auto,
+            gpu_reorder: false,
             gestures: GesturesMode::Enabled,
             input: VecDeque::new(),
             recognizer: Recognizer::default(),
@@ -715,6 +718,17 @@ impl<S: 'static> Ui<S> {
     /// (`gl` or `vulkan`, `adb shell setprop`) overrides it, for tests and benchmarks.
     pub fn gpu_backend(mut self, backend: GpuBackend) -> Self {
         self.gpu_backend = backend;
+        self
+    }
+
+    /// Desktop OpenGL (Windows, Linux): lets Skia reorder the GPU work of a frame to draw it in
+    /// fewer passes (Skia's `reduceOpsTaskSplitting`). Off by default: the work runs in the order
+    /// it was drawn, as Chrome runs Skia, because some GL drivers then leave stale pixels in
+    /// Image caches recorded again while their size changes. On, frames that record many Image
+    /// caches at once take about 1 ms less (measured on a 1000-icon grid resized every frame).
+    /// Other GPU APIs and the browser always use Skia's default. Read once, before the first frame.
+    pub fn gpu_reorder(mut self, on: bool) -> Self {
+        self.gpu_reorder = on;
         self
     }
 
@@ -4087,6 +4101,10 @@ impl<S: 'static> App for Ui<S> {
 
     fn gpu_backend(&self) -> GpuBackend {
         self.gpu_backend
+    }
+
+    fn gpu_reorder(&self) -> bool {
+        self.gpu_reorder
     }
 
     fn background(&self) -> crate::skia::Color {

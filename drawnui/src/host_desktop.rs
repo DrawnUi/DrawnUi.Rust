@@ -353,6 +353,7 @@ impl Desktop {
         exe_icon(&window);
         #[cfg(target_os = "linux")]
         file_icon(&window);
+        crate::gpu::set_gl_reorder(app.gpu_reorder());
         let gpu = presenter.gpu();
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         let pacing = Pacing::new(&window);
