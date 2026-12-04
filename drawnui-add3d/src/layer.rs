@@ -354,7 +354,7 @@ impl SkiaScene3D {
             .zip(&hidden)
             .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials })
             .collect();
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, glow: None };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)?;
         self.gpu_ready.set(true);
         Some(image)

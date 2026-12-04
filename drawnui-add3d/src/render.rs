@@ -31,6 +31,29 @@ pub(super) struct Style {
     pub(super) outline_color: [f32; 4],
     /// Smooth edges: drawn multisampled, then resolved into the control's texture.
     pub(super) antialias: bool,
+    /// An SkSL glow over the lit surface (`SkiaModel3D::glow`); `None` draws with the plain shader.
+    pub(super) glow: Option<Glow>,
+}
+
+/// A glow slot: a DrawnUI SkSL effect (`half4 main(float2 fragCoord)`) evaluated at the surface's
+/// texture coordinate times `size`, its color added to the lit surface (OpenGL only so far).
+pub(super) struct Glow {
+    pub(super) source: Rc<str>,
+    /// The slot's virtual size: `fragCoord` = uv * size, `iResolution` = size.
+    pub(super) size: [f32; 2],
+    /// `iTime`, seconds.
+    pub(super) time: f32,
+}
+
+/// Why the glow did not compile on this GPU context (`None`: it did, or it was not tried yet).
+pub(super) fn glow_error(source: &str) -> Option<String> {
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    return gl::glow_error(source);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = source;
+        None
+    }
 }
 
 /// Samples for smooth edges: 4, or the most the device has below that; 0 = none (fewer than 2).
@@ -221,6 +244,49 @@ void main() {
     }
     o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
 }";
+
+    /// SkSL's names in GLSL, for a glow slot: the user's text compiles as written. Its `main` is
+    /// renamed to `dui_glow` around it; add3d's own names start with `u_`, `v_`, `a_`, `o_` or `dui_`,
+    /// which SkSL slot code does not use. `half` is full float: SkSL only promises "at least mediump".
+    const SKSL_PRELUDE: &str = "
+#define half float
+#define half2 vec2
+#define half3 vec3
+#define half4 vec4
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
+#define float2x2 mat2
+#define float3x3 mat3
+#define float4x4 mat4
+#define half2x2 mat2
+#define half3x3 mat3
+#define half4x4 mat4
+float saturate(float x) { return clamp(x, 0.0, 1.0); }
+vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
+vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
+vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
+uniform vec2 u_glow_size;
+#define main dui_glow
+";
+
+    /// The fragment shader with a glow slot: `FS` in full float, the SkSL function placed before
+    /// its `main`, its color (premultiplied, as Skia's) added to the lit color.
+    fn glow_fs(sksl: &str) -> String {
+        FS.replacen("precision mediump float;", "precision highp float;", 1)
+            .replacen("void main() {", &format!("{SKSL_PRELUDE}#line 1\n{sksl}\n#undef main\nvoid main() {{"), 1)
+            .replacen(
+                "o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);",
+                "vec4 dui_g = dui_glow(v_uv * u_glow_size);\n    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);",
+                1,
+            )
+    }
 
     /// The GL functions: linked in on the web, loaded from the context elsewhere
     /// (`Gpu::gl_proc_address`) into a table the same names call through.
@@ -446,17 +512,25 @@ void main() {
 
     /// Logs a shader that did not compile.
     fn check(s: u32) -> u32 {
+        if let Some(log) = failed(s) {
+            eprintln!("SkiaModel3D shader: {log}");
+        }
+        s
+    }
+
+    /// Why a shader did not compile; `None` when it did.
+    fn failed(s: u32) -> Option<String> {
         // SAFETY: as `compile`.
         unsafe {
             let mut ok = 0;
             glGetShaderiv(s, 0x8B81, &mut ok);
-            if ok == 0 {
-                let mut log = vec![0u8; 1024];
-                let mut n = 0;
-                glGetShaderInfoLog(s, 1024, &mut n, log.as_mut_ptr());
-                eprintln!("SkiaModel3D shader: {}", String::from_utf8_lossy(&log[..n.max(0) as usize]));
+            if ok != 0 {
+                return None;
             }
-            s
+            let mut log = vec![0u8; 1024];
+            let mut n = 0;
+            glGetShaderInfoLog(s, 1024, &mut n, log.as_mut_ptr());
+            Some(String::from_utf8_lossy(&log[..n.max(0) as usize]).into_owned())
         }
     }
 
@@ -512,11 +586,25 @@ void main() {
         textures: Vec<u32>,
     }
 
+    /// A program with a glow slot, and where its SkSL's standard inputs are (-1: not declared).
+    struct GlowProgram {
+        program: u32,
+        uniforms: Uniforms,
+        size: i32,
+        time: i32,
+        resolution: i32,
+        image_resolution: i32,
+        offset: i32,
+        mouse: i32,
+    }
+
     /// The GL objects of one context: the program and the models uploaded to it.
     struct Context {
         epoch: u32,
         program: u32,
         uniforms: Uniforms,
+        /// Programs with a glow slot, by SkSL text; `Err` = why it did not compile.
+        glows: HashMap<Rc<str>, Result<GlowProgram, String>>,
         // ponytail: a model whose scene is gone keeps its GL objects until the context goes; delete
         // them when apps load and drop many different models.
         models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
@@ -575,8 +663,19 @@ void main() {
             if ok == 0 {
                 eprintln!("SkiaModel3D: the shader program did not link");
             }
-            let loc = |name: &str| glGetUniformLocation(program, format!("{name}\0").as_ptr());
-            let uniforms = Uniforms {
+            (program, uniforms(program))
+        }
+    }
+
+    fn location(program: u32, name: &str) -> i32 {
+        // SAFETY: as `compile`; a NUL-terminated name.
+        unsafe { glGetUniformLocation(program, format!("{name}\0").as_ptr()) }
+    }
+
+    fn uniforms(program: u32) -> Uniforms {
+        let loc = |name: &str| location(program, name);
+        {
+            Uniforms {
                 model: loc("u_model"),
                 view_proj: loc("u_view_proj"),
                 joints: loc("u_joints"),
@@ -592,9 +691,43 @@ void main() {
                 viewport: loc("u_viewport"),
                 outline_pass: loc("u_outline_pass"),
                 outline_color: loc("u_outline_color"),
-            };
-            (program, uniforms)
+            }
         }
+    }
+
+    /// The program with this SkSL glow, compiled and linked now; `Err` = the GL's log.
+    fn glow_program(sksl: &str) -> Result<GlowProgram, String> {
+        let fs_source = glow_fs(sksl);
+        // SAFETY: as `compile`.
+        unsafe {
+            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &fs_source));
+            let program = glCreateProgram();
+            glAttachShader(program, vs);
+            glAttachShader(program, fs);
+            glLinkProgram(program);
+            let mut ok = 0;
+            glGetProgramiv(program, 0x8B82, &mut ok);
+            if let Some(log) = failed(fs).or_else(|| (ok == 0).then(|| "the glow program did not link".to_string())) {
+                eprintln!("SkiaModel3D glow: {log}");
+                return Err(log);
+            }
+            let loc = |name: &str| location(program, name);
+            Ok(GlowProgram {
+                uniforms: uniforms(program),
+                size: loc("u_glow_size"),
+                time: loc("iTime"),
+                resolution: loc("iResolution"),
+                image_resolution: loc("iImageResolution"),
+                offset: loc("iOffset"),
+                mouse: loc("iMouse"),
+                program,
+            })
+        }
+    }
+
+    /// Why this glow did not compile on the current context.
+    pub(in super::super) fn glow_error(sksl: &str) -> Option<String> {
+        CONTEXT.with_borrow(|c| c.as_ref()?.glows.get(sksl)?.as_ref().err().cloned())
     }
 
     /// How sharp a texture stays seen at a slant (anisotropic filtering, up to 8 samples); 0 when the
@@ -791,8 +924,13 @@ void main() {
             }
             let context = slot.get_or_insert_with(|| {
                 let (program, uniforms) = program();
-                Context { epoch, program, uniforms, models: HashMap::new(), images: HashMap::new() }
+                Context { epoch, program, uniforms, glows: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
             });
+            if let Some(glow) = &style.glow
+                && !context.glows.contains_key(&glow.source)
+            {
+                context.glows.insert(glow.source.clone(), glow_program(&glow.source));
+            }
             for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
                 image_texture(context, image);
             }
@@ -804,7 +942,8 @@ void main() {
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
-            let u = &context.uniforms;
+            let glow = style.glow.as_ref().and_then(|g| Some((g, context.glows.get(&g.source)?.as_ref().ok()?)));
+            let (program, u) = glow.map_or((context.program, &context.uniforms), |(_, p)| (p.program, &p.uniforms));
             // SAFETY: as `shader`. Skia's GL state is reset below.
             unsafe {
                 glBindFramebuffer(FRAMEBUFFER, frame);
@@ -821,7 +960,15 @@ void main() {
                 glDepthFunc(LESS);
                 glFrontFace(CCW);
                 glCullFace(BACK);
-                glUseProgram(context.program);
+                glUseProgram(program);
+                if let Some((g, p)) = glow {
+                    glUniform2f(p.size, g.size[0], g.size[1]);
+                    glUniform1f(p.time, g.time);
+                    glUniform2f(p.resolution, g.size[0], g.size[1]);
+                    glUniform2f(p.image_resolution, g.size[0], g.size[1]);
+                    glUniform2f(p.offset, 0.0, 0.0);
+                    glUniform4fv(p.mouse, 1, [0f32; 4].as_ptr());
+                }
                 glUniformMatrix4fv(u.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
                 glUniform3fv(u.light, 1, light.to_array().as_ptr());
                 glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());

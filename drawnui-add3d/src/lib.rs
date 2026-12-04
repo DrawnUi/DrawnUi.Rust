@@ -42,7 +42,7 @@ pub enum Look {
 }
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use glam::{Mat4, Quat, Vec3};
@@ -212,6 +212,19 @@ pub struct SkiaModel3D {
     source: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
+    /// The SkSL glow slot (`glow`), its virtual size and its `iTime` now.
+    glow: Option<Rc<str>>,
+    glow_size: (f32, f32),
+    glow_time: f32,
+    /// Why the glow did not compile (filled at the first draw that tried it).
+    glow_error: OnceCell<String>,
+}
+
+thread_local! {
+    /// When the first glow frame of the app was, ms: every glow's `iTime` counts from it.
+    // ponytail: own start; take DrawnUI's shader time start (2D `animate_shaders`) once the core
+    // exposes it, so 2D and 3D shaders run in the same phase.
+    static GLOW_ORIGIN_MS: Cell<Option<f64>> = const { Cell::new(None) };
 }
 
 impl SkiaModel3D {
@@ -292,6 +305,10 @@ impl SkiaModel3D {
             source: None,
             load_state: LoadState3D::Ready,
             on_load_state: None,
+            glow: None,
+            glow_size: (512.0, 512.0),
+            glow_time: 0.0,
+            glow_error: OnceCell::new(),
         };
         let mut build = Build::new(model);
         let id = build.id();
@@ -359,9 +376,14 @@ impl SkiaModel3D {
         Some(self.scene.as_ref()?.animations.get(self.player.main?.animation)?.name.as_str())
     }
 
-    /// The file could not be read: why (`None` when it was).
+    /// The file could not be read, or the glow did not compile: why (`None` when all is well).
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().or(self.glow_error.get().map(String::as_str))
+    }
+
+    /// The glow moves with time: its SkSL reads `iTime`.
+    fn glow_animates(&self) -> bool {
+        self.glow.as_ref().is_some_and(|g| g.contains("iTime"))
     }
 
     fn animation_named(&self, name: &str) -> Option<usize> {
@@ -387,7 +409,7 @@ impl SkiaModel3D {
 
     fn wants_frames(&self) -> bool {
         let flinging = self.fling_speed != (0.0, 0.0);
-        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.player.busy() || self.glide.is_some() || flinging);
+        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.glow_animates() || self.player.busy() || self.glide.is_some() || flinging);
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
         !self.events.is_empty() || (self.scene.is_some() && (moving || unreported))
     }
@@ -606,6 +628,11 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         model.off_screen = off_screen;
         if !off_screen {
             model.advance(delta);
+            if model.glow_animates() {
+                let origin = GLOW_ORIGIN_MS.get().unwrap_or(time_ms);
+                GLOW_ORIGIN_MS.set(Some(origin));
+                model.glow_time = ((time_ms - origin) / 1000.0) as f32;
+            }
         }
         let events = std::mem::take(&mut model.events);
         let mut touched = false;
@@ -676,9 +703,17 @@ impl SkiaModel3D {
         let pose = scene.world(&self.locals(scene));
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias };
+        let glow = self.glow.as_ref().map(|source| render::Glow { source: source.clone(), size: [self.glow_size.0, self.glow_size.1], time: self.glow_time });
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, glow };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)?;
+        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        if let Some(source) = &self.glow
+            && self.glow_error.get().is_none()
+            && let Some(why) = render::glow_error(source)
+        {
+            let _ = self.glow_error.set(why);
+        }
+        let image = image?;
         self.gpu_ready.set(true);
         Some(image)
     }
@@ -884,6 +919,19 @@ pub trait Model3DBuild: Sized {
     /// 28 more bytes of GPU memory per pixel of the control; the CPU time stays the same.
     fn antialias(self, on: bool) -> Self;
 
+    /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
+    /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
+    /// `fragCoord` = the surface's texture coordinate times `glow_size` (y down, as in 2D);
+    /// `iResolution` / `iImageResolution` = `glow_size`, `iTime` = seconds (the model asks for
+    /// frames while the text reads it), `iOffset` and `iMouse` = 0. Portable SkSL: no `uniform shader`
+    /// children, loops with constant bounds, no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`.
+    /// A text that does not compile draws the model without glow and is reported by `error`.
+    /// OpenGL (Windows, Linux) only so far; other backends draw without it.
+    fn glow(self, sksl: impl Into<String>) -> Self;
+
+    /// The glow's virtual size, its `fragCoord` range over the texture (512 x 512 by default).
+    fn glow_size(self, width: f32, height: f32) -> Self;
+
     /// Two fingers pinch to zoom, and the wheel with Ctrl (Cmd) or a touchpad pinch zooms; a plain
     /// wheel always goes to the scroll around it. Off by default.
     fn pinch_zoom(self, on: bool) -> Self;
@@ -1008,6 +1056,16 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn antialias(mut self, on: bool) -> Self {
         self.control_mut().antialias = on;
+        self
+    }
+
+    fn glow(mut self, sksl: impl Into<String>) -> Self {
+        self.control_mut().glow = Some(sksl.into().into());
+        self
+    }
+
+    fn glow_size(mut self, width: f32, height: f32) -> Self {
+        self.control_mut().glow_size = (width, height);
         self
     }
 
@@ -1158,6 +1216,12 @@ pub trait Model3DSet {
     /// Smooth edges on or off (see `Model3DBuild::antialias`).
     fn set_antialias(&mut self, on: bool);
 
+    /// See `Model3DBuild::glow`; `None` = no glow, the plain shader.
+    fn set_glow(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::glow_size`.
+    fn set_glow_size(&mut self, width: f32, height: f32);
+
     /// Distance to the model: 1 = it fits, less = closer. Becomes the home zoom.
     fn set_zoom(&mut self, zoom: f32);
 
@@ -1293,6 +1357,19 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_antialias(&mut self, on: bool) {
         self.control_mut().antialias = on;
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_glow(&mut self, sksl: Option<&str>) {
+        let model = self.control_mut();
+        model.glow = sksl.map(Rc::from);
+        model.glow_error = OnceCell::new();
+        // APPLY: the frame loop starts or stops with `iTime`.
+        self.mark(Dirty::DRAW_APPLY);
+    }
+
+    fn set_glow_size(&mut self, width: f32, height: f32) {
+        self.control_mut().glow_size = (width, height);
         self.mark(Dirty::DRAW);
     }
 
