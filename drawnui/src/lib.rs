@@ -527,8 +527,9 @@ static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomi
 static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// GPU memory Skia may keep for uploaded pictures, caches and other GPU resources (its resource
-/// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 12 screens of 4-byte
-/// pixels, the rule Android's own UI renderer uses (screen area x 48); 0: Skia's own default
+/// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 6 screens of 4-byte
+/// pixels (screen area x 24; Android's own UI renderer uses 12, and measured on an Android phone 6
+/// keeps the same frames and placeholders with about half the GPU memory); 0: Skia's own default
 /// (256 MB); above 0: that many bytes. The screen is the largest area the app can draw in: the
 /// monitor the window is on, the browser's screen, a phone's screen without its system bars. Every
 /// GPU host applies it at its next frame, and again when that changes (another monitor).
@@ -546,7 +547,7 @@ pub fn gpu_resource_cache_bytes() -> i64 {
 pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
     match gpu_resource_cache_bytes() {
         setting if setting >= 0 => setting as u64,
-        _ => screen_pixels * 4 * 12,
+        _ => screen_pixels * 4 * 6,
     }
 }
 

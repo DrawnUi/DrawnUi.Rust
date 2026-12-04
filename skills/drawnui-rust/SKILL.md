@@ -556,10 +556,11 @@ off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before
 loads), `Images::clear_disk_cache()` (all on `drawnui::Images`).
 
 GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
-12 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor
-its window is on, the browser's screen, a phone's screen without its system bars): about 113 MB on
-a 1080 x 2186 phone area, 168 MB on a 2560 x 1440 monitor. What lies past it that
-nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
+6 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
+window is on, the browser's screen, a phone's screen without its system bars): 54 MB on a
+1080 x 2186 phone area, 84 MB on a 2560 x 1440 monitor. Android's own UI renderer uses 12;
+measured on an Android phone, 6 keeps the same frames and placeholders with about half the GPU
+memory. What lies past the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
 Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
 ## Cache types
