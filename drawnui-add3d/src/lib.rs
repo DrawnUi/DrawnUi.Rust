@@ -220,13 +220,6 @@ pub struct SkiaModel3D {
     glow_error: OnceCell<String>,
 }
 
-thread_local! {
-    /// When the first glow frame of the app was, ms: every glow's `iTime` counts from it.
-    // ponytail: own start; take DrawnUI's shader time start (2D `animate_shaders`) once the core
-    // exposes it, so 2D and 3D shaders run in the same phase.
-    static GLOW_ORIGIN_MS: Cell<Option<f64>> = const { Cell::new(None) };
-}
-
 impl SkiaModel3D {
     /// A model made in code (`Model3D`): smooth shapes, flat colors. Same as `new` otherwise.
     pub fn from_model(model: &Model3D) -> Build<SkiaModel3D> {
@@ -629,9 +622,8 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         if !off_screen {
             model.advance(delta);
             if model.glow_animates() {
-                let origin = GLOW_ORIGIN_MS.get().unwrap_or(time_ms);
-                GLOW_ORIGIN_MS.set(Some(origin));
-                model.glow_time = ((time_ms - origin) / 1000.0) as f32;
+                // The app's shader time: 2D effects and the glow run in step.
+                model.glow_time = cx.shader_time(time_ms);
             }
         }
         let events = std::mem::take(&mut model.events);
