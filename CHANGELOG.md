@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.7.1 (crates.io, 2026-12-04)
+
+### Changed
+
+- Browser: what a finger tap changes is on screen at once in Safari and every WebKit browser. Apps
+  ship the new `drawnui_host.js` with their build. (f2e48d2)
+
 ## 1.7.0 (crates.io, 2026-12-04)
 
 ### Added
