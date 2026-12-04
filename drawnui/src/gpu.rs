@@ -117,7 +117,16 @@ impl Gpu {
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub(crate) fn new_gl(interface: gpu::gl::Interface) -> Option<Self> {
-        let ctx = gpu::direct_contexts::make_gl(interface, None)?;
+        #[allow(unused_mut)]
+        let mut options = gpu::ContextOptions::new();
+        // Desktop GL (Windows, Linux): Skia keeps its GPU work in the order it was drawn, as Chrome
+        // runs it. Reordered, a desktop GL driver left stale pixels in Image caches recorded in the
+        // same frame while their size kept changing.
+        #[cfg(not(any(target_os = "android", target_os = "emscripten")))]
+        {
+            options.reduce_ops_task_splitting = skia_safe::gpu::ganesh::context_options::Enable::No;
+        }
+        let ctx = gpu::direct_contexts::make_gl(interface, Some(&options))?;
         Some(Self::with(Some(ctx), 0))
     }
 
