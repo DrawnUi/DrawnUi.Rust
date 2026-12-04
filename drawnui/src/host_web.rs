@@ -214,8 +214,18 @@ pub extern "C" fn dui_run_due(s: *mut WebState, time_ms: f64) -> f64 {
 pub extern "C" fn dui_resize(s: *mut WebState, width: i32, height: i32, scale: f32) {
     let s = state(s);
     (s.width, s.height, s.scale) = (width, height, scale);
-    // The canvas, the area the app draws in: the GPU resource cache budget follows it.
-    crate::set_screen_pixels(width.max(0) as u32, height.max(0) as u32);
+    // The browser's screen in device pixels, the largest the canvas can get: the GPU resource
+    // cache budget's area (a small canvas in a page still gets a screen's budget).
+    unsafe extern "C" {
+        fn emscripten_get_screen_size(width: *mut i32, height: *mut i32);
+        fn emscripten_get_device_pixel_ratio() -> f64;
+    }
+    let (mut w, mut h) = (0, 0);
+    let ratio = unsafe {
+        emscripten_get_screen_size(&mut w, &mut h);
+        emscripten_get_device_pixel_ratio()
+    };
+    crate::set_screen_pixels((w as f64 * ratio) as u32, (h as f64 * ratio) as u32);
     s.surface = surface(&mut s.gpu, s.cpu.is_some(), width, height);
 }
 

@@ -324,10 +324,14 @@ fn system_theme(theme: winit::window::Theme) -> crate::SystemTheme {
     }
 }
 
-/// The app's drawable area in pixels, for the GPU resource cache budget
-/// (`set_gpu_resource_cache_bytes`): the window (on iOS its safe area; Android takes the system
-/// bars off once it knows them, `report_safe_area`).
+/// The largest area the app can draw in, pixels, for the GPU resource cache budget
+/// (`set_gpu_resource_cache_bytes`); it stays the same while the window is resized. Desktop: the
+/// monitor the window is on (the window when the system names none). iOS: the window's safe area,
+/// the screen's. Android: the window, until `report_safe_area` takes the system bars off.
 fn report_screen(window: &Window) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let size = window.current_monitor().map(|monitor| monitor.size()).filter(|s| s.width > 0 && s.height > 0).unwrap_or_else(|| window.inner_size());
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     let size = window.inner_size();
     crate::set_screen_pixels(size.width, size.height);
 }
@@ -2550,14 +2554,18 @@ impl ApplicationHandler<Arrived> for Desktop {
             }
             // The app window moved: popup windows close, as native menus do (they would stay where
             // they were).
-            WindowEvent::Moved(_) => self.close_popups(),
+            WindowEvent::Moved(_) => {
+                self.close_popups();
+                // Moved to another monitor: the GPU budget follows its screen.
+                report_screen(&self.window);
+            }
             #[cfg(not(windows))]
             WindowEvent::ThemeChanged(theme) => {
                 self.app.system_theme(system_theme(theme));
                 self.redraw();
             }
             WindowEvent::Resized(size) => {
-                // The GPU budget follows the drawable area.
+                // The window may be on another monitor now (or the phone turned): the GPU budget's area.
                 report_screen(&self.window);
                 // The same size: only the safe area changed (Android hears insets as a resize),
                 // the surface stays.

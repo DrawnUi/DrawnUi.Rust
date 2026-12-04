@@ -529,9 +529,9 @@ static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// GPU memory Skia may keep for uploaded pictures, caches and other GPU resources (its resource
 /// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 12 screens of 4-byte
 /// pixels, the rule Android's own UI renderer uses (screen area x 48); 0: Skia's own default
-/// (256 MB); above 0: that many bytes. The screen is the area the app draws in (its window or
-/// canvas, without a phone's system bars). Every GPU host applies it at its next frame, and again
-/// when that area changes size.
+/// (256 MB); above 0: that many bytes. The screen is the largest area the app can draw in: the
+/// monitor the window is on, the browser's screen, a phone's screen without its system bars. Every
+/// GPU host applies it at its next frame, and again when that changes (another monitor).
 pub fn set_gpu_resource_cache_bytes(bytes: i64) {
     GPU_RESOURCE_CACHE_BYTES.store(bytes.max(-1), std::sync::atomic::Ordering::Relaxed);
 }
@@ -550,8 +550,9 @@ pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
     }
 }
 
-/// The host tells the size of the area the app draws in, pixels (its window or canvas, without
-/// the system bars on a phone), as DrawnUI .NET counts the screen (Android DisplayMetrics).
+/// The host tells the largest area the app can draw in, pixels: the monitor on the desktop, the
+/// browser's screen, a phone's screen without its system bars (as DrawnUI .NET counts it from
+/// Android DisplayMetrics).
 pub(crate) fn set_screen_pixels(width: u32, height: u32) {
     SCREEN_PIXELS.store(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
 }
