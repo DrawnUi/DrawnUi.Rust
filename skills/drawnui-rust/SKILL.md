@@ -195,11 +195,6 @@ runs Skia: some GL drivers leave stale pixels in Image caches recorded again whi
 changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
 record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
 
-Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was drawn, as Chrome
-runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
-changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
-record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
-
 ## Linux build
 
 The desktop host of Windows: winit (X11 and Wayland) + glutin, OpenGL. Packages (Ubuntu names):
@@ -559,6 +554,12 @@ original files in a `drawnui-images` folder of the platform's cache folder, 250 
 recently used deleted first, nothing expires. Settings: `Images::set_use_disk_cache(false)` turns it
 off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before the first picture
 loads), `Images::clear_disk_cache()` (all on `drawnui::Images`).
+
+GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
+12 screens of 4-byte pixels, the screen being the area the app draws in (its window or canvas,
+without a phone's system bars): about 113 MB on a 1080 x 2186 phone area. What lies past it that
+nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
+Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
 ## Cache types
 
@@ -1050,14 +1051,6 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   covered or in a hidden tab, where DrawnUI draws no frames and the CPU rests. Work that must go on
   then (a player moving to the next track, an emulator making its sound) runs off the frame loop, on a
   thread or inside a generator; frame loops and game loops stop with the frames.
-- A game that must keep going while hidden (an emulator feeding its sound chip, game time):
-  `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
-  display's rate with the real time between ticks; nothing is laid out or drawn, every other loop
-  and animation sleeps, and the first frame after the window shows again draws the current state.
-  Default `InBackground::None`: the loop sleeps with the rest. Browser: Chrome runs it at full rate
-  in a hidden tab while the page plays sound (measured 59 ticks a second); a silent hidden tab gets
-  one tick a second. Phones keep an app running in the background only with a background mode the
-  app declares itself (iOS audio background mode, an Android foreground service).
 - A game that must keep going while hidden (an emulator feeding its sound chip, game time):
   `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
   display's rate with the real time between ticks; nothing is laid out or drawn, every other loop

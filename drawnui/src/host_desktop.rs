@@ -324,6 +324,14 @@ fn system_theme(theme: winit::window::Theme) -> crate::SystemTheme {
     }
 }
 
+/// The app's drawable area in pixels, for the GPU resource cache budget
+/// (`set_gpu_resource_cache_bytes`): the window (on iOS its safe area; Android takes the system
+/// bars off once it knows them, `report_safe_area`).
+fn report_screen(window: &Window) {
+    let size = window.inner_size();
+    crate::set_screen_pixels(size.width, size.height);
+}
+
 impl Desktop {
     /// Closes the popup windows (desktop), when there are any. Their windows go at once: a
     /// title-bar drag on Windows runs a modal move loop that never reaches `about_to_wait`, where
@@ -354,6 +362,9 @@ impl Desktop {
         #[cfg(target_os = "linux")]
         file_icon(&window);
         crate::gpu::set_gl_reorder(app.gpu_reorder());
+        report_screen(&window);
+        #[cfg(not(target_os = "android"))]
+        eprintln!("drawnui: GPU resource cache budget {} MB", crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels()) >> 20);
         let gpu = presenter.gpu();
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         let pacing = Pacing::new(&window);
@@ -670,6 +681,12 @@ impl Desktop {
         }
         let Some([left, top, right, bottom]) = android::system_insets() else { return };
         self.insets_read = true;
+        // The GPU budget counts the area the app draws in, without the system bars.
+        let size = self.window.inner_size();
+        let width = (size.width as i32 - left.max(0) - right.max(0)).max(0) as u32;
+        let height = (size.height as i32 - top.max(0) - bottom.max(0)).max(0) as u32;
+        crate::set_screen_pixels(width, height);
+        android::log(&format!("drawnui: GPU resource cache budget {} MB ({width} x {height} pixels)", crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels()) >> 20));
         let scale = self.window.scale_factor();
         let points = |px: i32| (px.max(0) as f64 / scale) as f32;
         let insets = crate::Thickness { left: points(left), top: points(top), right: points(right), bottom: points(bottom) };
@@ -2540,6 +2557,8 @@ impl ApplicationHandler<Arrived> for Desktop {
                 self.redraw();
             }
             WindowEvent::Resized(size) => {
+                // The GPU budget follows the drawable area.
+                report_screen(&self.window);
                 // The same size: only the safe area changed (Android hears insets as a resize),
                 // the surface stays.
                 #[cfg(target_os = "android")]

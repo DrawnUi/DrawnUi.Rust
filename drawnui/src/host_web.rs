@@ -214,6 +214,8 @@ pub extern "C" fn dui_run_due(s: *mut WebState, time_ms: f64) -> f64 {
 pub extern "C" fn dui_resize(s: *mut WebState, width: i32, height: i32, scale: f32) {
     let s = state(s);
     (s.width, s.height, s.scale) = (width, height, scale);
+    // The canvas, the area the app draws in: the GPU resource cache budget follows it.
+    crate::set_screen_pixels(width.max(0) as u32, height.max(0) as u32);
     s.surface = surface(&mut s.gpu, s.cpu.is_some(), width, height);
 }
 

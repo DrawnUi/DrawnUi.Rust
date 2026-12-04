@@ -522,6 +522,44 @@ pub trait App {
     }
 }
 
+static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// Pixels of the screen the app shows on, as the host last saw it; 0 = not known yet.
+static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// GPU memory Skia may keep for uploaded pictures, caches and other GPU resources (its resource
+/// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 12 screens of 4-byte
+/// pixels, the rule Android's own UI renderer uses (screen area x 48); 0: Skia's own default
+/// (256 MB); above 0: that many bytes. The screen is the area the app draws in (its window or
+/// canvas, without a phone's system bars). Every GPU host applies it at its next frame, and again
+/// when that area changes size.
+pub fn set_gpu_resource_cache_bytes(bytes: i64) {
+    GPU_RESOURCE_CACHE_BYTES.store(bytes.max(-1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The setting made with [`set_gpu_resource_cache_bytes`].
+pub fn gpu_resource_cache_bytes() -> i64 {
+    GPU_RESOURCE_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The budget [`set_gpu_resource_cache_bytes`] asks for on a screen of this many pixels; 0 =
+/// leave Skia's default (DrawnUI `Super.ResolveGpuResourceCacheBytes`).
+pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
+    match gpu_resource_cache_bytes() {
+        setting if setting >= 0 => setting as u64,
+        _ => screen_pixels * 4 * 12,
+    }
+}
+
+/// The host tells the size of the area the app draws in, pixels (its window or canvas, without
+/// the system bars on a phone), as DrawnUI .NET counts the screen (Android DisplayMetrics).
+pub(crate) fn set_screen_pixels(width: u32, height: u32) {
+    SCREEN_PIXELS.store(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn screen_pixels() -> u64 {
+    SCREEN_PIXELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static MAX_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The frame-rate cap (DrawnUI `Super.MaxFps`). 0, the default: the display's own rate, 120 Hz

@@ -20,6 +20,8 @@ pub struct Gpu {
     /// `None` = CPU raster (headless tests).
     ctx: Option<DirectContext>,
     epoch: u32,
+    /// Skia's resource cache budget applied to `ctx` (`set_gpu_resource_cache_bytes`); 0: none yet.
+    cache_budget: u64,
     /// `frame_serial` was asked in this frame: its submit reports when the GPU finished it.
     tracked: Option<u64>,
     /// The Vulkan objects the context was made on (Android).
@@ -112,6 +114,7 @@ impl Gpu {
         Self {
             ctx,
             epoch,
+            cache_budget: 0,
             tracked: None,
             vulkan: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -180,6 +183,21 @@ impl Gpu {
     /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
     /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
     /// DrawnUI's Image cache, a bitmap of any size).
+    /// Skia's resource cache budget (`set_gpu_resource_cache_bytes`) for the screen, set when it
+    /// changes: the context's first frame, a new screen size, a new setting. 0 leaves Skia's own.
+    fn apply_cache_budget(&mut self) {
+        let budget = crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels());
+        if budget == self.cache_budget {
+            return;
+        }
+        self.cache_budget = budget;
+        if let Some(ctx) = &mut self.ctx
+            && budget > 0
+        {
+            ctx.set_resource_cache_limit(budget as usize);
+        }
+    }
+
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
@@ -215,6 +233,7 @@ impl Gpu {
     }
 
     pub(crate) fn end_frame(&mut self, surface: &mut Surface) {
+        self.apply_cache_budget();
         let tracked = self.tracked.take();
         let Some(ctx) = &mut self.ctx else { return };
         match tracked {
@@ -385,6 +404,7 @@ impl Gpu {
     /// SAFETY: `semaphore` is an unsignaled `VkSemaphore` of the device.
     #[cfg(target_os = "android")]
     pub(crate) unsafe fn vulkan_flush(&mut self, surface: &mut Surface, semaphore: u64) -> bool {
+        self.apply_cache_budget();
         let tracked = self.tracked.take();
         let Some(ctx) = &mut self.ctx else { return false };
         let mut signal = [unsafe { gpu::backend_semaphores::make_vk(semaphore as gpu::vk::Semaphore) }];
