@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.6.3 (crates.io, 2026-12-04)
+
+### Added
+
+- `Ui::gpu_reorder(true)`: on desktop OpenGL, Skia may reorder the GPU work of a frame to draw it in
+  fewer passes; frames that record many Image caches at once take about 1 ms less. Off by default.
+  (42dc7cf)
+
 ## 1.6.2 (crates.io, 2026-12-04)
 
 ### Changed
