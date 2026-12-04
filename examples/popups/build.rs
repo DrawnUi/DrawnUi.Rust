@@ -17,11 +17,12 @@ fn main() {
     if target == "windows" {
         embed_resource::compile("app.rc", embed_resource::NONE).manifest_optional().unwrap();
     }
-    // OUT_DIR is target/<profile>/build/<package>-<hash>/out; the exe is in target/<profile>.
+    // OUT_DIR is target/<profile>/build/<package>-<hash>/out (newer cargo: .../build/<package>/<hash>/out); the exe
+    // is in the folder that holds `build`.
     // ponytail: the workspace's exes share target/<profile>/assets, so a file two apps both have
     // must be the same file; give each app its own folder if that ever stops holding.
     let out = env::var("OUT_DIR").unwrap();
-    let exe_folder = Path::new(&out).ancestors().nth(3).unwrap();
+    let exe_folder = Path::new(&out).ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(Path::parent).unwrap();
     copy_folder(Path::new("assets"), &exe_folder.join("assets"));
     // Linux has no exe resources: drawnui reads the window icon from icon.ico next to the exe.
     if target == "linux" {

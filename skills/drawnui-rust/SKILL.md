@@ -368,9 +368,11 @@ file name: name the binary as the app (`[[bin]] name = "MyApp"`) or ship a `.app
 
 The desktop host reads a relative path (`assets/...`) next to the exe first, then from the
 working folder. Started from Explorer or a shortcut, the working folder is not the app's folder:
-copy the app's `assets` next to the exe in `build.rs` (OUT_DIR is
-`target/<profile>/build/<package>-<hash>/out`, so `Path::new(&out_dir).ancestors().nth(3)` is the
-exe's folder; skip it when `CARGO_CFG_TARGET_OS` is `emscripten`, and emit
+copy the app's `assets` next to the exe in `build.rs`. OUT_DIR is
+`target/<profile>/build/<package>-<hash>/out`, or `.../build/<package>/<hash>/out` with newer
+cargo, so the exe's folder is the one holding `build`:
+`Path::new(&out_dir).ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(Path::parent)`
+(never a fixed `.nth(3)`); skip it when `CARGO_CFG_TARGET_OS` is `emscripten`, and emit
 `cargo:rerun-if-changed=assets`). A shipped app carries the same folder beside its exe.
 
 ## Emoji and symbols
