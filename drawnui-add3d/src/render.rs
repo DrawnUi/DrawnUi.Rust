@@ -9,7 +9,8 @@ use glam::Mat4;
 #[allow(unused_imports)]
 use drawnui::skia::{ISize, Image};
 
-use super::scene::{MaterialOverride, Scene};
+use super::scene::{MaterialOverride, Scene, Texture3D};
+use super::shaders::Slots;
 #[allow(unused_imports)]
 use drawnui::Gpu;
 
@@ -23,7 +24,7 @@ pub(super) struct Item<'a> {
 }
 
 /// How a control draws its objects: the look, and an outline around every shape.
-pub(super) struct Style {
+pub(super) struct Style<'a> {
     pub(super) look: super::Look,
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
@@ -31,39 +32,41 @@ pub(super) struct Style {
     pub(super) outline_color: [f32; 4],
     /// Smooth edges: drawn multisampled, then resolved into the control's texture.
     pub(super) antialias: bool,
-    /// An SkSL glow over the lit surface (`SkiaModel3D::glow`); `None` draws with the plain shader.
-    pub(super) glow: Option<Glow>,
+    /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
+    pub(super) shaders: Shaders<'a>,
 }
 
-/// A glow slot: a DrawnUI SkSL effect (`half4 main(float2 fragCoord)`) evaluated at the surface's
-/// texture coordinate times `size`, its color added to the lit surface (OpenGL only so far).
-pub(super) struct Glow {
-    pub(super) source: Rc<str>,
-    /// The slot's virtual size: `fragCoord` = uv * size, `iResolution` = size.
+/// The slots of a control (each material may set its own over them) and what they read: the
+/// virtual size (`fragCoord` = uv * size, `iResolution` = size), `iTime` in seconds, the app's
+/// uniforms and the images given for `uniform shader` children. OpenGL only so far.
+pub(super) struct Shaders<'a> {
+    pub(super) slots: &'a Slots,
     pub(super) size: [f32; 2],
-    /// `iTime`, seconds.
     pub(super) time: f32,
+    pub(super) uniforms: &'a [(String, Vec<f32>)],
+    pub(super) images: &'a [(String, Texture3D)],
 }
 
-/// Compiles a glow's program on the GPU context now, ahead of the frame that first draws it.
-pub(super) fn prepare_glow(gpu: &mut Gpu, sksl: &Rc<str>) {
+/// Compiles the program of these slots on the GPU context now, ahead of the frame that first draws it.
+pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     #[cfg(target_os = "android")]
     if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
         return;
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    gl::prepare_glow(gpu, sksl);
+    gl::prepare_slots(gpu, slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let _ = (gpu, sksl);
+    let _ = (gpu, slots);
 }
 
-/// Why the glow did not compile on this GPU context (`None`: it did, or it was not tried yet).
-pub(super) fn glow_error(source: &str) -> Option<String> {
+/// Why the program of these slots did not compile on this GPU context (`None`: it did, or it was
+/// not tried yet).
+pub(super) fn slots_error(slots: &Slots) -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    return gl::glow_error(source);
+    return gl::slots_error(slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        let _ = source;
+        let _ = slots;
         None
     }
 }
@@ -151,6 +154,7 @@ mod gl {
     use drawnui::skia::{ColorType, gpu::SurfaceOrigin};
 
     use super::*;
+    use super::super::shaders::{self, Slot};
     use drawnui::GlTarget;
 
     /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
@@ -191,7 +195,12 @@ uniform vec2 u_viewport;
 out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
+//DUI_SLOTS
 void main() {
+    vec3 dui_p = a_pos;
+#ifdef DUI_MOVEMENT
+    dui_p += dui_movement(a_uv * u_shader_size).xyz;
+#endif
     mat4 skin = mat4(1.0);
     if (u_skinned) {
         skin = a_weights.x * u_joints[int(a_joints.x)] + a_weights.y * u_joints[int(a_joints.y)]
@@ -200,7 +209,7 @@ void main() {
     mat4 m = u_model * skin;
     v_nrm = mat3(m) * a_nrm;
     v_uv = a_uv;
-    vec4 world = m * vec4(a_pos, 1.0);
+    vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
     gl_Position = u_view_proj * world;
     if (u_outline > 0.0) {
@@ -229,14 +238,27 @@ uniform int u_look;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
 out vec4 o_color;
+//DUI_SLOTS
 void main() {
     if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
+#ifdef DUI_COLOR
+    // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
+    vec4 dui_c = dui_color(v_uv * u_shader_size);
+    vec4 c = vec4(pow(dui_c.rgb / max(dui_c.a, 1e-5), vec3(2.2)), dui_c.a);
+#else
     vec4 c = u_color;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (u_textured) { vec4 t = texture(u_texture, v_uv); c *= vec4(pow(t.rgb, vec3(2.2)), t.a); }
+#endif
+#ifdef DUI_ALPHA
+    c.a *= dui_alpha(v_uv * u_shader_size).a;
+#endif
     if (c.a < 0.02) discard;
     vec3 n = normalize(v_nrm);
     if (!gl_FrontFacing) n = -n;
+#ifdef DUI_NORMAL
+    n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
+#endif
     float sun = max(dot(n, u_light), 0.0);
     float sky = 0.5 + 0.5 * n.y;
     vec3 lit;
@@ -254,12 +276,17 @@ void main() {
             lit += vec3(0.55 * gloss * gloss * s);
         }
     }
+#ifdef DUI_GLOW
+    vec4 dui_g = dui_glow(v_uv * u_shader_size);
+    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
+#else
     o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
+#endif
 }";
 
-    /// SkSL's names in GLSL, for a glow slot: the user's text compiles as written. Its `main` is
-    /// renamed to `dui_glow` around it; add3d's own names start with `u_`, `v_`, `a_`, `o_` or `dui_`,
-    /// which SkSL slot code does not use. `half` is full float: SkSL only promises "at least mediump".
+    /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
+    /// are renamed around it (`shaders::slot_glsl`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
+    /// `dui_`. `half` is full float: SkSL only promises "at least mediump".
     const SKSL_PRELUDE: &str = "
 #define half float
 #define half2 vec2
@@ -285,19 +312,51 @@ vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
 vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
 uniform vec2 u_shader_size;
-#define main dui_glow
+// SkSL `child.eval(p)`: p in the image's pixels, y down, clamped to its edge, linear, premultiplied.
+vec4 dui_eval(sampler2D s, vec2 p) {
+    vec2 size = max(vec2(textureSize(s, 0)), vec2(1.0));
+    vec4 t = texture(s, clamp(p, vec2(0.5), size - 0.5) / size);
+    return vec4(t.rgb * t.a, t.a);
+}
 ";
 
-    /// The fragment shader with a glow slot: `FS` in full float, the SkSL function placed before
-    /// its `main`, its color (premultiplied, as Skia's) added to the lit color.
-    fn glow_fs(sksl: &str) -> String {
-        FS.replacen("precision mediump float;", "precision highp float;", 1)
-            .replacen("void main() {", &format!("{SKSL_PRELUDE}#line 1\n{sksl}\n#undef main\nvoid main() {{"), 1)
-            .replacen(
-                "o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);",
-                "vec4 dui_g = dui_glow(v_uv * u_shader_size);\n    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);",
-                1,
-            )
+    /// A normal slot's color as a tangent-space normal map (rgb = n * 0.5 + 0.5, green up, as glTF
+    /// normal textures), its frame from the surface's texture coordinates on screen.
+    const PERTURB: &str = "
+vec3 dui_perturb(vec3 n, vec3 rgb) {
+    vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
+    vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
+    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float scale = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+    vec3 m = rgb * 2.0 - 1.0;
+    // v runs down the image, the map's green up.
+    return normalize(mat3(t * scale, -b * scale, n) * m);
+}
+";
+
+    /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
+    /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
+    fn with_slots(base: &str, slots: &[(Slot, &str)], decls: &mut Vec<shaders::Decl>) -> String {
+        if slots.is_empty() {
+            return base.to_string();
+        }
+        let mut own = Vec::new();
+        let code: String = slots.iter().map(|(slot, sksl)| shaders::slot_glsl(*slot, sksl, &mut own)).collect();
+        let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
+        insert.push_str(SKSL_PRELUDE);
+        if slots.iter().any(|(slot, _)| *slot == Slot::Normal) {
+            insert.push_str(PERTURB);
+        }
+        insert.push_str(&shaders::declarations(&own));
+        insert.push_str(&code);
+        for d in own {
+            if !decls.iter().any(|e| e.name == d.name) {
+                decls.push(d);
+            }
+        }
+        base.replacen("precision mediump float;", "precision highp float;", 1).replacen("//DUI_SLOTS\n", &insert, 1)
     }
 
     /// The GL functions: linked in on the web, loaded from the context elsewhere
@@ -376,24 +435,24 @@ uniform vec2 u_shader_size;
         true
     }
 
-    /// Unbinds the sampler object on the current texture unit: Skia draws its images through
+    /// Unbinds the sampler object on texture unit `unit`: Skia draws its images through
     /// sampler objects and leaves one bound, and a bound sampler overrides the texture's own
     /// filtering, so the models' mipmaps, trilinear filter and anisotropy were ignored (Skia's
     /// nearest sampling: stepped edges inside textures). Skia binds its own again after our pass.
     /// A context without sampler objects (GL before 3.3) has nothing bound.
-    fn unbind_sampler() {
+    fn unbind_sampler(unit: u32) {
         #[cfg(target_os = "emscripten")]
         {
             unsafe extern "C" {
                 fn glBindSampler(unit: u32, sampler: u32);
             }
-            // SAFETY: WebGL2 has sampler objects; unit 0, no sampler.
-            unsafe { glBindSampler(0, 0) };
+            // SAFETY: WebGL2 has sampler objects; no sampler.
+            unsafe { glBindSampler(unit, 0) };
         }
         #[cfg(not(target_os = "emscripten"))]
         if let Some(bind) = BIND_SAMPLER.get() {
-            // SAFETY: loaded with this context's functions (`load_api`); unit 0, no sampler.
-            unsafe { bind(0, 0) };
+            // SAFETY: loaded with this context's functions (`load_api`); no sampler.
+            unsafe { bind(unit, 0) };
         }
     }
 
@@ -457,6 +516,14 @@ uniform vec2 u_shader_size;
         fn glUniform1i(location: i32, value: i32);
         fn glUniform1f(location: i32, value: f32);
         fn glUniform2f(location: i32, x: f32, y: f32);
+        fn glUniform1fv(location: i32, count: i32, value: *const f32);
+        fn glUniform2fv(location: i32, count: i32, value: *const f32);
+        fn glUniform1iv(location: i32, count: i32, value: *const i32);
+        fn glUniform2iv(location: i32, count: i32, value: *const i32);
+        fn glUniform3iv(location: i32, count: i32, value: *const i32);
+        fn glUniform4iv(location: i32, count: i32, value: *const i32);
+        fn glUniformMatrix2fv(location: i32, count: i32, transpose: u8, value: *const f32);
+        fn glUniformMatrix3fv(location: i32, count: i32, transpose: u8, value: *const f32);
         fn glDrawElements(mode: u32, count: i32, kind: u32, offset: usize);
         fn glPixelStorei(name: u32, value: i32);
     }
@@ -598,8 +665,8 @@ uniform vec2 u_shader_size;
         textures: Vec<u32>,
     }
 
-    /// A program with a glow slot, and where its SkSL's standard inputs are (-1: not declared).
-    struct GlowProgram {
+    /// A program with SkSL slots, and where its SkSL's inputs are (-1: not declared).
+    struct SlotProgram {
         program: u32,
         uniforms: Uniforms,
         size: i32,
@@ -608,6 +675,13 @@ uniform vec2 u_shader_size;
         image_resolution: i32,
         offset: i32,
         mouse: i32,
+        /// The app's uniforms the slots declare: name, location, how written (`shaders::kind`),
+        /// array length.
+        values: Vec<(String, i32, (i32, bool), i32)>,
+        /// The `uniform shader` children: name, location.
+        children: Vec<(String, i32)>,
+        /// An alpha slot: drawn with the blended surfaces.
+        blend: bool,
     }
 
     /// The GL objects of one context: the program and the models uploaded to it.
@@ -615,8 +689,8 @@ uniform vec2 u_shader_size;
         epoch: u32,
         program: u32,
         uniforms: Uniforms,
-        /// Programs with a glow slot, by SkSL text; `Err` = why it did not compile.
-        glows: HashMap<Rc<str>, Result<GlowProgram, String>>,
+        /// Programs with SkSL slots, by their texts; `Err` = why it did not compile.
+        slotted: HashMap<Slots, Result<SlotProgram, String>>,
         // ponytail: a model whose scene is gone keeps its GL objects until the context goes; delete
         // them when apps load and drop many different models.
         models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
@@ -707,24 +781,34 @@ uniform vec2 u_shader_size;
         }
     }
 
-    /// The program with this SkSL glow, compiled and linked now; `Err` = the GL's log.
-    fn glow_program(sksl: &str) -> Result<GlowProgram, String> {
-        let fs_source = glow_fs(sksl);
+    /// The program with these SkSL slots, compiled and linked now; `Err` = the GL's log.
+    fn slot_program(slots: &Slots) -> Result<SlotProgram, String> {
+        let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
+        let mut decls = Vec::new();
+        let vs_source = with_slots(VS, &stage(&[Slot::Movement]), &mut decls);
+        let fs_source = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), &mut decls);
         // SAFETY: as `compile`.
         unsafe {
-            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &fs_source));
+            let (vs, fs) = (compile(0x8B31, &vs_source), compile(0x8B30, &fs_source));
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);
             glLinkProgram(program);
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
-            if let Some(log) = failed(fs).or_else(|| (ok == 0).then(|| "the glow program did not link".to_string())) {
-                eprintln!("SkiaModel3D glow: {log}");
+            if let Some(log) = failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+                eprintln!("SkiaModel3D SkSL: {log}");
                 return Err(log);
             }
             let loc = |name: &str| location(program, name);
-            Ok(GlowProgram {
+            const STANDARD: [&str; 5] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse"];
+            let values = decls
+                .iter()
+                .filter(|d| !STANDARD.contains(&d.name.as_str()))
+                .filter_map(|d| Some((d.name.clone(), loc(&d.name), shaders::kind(&d.ty)?, d.array.trim_matches(['[', ']']).parse().unwrap_or(1))))
+                .collect();
+            let children = decls.iter().filter(|d| d.ty == "shader").map(|d| (d.name.clone(), loc(&d.name))).collect();
+            Ok(SlotProgram {
                 uniforms: uniforms(program),
                 size: loc("u_shader_size"),
                 time: loc("iTime"),
@@ -732,6 +816,9 @@ uniform vec2 u_shader_size;
                 image_resolution: loc("iImageResolution"),
                 offset: loc("iOffset"),
                 mouse: loc("iMouse"),
+                values,
+                children,
+                blend: slots.get(Slot::Alpha).is_some(),
                 program,
             })
         }
@@ -744,28 +831,30 @@ uniform vec2 u_shader_size;
         }
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
-            Context { epoch, program, uniforms, glows: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
+            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
         })
     }
 
-    /// The glow's program compiled and linked now (`super::prepare_glow`). Creating, compiling and
-    /// linking change no binding: Skia's state stays as it is.
-    pub(in super::super) fn prepare_glow(gpu: &Gpu, sksl: &Rc<str>) {
+    /// The program of these slots, built once per context.
+    fn ensure_slots(context: &mut Context, slots: &Slots) {
+        if !slots.is_empty() && !context.slotted.contains_key(slots) {
+            context.slotted.insert(slots.clone(), slot_program(slots));
+        }
+    }
+
+    /// The program of these slots compiled and linked now (`super::prepare_slots`). Creating,
+    /// compiling and linking change no binding: Skia's state stays as it is.
+    pub(in super::super) fn prepare_slots(gpu: &Gpu, slots: &Slots) {
         if !load_api(gpu) {
             return;
         }
         let epoch = gpu.epoch();
-        CONTEXT.with_borrow_mut(|slot| {
-            let context = context(slot, epoch);
-            if !context.glows.contains_key(sksl) {
-                context.glows.insert(sksl.clone(), glow_program(sksl));
-            }
-        });
+        CONTEXT.with_borrow_mut(|slot| ensure_slots(context(slot, epoch), slots));
     }
 
-    /// Why this glow did not compile on the current context.
-    pub(in super::super) fn glow_error(sksl: &str) -> Option<String> {
-        CONTEXT.with_borrow(|c| c.as_ref()?.glows.get(sksl)?.as_ref().err().cloned())
+    /// Why the program of these slots did not compile on the current context.
+    pub(in super::super) fn slots_error(slots: &Slots) -> Option<String> {
+        CONTEXT.with_borrow(|c| c.as_ref()?.slotted.get(slots)?.as_ref().err().cloned())
     }
 
     /// How sharp a texture stays seen at a slant (anisotropic filtering, up to 8 samples); 0 when the
@@ -950,6 +1039,52 @@ uniform vec2 u_shader_size;
         Some(msaa.frame)
     }
 
+    /// Writes what the slots read: the standard inputs, the app's uniforms, the children's units
+    /// (`units` = the unit after the images, empty, for a child without one).
+    fn slot_inputs(p: &SlotProgram, shaders: &Shaders, image_size: [f32; 2], units: u32) {
+        let [w, h] = shaders.size;
+        // SAFETY: as `shader`; the program is in use.
+        unsafe {
+            glUniform2f(p.size, w, h);
+            glUniform1f(p.time, shaders.time);
+            glUniform2f(p.resolution, w, h);
+            glUniform2f(p.image_resolution, image_size[0], image_size[1]);
+            glUniform2f(p.offset, 0.0, 0.0);
+            glUniform4fv(p.mouse, 1, [0f32; 4].as_ptr());
+            for (name, at, (n, ints), len) in &p.values {
+                let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else { continue };
+                let per = if *n < 0 { n * n } else { *n } as usize;
+                let count = (v.len() / per).min(*len as usize) as i32;
+                if count == 0 {
+                    continue;
+                }
+                if *ints {
+                    let v: Vec<i32> = v.iter().map(|x| *x as i32).collect();
+                    match n {
+                        1 => glUniform1iv(*at, count, v.as_ptr()),
+                        2 => glUniform2iv(*at, count, v.as_ptr()),
+                        3 => glUniform3iv(*at, count, v.as_ptr()),
+                        _ => glUniform4iv(*at, count, v.as_ptr()),
+                    }
+                    continue;
+                }
+                match n {
+                    1 => glUniform1fv(*at, count, v.as_ptr()),
+                    2 => glUniform2fv(*at, count, v.as_ptr()),
+                    3 => glUniform3fv(*at, count, v.as_ptr()),
+                    4 => glUniform4fv(*at, count, v.as_ptr()),
+                    -2 => glUniformMatrix2fv(*at, count, 0, v.as_ptr()),
+                    -3 => glUniformMatrix3fv(*at, count, 0, v.as_ptr()),
+                    _ => glUniformMatrix4fv(*at, count, 0, v.as_ptr()),
+                }
+            }
+            for (name, at) in &p.children {
+                let unit = shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32);
+                glUniform1i(*at, 1 + unit as i32);
+            }
+        }
+    }
+
     /// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
     pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
         if !load_api(gpu) {
@@ -958,10 +1093,13 @@ uniform vec2 u_shader_size;
         let epoch = gpu.epoch();
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
-            if let Some(glow) = &style.glow
-                && !context.glows.contains_key(&glow.source)
-            {
-                context.glows.insert(glow.source.clone(), glow_program(&glow.source));
+            let slots = style.shaders.slots;
+            ensure_slots(context, slots);
+            for m in items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())) {
+                ensure_slots(context, &slots.with(&m.shaders));
+            }
+            for (_, image) in style.shaders.images {
+                image_texture(context, image);
             }
             for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
                 image_texture(context, image);
@@ -974,8 +1112,20 @@ uniform vec2 u_shader_size;
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
-            let glow = style.glow.as_ref().and_then(|g| Some((g, context.glows.get(&g.source)?.as_ref().ok()?)));
-            let (program, u) = glow.map_or((context.program, &context.uniforms), |(_, p)| (p.program, &p.uniforms));
+            let shaders = &style.shaders;
+            let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
+            let base = slotted(shaders.slots);
+            // Per object, per material: the program of its slots (a material's over the control's).
+            // Empty when no material has slots of its own (nothing made per frame for plain models).
+            let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
+            let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
+                true => items.iter().map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&shaders.slots.with(&m.shaders)) }).collect()).collect(),
+                false => Vec::new(),
+            };
+            // Texture units for children only when a slot draws.
+            let slotted_draw = base.is_some() || programs.iter().flatten().any(Option::is_some);
+            // The children's images on units 1..; a child without one reads the unit after them (empty).
+            let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
             // SAFETY: as `shader`. Skia's GL state is reset below.
             unsafe {
                 glBindFramebuffer(FRAMEBUFFER, frame);
@@ -992,37 +1142,53 @@ uniform vec2 u_shader_size;
                 glDepthFunc(LESS);
                 glFrontFace(CCW);
                 glCullFace(BACK);
-                glUseProgram(program);
-                if let Some((g, p)) = glow {
-                    glUniform2f(p.size, g.size[0], g.size[1]);
-                    glUniform1f(p.time, g.time);
-                    glUniform2f(p.resolution, g.size[0], g.size[1]);
-                    glUniform2f(p.image_resolution, g.size[0], g.size[1]);
-                    glUniform2f(p.offset, 0.0, 0.0);
-                    glUniform4fv(p.mouse, 1, [0f32; 4].as_ptr());
+                let units = shaders.images.len() as u32;
+                for k in (0..=units).filter(|_| slotted_draw) {
+                    glActiveTexture(TEXTURE0 + 1 + k);
+                    unbind_sampler(1 + k);
+                    let texture = shaders.images.get(k as usize).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
+                    glBindTexture(TEXTURE_2D, texture);
                 }
-                glUniformMatrix4fv(u.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
-                glUniform3fv(u.light, 1, light.to_array().as_ptr());
-                glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
-                glUniform1i(u.texture, 0);
-                glUniform1i(u.look, style.look as i32);
-                glUniform2f(u.viewport, size.width as f32, size.height as f32);
-                glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
                 glActiveTexture(TEXTURE0);
-                unbind_sampler();
+                unbind_sampler(0);
+                // A program put in use: what it reads for the whole draw the first time (a program
+                // keeps its uniforms), the pass's own values each time.
+                let mut primed: Vec<u32> = Vec::new();
+                let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
+                    let id = p.map_or(context.program, |p| p.program);
+                    glUseProgram(id);
+                    glUniform1i(u.outline_pass, outline_pass as i32);
+                    glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
+                    if primed.contains(&id) {
+                        return;
+                    }
+                    primed.push(id);
+                    glUniformMatrix4fv(u.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
+                    glUniform3fv(u.light, 1, light.to_array().as_ptr());
+                    glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
+                    glUniform1i(u.texture, 0);
+                    glUniform1i(u.look, style.look as i32);
+                    glUniform2f(u.viewport, size.width as f32, size.height as f32);
+                    glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
+                    if let Some(p) = p {
+                        slot_inputs(p, shaders, image_size, units);
+                    }
+                };
                 let mut joints = vec![0f32; MAX_JOINTS * 16];
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
                 let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
                 for &(outline_pass, pass_blend) in passes {
-                    glUniform1i(u.outline_pass, outline_pass as i32);
-                    glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
+                    // The first surface of the pass puts its program in use.
+                    let mut current = None::<u32>;
+                    let mut u = &context.uniforms;
                     glCullFace(if outline_pass { FRONT } else { BACK });
                     if pass_blend {
                         glEnable(BLEND);
                         glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
                         glDepthMask(0);
                     }
-                    for (item, gl) in items.iter().zip(&models) {
+                    for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
+                        let programs = programs.get(n);
                         let scene = item.scene;
                         for (i, node) in scene.nodes.iter().enumerate() {
                             let (Some(m), Some(vaos)) = (node.mesh, node.mesh.and_then(|m| gl.meshes.get(m))) else { continue };
@@ -1037,14 +1203,31 @@ uniform vec2 u_shader_size;
                                 for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
                                     joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
                                 }
-                                glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
                             }
-                            glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
+                            // The node's matrices go to the program of its first surface (again
+                            // when a surface after it takes another program).
+                            let mut node_set = false;
                             for (p, (vao, count)) in scene.meshes[m].iter().zip(vaos) {
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
-                                if changed.is_some_and(|c| c.hidden) || material.is_some_and(|m| m.blend) != pass_blend {
+                                let program = programs.and_then(|v| v.get(p.material?).copied()).unwrap_or(base);
+                                let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
+                                if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                                     continue;
+                                }
+                                let id = program.map_or(context.program, |p| p.program);
+                                if current != Some(id) {
+                                    current = Some(id);
+                                    u = program.map_or(&context.uniforms, |p| &p.uniforms);
+                                    use_program(program, u, outline_pass);
+                                    node_set = false;
+                                }
+                                if !node_set {
+                                    node_set = true;
+                                    if let Some(skin) = skin {
+                                        glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
+                                    }
+                                    glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
                                 }
                                 let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                                 glUniform1f(u.rough, changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)));
@@ -1070,6 +1253,11 @@ uniform vec2 u_shader_size;
                     }
                 }
                 glBindVertexArray(0);
+                for k in (0..=units).filter(|_| slotted_draw) {
+                    glActiveTexture(TEXTURE0 + 1 + k);
+                    glBindTexture(TEXTURE_2D, 0);
+                }
+                glActiveTexture(TEXTURE0);
                 glBindTexture(TEXTURE_2D, 0);
                 glUseProgram(0);
                 glDisable(DEPTH_TEST);

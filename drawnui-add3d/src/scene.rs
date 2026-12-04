@@ -25,6 +25,8 @@ pub(super) struct MaterialOverride {
     pub(super) hidden: bool,
     pub(super) image: Option<Texture3D>,
     pub(super) roughness: Option<f32>,
+    /// SkSL slots of this material, over the control's (`set_material_glow_shader`, ...).
+    pub(super) shaders: super::shaders::Slots,
 }
 
 /// An image to put on a material (`set_material_image`): a PNG / JPEG / WebP file, or any Skia

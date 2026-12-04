@@ -17,6 +17,7 @@ mod layer;
 mod player;
 mod render;
 mod scene;
+mod shaders;
 mod shapes;
 
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
@@ -42,7 +43,7 @@ pub enum Look {
 }
 
 use std::any::Any;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use glam::{Mat4, Quat, Vec3};
@@ -54,6 +55,7 @@ use drawnui::{
 };
 use player::Player;
 use scene::{MaterialOverride, Scene};
+use shaders::{ShaderState, Slot};
 
 /// Where a point of the scene is on screen (`screen_position`): in the control's points from its
 /// top left, and whether the model's own surface lies in front of it (a pin on the far side of a
@@ -212,14 +214,8 @@ pub struct SkiaModel3D {
     source: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
-    /// The SkSL glow slot (`glow_shader`), the slots' virtual size, the glow's `iTime` now.
-    glow: Option<Rc<str>>,
-    shader_size: (f32, f32),
-    glow_time: f32,
-    /// Why the glow did not compile (filled at the first draw that tried it).
-    glow_error: OnceCell<String>,
-    /// The glow's program is compiled (ahead in `idle_gpu`, or by a draw).
-    glow_ready: Cell<bool>,
+    /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
+    shaders: ShaderState,
 }
 
 impl SkiaModel3D {
@@ -300,11 +296,7 @@ impl SkiaModel3D {
             source: None,
             load_state: LoadState3D::Ready,
             on_load_state: None,
-            glow: None,
-            shader_size: (512.0, 512.0),
-            glow_time: 0.0,
-            glow_error: OnceCell::new(),
-            glow_ready: Cell::new(false),
+            shaders: ShaderState::default(),
         };
         let mut build = Build::new(model);
         let id = build.id();
@@ -372,14 +364,14 @@ impl SkiaModel3D {
         Some(self.scene.as_ref()?.animations.get(self.player.main?.animation)?.name.as_str())
     }
 
-    /// The file could not be read, or the glow did not compile: why (`None` when all is well).
+    /// The file could not be read, or an SkSL slot did not compile: why (`None` when all is well).
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref().or(self.glow_error.get().map(String::as_str))
+        self.error.as_deref().or(self.shaders.error())
     }
 
-    /// The glow moves with time: its SkSL reads `iTime`.
-    fn glow_animates(&self) -> bool {
-        self.glow.as_ref().is_some_and(|g| g.contains("iTime"))
+    /// A slot moves with time: its SkSL reads `iTime`.
+    fn shaders_animate(&self) -> bool {
+        self.shaders.animates(self.materials.iter())
     }
 
     fn animation_named(&self, name: &str) -> Option<usize> {
@@ -405,7 +397,7 @@ impl SkiaModel3D {
 
     fn wants_frames(&self) -> bool {
         let flinging = self.fling_speed != (0.0, 0.0);
-        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.glow_animates() || self.player.busy() || self.glide.is_some() || flinging);
+        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.shaders_animate() || self.player.busy() || self.glide.is_some() || flinging);
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
         !self.events.is_empty() || (self.scene.is_some() && (moving || unreported))
     }
@@ -624,9 +616,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         model.off_screen = off_screen;
         if !off_screen {
             model.advance(delta);
-            if model.glow_animates() {
-                // The app's shader time: 2D effects and the glow run in step.
-                model.glow_time = cx.shader_time(time_ms);
+            if model.shaders_animate() {
+                // The app's shader time: 2D effects and the slots run in step.
+                model.shaders.time = cx.shader_time(time_ms);
             }
         }
         let events = std::mem::take(&mut model.events);
@@ -698,27 +690,13 @@ impl SkiaModel3D {
         let pose = scene.world(&self.locals(scene));
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let glow = self.glow.as_ref().map(|source| render::Glow { source: source.clone(), size: [self.shader_size.0, self.shader_size.1], time: self.glow_time });
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, glow };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
-        self.glow_compiled();
+        self.shaders.drawn(self.materials.iter());
         let image = image?;
         self.gpu_ready.set(true);
         Some(image)
-    }
-}
-
-impl SkiaModel3D {
-    /// The glow's program exists on the GPU now: its compile error, if any, is kept for `error`.
-    fn glow_compiled(&self) {
-        let Some(source) = &self.glow else { return };
-        self.glow_ready.set(true);
-        if self.glow_error.get().is_none()
-            && let Some(why) = render::glow_error(source)
-        {
-            let _ = self.glow_error.set(why);
-        }
     }
 }
 
@@ -754,14 +732,10 @@ impl Control for SkiaModel3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
-        // The glow's program is built after the first frames, wherever the model is, as games build
-        // their shaders while loading: not in the frame that first shows the model (a cold compile
-        // takes 70-230 ms on desktop GL, which compiles in the call).
-        if let Some(sksl) = self.glow.clone()
-            && !self.glow_ready.get()
-        {
-            render::prepare_glow(cx.gpu, &sksl);
-            self.glow_compiled();
+        // The slots' programs are built after the first frames, wherever the model is, as games
+        // build their shaders while loading: not in the frame that first shows the model (a cold
+        // compile takes 70-230 ms on desktop GL, which compiles in the call).
+        if self.shaders.prepare(cx.gpu, self.materials.iter()) {
             return IdleGpu::Later;
         }
         if self.gpu_ready.get() {
@@ -934,17 +908,45 @@ pub trait Model3DBuild: Sized {
 
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
-    /// `fragCoord` = the surface's texture coordinate times `shader_size` (y down, as in 2D);
-    /// `iResolution` / `iImageResolution` = `shader_size`, `iTime` = seconds (the model asks for
-    /// frames while the text reads it), `iOffset` and `iMouse` = 0. Portable SkSL: no `uniform shader`
-    /// children, loops with constant bounds, no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`.
-    /// A text that does not compile draws the model without glow and is reported by `error`.
-    /// OpenGL (Windows, Linux) only so far; other backends draw without it.
+    ///
+    /// Every SkSL slot (`glow_shader`, `color_shader`, `normal_shader`, `movement_shader`,
+    /// `alpha_shader`) reads: `fragCoord` = the surface's texture coordinate times `shader_size`
+    /// (y down, as in 2D); `iResolution` = `shader_size`; `iImageResolution` = the size of the image
+    /// given as `iImage1`, else `shader_size`; `iTime` = the app's shader time in seconds, as 2D
+    /// effects (the model asks for frames while a slot reads it); `iOffset` and `iMouse` = 0; the
+    /// app's uniforms (`shader_uniform`) and `uniform shader` children (`shader_image`, sampled as in
+    /// 2D: pixels of the image, clamped, linear). Write portable text as `(fragCoord - iOffset) /
+    /// iResolution`; no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`. A text that does not
+    /// compile draws the model without its slots and is reported by `error`. OpenGL (Windows, Linux)
+    /// only so far; other backends draw the plain surface.
     fn glow_shader(self, sksl: impl Into<String>) -> Self;
 
-    /// The virtual size of the SkSL slots (`glow_shader`): their `fragCoord` range over the
-    /// texture and their `iResolution` (512 x 512 by default).
+    /// The surface's base color from SkSL in place of the material's color and image, lit by the
+    /// model's light and look (see `glow_shader` for what a slot reads).
+    fn color_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The surface's normal from SkSL: its color is a tangent-space normal map (rgb = normal *
+    /// 0.5 + 0.5, green up, as glTF normal textures), so the light shows bumps the mesh does not have.
+    fn normal_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// Moves the vertices from SkSL: rgb = the offset in the model's own units, added before
+    /// skinning, evaluated at each vertex's texture coordinate (a mesh with few vertices moves little).
+    fn movement_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The surface's opacity from SkSL: its alpha multiplies the material's. Surfaces with it are
+    /// drawn with the blended ones (after the opaque, not writing depth).
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The virtual size of the SkSL slots: their `fragCoord` range over the texture and their
+    /// `iResolution` (512 x 512 by default).
     fn shader_size(self, width: f32, height: f32) -> Self;
+
+    /// A custom uniform of the slots, as `SkiaShaderEffect::uniform`: 1 float for `float`, 2 for
+    /// `float2`, n x 2 for `float2[n]`, 16 for `float4x4`. A name no slot declares is skipped.
+    fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
+
+    /// The image a slot's `uniform shader <name>;` child reads (`iImage1`, `iImage2`, any name).
+    fn shader_image(self, name: &str, image: Texture3D) -> Self;
 
     /// Two fingers pinch to zoom, and the wheel with Ctrl (Cmd) or a touchpad pinch zooms; a plain
     /// wheel always goes to the scroll around it. Off by default.
@@ -1001,6 +1003,11 @@ pub trait Model3DBuild: Sized {
     /// Runs when a tap lands on the scene's surface (not on empty space around it), with what it
     /// hit: the node, the material and the point.
     fn on_tapped_3d<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static) -> Self;
+}
+
+fn with_slot(mut build: Build<SkiaModel3D>, slot: Slot, sksl: String) -> Build<SkiaModel3D> {
+    build.control_mut().shaders.set_slot(slot, Some(&sksl));
+    build
 }
 
 impl Model3DBuild for Build<SkiaModel3D> {
@@ -1073,13 +1080,38 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
-    fn glow_shader(mut self, sksl: impl Into<String>) -> Self {
-        self.control_mut().glow = Some(sksl.into().into());
-        self
+    fn glow_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Glow, sksl.into())
+    }
+
+    fn color_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Color, sksl.into())
+    }
+
+    fn normal_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Normal, sksl.into())
+    }
+
+    fn movement_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Movement, sksl.into())
+    }
+
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Alpha, sksl.into())
     }
 
     fn shader_size(mut self, width: f32, height: f32) -> Self {
-        self.control_mut().shader_size = (width, height);
+        self.control_mut().shaders.size = (width, height);
+        self
+    }
+
+    fn shader_uniform(mut self, name: &str, values: &[f32]) -> Self {
+        self.control_mut().shaders.set_uniform(name, values);
+        self
+    }
+
+    fn shader_image(mut self, name: &str, image: Texture3D) -> Self {
+        self.control_mut().shaders.set_image(name, Some(image));
         self
     }
 
@@ -1233,8 +1265,34 @@ pub trait Model3DSet {
     /// See `Model3DBuild::glow_shader`; `None` = no glow, the plain shader.
     fn set_glow_shader(&mut self, sksl: Option<&str>);
 
+    /// See `Model3DBuild::color_shader`; `None` = the material's color again.
+    fn set_color_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::normal_shader`; `None` = the mesh's normals again.
+    fn set_normal_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::movement_shader`; `None` = the vertices where they are.
+    fn set_movement_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::alpha_shader`; `None` = the material's opacity again.
+    fn set_alpha_shader(&mut self, sksl: Option<&str>);
+
+    /// A slot for one material only, over the model's (`set_glow_shader`); `None` = the model's
+    /// slot again. False when there is no such material.
+    fn set_material_glow_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_color_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_normal_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_movement_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_alpha_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+
     /// See `Model3DBuild::shader_size`.
     fn set_shader_size(&mut self, width: f32, height: f32);
+
+    /// See `Model3DBuild::shader_uniform` (DrawnUI SetUniform).
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]);
+
+    /// See `Model3DBuild::shader_image`; `None` = no image for that child.
+    fn set_shader_image(&mut self, name: &str, image: Option<Texture3D>);
 
     /// Distance to the model: 1 = it fits, less = closer. Becomes the home zoom.
     fn set_zoom(&mut self, zoom: f32);
@@ -1256,6 +1314,21 @@ pub trait Model3DSet {
 
     /// Loads the model from a url instead (see `SkiaModel3D::from_url`).
     fn set_source(&mut self, url: &str);
+}
+
+fn set_slot(me: &mut Mut<'_, SkiaModel3D>, slot: Slot, sksl: Option<&str>) {
+    me.control_mut().shaders.set_slot(slot, sksl);
+    // APPLY: the frame loop starts or stops with `iTime`.
+    me.mark(Dirty::DRAW_APPLY);
+}
+
+fn set_material_slot(me: &mut Mut<'_, SkiaModel3D>, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
+    let model = me.control_mut();
+    let Some(i) = model.material_named(material) else { return false };
+    model.materials[i].shaders.0[slot as usize] = sksl.map(Rc::from);
+    model.shaders.changed();
+    me.mark(Dirty::DRAW_APPLY);
+    true
 }
 
 impl Model3DSet for Mut<'_, SkiaModel3D> {
@@ -1375,16 +1448,57 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     }
 
     fn set_glow_shader(&mut self, sksl: Option<&str>) {
-        let model = self.control_mut();
-        model.glow = sksl.map(Rc::from);
-        model.glow_error = OnceCell::new();
-        model.glow_ready.set(false);
-        // APPLY: the frame loop starts or stops with `iTime`.
-        self.mark(Dirty::DRAW_APPLY);
+        set_slot(self, Slot::Glow, sksl)
+    }
+
+    fn set_color_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Color, sksl)
+    }
+
+    fn set_normal_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Normal, sksl)
+    }
+
+    fn set_movement_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Movement, sksl)
+    }
+
+    fn set_alpha_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Alpha, sksl)
+    }
+
+    fn set_material_glow_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Glow, sksl)
+    }
+
+    fn set_material_color_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Color, sksl)
+    }
+
+    fn set_material_normal_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Normal, sksl)
+    }
+
+    fn set_material_movement_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Movement, sksl)
+    }
+
+    fn set_material_alpha_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Alpha, sksl)
     }
 
     fn set_shader_size(&mut self, width: f32, height: f32) {
-        self.control_mut().shader_size = (width, height);
+        self.control_mut().shaders.size = (width, height);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]) {
+        self.control_mut().shaders.set_uniform(name, values);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shader_image(&mut self, name: &str, image: Option<Texture3D>) {
+        self.control_mut().shaders.set_image(name, image);
         self.mark(Dirty::DRAW);
     }
 

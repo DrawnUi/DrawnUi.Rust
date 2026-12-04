@@ -15,6 +15,7 @@ use drawnui::skia::{Color, ISize, Paint, Rect, SamplingOptions};
 use super::player::Player;
 use super::render;
 use super::scene::{self, MaterialOverride, Scene};
+use super::shaders::{ShaderState, Slot};
 use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled, IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, downcast_state};
 
 /// What a tap on the layer hit (`SkiaScene3D::on_tapped_3d`): the object by its name, and the node
@@ -84,6 +85,8 @@ pub struct SkiaScene3D {
     outline: (f32, Color),
     /// Smooth edges (multisampling).
     antialias: bool,
+    /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
+    shaders: ShaderState,
 }
 
 impl SkiaScene3D {
@@ -110,6 +113,7 @@ impl SkiaScene3D {
             look: super::Look::Lit,
             outline: (0.0, Color::BLACK),
             antialias: false,
+            shaders: ShaderState::default(),
         };
         let mut build = Build::new(layer);
         let id = build.id();
@@ -165,7 +169,12 @@ impl SkiaScene3D {
     }
 
     fn wants_frames(&self) -> bool {
-        !self.events.is_empty() || (self.playing && !self.off_screen && self.objects.iter().any(|o| o.visible && o.player.busy()))
+        !self.events.is_empty() || (!self.off_screen && ((self.playing && self.objects.iter().any(|o| o.visible && o.player.busy())) || self.shaders_animate()))
+    }
+
+    /// A slot moves with time: its SkSL reads `iTime`.
+    fn shaders_animate(&self) -> bool {
+        self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials))
     }
 
     fn update_ticking(&mut self, cx: &mut Cx) {
@@ -240,6 +249,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         layer.off_screen = off_screen;
         if !off_screen {
             layer.advance(delta);
+            if layer.shaders_animate() {
+                layer.shaders.time = cx.shader_time(time_ms);
+            }
         }
         let events = std::mem::take(&mut layer.events);
         let mut touched = false;
@@ -292,6 +304,10 @@ impl Control for SkiaScene3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
+        if self.shaders.prepare(cx.gpu, self.objects.iter().flat_map(|o| &o.materials)) {
+            return IdleGpu::Later;
+        }
         if self.gpu_ready.get() {
             return IdleGpu::Done;
         }
@@ -354,8 +370,10 @@ impl SkiaScene3D {
             .zip(&hidden)
             .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials })
             .collect();
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, glow: None };
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)?;
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
+        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        self.shaders.drawn(self.objects.iter().flat_map(|o| &o.materials));
+        let image = image?;
         self.gpu_ready.set(true);
         Some(image)
     }
@@ -385,6 +403,17 @@ pub trait Scene3DBuild: Sized {
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
+
+    /// SkSL slots of every object, and their inputs: see `Model3DBuild::glow_shader` and the
+    /// slots after it.
+    fn glow_shader(self, sksl: impl Into<String>) -> Self;
+    fn color_shader(self, sksl: impl Into<String>) -> Self;
+    fn normal_shader(self, sksl: impl Into<String>) -> Self;
+    fn movement_shader(self, sksl: impl Into<String>) -> Self;
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self;
+    fn shader_size(self, width: f32, height: f32) -> Self;
+    fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
+    fn shader_image(self, name: &str, image: super::Texture3D) -> Self;
 
     /// Runs when an object's animation played with `play_once` or `hold` ended: the object's name
     /// and the animation's.
@@ -428,6 +457,41 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn tilt(mut self, degrees: f32) -> Self {
         self.control_mut().tilt = degrees;
+        self
+    }
+
+    fn glow_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Glow, sksl.into())
+    }
+
+    fn color_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Color, sksl.into())
+    }
+
+    fn normal_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Normal, sksl.into())
+    }
+
+    fn movement_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Movement, sksl.into())
+    }
+
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Alpha, sksl.into())
+    }
+
+    fn shader_size(mut self, width: f32, height: f32) -> Self {
+        self.control_mut().shaders.size = (width, height);
+        self
+    }
+
+    fn shader_uniform(mut self, name: &str, values: &[f32]) -> Self {
+        self.control_mut().shaders.set_uniform(name, values);
+        self
+    }
+
+    fn shader_image(mut self, name: &str, image: super::Texture3D) -> Self {
+        self.control_mut().shaders.set_image(name, Some(image));
         self
     }
 
@@ -497,6 +561,26 @@ pub trait Scene3DSet {
 
     /// Smooth edges on or off.
     fn set_antialias(&mut self, on: bool);
+
+    /// The layer's SkSL slots (see `Model3DBuild::glow_shader`); `None` = the plain surface again.
+    fn set_glow_shader(&mut self, sksl: Option<&str>);
+    fn set_color_shader(&mut self, sksl: Option<&str>);
+    fn set_normal_shader(&mut self, sksl: Option<&str>);
+    fn set_movement_shader(&mut self, sksl: Option<&str>);
+    fn set_alpha_shader(&mut self, sksl: Option<&str>);
+
+    /// A slot for one material of one object, over the layer's; `None` = the layer's again. False
+    /// when there is no such object or material.
+    fn set_material_glow_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_color_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_normal_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_movement_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_alpha_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+
+    /// See `Model3DBuild::shader_size`, `shader_uniform`, `shader_image`.
+    fn set_shader_size(&mut self, width: f32, height: f32);
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]);
+    fn set_shader_image(&mut self, name: &str, image: Option<super::Texture3D>);
 }
 
 impl Scene3DSet for Mut<'_, SkiaScene3D> {
@@ -623,6 +707,86 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         self.control_mut().antialias = on;
         self.mark(Dirty::DRAW);
     }
+
+    fn set_glow_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Glow, sksl)
+    }
+
+    fn set_color_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Color, sksl)
+    }
+
+    fn set_normal_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Normal, sksl)
+    }
+
+    fn set_movement_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Movement, sksl)
+    }
+
+    fn set_alpha_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Alpha, sksl)
+    }
+
+    fn set_material_glow_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, name, material, Slot::Glow, sksl)
+    }
+
+    fn set_material_color_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, name, material, Slot::Color, sksl)
+    }
+
+    fn set_material_normal_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, name, material, Slot::Normal, sksl)
+    }
+
+    fn set_material_movement_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, name, material, Slot::Movement, sksl)
+    }
+
+    fn set_material_alpha_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, name, material, Slot::Alpha, sksl)
+    }
+
+    fn set_shader_size(&mut self, width: f32, height: f32) {
+        self.control_mut().shaders.size = (width, height);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]) {
+        self.control_mut().shaders.set_uniform(name, values);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shader_image(&mut self, name: &str, image: Option<super::Texture3D>) {
+        self.control_mut().shaders.set_image(name, image);
+        self.mark(Dirty::DRAW);
+    }
+}
+
+fn with_slot(mut build: Build<SkiaScene3D>, slot: Slot, sksl: String) -> Build<SkiaScene3D> {
+    build.control_mut().shaders.set_slot(slot, Some(&sksl));
+    build
+}
+
+fn set_slot(me: &mut Mut<'_, SkiaScene3D>, slot: Slot, sksl: Option<&str>) {
+    me.control_mut().shaders.set_slot(slot, sksl);
+    // APPLY: the frame loop starts or stops with `iTime`.
+    me.mark(Dirty::DRAW_APPLY);
+}
+
+fn set_material_slot(me: &mut Mut<'_, SkiaScene3D>, name: &str, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
+    let done = with_object(me, name, Dirty::DRAW_APPLY, |o, s| match s.materials.iter().position(|m| m.name == material) {
+        Some(i) => {
+            o.materials[i].shaders.0[slot as usize] = sksl.map(std::rc::Rc::from);
+            true
+        }
+        None => false,
+    });
+    if done {
+        me.control_mut().shaders.changed();
+    }
+    done
 }
 
 fn with_object(me: &mut Mut<'_, SkiaScene3D>, name: &str, dirty: Dirty, f: impl FnOnce(&mut Object, &Scene) -> bool) -> bool {

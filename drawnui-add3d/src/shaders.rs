@@ -1,0 +1,369 @@
+//! The SkSL slots of a surface (`glow_shader`, `color_shader`, `normal_shader`, `movement_shader`,
+//! `alpha_shader`): each takes the unchanged text of a DrawnUI `SkiaShaderEffect`
+//! (`half4 main(float2 fragCoord)`), with its uniforms set from the app (`set_shader_uniform`) and
+//! its `uniform shader` children given as images (`set_shader_image`). Here: what a model or a
+//! layer keeps for them, and the SkSL text made ready for GLSL.
+
+use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
+
+use drawnui::Gpu;
+
+use super::render;
+use super::scene::{MaterialOverride, Texture3D};
+
+/// A slot, in the order of `Slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Slot {
+    Glow,
+    Color,
+    Normal,
+    Movement,
+    Alpha,
+}
+
+impl Slot {
+    pub(super) fn name(self) -> &'static str {
+        ["glow", "color", "normal", "movement", "alpha"][self as usize]
+    }
+}
+
+/// The SkSL text of each slot; `None` = the plain surface for that slot.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5]);
+
+impl Slots {
+    pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
+        self.0[slot as usize].as_ref()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    /// These slots with the ones `over` sets in their place (a material's over its model's).
+    pub(super) fn with(&self, over: &Slots) -> Slots {
+        if over.is_empty() {
+            return self.clone();
+        }
+        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())))
+    }
+
+    /// A slot reads `iTime`: the surface moves with time.
+    fn animates(&self) -> bool {
+        self.0.iter().flatten().any(|s| s.contains("iTime"))
+    }
+}
+
+/// What a model (or a 3D layer) keeps for its slots.
+pub(super) struct ShaderState {
+    pub(super) slots: Slots,
+    pub(super) size: (f32, f32),
+    /// `iTime` now: the app's shader time (`Cx::shader_time`), written while a slot reads it.
+    pub(super) time: f32,
+    pub(super) uniforms: Vec<(String, Vec<f32>)>,
+    pub(super) images: Vec<(String, Texture3D)>,
+    /// Why a program did not compile (filled after a draw or `prepare` tried it).
+    error: OnceCell<String>,
+    /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
+    ready: Cell<bool>,
+}
+
+impl Default for ShaderState {
+    fn default() -> Self {
+        ShaderState {
+            slots: Slots::default(),
+            size: (512.0, 512.0),
+            time: 0.0,
+            uniforms: Vec::new(),
+            images: Vec::new(),
+            error: OnceCell::new(),
+            ready: Cell::new(false),
+        }
+    }
+}
+
+impl ShaderState {
+    pub(super) fn set_slot(&mut self, slot: Slot, sksl: Option<&str>) {
+        self.slots.0[slot as usize] = sksl.map(Rc::from);
+        self.changed();
+    }
+
+    /// A slot changed somewhere (here or on a material): its programs are built and checked again.
+    pub(super) fn changed(&mut self) {
+        self.error = OnceCell::new();
+        self.ready.set(false);
+    }
+
+    /// DrawnUI SetUniform: 1 float for `float`, 2 for `float2`, n x 2 for `float2[n]`, 16 for
+    /// `float4x4`. A name the slots do not declare is skipped.
+    pub(super) fn set_uniform(&mut self, name: &str, values: &[f32]) {
+        match self.uniforms.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => {
+                v.clear();
+                v.extend_from_slice(values);
+            }
+            None => self.uniforms.push((name.to_string(), values.to_vec())),
+        }
+    }
+
+    pub(super) fn set_image(&mut self, name: &str, image: Option<Texture3D>) {
+        self.images.retain(|(n, _)| n != name);
+        if let Some(image) = image {
+            self.images.push((name.to_string(), image));
+        }
+    }
+
+    /// The slots of every surface drawn: the model's, and each material's over them.
+    fn programs<'a>(&self, materials: impl Iterator<Item = &'a MaterialOverride>) -> Vec<Slots> {
+        let mut all = Vec::new();
+        if !self.slots.is_empty() {
+            all.push(self.slots.clone());
+        }
+        for m in materials.filter(|m| !m.shaders.is_empty()) {
+            let slots = self.slots.with(&m.shaders);
+            if !all.contains(&slots) {
+                all.push(slots);
+            }
+        }
+        all
+    }
+
+    pub(super) fn animates<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+        self.slots.animates() || materials.any(|m| m.shaders.animates())
+    }
+
+    /// Every program not built yet is built now; true when one was.
+    pub(super) fn prepare<'a>(&self, gpu: &mut Gpu, materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+        if self.ready.get() {
+            return false;
+        }
+        let programs = self.programs(materials);
+        for slots in &programs {
+            render::prepare_slots(gpu, slots);
+        }
+        self.checked(&programs);
+        !programs.is_empty()
+    }
+
+    /// After a draw: the programs exist on the GPU now; a compile error is kept for `error`.
+    pub(super) fn drawn<'a>(&self, materials: impl Iterator<Item = &'a MaterialOverride>) {
+        if !self.ready.get() {
+            self.checked(&self.programs(materials));
+        }
+    }
+
+    fn checked(&self, programs: &[Slots]) {
+        self.ready.set(true);
+        if self.error.get().is_none()
+            && let Some(why) = programs.iter().find_map(render::slots_error)
+        {
+            let _ = self.error.set(why);
+        }
+    }
+
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.get().map(String::as_str)
+    }
+
+    pub(super) fn inputs(&self) -> render::Shaders<'_> {
+        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images }
+    }
+}
+
+/// A uniform an SkSL slot declares, hoisted out of its text: declared once for all slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Decl {
+    /// The SkSL type as written (`float2`, `half4`, `shader`).
+    pub(super) ty: String,
+    pub(super) name: String,
+    /// `[n]` when it is an array.
+    pub(super) array: String,
+}
+
+/// A slot's SkSL as GLSL: its uniforms taken out (`decls`), its own top-level names (`main`,
+/// helpers, constants, structs) renamed around it with `#define`s, so several slots live in one
+/// shader; `child.eval(p)` becomes `dui_eval(child, p)`.
+pub(super) fn slot_glsl(slot: Slot, sksl: &str, decls: &mut Vec<Decl>) -> String {
+    let bytes = sksl.as_bytes();
+    let mut out: Vec<u8> = bytes.to_vec();
+    let mut names: Vec<String> = Vec::new();
+    let mut children: Vec<String> = Vec::new();
+    // Top-level items: from the end of the last one to a `;` or a `}` at depth 0.
+    let (mut i, mut depth, mut start) = (0, 0i32, 0);
+    let mut clean = String::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if c == b'#' && depth == 0 && clean.trim().is_empty() {
+            // A preprocessor line stays as it is.
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        if depth == 0 {
+            clean.push(c as char);
+        }
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    item(&clean, start, i + 1, &mut out, &mut names, &mut children, decls);
+                    clean.clear();
+                    start = i + 1;
+                }
+            }
+            b';' if depth == 0 => {
+                item(&clean, start, i + 1, &mut out, &mut names, &mut children, decls);
+                clean.clear();
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut body = String::from_utf8(out).unwrap_or_default();
+    for child in &children {
+        body = body.replace(&format!("{child}.eval("), &format!("dui_eval({child}, "));
+    }
+    let prefix = format!("dui_{}", slot.name());
+    let mut code = String::new();
+    for name in &names {
+        let to = if name == "main" { prefix.clone() } else { format!("{prefix}_{name}") };
+        code.push_str(&format!("#define {name} {to}\n"));
+    }
+    code.push_str(&format!("#line 1 {}\n{body}\n", slot as usize + 1));
+    for name in &names {
+        code.push_str(&format!("#undef {name}\n"));
+    }
+    code
+}
+
+/// One top-level item (`clean`: its text at depth 0 without comments, `start..end` in the source):
+/// a uniform is taken out, a function, constant or struct gives its name.
+fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<String>, children: &mut Vec<String>, decls: &mut Vec<Decl>) {
+    let text = clean.trim();
+    let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let mut add = |name: &str| {
+        if !name.is_empty() && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    };
+    match words.first().copied() {
+        None => {}
+        Some("uniform") => {
+            let rest = text["uniform".len()..].trim().trim_end_matches(';');
+            let (ty, list) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            for one in list.split(',') {
+                let one: String = one.chars().filter(|c| !c.is_whitespace()).collect();
+                let (name, array) = match one.find('[') {
+                    Some(at) => (one[..at].to_string(), one[at..].to_string()),
+                    None => (one, String::new()),
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                if ty == "shader" && !children.contains(&name) {
+                    children.push(name.clone());
+                }
+                if !decls.iter().any(|d| d.name == name) {
+                    decls.push(Decl { ty: ty.to_string(), name, array });
+                }
+            }
+            // Blanked, lines kept: errors still point at the line written.
+            for b in &mut out[start..end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        }
+        Some("struct") => add(words.get(1).copied().unwrap_or("")),
+        Some(_) => {
+            // A function: the name before its `(`; a constant or variable: the name before its
+            // `=`, `[` or `;`.
+            let paren = text.find('(');
+            let assign = text.find(['=', '[', ';']);
+            let cut = match (paren, assign) {
+                (Some(p), Some(a)) if a < p => a,
+                (Some(p), _) => p,
+                (None, Some(a)) => a,
+                (None, None) => text.len(),
+            };
+            let head = text[..cut].trim_end();
+            let name = head.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            add(name);
+        }
+    }
+}
+
+/// `uniform` lines for `decls`, SkSL children as GLSL samplers.
+pub(super) fn declarations(decls: &[Decl]) -> String {
+    decls
+        .iter()
+        .map(|d| format!("uniform {} {}{};\n", if d.ty == "shader" { "sampler2D" } else { d.ty.as_str() }, d.name, d.array))
+        .collect()
+}
+
+/// How the values of a hoisted uniform are written: float components per element (`-n` for an
+/// n x n matrix), ints when `true`; `None` = not written from the app (a child, a struct).
+pub(super) fn kind(ty: &str) -> Option<(i32, bool)> {
+    Some(match ty {
+        "float" | "half" => (1, false),
+        "float2" | "half2" | "vec2" => (2, false),
+        "float3" | "half3" | "vec3" => (3, false),
+        "float4" | "half4" | "vec4" => (4, false),
+        "float2x2" | "half2x2" | "mat2" => (-2, false),
+        "float3x3" | "half3x3" | "mat3" => (-3, false),
+        "float4x4" | "half4x4" | "mat4" => (-4, false),
+        "int" | "bool" => (1, true),
+        "int2" | "ivec2" => (2, true),
+        "int3" | "ivec3" => (3, true),
+        "int4" | "ivec4" => (4, true),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hoists_uniforms_and_renames_top_level_names() {
+        let sksl = "uniform float iTime; // the clock\nuniform float2 iResolution, a[3];\nuniform shader iImage1;\n\
+                    const half K = 2.0;\nstruct S { float x; };\n/* a { brace */ float hash(float2 p) { return fract(p.x * K); }\n\
+                    half4 main(float2 fragCoord) { return iImage1.eval(fragCoord) * hash(fragCoord) * iTime; }";
+        let mut decls = Vec::new();
+        let code = slot_glsl(Slot::Glow, sksl, &mut decls);
+        let names: Vec<_> = decls.iter().map(|d| (d.ty.as_str(), d.name.as_str(), d.array.as_str())).collect();
+        assert_eq!(names, [("float", "iTime", ""), ("float2", "iResolution", ""), ("float2", "a", "[3]"), ("shader", "iImage1", "")]);
+        assert!(!code.contains("uniform"));
+        for (from, to) in [("K", "dui_glow_K"), ("S", "dui_glow_S"), ("hash", "dui_glow_hash"), ("main", "dui_glow")] {
+            assert!(code.contains(&format!("#define {from} {to}\n")), "{from} in {code}");
+            assert!(code.contains(&format!("#undef {from}\n")));
+        }
+        assert!(code.contains("dui_eval(iImage1, fragCoord)"));
+        // Lines kept for error messages.
+        assert_eq!(code.matches('\n').count(), sksl.matches('\n').count() + 2 + 2 * 4);
+        let mut again = decls.clone();
+        slot_glsl(Slot::Color, "uniform float iTime;\nhalf4 main(float2 p) { return half4(iTime); }", &mut again);
+        assert_eq!(again, decls, "a uniform two slots declare is declared once");
+        assert_eq!(kind("float4x4"), Some((-4, false)));
+        assert_eq!(kind("shader"), None);
+    }
+}
