@@ -4,19 +4,19 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## Unreleased
+## 1.7.0 (crates.io, 2026-12-04)
 
 ### Added
 
-- `DrawnGame::allow_in_background(InBackground::Loop)`: the game loop keeps running while the window
-  or app is hidden (minimized, covered, a hidden tab, in the background), at the display's rate with
-  the real time between ticks; nothing is drawn until the window shows again. Default
-  `InBackground::None`.
+- Game loops can keep running while the app is hidden: `.allow_in_background(InBackground::Loop)` on a
+  `DrawnGame` keeps an emulator or a game's music going while the window is minimized, at the
+  display's rate with the real time between ticks. The first frame after the window shows again
+  draws the current state. Default `InBackground::None`. (4a34d57)
 
 ### Changed
 
-- While the window is hidden, animations and loops that run every frame rest until it shows again;
-  timers run at their time. A minimized window on Windows and Linux draws no frames.
+- A minimized window draws nothing on every desktop, so the CPU and GPU rest; timers still run at
+  their time, and animations go on when the window shows again. (4a34d57)
 
 ## 1.6.3 (crates.io, 2026-12-04)
 
