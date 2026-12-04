@@ -2538,20 +2538,24 @@ impl<S: 'static> Ui<S> {
     /// While the window cannot show a frame (hidden, minimized, fully covered, the app in the
     /// background): the timers (`Cx::after`) and animators that came due run at their time, as a
     /// timer of the platform would, and the app's observers see the changes; nothing is laid out
-    /// or drawn until the window shows again. Returns when something is due next.
+    /// or drawn until the window shows again. Animators that run every frame sleep meanwhile, except
+    /// a game loop set to run in the background (`InBackground::Loop`). Returns when something is
+    /// due next.
     pub fn run_due(&mut self, time_ms: f64) -> Option<f64> {
         self.tree.time_ms = time_ms;
         self.tree.images.now_ms = time_ms;
         self.apply_woken();
         self.run_postponed();
-        if animators::tick(&mut self.tree, &mut self.state, time_ms) {
+        if animators::tick(&mut self.tree, &mut self.state, time_ms, true) {
             self.state_dirty = true;
         }
         if self.state_dirty {
             self.state_dirty = false;
             self.tree.run_observers(&self.state);
         }
-        self.wake_at()
+        // A game loop running in the background (`InBackground::Loop`) ticks at the display's rate.
+        let background = animators::background_running(&self.tree).then(|| time_ms + 1000.0 / crate::display_refresh_rate().max(1.0) as f64);
+        [self.wake_at(), background].into_iter().flatten().min_by(f64::total_cmp)
     }
 
     pub fn prepare(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) {
@@ -2610,7 +2614,7 @@ impl<S: 'static> Ui<S> {
             self.state_dirty = true;
         }
         self.flush_input();
-        if animators::tick(&mut self.tree, &mut self.state, time_ms) {
+        if animators::tick(&mut self.tree, &mut self.state, time_ms, false) {
             self.state_dirty = true;
         }
         self.report_popups_closed();

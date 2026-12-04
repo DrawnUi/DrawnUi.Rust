@@ -369,6 +369,8 @@ window.DrawnUi = {
     // The next frame, or the app's timer when it wants none now.
     const schedule = (more) => {
       clearTimeout(wakeTimer);
+      // A frame drawn as the tab hides: the timer loop goes on, animation frames come back with it.
+      if (more && document.hidden) return wakeAt(performance.now());
       if (more) return requestFrame();
       last = 0;
       lastTick = 0;
@@ -661,6 +663,9 @@ window.DrawnUi = {
     document.addEventListener("visibilitychange", () => {
       module._dui_visibility(app, document.hidden ? 0 : 1);
       requestFrame();
+      // Hidden: no animation frames come, so the timer loop takes over at once (due timers and a
+      // background game loop run, the rest sleeps).
+      if (document.hidden) wakeAt(performance.now());
     });
     // Inside a cross-origin frame the embedding page keeps the focus: a press takes it.
     window.addEventListener("pointerdown", () => window.focus(), true);

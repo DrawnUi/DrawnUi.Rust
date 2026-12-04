@@ -15,6 +15,21 @@ use crate::controls::layout::{LayoutProps, SkiaLayout};
 use crate::tree::{Build, Container, ControlId, Cx, Mut, Raw, wrong_state};
 use crate::types::Dirty;
 
+/// What the game loop does while the window or app is hidden (minimized, fully covered, a hidden
+/// tab, the app in the background).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InBackground {
+    /// It sleeps with everything else and goes on when the window shows again.
+    #[default]
+    None,
+    /// It keeps running at the display's rate with the real time between ticks, nothing laid out
+    /// or drawn; the first frame after the window shows again draws the current state. Sound,
+    /// emulation and game time go on. Phones keep an app running in the background only with a
+    /// background mode the app declares itself (iOS audio background mode, an Android foreground
+    /// service).
+    Loop,
+}
+
 /// `handler(me, app state, cx, delta seconds)`.
 type GameLoop = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, f32)>;
 
@@ -31,6 +46,7 @@ pub struct DrawnGame {
     /// Frame time of the previous tick; `None`: the next tick's delta is 0.
     last_ms: Option<f64>,
     paused: bool,
+    in_background: InBackground,
     on_game_loop: Option<GameLoop>,
     /// The marks `me` makes while the loop handler runs; kept for its allocation.
     queue: Vec<ControlId>,
@@ -48,6 +64,7 @@ impl DrawnGame {
             ticking: false,
             last_ms: None,
             paused: false,
+            in_background: InBackground::None,
             on_game_loop: None,
             queue: Vec::new(),
         };
@@ -97,6 +114,7 @@ impl Control for DrawnGame {
                 if !std::mem::replace(&mut self.ticking, true) {
                     animators::start_frame(cx.tree, self.id, tick);
                 }
+                animators::set_background(cx.tree, self.id, self.in_background == InBackground::Loop);
                 if delay_ms > 0.0 {
                     animators::sleep(cx.tree, self.id, cx.tree.time_ms + delay_ms as f64);
                 }
@@ -104,6 +122,8 @@ impl Control for DrawnGame {
         } else if !self.looping && self.ticking {
             self.ticking = false;
             animators::stop_frames(cx.tree, self.id);
+        } else if self.ticking {
+            animators::set_background(cx.tree, self.id, self.in_background == InBackground::Loop);
         }
         self.layout.on_props_changed(cx);
     }
@@ -161,6 +181,12 @@ impl Mut<'_, DrawnGame> {
         self.mark(Dirty::APPLY);
     }
 
+    /// Whether the loop keeps running while the window or app is hidden (`InBackground`).
+    pub fn set_allow_in_background(&mut self, mode: InBackground) {
+        self.control_mut().in_background = mode;
+        self.mark(Dirty::APPLY);
+    }
+
     /// Marks the game paused (DrawnUI Pause): `is_paused` reads true; the loop keeps running.
     pub fn pause(&mut self) {
         self.control_mut().paused = true;
@@ -182,6 +208,14 @@ impl Build<DrawnGame> {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
             f(&mut raw.typed(), state, cx, delta)
         }));
+        self
+    }
+
+    /// Whether the loop keeps running while the window or app is hidden: `InBackground::None` (the
+    /// default) sleeps with everything else, `InBackground::Loop` keeps the game going (its sound,
+    /// an emulator) with nothing drawn until the window shows again.
+    pub fn allow_in_background(mut self, mode: InBackground) -> Self {
+        self.control_mut().in_background = mode;
         self
     }
 

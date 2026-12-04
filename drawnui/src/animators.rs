@@ -178,6 +178,8 @@ pub(crate) struct Animator {
     /// The same while its control or an ancestor is hidden (C# `IsHiddenInViewTree`): no ticks,
     /// no frames; it goes on from where it was when shown again.
     hidden: Option<(f64, f64)>,
+    /// A frame animator that keeps ticking while no frame can be shown (`InBackground::Loop`).
+    background: bool,
 }
 
 fn start(
@@ -192,7 +194,22 @@ fn start(
     let id = tree.last_animation;
     let (start_ms, value, finished, frame, paused) = (None, run.from, None, None, None);
     let wake_ms = if run.delay_ms > 0.0 { tree.time_ms + run.delay_ms as f64 } else { 0.0 };
-    tree.animators.push(Animator { id, control, kind, run, start_ms, value, update, overlay, finished, frame, wake_ms, paused, hidden: None });
+    tree.animators.push(Animator {
+        id,
+        control,
+        kind,
+        run,
+        start_ms,
+        value,
+        update,
+        overlay,
+        finished,
+        frame,
+        wake_ms,
+        paused,
+        hidden: None,
+        background: false,
+    });
     // The new animator's control may be hidden already.
     tree.visibility_epoch += 1;
     AnimationId(id)
@@ -213,6 +230,20 @@ pub(crate) fn sleep(tree: &mut Tree, control: ControlId, until_ms: f64) {
     for a in tree.animators.iter_mut().filter(|a| a.control == control && a.frame.is_some()) {
         a.wake_ms = until_ms;
     }
+}
+
+/// Lets the frame animators of a control tick while no frame can be shown (on), or only with the
+/// frames (off).
+pub(crate) fn set_background(tree: &mut Tree, control: ControlId, on: bool) {
+    for a in tree.animators.iter_mut().filter(|a| a.control == control && a.frame.is_some()) {
+        a.background = on;
+    }
+}
+
+/// A background frame animator ticks every frame now: while no frame can be shown, the host
+/// wakes up a display refresh later for it.
+pub(crate) fn background_running(tree: &Tree) -> bool {
+    tree.animators.iter().any(|a| a.background && a.wake_ms <= tree.time_ms)
 }
 
 /// Removes the frame animators of a control: no more ticks, no frame asked for them.
@@ -268,8 +299,12 @@ pub(crate) fn follow_visibility(tree: &mut Tree, now: f64) {
 
 /// One frame of every running animator. True when a completion callback ran (it may have
 /// changed the app state).
-pub(crate) fn tick(tree: &mut Tree, state: &mut dyn Any, time_ms: f64) -> bool {
+/// `hidden`: no frame can be shown (`Ui::run_due`). Then only the animators whose wake time came
+/// since the last tick (timers) and the background frame animators tick; animators that run every
+/// frame sleep until the frames come back.
+pub(crate) fn tick(tree: &mut Tree, state: &mut dyn Any, time_ms: f64, hidden: bool) -> bool {
     follow_visibility(tree, time_ms);
+    let last_tick_ms = std::mem::replace(&mut tree.last_tick_ms, time_ms);
     let mut state_touched = false;
     // Animators started by a callback during this tick get their first tick on the next frame.
     let newest = tree.last_animation;
@@ -277,7 +312,7 @@ pub(crate) fn tick(tree: &mut Tree, state: &mut dyn Any, time_ms: f64) -> bool {
     loop {
         // Callbacks may start and stop animators, so the position is looked up again every time.
         let i = tree.animators.partition_point(|a| a.id <= last);
-        let Some(&Animator { id, control, wake_ms, .. }) = tree.animators.get(i).filter(|a| a.id <= newest) else { break };
+        let Some(&Animator { id, control, wake_ms, background, .. }) = tree.animators.get(i).filter(|a| a.id <= newest) else { break };
         last = id;
         // Its control is gone: nothing to animate, nobody to tell. Checked before the wake time,
         // so a paused one (never due) goes too, with what its closures hold.
@@ -285,7 +320,7 @@ pub(crate) fn tick(tree: &mut Tree, state: &mut dyn Any, time_ms: f64) -> bool {
             tree.animators.remove(i);
             continue;
         }
-        if time_ms < wake_ms {
+        if time_ms < wake_ms || (hidden && !background && wake_ms <= last_tick_ms) {
             continue;
         }
         if let Some(frame) = tree.animators[i].frame {

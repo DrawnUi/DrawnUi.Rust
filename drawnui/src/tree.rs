@@ -753,6 +753,10 @@ pub struct Tree {
     pub(crate) animators: Vec<Animator>,
     /// Id of the newest animator ever started.
     pub(crate) last_animation: u32,
+    /// Frame time of the last animators' tick, shown or hidden: while no frame can be shown, an
+    /// animator ticks only when its wake time came after it (a timer), or when it runs in the
+    /// background.
+    pub(crate) last_tick_ms: f64,
     /// Frame time of the frame being drawn (the last one, between frames).
     pub(crate) time_ms: f64,
     /// The frame clock is synthetic (the headless host): work budgets count work, not time, so a

@@ -69,7 +69,7 @@ pub mod prelude {
     pub use crate::controls::switch::SkiaSwitch;
     pub use crate::controls::toggle::{SkiaToggle, ToggleBuild, ToggleSet};
     pub use crate::controls::gif::{GifBuild, GifSet, SkiaGif};
-    pub use crate::controls::game::DrawnGame;
+    pub use crate::controls::game::{DrawnGame, InBackground};
     pub use crate::controls::lottie::{LottieBuild, LottieSet, SkiaLottie};
     pub use crate::controls::rescaling_layout::{RescalingBuild, RescalingLayout, RescalingSet};
     pub use crate::controls::image::{

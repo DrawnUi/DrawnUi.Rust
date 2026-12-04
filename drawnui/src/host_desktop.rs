@@ -914,6 +914,11 @@ impl Desktop {
         if visible != self.shown {
             self.shown = visible;
             self.app.visibility(visible);
+            // Hidden: no frame comes, so the timer loop takes over at once (`run_due` in
+            // `new_events`): due timers and a background game loop run, the rest sleeps.
+            if !visible {
+                self.wake = Some(Instant::now());
+            }
             #[cfg(any(target_os = "ios", target_os = "android"))]
             self.app.window_focus(visible);
         }
@@ -926,11 +931,9 @@ impl Desktop {
             self.hidden_frame();
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.occluded {
-            return;
-        }
-        if self.suspended {
+        // Hidden (minimized, fully covered): no frame; the timer loop runs what is due
+        // (`report_visible`). Windows still delivers paints to a minimized window.
+        if self.occluded || self.suspended {
             return;
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]

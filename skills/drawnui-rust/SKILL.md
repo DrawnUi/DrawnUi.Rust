@@ -1050,6 +1050,22 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   covered or in a hidden tab, where DrawnUI draws no frames and the CPU rests. Work that must go on
   then (a player moving to the next track, an emulator making its sound) runs off the frame loop, on a
   thread or inside a generator; frame loops and game loops stop with the frames.
+- A game that must keep going while hidden (an emulator feeding its sound chip, game time):
+  `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
+  display's rate with the real time between ticks; nothing is laid out or drawn, every other loop
+  and animation sleeps, and the first frame after the window shows again draws the current state.
+  Default `InBackground::None`: the loop sleeps with the rest. Browser: Chrome runs it at full rate
+  in a hidden tab while the page plays sound (measured 59 ticks a second); a silent hidden tab gets
+  one tick a second. Phones keep an app running in the background only with a background mode the
+  app declares itself (iOS audio background mode, an Android foreground service).
+- A game that must keep going while hidden (an emulator feeding its sound chip, game time):
+  `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
+  display's rate with the real time between ticks; nothing is laid out or drawn, every other loop
+  and animation sleeps, and the first frame after the window shows again draws the current state.
+  Default `InBackground::None`: the loop sleeps with the rest. Browser: Chrome runs it at full rate
+  in a hidden tab while the page plays sound (measured 59 ticks a second); a silent hidden tab gets
+  one tick a second. Phones keep an app running in the background only with a background mode the
+  app declares itself (iOS audio background mode, an Android foreground service).
 - Visibility reports a minimized desktop window too, so pausing there silences a music player.
   Pause where the platform expects it (phones), e.g.
   `.on_visibility_changed(|app: &mut App, visible, _cx| if cfg!(any(target_os = "android", target_os = "ios")) { app.audio.set_paused(!visible) })`.
