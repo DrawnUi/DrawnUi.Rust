@@ -52,7 +52,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             )),
             SkiaLayout::column().spacing(8).children((
                 SkiaModel3D::from_model(&Model3D::new().part("box", Mesh3D::cuboid(1.0, 1.0, 1.0), DARK))
-                    .glow(GLOW)
+                    .glow_shader(GLOW)
                     .view_angles(30.0, 20.0)
                     .auto_rotate(20.0)
                     .width_request(300)
@@ -68,7 +68,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             .on_tapped(|_me, app: &mut App, cx| {
                 app.glow = !app.glow;
                 if let Some(mut cube) = cx.get_mut(app.cube) {
-                    cube.set_glow(app.glow.then_some(GLOW));
+                    cube.set_glow_shader(app.glow.then_some(GLOW));
                 }
             }),
     ))

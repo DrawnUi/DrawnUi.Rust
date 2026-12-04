@@ -212,12 +212,14 @@ pub struct SkiaModel3D {
     source: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
-    /// The SkSL glow slot (`glow`), its virtual size and its `iTime` now.
+    /// The SkSL glow slot (`glow_shader`), the slots' virtual size, the glow's `iTime` now.
     glow: Option<Rc<str>>,
-    glow_size: (f32, f32),
+    shader_size: (f32, f32),
     glow_time: f32,
     /// Why the glow did not compile (filled at the first draw that tried it).
     glow_error: OnceCell<String>,
+    /// The glow's program is compiled (ahead in `idle_gpu`, or by a draw).
+    glow_ready: Cell<bool>,
 }
 
 impl SkiaModel3D {
@@ -299,9 +301,10 @@ impl SkiaModel3D {
             load_state: LoadState3D::Ready,
             on_load_state: None,
             glow: None,
-            glow_size: (512.0, 512.0),
+            shader_size: (512.0, 512.0),
             glow_time: 0.0,
             glow_error: OnceCell::new(),
+            glow_ready: Cell::new(false),
         };
         let mut build = Build::new(model);
         let id = build.id();
@@ -695,19 +698,27 @@ impl SkiaModel3D {
         let pose = scene.world(&self.locals(scene));
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let glow = self.glow.as_ref().map(|source| render::Glow { source: source.clone(), size: [self.glow_size.0, self.glow_size.1], time: self.glow_time });
+        let glow = self.glow.as_ref().map(|source| render::Glow { source: source.clone(), size: [self.shader_size.0, self.shader_size.1], time: self.glow_time });
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, glow };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
-        if let Some(source) = &self.glow
-            && self.glow_error.get().is_none()
+        self.glow_compiled();
+        let image = image?;
+        self.gpu_ready.set(true);
+        Some(image)
+    }
+}
+
+impl SkiaModel3D {
+    /// The glow's program exists on the GPU now: its compile error, if any, is kept for `error`.
+    fn glow_compiled(&self) {
+        let Some(source) = &self.glow else { return };
+        self.glow_ready.set(true);
+        if self.glow_error.get().is_none()
             && let Some(why) = render::glow_error(source)
         {
             let _ = self.glow_error.set(why);
         }
-        let image = image?;
-        self.gpu_ready.set(true);
-        Some(image)
     }
 }
 
@@ -743,6 +754,16 @@ impl Control for SkiaModel3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // The glow's program is built after the first frames, wherever the model is, as games build
+        // their shaders while loading: not in the frame that first shows the model (a cold compile
+        // takes 70-230 ms on desktop GL, which compiles in the call).
+        if let Some(sksl) = self.glow.clone()
+            && !self.glow_ready.get()
+        {
+            render::prepare_glow(cx.gpu, &sksl);
+            self.glow_compiled();
+            return IdleGpu::Later;
+        }
         if self.gpu_ready.get() {
             return IdleGpu::Done;
         }
@@ -913,16 +934,17 @@ pub trait Model3DBuild: Sized {
 
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
-    /// `fragCoord` = the surface's texture coordinate times `glow_size` (y down, as in 2D);
-    /// `iResolution` / `iImageResolution` = `glow_size`, `iTime` = seconds (the model asks for
+    /// `fragCoord` = the surface's texture coordinate times `shader_size` (y down, as in 2D);
+    /// `iResolution` / `iImageResolution` = `shader_size`, `iTime` = seconds (the model asks for
     /// frames while the text reads it), `iOffset` and `iMouse` = 0. Portable SkSL: no `uniform shader`
     /// children, loops with constant bounds, no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`.
     /// A text that does not compile draws the model without glow and is reported by `error`.
     /// OpenGL (Windows, Linux) only so far; other backends draw without it.
-    fn glow(self, sksl: impl Into<String>) -> Self;
+    fn glow_shader(self, sksl: impl Into<String>) -> Self;
 
-    /// The glow's virtual size, its `fragCoord` range over the texture (512 x 512 by default).
-    fn glow_size(self, width: f32, height: f32) -> Self;
+    /// The virtual size of the SkSL slots (`glow_shader`): their `fragCoord` range over the
+    /// texture and their `iResolution` (512 x 512 by default).
+    fn shader_size(self, width: f32, height: f32) -> Self;
 
     /// Two fingers pinch to zoom, and the wheel with Ctrl (Cmd) or a touchpad pinch zooms; a plain
     /// wheel always goes to the scroll around it. Off by default.
@@ -1051,13 +1073,13 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
-    fn glow(mut self, sksl: impl Into<String>) -> Self {
+    fn glow_shader(mut self, sksl: impl Into<String>) -> Self {
         self.control_mut().glow = Some(sksl.into().into());
         self
     }
 
-    fn glow_size(mut self, width: f32, height: f32) -> Self {
-        self.control_mut().glow_size = (width, height);
+    fn shader_size(mut self, width: f32, height: f32) -> Self {
+        self.control_mut().shader_size = (width, height);
         self
     }
 
@@ -1208,11 +1230,11 @@ pub trait Model3DSet {
     /// Smooth edges on or off (see `Model3DBuild::antialias`).
     fn set_antialias(&mut self, on: bool);
 
-    /// See `Model3DBuild::glow`; `None` = no glow, the plain shader.
-    fn set_glow(&mut self, sksl: Option<&str>);
+    /// See `Model3DBuild::glow_shader`; `None` = no glow, the plain shader.
+    fn set_glow_shader(&mut self, sksl: Option<&str>);
 
-    /// See `Model3DBuild::glow_size`.
-    fn set_glow_size(&mut self, width: f32, height: f32);
+    /// See `Model3DBuild::shader_size`.
+    fn set_shader_size(&mut self, width: f32, height: f32);
 
     /// Distance to the model: 1 = it fits, less = closer. Becomes the home zoom.
     fn set_zoom(&mut self, zoom: f32);
@@ -1352,16 +1374,17 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         self.mark(Dirty::DRAW);
     }
 
-    fn set_glow(&mut self, sksl: Option<&str>) {
+    fn set_glow_shader(&mut self, sksl: Option<&str>) {
         let model = self.control_mut();
         model.glow = sksl.map(Rc::from);
         model.glow_error = OnceCell::new();
+        model.glow_ready.set(false);
         // APPLY: the frame loop starts or stops with `iTime`.
         self.mark(Dirty::DRAW_APPLY);
     }
 
-    fn set_glow_size(&mut self, width: f32, height: f32) {
-        self.control_mut().glow_size = (width, height);
+    fn set_shader_size(&mut self, width: f32, height: f32) {
+        self.control_mut().shader_size = (width, height);
         self.mark(Dirty::DRAW);
     }
 

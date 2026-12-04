@@ -45,6 +45,18 @@ pub(super) struct Glow {
     pub(super) time: f32,
 }
 
+/// Compiles a glow's program on the GPU context now, ahead of the frame that first draws it.
+pub(super) fn prepare_glow(gpu: &mut Gpu, sksl: &Rc<str>) {
+    #[cfg(target_os = "android")]
+    if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
+        return;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    gl::prepare_glow(gpu, sksl);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let _ = (gpu, sksl);
+}
+
 /// Why the glow did not compile on this GPU context (`None`: it did, or it was not tried yet).
 pub(super) fn glow_error(source: &str) -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -272,7 +284,7 @@ float saturate(float x) { return clamp(x, 0.0, 1.0); }
 vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
 vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
-uniform vec2 u_glow_size;
+uniform vec2 u_shader_size;
 #define main dui_glow
 ";
 
@@ -283,7 +295,7 @@ uniform vec2 u_glow_size;
             .replacen("void main() {", &format!("{SKSL_PRELUDE}#line 1\n{sksl}\n#undef main\nvoid main() {{"), 1)
             .replacen(
                 "o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);",
-                "vec4 dui_g = dui_glow(v_uv * u_glow_size);\n    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);",
+                "vec4 dui_g = dui_glow(v_uv * u_shader_size);\n    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);",
                 1,
             )
     }
@@ -714,7 +726,7 @@ uniform vec2 u_glow_size;
             let loc = |name: &str| location(program, name);
             Ok(GlowProgram {
                 uniforms: uniforms(program),
-                size: loc("u_glow_size"),
+                size: loc("u_shader_size"),
                 time: loc("iTime"),
                 resolution: loc("iResolution"),
                 image_resolution: loc("iImageResolution"),
@@ -723,6 +735,32 @@ uniform vec2 u_glow_size;
                 program,
             })
         }
+    }
+
+    /// The context's GL objects, made at its first use (a new context after a GPU reset).
+    fn context(slot: &mut Option<Context>, epoch: u32) -> &mut Context {
+        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| {
+            let (program, uniforms) = program();
+            Context { epoch, program, uniforms, glows: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
+        })
+    }
+
+    /// The glow's program compiled and linked now (`super::prepare_glow`). Creating, compiling and
+    /// linking change no binding: Skia's state stays as it is.
+    pub(in super::super) fn prepare_glow(gpu: &Gpu, sksl: &Rc<str>) {
+        if !load_api(gpu) {
+            return;
+        }
+        let epoch = gpu.epoch();
+        CONTEXT.with_borrow_mut(|slot| {
+            let context = context(slot, epoch);
+            if !context.glows.contains_key(sksl) {
+                context.glows.insert(sksl.clone(), glow_program(sksl));
+            }
+        });
     }
 
     /// Why this glow did not compile on the current context.
@@ -919,13 +957,7 @@ uniform vec2 u_glow_size;
         }
         let epoch = gpu.epoch();
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
-                *slot = None;
-            }
-            let context = slot.get_or_insert_with(|| {
-                let (program, uniforms) = program();
-                Context { epoch, program, uniforms, glows: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
-            });
+            let context = context(slot, epoch);
             if let Some(glow) = &style.glow
                 && !context.glows.contains_key(&glow.source)
             {
