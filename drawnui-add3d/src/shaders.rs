@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use drawnui::Gpu;
 
+use super::lights::Light;
 use super::render;
 use super::scene::{MaterialOverride, Texture3D};
 
@@ -28,9 +29,10 @@ impl Slot {
     }
 }
 
-/// The SkSL text of each slot; `None` = the plain surface for that slot.
+/// The SkSL text of each slot (`None` = the plain surface for that slot), and whether the
+/// surfaces are lit by the app's lights (`set_lights`).
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5]);
+pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool);
 
 impl Slots {
     pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
@@ -38,7 +40,7 @@ impl Slots {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.0.iter().all(Option::is_none) && !self.1
     }
 
     /// These slots with the ones `over` sets in their place (a material's over its model's).
@@ -46,7 +48,7 @@ impl Slots {
         if over.is_empty() {
             return self.clone();
         }
-        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())))
+        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1)
     }
 
     /// A slot reads `iTime`: the surface moves with time.
@@ -104,6 +106,23 @@ impl ShaderState {
                 v.extend_from_slice(values);
             }
             None => self.uniforms.push((name.to_string(), values.to_vec())),
+        }
+    }
+
+    /// Lit by the app's lights.
+    pub(super) fn lit(&self) -> bool {
+        self.slots.1
+    }
+
+    /// The app's lights (see `lights`); none = the look's own light again.
+    pub(super) fn set_lights(&mut self, lights: &[Light]) {
+        let on = !lights.is_empty();
+        if on != self.slots.1 {
+            self.slots.1 = on;
+            self.changed();
+        }
+        for (name, values) in super::lights::uniforms(lights) {
+            self.set_uniform(name, &values);
         }
     }
 
@@ -185,6 +204,15 @@ pub(super) struct Decl {
 /// helpers, constants, structs) renamed around it with `#define`s, so several slots live in one
 /// shader; `child.eval(p)` becomes `dui_eval(child, p)`.
 pub(super) fn slot_glsl(slot: Slot, sksl: &str, decls: &mut Vec<Decl>) -> String {
+    glsl(Some(slot), sksl, decls)
+}
+
+/// A library's SkSL as GLSL (`lights::LIGHTS_SKSL`): its uniforms taken out, its names kept.
+pub(super) fn library_glsl(sksl: &str, decls: &mut Vec<Decl>) -> String {
+    glsl(None, sksl, decls)
+}
+
+fn glsl(slot: Option<Slot>, sksl: &str, decls: &mut Vec<Decl>) -> String {
     let bytes = sksl.as_bytes();
     let mut out: Vec<u8> = bytes.to_vec();
     let mut names: Vec<String> = Vec::new();
@@ -242,6 +270,11 @@ pub(super) fn slot_glsl(slot: Slot, sksl: &str, decls: &mut Vec<Decl>) -> String
     for child in &children {
         body = body.replace(&format!("{child}.eval("), &format!("dui_eval({child}, "));
     }
+    let Some(slot) = slot else {
+        return format!("#line 1 9
+{body}
+");
+    };
     let prefix = format!("dui_{}", slot.name());
     let mut code = String::new();
     for name in &names {

@@ -21,6 +21,9 @@ pub(super) struct Item<'a> {
     pub(super) pose: &'a [Mat4],
     pub(super) hidden: &'a [bool],
     pub(super) materials: &'a [MaterialOverride],
+    /// World to the lights' space (`lights`): field space for a layer's object, the model's own
+    /// axes renamed for a model.
+    pub(super) field: Mat4,
 }
 
 /// How a control draws its objects: the look, and an outline around every shape.
@@ -237,6 +240,7 @@ uniform vec3 u_light;
 uniform int u_look;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
+uniform mat4 u_field;
 out vec4 o_color;
 //DUI_SLOTS
 void main() {
@@ -262,6 +266,15 @@ void main() {
     float sun = max(dot(n, u_light), 0.0);
     float sky = 0.5 + 0.5 * n.y;
     vec3 lit;
+#ifdef DUI_LIGHTS
+    // The app's lights (lights::LIGHTS_SKSL), in their own space.
+    vec3 dui_fp = (u_field * vec4(v_pos, 1.0)).xyz;
+    vec3 dui_fn = normalize(mat3(u_field) * n);
+    vec3 dui_eye = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - dui_fp : mat3(u_field) * u_eye.xyz);
+    if (u_look == 2) lit = c.rgb;
+    else if (u_look == 1) lit = lightToon(dui_fp, dui_fn, c.rgb);
+    else lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb, u_rough);
+#else
     if (u_look == 2) lit = c.rgb;                                  // flat: the color as it is
     else if (u_look == 1) lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);  // toon: lit and shade, two tones
     else {
@@ -276,6 +289,7 @@ void main() {
             lit += vec3(0.55 * gloss * gloss * s);
         }
     }
+#endif
 #ifdef DUI_GLOW
     vec4 dui_g = dui_glow(v_uv * u_shader_size);
     o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
@@ -338,13 +352,19 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
 
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
-    fn with_slots(base: &str, slots: &[(Slot, &str)], decls: &mut Vec<shaders::Decl>) -> String {
-        if slots.is_empty() {
+    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, decls: &mut Vec<shaders::Decl>) -> String {
+        if slots.is_empty() && !lights {
             return base.to_string();
         }
         let mut own = Vec::new();
-        let code: String = slots.iter().map(|(slot, sksl)| shaders::slot_glsl(*slot, sksl, &mut own)).collect();
+        let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_glsl(*slot, sksl, &mut own)).collect();
+        if lights {
+            code.push_str(&shaders::library_glsl(super::super::lights::LIGHTS_SKSL, &mut own));
+        }
         let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
+        if lights {
+            insert.push_str("#define DUI_LIGHTS\n");
+        }
         insert.push_str(SKSL_PRELUDE);
         if slots.iter().any(|(slot, _)| *slot == Slot::Normal) {
             insert.push_str(PERTURB);
@@ -657,6 +677,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         viewport: i32,
         outline_pass: i32,
         outline_color: i32,
+        field: i32,
     }
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
@@ -777,6 +798,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 viewport: loc("u_viewport"),
                 outline_pass: loc("u_outline_pass"),
                 outline_color: loc("u_outline_color"),
+                field: loc("u_field"),
             }
         }
     }
@@ -785,8 +807,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     fn slot_program(slots: &Slots) -> Result<SlotProgram, String> {
         let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
         let mut decls = Vec::new();
-        let vs_source = with_slots(VS, &stage(&[Slot::Movement]), &mut decls);
-        let fs_source = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), &mut decls);
+        let vs_source = with_slots(VS, &stage(&[Slot::Movement]), false, &mut decls);
+        let fs_source = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, &mut decls);
         // SAFETY: as `compile`.
         unsafe {
             let (vs, fs) = (compile(0x8B31, &vs_source), compile(0x8B30, &fs_source));
@@ -1228,6 +1250,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                         glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
                                     }
                                     glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
+                                    if u.field >= 0 {
+                                        glUniformMatrix4fv(u.field, 1, 0, item.field.to_cols_array().as_ptr());
+                                    }
                                 }
                                 let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                                 glUniform1f(u.rough, changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)));

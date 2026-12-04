@@ -17,6 +17,7 @@ mod layer;
 mod player;
 mod render;
 mod scene;
+mod lights;
 mod shaders;
 mod shapes;
 
@@ -27,6 +28,7 @@ pub use shapes::{Mesh3D, Model3D};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
+    pub use crate::lights::{LIGHTS_SKSL, Light, ShaderLights};
     pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, SkiaModel3D, SkiaScene3D, Texture3D};
 }
 
@@ -56,6 +58,10 @@ use drawnui::{
 use player::Player;
 use scene::{MaterialOverride, Scene};
 use shaders::{ShaderState, Slot};
+use lights::Light;
+
+/// A model's light space: its own axes renamed to the lights' (x right, y toward the front, z up).
+const MODEL_LIGHT_SPACE: Mat4 = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
 
 /// Where a point of the scene is on screen (`screen_position`): in the control's points from its
 /// top left, and whether the model's own surface lies in front of it (a pin on the far side of a
@@ -691,7 +697,7 @@ impl SkiaModel3D {
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
-        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
+        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field: MODEL_LIGHT_SPACE }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.shaders.drawn(self.materials.iter());
         let image = image?;
@@ -941,6 +947,12 @@ pub trait Model3DBuild: Sized {
     /// `iResolution` (512 x 512 by default).
     fn shader_size(self, width: f32, height: f32) -> Self;
 
+    /// Lit by the app's lights (`Light`, at most 8 plus a sky) in place of the look's own light, the
+    /// same light math as lit 2D effects (`LIGHTS_SKSL`). Space: the model's own, x right, y toward
+    /// its front, z up, in model units. Lit: sky, diffuse and highlights; Toon: two tones from the
+    /// strongest light; Flat ignores them. No lights = the look's own light. OpenGL only so far.
+    fn lights(self, lights: &[Light]) -> Self;
+
     /// A custom uniform of the slots, as `SkiaShaderEffect::uniform`: 1 float for `float`, 2 for
     /// `float2`, n x 2 for `float2[n]`, 16 for `float4x4`. A name no slot declares is skipped.
     fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
@@ -1102,6 +1114,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn shader_size(mut self, width: f32, height: f32) -> Self {
         self.control_mut().shaders.size = (width, height);
+        self
+    }
+
+    fn lights(mut self, lights: &[Light]) -> Self {
+        self.control_mut().shaders.set_lights(lights);
         self
     }
 
@@ -1287,6 +1304,10 @@ pub trait Model3DSet {
 
     /// See `Model3DBuild::shader_size`.
     fn set_shader_size(&mut self, width: f32, height: f32);
+
+    /// See `Model3DBuild::lights`; an empty list = the look's own light again. Moving a light =
+    /// setting the list again.
+    fn set_lights(&mut self, lights: &[Light]);
 
     /// See `Model3DBuild::shader_uniform` (DrawnUI SetUniform).
     fn set_shader_uniform(&mut self, name: &str, values: &[f32]);
@@ -1489,6 +1510,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_shader_size(&mut self, width: f32, height: f32) {
         self.control_mut().shaders.size = (width, height);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_lights(&mut self, lights: &[Light]) {
+        self.control_mut().shaders.set_lights(lights);
         self.mark(Dirty::DRAW);
     }
 

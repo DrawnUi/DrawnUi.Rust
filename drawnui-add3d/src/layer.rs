@@ -210,6 +210,13 @@ impl SkiaScene3D {
             * Mat4::from_translation(-model.anchor)
     }
 
+    /// World to field space around an object (see `lights`): its tilted frame back to the ground,
+    /// its own up as height, its forward as down the field.
+    fn field_space(&self, o: &Object) -> Mat4 {
+        let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        Mat4::from_translation(Vec3::new(o.x, o.y, 0.0)) * swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians())) * Mat4::from_translation(-Vec3::new(o.x, -o.y, o.y))
+    }
+
     /// Every node's world matrix of an object, its place included.
     fn pose(&self, o: &Object) -> Vec<Mat4> {
         let scene = &self.models[o.model].scene;
@@ -368,7 +375,7 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials })
+            .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: if self.shaders.lit() { self.field_space(o) } else { Mat4::IDENTITY } })
             .collect();
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
@@ -414,6 +421,10 @@ pub trait Scene3DBuild: Sized {
     fn shader_size(self, width: f32, height: f32) -> Self;
     fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
     fn shader_image(self, name: &str, image: super::Texture3D) -> Self;
+
+    /// Lit by the app's lights in field space: the layer's points, x right, y down the field, z =
+    /// height (see `Model3DBuild::lights`).
+    fn lights(self, lights: &[super::Light]) -> Self;
 
     /// Runs when an object's animation played with `play_once` or `hold` ended: the object's name
     /// and the animation's.
@@ -492,6 +503,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn shader_image(mut self, name: &str, image: super::Texture3D) -> Self {
         self.control_mut().shaders.set_image(name, Some(image));
+        self
+    }
+
+    fn lights(mut self, lights: &[super::Light]) -> Self {
+        self.control_mut().shaders.set_lights(lights);
         self
     }
 
@@ -581,6 +597,9 @@ pub trait Scene3DSet {
     fn set_shader_size(&mut self, width: f32, height: f32);
     fn set_shader_uniform(&mut self, name: &str, values: &[f32]);
     fn set_shader_image(&mut self, name: &str, image: Option<super::Texture3D>);
+
+    /// See `Scene3DBuild::lights`; an empty list = the look's own light again.
+    fn set_lights(&mut self, lights: &[super::Light]);
 }
 
 impl Scene3DSet for Mut<'_, SkiaScene3D> {
@@ -760,6 +779,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_shader_image(&mut self, name: &str, image: Option<super::Texture3D>) {
         self.control_mut().shaders.set_image(name, image);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_lights(&mut self, lights: &[super::Light]) {
+        self.control_mut().shaders.set_lights(lights);
         self.mark(Dirty::DRAW);
     }
 }

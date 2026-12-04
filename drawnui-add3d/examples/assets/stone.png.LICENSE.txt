@@ -1,0 +1,2 @@
+stone.png and stone_normal.png: drawn procedurally for this example (a height field turned into
+an albedo and a normal map). Public domain (CC0 1.0).
