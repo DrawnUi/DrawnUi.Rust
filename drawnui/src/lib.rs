@@ -38,7 +38,7 @@ pub use control::{Control, FRAME_BUDGET_MS, GestureCx, Handled, Has, IdleGpu, Id
 pub use fonts::Fonts;
 pub use gestures::{ContextMenuSource, Gesture, GestureKind, LONG_PRESS_MS, Manipulation, MouseButton, TouchEffect, VelocityAccumulator};
 pub use gpu::{GlTarget, Gpu, GpuApi, VulkanHandles};
-pub use images::{Frames, ImageRequest, Images};
+pub use images::{Frames, GpuCacheStats, ImageRequest, Images};
 pub use keyboard::{Cursor, InputKey, KEY_CODES, KeyEvent, KeyKind, Keyboard, Modifiers, key_name};
 pub use popups::{PopupAnchor, PopupId, PopupWindowOptions, PopupWindowRequest, TooltipPlacement, place_popup, place_tooltip};
 pub use tree::{Base, Build, Container, ControlId, ControlProps, Cx, Detached, Handle, IntoChildren, Mut, Tree, downcast_state, modal_registered};

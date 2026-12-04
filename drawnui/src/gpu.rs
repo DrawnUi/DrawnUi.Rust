@@ -20,6 +20,8 @@ pub struct Gpu {
     /// `None` = CPU raster (headless tests).
     ctx: Option<DirectContext>,
     epoch: u32,
+    /// The resource cache limit applied to `ctx` (`Images::set_gpu_cache_limit`); `usize::MAX`: none.
+    cache_limit: usize,
     /// `frame_serial` was asked in this frame: its submit reports when the GPU finished it.
     tracked: Option<u64>,
     /// The Vulkan objects the context was made on (Android).
@@ -74,6 +76,11 @@ pub struct VulkanHandles {
 // ponytail: one counter for the process (one window); a serial travels as the finished proc's
 // context pointer, 32 bits on 32-bit targets (two years of frames at 60 Hz).
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+/// `Images::set_gpu_cache_limit`: Skia's resource cache limit for every GPU context; `usize::MAX`:
+/// Skia's own default, never set.
+pub(crate) static GPU_CACHE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// `Images::gpu_cache_stats`, read at the end of every GPU frame: resources, bytes, purgeable bytes, limit.
+pub(crate) static GPU_CACHE_STATS: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 /// `Ui::gpu_reorder`: desktop GL contexts made from now on let Skia reorder GPU work.
 static GL_REORDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -112,6 +119,7 @@ impl Gpu {
         Self {
             ctx,
             epoch,
+            cache_limit: usize::MAX,
             tracked: None,
             vulkan: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -180,6 +188,13 @@ impl Gpu {
     /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
     /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
     /// DrawnUI's Image cache, a bitmap of any size).
+    /// `image` (a CPU bitmap) as a GPU texture of this context, with mip levels when asked.
+    pub(crate) fn texture_from(&mut self, image: &Image, mipmaps: bool) -> Option<Image> {
+        let ctx = self.ctx.as_mut()?;
+        let mipmapped = if mipmaps { gpu::Mipmapped::Yes } else { gpu::Mipmapped::No };
+        gpu::images::texture_from_image(ctx, image, mipmapped, Budgeted::Yes)
+    }
+
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
@@ -217,6 +232,17 @@ impl Gpu {
     pub(crate) fn end_frame(&mut self, surface: &mut Surface) {
         let tracked = self.tracked.take();
         let Some(ctx) = &mut self.ctx else { return };
+        // `Images::set_gpu_cache_limit` changed: applied here, the context's next frame.
+        let limit = GPU_CACHE_LIMIT.load(Ordering::Relaxed);
+        if limit != self.cache_limit && limit != usize::MAX {
+            ctx.set_resource_cache_limit(limit);
+        }
+        self.cache_limit = limit;
+        let usage = ctx.resource_cache_usage();
+        let stats = [usage.resource_count, usage.resource_bytes, ctx.resource_cache_purgeable_bytes(), ctx.resource_cache_limit()];
+        for (slot, value) in GPU_CACHE_STATS.iter().zip(stats) {
+            slot.store(value, Ordering::Relaxed);
+        }
         match tracked {
             None => ctx.flush_and_submit_surface(surface, None),
             Some(serial) => {

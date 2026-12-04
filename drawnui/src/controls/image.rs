@@ -543,13 +543,16 @@ impl Control for SkiaImage {
             cx.canvas.save();
             cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, true);
         }
-        cx.canvas.draw_image_rect_with_sampling_options(
-            image,
-            None,
-            display,
-            sampling(self.p.rescaling_quality, enlarging),
-            &built.paint,
-        );
+        let mut sampling = sampling(self.p.rescaling_quality, enlarging);
+        // `Images::auto_mipmaps`: mip levels only for a picture drawn below half its bitmap's size.
+        if crate::Images::auto_mipmaps()
+            && !sampling.use_cubic
+            && display.width() * 2.0 >= image.width() as f32
+            && display.height() * 2.0 >= image.height() as f32
+        {
+            sampling.mipmap = MipmapMode::None;
+        }
+        cx.canvas.draw_image_rect_with_sampling_options(image, None, display, sampling, &built.paint);
         if clip {
             cx.canvas.restore();
         }

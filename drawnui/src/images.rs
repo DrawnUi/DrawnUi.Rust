@@ -68,6 +68,24 @@ impl Frames {
     }
 }
 
+/// `Images::set_auto_mipmaps` (default off).
+static AUTO_MIPMAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `Images::set_keep_raster` (default on).
+static KEEP_RASTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Skia's GPU resource cache at the end of the last GPU frame (`Images::gpu_cache_stats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuCacheStats {
+    /// Resources the cache holds.
+    pub resources: usize,
+    /// Their bytes.
+    pub bytes: usize,
+    /// Bytes of resources nothing uses now, which the cache can free.
+    pub purgeable_bytes: usize,
+    /// The cache's limit in bytes.
+    pub limit: usize,
+}
+
 struct Bitmap {
     image: Image,
     /// Pixel size of the file.
@@ -135,6 +153,10 @@ pub struct Images {
     max_age: Duration,
     /// The frame clock of the frame being drawn, milliseconds.
     pub(crate) now_ms: f64,
+    /// Stills delivered while `keep_raster` is off: made GPU textures at the next GPU frame.
+    uploads: Vec<String>,
+    /// The GPU context epoch the textures in the cache belong to.
+    texture_epoch: u32,
 }
 
 impl Default for Images {
@@ -157,6 +179,8 @@ impl Default for Images {
             tick: 0,
             max_age: Self::DEFAULT_MAX_AGE,
             now_ms: 0.0,
+            uploads: Vec::new(),
+            texture_epoch: 0,
         }
     }
 }
@@ -334,6 +358,45 @@ impl Images {
     pub fn get(&self, source: &str) -> Option<&Image> {
         let bitmap = self.entries.get(source)?.bitmap.as_ref()?;
         (self.now_ms - bitmap.loaded_ms <= self.max_age.as_secs_f64() * 1000.0).then_some(&bitmap.image)
+    }
+
+    /// Mip levels only where they help (default off): a picture drawn at half its bitmap's size or
+    /// more takes plain linear filtering, so its GPU texture has no mip levels (about a third
+    /// fewer bytes). Off: High and Ultra quality always sample through mip levels.
+    pub fn auto_mipmaps() -> bool {
+        AUTO_MIPMAPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_auto_mipmaps(on: bool) {
+        AUTO_MIPMAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keep the CPU bitmap of a still picture (default on). Off: on a GPU canvas a delivered
+    /// still becomes a GPU texture at the next frame and its CPU bitmap goes; the budget counts
+    /// the texture's bytes. A lost GPU context loads those pictures again (disk cache or source).
+    /// Not for pictures drawn on the CPU: `SkiaImageTiles`, ImageDoubleBuffered caches.
+    pub fn keep_raster() -> bool {
+        KEEP_RASTER.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_keep_raster(on: bool) {
+        KEEP_RASTER.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The most bytes Skia's GPU resource cache keeps (its own default: 256 MB); applied to every
+    /// GPU context at its next frame.
+    pub fn gpu_cache_limit() -> Option<usize> {
+        Some(crate::gpu::GPU_CACHE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)).filter(|l| *l != usize::MAX)
+    }
+
+    pub fn set_gpu_cache_limit(bytes: usize) {
+        crate::gpu::GPU_CACHE_LIMIT.store(bytes.min(usize::MAX - 1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Skia's GPU resource cache at the end of the last GPU frame; zeros before the first one.
+    pub fn gpu_cache_stats() -> GpuCacheStats {
+        let s = |i: usize| crate::gpu::GPU_CACHE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+        GpuCacheStats { resources: s(0), bytes: s(1), purgeable_bytes: s(2), limit: s(3) }
     }
 
     /// Bytes of decoded pixels the cache holds.
@@ -599,6 +662,9 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             let (image, source_size, shown, loaded_ms) = (image.clone(), *source_size, images.tick, images.now_ms);
             let old = entry.bitmap.replace(Bitmap { image, source_size, good_for, bytes, shown, loaded_ms });
             images.used = images.used + bytes - old.map_or(0, |old| old.bytes);
+            if frames.is_none() && !Images::keep_raster() {
+                images.uploads.push(source.clone());
+            }
             if let Some(frames) = frames {
                 let old = entry.frames.replace(frames.clone());
                 images.used = images.used + frames.bytes() - old.map_or(0, |old| old.bytes());
@@ -679,6 +745,83 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() {
         tree.needs_frame = true;
     }
+}
+
+/// `Images::set_keep_raster(false)`, at a frame drawn on the GPU: the stills delivered since the
+/// last one become textures of its context, in the cache and in the controls showing them, and
+/// their CPU bitmaps go. After a lost context the textures of the old one are dropped and their
+/// controls load the pictures again.
+pub(crate) fn upload(tree: &mut Tree, gpu: &mut crate::gpu::Gpu) {
+    let images = &mut tree.images;
+    let lost = images.texture_epoch != gpu.epoch();
+    if images.uploads.is_empty() && !lost {
+        return;
+    }
+    // Bitmap ids whose controls take the new image (`None`: load again).
+    let mut swapped: Vec<(u32, Option<Image>)> = Vec::new();
+    if lost {
+        images.texture_epoch = gpu.epoch();
+        for entry in images.entries.values_mut() {
+            if let Some(bitmap) = entry.bitmap.take_if(|b| b.image.is_texture_backed()) {
+                images.used -= bitmap.bytes;
+                swapped.push((bitmap.image.unique_id(), None));
+            }
+        }
+        images.entries.retain(|_, e| e.bitmap.is_some() || e.frames.is_some() || e.loading.is_some());
+    }
+    let uploads = std::mem::take(&mut images.uploads);
+    if gpu.backend().is_some() && !uploads.is_empty() {
+        // Auto mip levels: a bitmap a control shows below half its size gets them, or every draw
+        // would make a mipmapped copy of the texture.
+        let mut small: Vec<u32> = Vec::new();
+        if Images::auto_mipmaps() {
+            for node in tree.nodes.iter_mut().flatten() {
+                let rect = node.base.rect;
+                let Some(me) = node.kind.as_deref_mut().and_then(crate::control::part_mut::<SkiaImage>) else { continue };
+                if let Some(image) = &me.image
+                    && (rect.width() * 2.0 < image.width() as f32 || rect.height() * 2.0 < image.height() as f32)
+                {
+                    small.push(image.unique_id());
+                }
+            }
+        }
+        let images = &mut tree.images;
+        for source in &uploads {
+            let Some(bitmap) = images.entries.get_mut(source).and_then(|e| e.bitmap.as_mut()) else { continue };
+            if bitmap.image.is_texture_backed() {
+                continue;
+            }
+            let mipmaps = !Images::auto_mipmaps() || small.contains(&bitmap.image.unique_id());
+            let Some(texture) = gpu.texture_from(&bitmap.image, mipmaps) else { continue };
+            let bytes = texture.texture_size();
+            swapped.push((bitmap.image.unique_id(), Some(texture.clone())));
+            images.used = images.used + bytes - bitmap.bytes;
+            (bitmap.image, bitmap.bytes) = (texture, bytes);
+        }
+    }
+    let images = &mut tree.images;
+    images.uploads = uploads;
+    images.uploads.clear();
+    if swapped.is_empty() {
+        return;
+    }
+    let mut marks = Vec::new();
+    for node in tree.nodes.iter_mut().flatten() {
+        let Some(me) = node.kind.as_deref_mut().and_then(crate::control::part_mut::<SkiaImage>) else { continue };
+        let Some(id) = me.image.as_ref().map(|image| image.unique_id()) else { continue };
+        let Some((_, texture)) = swapped.iter().find(|(raster, _)| *raster == id) else { continue };
+        match texture {
+            Some(texture) => me.image = Some(texture.clone()),
+            // Asked again at the next layout: from the disk cache or the source.
+            None => (me.image, me.resolved) = (None, String::new()),
+        }
+        marks.push((node.id, texture.is_some()));
+    }
+    // A recorded picture drew the CPU bitmap: drawn again, it lets go of it.
+    for (id, drawn) in marks {
+        tree.invalidate(id, if drawn { crate::types::Dirty::DRAW } else { crate::types::Dirty::MEASURE });
+    }
+    tree.images.trim();
 }
 
 /// Takes the success or error handler of an image or a gif out, or puts one back.

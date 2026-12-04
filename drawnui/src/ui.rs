@@ -2678,6 +2678,8 @@ impl<S: 'static> Ui<S> {
             self.tree.gpu_epoch = gpu.epoch();
             paint::gpu_changed(&mut self.tree);
         }
+        // `Images::set_keep_raster(false)`: delivered stills become textures of this context.
+        crate::images::upload(&mut self.tree, gpu);
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
         let full = content;
