@@ -185,9 +185,22 @@ impl Gpu {
         }
     }
 
-    /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
-    /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
-    /// DrawnUI's Image cache, a bitmap of any size).
+    /// At every frame's end (each backend's): `Images::set_gpu_cache_limit` applied when it
+    /// changed, `Images::gpu_cache_stats` read.
+    fn cache_frame(&mut self) {
+        let Some(ctx) = &mut self.ctx else { return };
+        let limit = GPU_CACHE_LIMIT.load(Ordering::Relaxed);
+        if limit != self.cache_limit && limit != usize::MAX {
+            ctx.set_resource_cache_limit(limit);
+        }
+        self.cache_limit = limit;
+        let usage = ctx.resource_cache_usage();
+        let stats = [usage.resource_count, usage.resource_bytes, ctx.resource_cache_purgeable_bytes(), ctx.resource_cache_limit()];
+        for (slot, value) in GPU_CACHE_STATS.iter().zip(stats) {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
     /// `image` (a CPU bitmap) as a GPU texture of this context, with mip levels when asked.
     pub(crate) fn texture_from(&mut self, image: &Image, mipmaps: bool) -> Option<Image> {
         let ctx = self.ctx.as_mut()?;
@@ -195,6 +208,9 @@ impl Gpu {
         gpu::images::texture_from_image(ctx, image, mipmapped, Budgeted::Yes)
     }
 
+    /// Offscreen surface for a cache of any size: on the GPU when it fits the largest texture the
+    /// GPU makes, else a bitmap in memory, which Skia draws onto the GPU canvas in tiles (as
+    /// DrawnUI's Image cache, a bitmap of any size).
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
@@ -231,18 +247,8 @@ impl Gpu {
 
     pub(crate) fn end_frame(&mut self, surface: &mut Surface) {
         let tracked = self.tracked.take();
+        self.cache_frame();
         let Some(ctx) = &mut self.ctx else { return };
-        // `Images::set_gpu_cache_limit` changed: applied here, the context's next frame.
-        let limit = GPU_CACHE_LIMIT.load(Ordering::Relaxed);
-        if limit != self.cache_limit && limit != usize::MAX {
-            ctx.set_resource_cache_limit(limit);
-        }
-        self.cache_limit = limit;
-        let usage = ctx.resource_cache_usage();
-        let stats = [usage.resource_count, usage.resource_bytes, ctx.resource_cache_purgeable_bytes(), ctx.resource_cache_limit()];
-        for (slot, value) in GPU_CACHE_STATS.iter().zip(stats) {
-            slot.store(value, Ordering::Relaxed);
-        }
         match tracked {
             None => ctx.flush_and_submit_surface(surface, None),
             Some(serial) => {
@@ -412,6 +418,7 @@ impl Gpu {
     #[cfg(target_os = "android")]
     pub(crate) unsafe fn vulkan_flush(&mut self, surface: &mut Surface, semaphore: u64) -> bool {
         let tracked = self.tracked.take();
+        self.cache_frame();
         let Some(ctx) = &mut self.ctx else { return false };
         let mut signal = [unsafe { gpu::backend_semaphores::make_vk(semaphore as gpu::vk::Semaphore) }];
         let info = flush_info(tracked, Some(&mut signal));
