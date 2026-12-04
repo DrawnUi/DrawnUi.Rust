@@ -819,6 +819,9 @@ window.DrawnUi = {
           if (pending) cancelAnimationFrame(pending);
           pending = 0;
           draw(performance.now());
+          // WebKit shows a WebGL frame drawn in a touch handler only with a later animation frame:
+          // one is asked for, so the tap's result is on screen at once.
+          requestFrame();
         }
         touching = false;
         const focus = focusOnTouchEnd;
