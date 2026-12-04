@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.6.2 (crates.io, 2026-12-04)
+
+### Changed
+
+- Desktop OpenGL (Windows, Linux): Skia runs the GPU work of a frame in the order it was drawn, as
+  Chrome runs it. Image caches recorded again and again while their size changes draw exactly their
+  new content. (173ccfa)
+
 ## 1.6.1 (crates.io, 2026-12-03)
 
 ### Changed
