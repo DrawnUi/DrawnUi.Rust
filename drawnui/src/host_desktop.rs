@@ -55,17 +55,19 @@ pub(crate) fn android_app() -> Option<crate::AndroidApp> {
     ANDROID_APP.lock().unwrap().clone()
 }
 
-/// Android: the decoded-picture cache sized to the device (`Images::default_budget`), Coil's rule:
-/// 20 % of the app's `memoryClass` (15 % on a low-RAM device). Logged once. `None` when the
+/// Android: the decoded-picture cache sized to the device (`Images::default_budget`): 10 % of the
+/// app's `memoryClass` (7.5 % on a low-RAM device). Measured on a phone with a photo grid: with the
+/// list preloader 10 % shows no placeholders, as 20 % did, with half the memory. Logged once. `None` when the
 /// activity or the call is not there.
 #[cfg(target_os = "android")]
 pub(crate) fn android_image_budget() -> Option<usize> {
     static BUDGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let (class_mb, low_ram) = android::memory_class()?;
-        let percent = if low_ram { 15 } else { 20 };
-        let bytes = (class_mb.max(0) as usize) * percent / 100 * 1024 * 1024;
-        android::log(&format!("drawnui: picture cache {} MB ({percent} % of memoryClass {class_mb} MB{})", bytes >> 20, if low_ram { ", low RAM" } else { "" }));
+        // Tenths of a percent: 7.5 % on a low-RAM device.
+        let permille = if low_ram { 75 } else { 100 };
+        let bytes = (class_mb.max(0) as usize) * 1024 * 1024 / 1000 * permille;
+        android::log(&format!("drawnui: picture cache {} MB ({} % of memoryClass {class_mb} MB{})", bytes >> 20, permille as f32 / 10.0, if low_ram { ", low RAM" } else { "" }));
         Some(bytes)
     })
 }

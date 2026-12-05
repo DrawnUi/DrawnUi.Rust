@@ -187,9 +187,9 @@ impl Images {
     /// screens) fit too. With the same bytes again as textures it stays within a mobile browser tab.
     pub const DEFAULT_BUDGET: usize = 128 << 20;
 
-    /// The budget a new image manager starts with: sized to the device on Android as Coil sizes
-    /// its memory cache (20 % of the app's `memoryClass`, 15 % on a low-RAM device: about 51 MB on
-    /// a phone with a 256 MB class), `DEFAULT_BUDGET` elsewhere. `set_budget` pins another.
+    /// The budget a new image manager starts with: sized to the device on Android (10 % of the
+    /// app's `memoryClass`, 7.5 % on a low-RAM device: about 25 MB on a phone with a 256 MB class),
+    /// `DEFAULT_BUDGET` elsewhere. `set_budget` pins another.
     pub fn default_budget() -> usize {
         #[cfg(target_os = "android")]
         if let Some(bytes) = crate::host_desktop::android_image_budget() {

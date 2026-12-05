@@ -537,8 +537,8 @@ frame passes without a call.
 
 A `SkiaImage` decodes the whole file, and every control showing the same source shares that one
 copy, as in DrawnUi.Net: a picture shown as a thumbnail and then full width is sharp at once, with
-no second load. Decoded pictures stay in a cache sized to the device on Android (20 % of the app's
-`memoryClass`, 15 % on a low-RAM device, as Coil does; logged at start) and of 128 MB elsewhere
+no second load. Decoded pictures stay in a cache sized to the device on Android (10 % of the app's
+`memoryClass`, 7.5 % on a low-RAM device; logged at start) and of 128 MB elsewhere
 (`cx.images().set_budget(bytes)` pins one, `Images::default_budget()` gives the automatic one;
 over it, the pictures no control shows go, shown longest ago first) and are served for 30 minutes
 (`cx.images().set_max_age(Duration)`): after that the next control showing one loads it again, so a
