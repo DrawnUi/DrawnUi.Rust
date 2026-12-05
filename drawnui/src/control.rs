@@ -264,6 +264,15 @@ pub trait Control: Any {
         }
     }
 
+    /// The app's lights changed (`Cx::set_lights`) and the control watches them
+    /// (`Cx::watch_lights`): it reads `cx.lights()` and takes them (a 3D control copies them into
+    /// its uniforms). Runs once per change, before the control is drawn again.
+    fn on_lights_changed(&mut self, cx: &mut Cx) {
+        if let Some(inner) = self.inner_mut() {
+            inner.on_lights_changed(cx)
+        }
+    }
+
     /// GPU work done ahead of time, after a frame (`LayoutCx::request_idle_gpu`): a control not
     /// on screen yet can render once to upload what it draws. At most one control works after a
     /// frame; the others wait for the next one. Work only when it fits what is left of the frame
