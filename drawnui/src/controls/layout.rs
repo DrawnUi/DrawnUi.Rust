@@ -542,10 +542,12 @@ impl SkiaLayout {
     fn arrange_stack(&self, cx: &mut LayoutCx, kids: &mut Kids, origin: (f32, f32), auto: (bool, bool)) {
         let (scale, column) = (cx.scale, self.p.layout_type == LayoutType::Column);
         let gap = snap(self.p.spacing * scale);
-        // The box the children align in: a side that takes the size of its content is that large.
+        // The box the children align in: a side that takes the size of its content is that large,
+        // and so is a Fill side measured without a limit (a Column in a Row): centering in an
+        // unlimited box put its children at infinity.
         let side = Size::new(
-            if auto.0 { self.content.width } else { self.inner.width },
-            if auto.1 { self.content.height } else { self.inner.height },
+            if auto.0 || !self.inner.width.is_finite() { self.content.width } else { self.inner.width },
+            if auto.1 || !self.inner.height.is_finite() { self.content.height } else { self.inner.height },
         );
         // Where the next child starts on the main axis. A fraction stays in it when Fill children
         // shared a remainder: every child starts on the pixel nearest to it.
