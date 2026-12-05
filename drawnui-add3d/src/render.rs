@@ -24,6 +24,10 @@ pub(super) struct Item<'a> {
     /// World to the lights' space (`lights`): field space for a layer's object, the model's own
     /// axes renamed for a model.
     pub(super) field: Mat4,
+    /// `iMouse` of its slots (`fragCoord` units).
+    pub(super) mouse: [f32; 4],
+    /// The control's own key for it, given back in `Picked::item`.
+    pub(super) key: u32,
 }
 
 /// How a control draws its objects: the look, and an outline around every shape.
@@ -37,16 +41,40 @@ pub(super) struct Style<'a> {
     pub(super) antialias: bool,
     /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
     pub(super) shaders: Shaders<'a>,
-    /// A tap to pick on the GPU after the frame (pixels from the control's corner): what a
-    /// movement slot moved is where the GPU drew it, not where the CPU ray finds it. See `take_picked`.
-    pub(super) pick: Option<(f32, f32)>,
+    /// A point to pick on the GPU after the frame: what a movement slot moved is where the GPU
+    /// drew it, not where the CPU ray finds it. See `take_picks`.
+    pub(super) pick: Option<PickRequest>,
 }
 
-/// What the GPU found under a tap (`Style::pick`): the item, its node and primitive, and the surface
-/// there (world point, normal facing the viewer, texture coordinate).
+/// A point to pick (pixels from the control's corner) and the control's tag for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PickRequest {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) tag: u32,
+}
+
+/// What became of a pick: found (or nothing there), or the CPU has to answer it (no GPU pick here,
+/// or the GPU context was lost while it waited).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PickOutcome {
+    Found(Option<Picked>),
+    Cpu,
+}
+
+/// After a `draw`: whether it took `Style::pick` (`None` = this backend does not pick: answer it on
+/// the CPU; `Some(false)` = busy with an earlier one, ask again), and the picks answered since.
+#[derive(Default)]
+pub(super) struct PickReport {
+    pub(super) taken: Option<bool>,
+    pub(super) answered: Vec<(PickRequest, PickOutcome)>,
+}
+
+/// What the GPU found under a pick (`Style::pick`): the item (its `key`), its node and primitive, and
+/// the surface there (world point, normal facing the viewer, texture coordinate).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Picked {
-    pub(super) item: usize,
+    pub(super) item: u32,
     pub(super) node: usize,
     pub(super) primitive: usize,
     pub(super) point: [f32; 3],
@@ -55,13 +83,12 @@ pub(super) struct Picked {
 }
 
 thread_local! {
-    /// The last pick: `None` = the GPU could not pick (pick on the CPU), `Some(None)` = nothing there.
-    static PICKED: std::cell::Cell<Option<Option<Picked>>> = const { std::cell::Cell::new(None) };
+    static PICKS: std::cell::RefCell<PickReport> = std::cell::RefCell::new(PickReport::default());
 }
 
-/// The pick the last `draw` made (`Style::pick`), once.
-pub(super) fn take_picked() -> Option<Option<Picked>> {
-    PICKED.take()
+/// What the last `draw` did with picks, once.
+pub(super) fn take_picks() -> PickReport {
+    PICKS.take()
 }
 
 /// The slots of a control (each material may set its own over them) and what they read: the
@@ -73,8 +100,6 @@ pub(super) struct Shaders<'a> {
     pub(super) time: f32,
     pub(super) uniforms: &'a [(String, Vec<f32>)],
     pub(super) images: &'a [(String, Texture3D)],
-    /// `iMouse`: where the last tap met the surface, in the slots' pixels (texture coordinate x size).
-    pub(super) mouse: [f32; 4],
 }
 
 /// Compiles the program of these slots on the GPU context now, ahead of the frame that first draws it.
@@ -200,6 +225,10 @@ mod gl {
 
     /// A control's frame: the texture it draws into, with its depth buffer.
     pub(in super::super) struct Target {
+        /// A pick read back without waiting: its request, fence and surfaces (`Picking`), and the
+        /// buffer its pixels go to.
+        pending: Option<Picking>,
+        pick_buffer: u32,
         epoch: u32,
         frame: u32,
         color: u32,
@@ -515,6 +544,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         API_EPOCH.set(Some(gpu.epoch()));
         // ponytail: one table leaked per GL context made (a handful per run: GPU resets).
         API.set(Api::load(gpu).map(|api| &*Box::leak(Box::new(api))));
+        load_async_read(gpu);
         let at = gpu.gl_proc_address("glBindSampler");
         // SAFETY: the context's glBindSampler(unit, sampler), when it has one.
         BIND_SAMPLER.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at) }));
@@ -591,6 +621,128 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     /// A context without sampler objects (GL before 3.3) has nothing bound.
     fn unbind_sampler(unit: u32) {
         bind_sampler(unit, 0);
+    }
+
+    /// A pick being read back: what it asked, the fence after its reads, its surfaces by id.
+    pub(in super::super) struct Picking {
+        request: PickRequest,
+        fence: *const std::ffi::c_void,
+        surfaces: Vec<(u32, usize, usize)>,
+    }
+
+    /// The pick's two pixels (see the FS) as what it found.
+    fn picked(surfaces: &[(u32, usize, usize)], read: [[f32; 4]; 2]) -> Option<Picked> {
+        let [[id, u, v, nx], [x, y, z, ny]] = read;
+        let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
+        surfaces.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
+    }
+
+    /// A linear color as 8-bit sRGB (how images are stored), alpha as it is.
+    fn srgb8(c: [f32; 4]) -> [u8; 4] {
+        let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        [e(c[0]), e(c[1]), e(c[2]), (c[3].clamp(0.0, 1.0) * 255.0).round() as u8]
+    }
+
+    const PIXEL_PACK_BUFFER: u32 = 0x88EB;
+
+    #[cfg(target_os = "emscripten")]
+    unsafe extern "C" {
+        fn glFenceSync(condition: u32, flags: u32) -> *const std::ffi::c_void;
+        fn glClientWaitSync(sync: *const std::ffi::c_void, flags: u32, timeout: u64) -> u32;
+        fn glDeleteSync(sync: *const std::ffi::c_void);
+        fn glGetBufferSubData(target: u32, offset: isize, size: isize, data: *mut u8);
+    }
+
+    /// glFenceSync, glClientWaitSync, glDeleteSync, glMapBufferRange, glUnmapBuffer.
+    #[cfg(not(target_os = "emscripten"))]
+    #[allow(clippy::type_complexity)]
+    struct AsyncRead {
+        fence: unsafe extern "system" fn(u32, u32) -> *const std::ffi::c_void,
+        wait: unsafe extern "system" fn(*const std::ffi::c_void, u32, u64) -> u32,
+        delete: unsafe extern "system" fn(*const std::ffi::c_void),
+        map: unsafe extern "system" fn(u32, isize, isize, u32) -> *const u8,
+        unmap: unsafe extern "system" fn(u32) -> u8,
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    thread_local! {
+        /// The context's functions for reading pixels without waiting (GL 3.2+, GL ES 3), when it has them.
+        static ASYNC_READ: std::cell::Cell<Option<&'static AsyncRead>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Looks the functions up for this context (`load_api`).
+    #[cfg(not(target_os = "emscripten"))]
+    fn load_async_read(gpu: &Gpu) {
+        let at = |name: &str| gpu.gl_proc_address(name);
+        let (fence, wait, delete, map, unmap) = (at("glFenceSync"), at("glClientWaitSync"), at("glDeleteSync"), at("glMapBufferRange"), at("glUnmapBuffer"));
+        let all = [fence, wait, delete, map, unmap].iter().all(|p| !p.is_null());
+        // SAFETY: the context's own functions of those names, with the GL signatures.
+        // ponytail: one table leaked per GL context made, as `Api`.
+        ASYNC_READ.set(all.then(|| unsafe {
+            &*Box::leak(Box::new(AsyncRead {
+                fence: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32) -> *const std::ffi::c_void>(fence),
+                wait: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(*const std::ffi::c_void, u32, u64) -> u32>(wait),
+                delete: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(*const std::ffi::c_void)>(delete),
+                map: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, isize, isize, u32) -> *const u8>(map),
+                unmap: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(unmap),
+            }))
+        }));
+    }
+
+    /// Picks can be read back without waiting on this context.
+    fn read_async() -> bool {
+        #[cfg(target_os = "emscripten")]
+        return true;
+        #[cfg(not(target_os = "emscripten"))]
+        ASYNC_READ.get().is_some()
+    }
+
+    /// A fence after the commands so far (`read_async` contexts only).
+    fn fence_sync() -> *const std::ffi::c_void {
+        const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+        // SAFETY: a context with fences (`read_async`).
+        #[cfg(target_os = "emscripten")]
+        return unsafe { glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0) };
+        #[cfg(not(target_os = "emscripten"))]
+        ASYNC_READ.get().map_or(std::ptr::null(), |f| unsafe { (f.fence)(SYNC_GPU_COMMANDS_COMPLETE, 0) })
+    }
+
+    /// The pick's pixels once `fence` has passed (asked with no timeout: never waits), the fence then deleted.
+    fn read_back(fence: *const std::ffi::c_void, buffer: u32) -> Option<[[f32; 4]; 2]> {
+        const ALREADY_SIGNALED: u32 = 0x911A;
+        const CONDITION_SATISFIED: u32 = 0x911C;
+        let mut read = [[0f32; 4]; 2];
+        // SAFETY: `fence` and `buffer` belong to this context (the target is remade with a new one).
+        unsafe {
+            #[cfg(target_os = "emscripten")]
+            {
+                let done = glClientWaitSync(fence, 0, 0);
+                if done != ALREADY_SIGNALED && done != CONDITION_SATISFIED {
+                    return None;
+                }
+                glBindBuffer(PIXEL_PACK_BUFFER, buffer);
+                glGetBufferSubData(PIXEL_PACK_BUFFER, 0, 32, read.as_mut_ptr().cast());
+                glBindBuffer(PIXEL_PACK_BUFFER, 0);
+                glDeleteSync(fence);
+            }
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                let f = ASYNC_READ.get()?;
+                let done = (f.wait)(fence, 0, 0);
+                if done != ALREADY_SIGNALED && done != CONDITION_SATISFIED {
+                    return None;
+                }
+                (f.delete)(fence);
+                glBindBuffer(PIXEL_PACK_BUFFER, buffer);
+                let at = (f.map)(PIXEL_PACK_BUFFER, 0, 32, 0x0001); // MAP_READ_BIT
+                if !at.is_null() {
+                    std::ptr::copy_nonoverlapping(at, read.as_mut_ptr().cast::<u8>(), 32);
+                    (f.unmap)(PIXEL_PACK_BUFFER);
+                }
+                glBindBuffer(PIXEL_PACK_BUFFER, 0);
+            }
+        }
+        Some(read)
     }
 
     /// The context's 1 x 1 pick target: a float color (points and normals as they are) and a depth.
@@ -832,8 +984,12 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         field: i32,
         pick: i32,
         pick_id: i32,
-        /// `iMaterial` when a slot declares it: the surface's material index.
+        /// What a slot declares of: `iMaterialIndex` (the surface's material index), `iMaterialImage`
+        /// (its base texture as a child), `iMouse` (per object).
         material: i32,
+        material_image: i32,
+        material_image_resolution: i32,
+        mouse: i32,
     }
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
@@ -851,7 +1007,6 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         resolution: i32,
         image_resolution: i32,
         offset: i32,
-        mouse: i32,
         /// The app's uniforms the slots declare: name, location, how written (`shaders::kind`),
         /// array length.
         values: Vec<(String, i32, (i32, bool), i32)>,
@@ -878,6 +1033,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         child_sampler: u32,
         /// The 1 x 1 float target of picks (0 = the GL cannot render floats: picks on the CPU).
         pick_target: std::cell::Cell<Option<u32>>,
+        /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
+        color_textures: HashMap<[u8; 4], u32>,
         /// Programs being built on the GL worker, off the UI thread.
         building: HashMap<Slots, Building>,
         /// The worker could not make its context current: programs are built in the frame.
@@ -1031,7 +1188,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 field: loc("u_field"),
                 pick: loc("u_pick"),
                 pick_id: loc("u_pick_id"),
-                material: loc("iMaterial"),
+                material: loc("iMaterialIndex"),
+                material_image: loc("iMaterialImage"),
+                material_image_resolution: loc("iMaterialImageResolution"),
+                mouse: loc("iMouse"),
             }
         }
     }
@@ -1072,7 +1232,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     fn slot_finish(program: u32, decls: &[shaders::Decl], slots: &Slots) -> SlotProgram {
         {
             let loc = |name: &str| location(program, name);
-            const STANDARD: [&str; 9] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterial"];
+            const STANDARD: [&str; 10] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterialIndex", "iMaterialImageResolution"];
             let values = decls
                 .iter()
                 .filter(|d| !STANDARD.contains(&d.name.as_str()))
@@ -1086,7 +1246,6 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 resolution: loc("iResolution"),
                 image_resolution: loc("iImageResolution"),
                 offset: loc("iOffset"),
-                mouse: loc("iMouse"),
                 values,
                 children,
                 blend: slots.get(Slot::Alpha).is_some(),
@@ -1232,7 +1391,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), building: HashMap::new(), worker_lost: false }
+            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false }
         })
     }
 
@@ -1368,7 +1527,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
 
     fn ensure_target(slot: &mut Option<Target>, epoch: u32, size: ISize) -> (u32, u32) {
         if slot.as_ref().is_some_and(|t| t.epoch != epoch) {
-            *slot = None;
+            // Its context is gone, with a pick it was reading: the CPU answers that one.
+            if let Some(p) = slot.take().and_then(|t| t.pending) {
+                PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Cpu)));
+            }
         }
         let target = slot.get_or_insert_with(|| {
             let (mut frame, mut color, mut depth) = (0, 0, 0);
@@ -1378,7 +1540,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None }
+            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None }
         });
         if target.size != size {
             // SAFETY: as `shader`.
@@ -1456,7 +1618,6 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             glUniform2f(p.resolution, w, h);
             glUniform2f(p.image_resolution, image_size[0], image_size[1]);
             glUniform2f(p.offset, 0.0, 0.0);
-            glUniform4fv(p.mouse, 1, shaders.mouse.as_ptr());
             for (name, at, (n, ints), len) in &p.values {
                 let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else { continue };
                 let per = if *n < 0 { n * n } else { *n } as usize;
@@ -1485,7 +1646,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 }
             }
             for (name, at) in &p.children {
-                let unit = shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32);
+                // `iMaterialImage`: the surface's own texture, bound per surface on the unit after the empty one.
+                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32) };
                 glUniform1i(*at, 1 + unit as i32);
             }
         }
@@ -1510,6 +1672,17 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             }
             for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
                 image_texture(context, image);
+            }
+            // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
+            let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+            if reads_image(slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+                for item in items {
+                    let colors = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color));
+                    for color in colors.chain([[0.8, 0.8, 0.8, 1.0]]) {
+                        let key = srgb8(color);
+                        context.color_textures.entry(key).or_insert_with(|| texture(&(key.to_vec(), 1, 1)));
+                    }
+                }
             }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
@@ -1570,7 +1743,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 // keeps its uniforms), the pass's own values each time.
                 // One draw of every item: `pick` 0 = the frame; 1-2 = a pick pass (see the FS)
                 // through `vp`, ids appended to `ids` in pass 1.
-                let run = |vp: Mat4, pick: i32, ids: &mut Vec<(usize, usize, usize)>| {
+                let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>| {
                 let mut primed: Vec<u32> = Vec::new();
                 let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
                     let id = p.map_or(context.program, |p| p.program);
@@ -1650,6 +1823,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                         glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
                                     }
                                     glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
+                                    if u.mouse >= 0 {
+                                        glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
+                                    }
                                     if u.field >= 0 {
                                         glUniformMatrix4fv(u.field, 1, 0, item.field.to_cols_array().as_ptr());
                                     }
@@ -1663,11 +1839,26 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                 if material.is_some_and(|m| m.double_sided) && !outline_pass { glDisable(CULL_FACE) } else { glEnable(CULL_FACE) }
                                 glUniform4fv(u.color, 1, color.as_ptr());
                                 if pick == 1 {
-                                    ids.push((n, i, pi));
+                                    ids.push((item.key, i, pi));
                                     glUniform1f(u.pick_id, ids.len() as f32);
                                 }
                                 if u.material >= 0 {
-                                    glUniform1f(u.material, p.material.map_or(-1.0, |m| m as f32));
+                                    glUniform1i(u.material, p.material.map_or(-1, |m| m as i32));
+                                }
+                                if u.material_image >= 0 {
+                                    // The material's base texture, else a 1 x 1 of its color (sRGB, as images are).
+                                    let own = texture.copied().unwrap_or_else(|| context.color_textures.get(&srgb8(color)).copied().unwrap_or(0));
+                                    if u.material_image_resolution >= 0 {
+                                        let size = match changed.and_then(|c| c.image.as_ref()) {
+                                            Some(image) => (image.0.1, image.0.2),
+                                            None => material.and_then(|m| m.texture).and_then(|t| item.scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
+                                        };
+                                        glUniform2f(u.material_image_resolution, size.0 as f32, size.1 as f32);
+                                    }
+                                    glActiveTexture(TEXTURE0 + 2 + units);
+                                    bind_sampler(2 + units, context.child_sampler);
+                                    glBindTexture(TEXTURE_2D, own);
+                                    glActiveTexture(TEXTURE0);
                                 }
                                 glUniform1i(u.textured, texture.is_some() as i32);
                                 glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
@@ -1686,32 +1877,59 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 }
                 };
                 run(view_proj, 0, &mut Vec::new());
-                if let Some((px, py)) = style.pick {
-                    glDisable(BLEND);
-                    glDepthMask(1);
-                    PICKED.set(pick_target(context).map(|fbo| {
-                        glBindFramebuffer(FRAMEBUFFER, fbo);
-                        glViewport(0, 0, 1, 1);
-                        // The tapped pixel made the whole 1 x 1 target.
-                        let (w, h) = (size.width as f32, size.height as f32);
-                        let (nx, ny) = ((px + 0.5) / w * 2.0 - 1.0, 1.0 - (py + 0.5) / h * 2.0);
-                        let vp = Mat4::from_scale(glam::Vec3::new(w, h, 1.0)) * Mat4::from_translation(glam::Vec3::new(-nx, -ny, 0.0)) * view_proj;
-                        let mut ids = Vec::new();
-                        let mut read = [[0f32; 4]; 2];
-                        for (mode, out) in read.iter_mut().enumerate() {
-                            glClearColor(0.0, 0.0, 0.0, 0.0);
-                            glClear(0x4000 | 0x0100);
-                            run(vp, mode as i32 + 1, &mut ids);
-                            glReadPixels(0, 0, 1, 1, RGBA, FLOAT, out.as_mut_ptr().cast());
+                let target = target.as_mut().expect("made above");
+                // A pick read earlier: answered once the GPU has its pixels (never waited for).
+                if let Some(p) = &target.pending
+                    && let Some(read) = read_back(p.fence, target.pick_buffer)
+                {
+                    let p = target.pending.take().expect("checked");
+                    PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Found(picked(&p.surfaces, read)))));
+                }
+                if let Some(request) = style.pick {
+                    let taken = target.pending.is_none();
+                    PICKS.with_borrow_mut(|r| r.taken = Some(taken));
+                    match pick_target(context) {
+                        _ if !taken => {}
+                        None => PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Cpu))),
+                        Some(fbo) => {
+                            glDisable(BLEND);
+                            glDepthMask(1);
+                            glBindFramebuffer(FRAMEBUFFER, fbo);
+                            glViewport(0, 0, 1, 1);
+                            // The picked pixel made the whole 1 x 1 target.
+                            let (w, h) = (size.width as f32, size.height as f32);
+                            let (nx, ny) = ((request.x + 0.5) / w * 2.0 - 1.0, 1.0 - (request.y + 0.5) / h * 2.0);
+                            let vp = Mat4::from_scale(glam::Vec3::new(w, h, 1.0)) * Mat4::from_translation(glam::Vec3::new(-nx, -ny, 0.0)) * view_proj;
+                            let mut surfaces = Vec::new();
+                            let fence = read_async().then(|| {
+                                if target.pick_buffer == 0 {
+                                    glGenBuffers(1, &mut target.pick_buffer);
+                                }
+                                // Respecified per pick: a fresh store, so the browser's readback copy starts clean.
+                                glBindBuffer(PIXEL_PACK_BUFFER, target.pick_buffer);
+                                glBufferData(PIXEL_PACK_BUFFER, 32, std::ptr::null(), 0x88E1); // STREAM_READ
+                            });
+                            let mut read = [[0f32; 4]; 2];
+                            for (mode, out) in read.iter_mut().enumerate() {
+                                glClearColor(0.0, 0.0, 0.0, 0.0);
+                                glClear(0x4000 | 0x0100);
+                                run(vp, mode as i32 + 1, &mut surfaces);
+                                // Into the buffer (offset 0, 16) without waiting, or here and now.
+                                let to = if fence.is_some() { (mode * 16) as *mut u8 } else { out.as_mut_ptr().cast() };
+                                glReadPixels(0, 0, 1, 1, RGBA, FLOAT, to);
+                            }
+                            if fence.is_some() {
+                                glBindBuffer(PIXEL_PACK_BUFFER, 0);
+                                target.pending = Some(Picking { request, fence: fence_sync(), surfaces });
+                            } else {
+                                PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Found(picked(&surfaces, read)))));
+                            }
+                            glViewport(0, 0, size.width, size.height);
                         }
-                        let [[id, u, v, nx], [x, y, z, ny]] = read;
-                        let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
-                        ids.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
-                    }));
-                    glViewport(0, 0, size.width, size.height);
+                    }
                 }
                 glBindVertexArray(0);
-                for k in (0..=units).filter(|_| slotted_draw) {
+                for k in (0..=units + 1).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);

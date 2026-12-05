@@ -12,6 +12,7 @@ use std::rc::Rc;
 use glam::{Mat4, Quat, Vec3};
 use drawnui::skia::{Color, ISize, Paint, Rect, SamplingOptions};
 
+use super::pick::{PickKind, Picker};
 use super::player::Player;
 use super::render;
 use super::scene::{self, MaterialOverride, Scene};
@@ -52,6 +53,8 @@ struct Object {
     visible: bool,
     player: Player,
     materials: Vec<MaterialOverride>,
+    /// `iMouse` of its slots (`fragCoord` units).
+    mouse: [f32; 4],
 }
 
 enum Event {
@@ -82,10 +85,10 @@ pub struct SkiaScene3D {
     /// scroll brings it back.
     off_screen: bool,
     events: Vec<Event>,
-    /// A tap waiting for the next frame's GPU pick (share of the width and height).
-    pick_at: Cell<Option<(f32, f32)>>,
-    /// What that pick found, for the next tick (`Some(None)`: nothing there).
-    pick_hit: RefCell<Option<Option<SceneHit>>>,
+    /// What taps and the pointer met, asked and answered in order (`pick`).
+    picks: Picker<SceneHit>,
+    /// The object a press on its surfaces holds `iMouse` of.
+    pressed: Option<String>,
     on_ended: Option<EndedHandler>,
     on_tapped: Option<TappedHandler>,
     /// Files that could not be read: the model name and why.
@@ -120,8 +123,8 @@ impl SkiaScene3D {
             ticking: false,
             off_screen: false,
             events: Vec::new(),
-            pick_at: Cell::new(None),
-            pick_hit: RefCell::new(None),
+            picks: Picker::default(),
+            pressed: None,
             on_ended: None,
             on_tapped: None,
             errors: Vec::new(),
@@ -191,7 +194,7 @@ impl SkiaScene3D {
     }
 
     fn wants_frames(&self) -> bool {
-        !self.events.is_empty() || self.pick_at.get().is_some() || self.pick_hit.borrow().is_some() || (!self.off_screen && ((self.playing && self.objects.iter().any(|o| o.visible && o.player.busy())) || self.shaders_animate()))
+        !self.events.is_empty() || self.picks.busy() || (!self.off_screen && ((self.playing && self.objects.iter().any(|o| o.visible && o.player.busy())) || self.shaders_animate()))
     }
 
     /// A slot moves with time: its SkSL reads `iTime`.
@@ -260,6 +263,21 @@ impl SkiaScene3D {
         Mat4::orthographic_rh_gl(0.0, size.0, -size.1, 0.0, -depth, depth)
     }
 
+    /// A movement slot moves surfaces and the layer has drawn on a GPU: picks wait for it.
+    fn picks_on_gpu(&self) -> bool {
+        self.gpu_ready.get() && self.shaders.moves(self.objects.iter().flat_map(|o| &o.materials))
+    }
+
+    /// What is under this point (points from the corner): asked of the GPU (`picks_on_gpu`) or the CPU ray now.
+    fn ask(&self, kind: PickKind, x: f32, y: f32, size: (f32, f32)) {
+        let (fx, fy) = (x / size.0, y / size.1);
+        if self.picks_on_gpu() {
+            self.picks.ask(kind, fx, fy);
+        } else {
+            self.picks.answer(kind, if kind == PickKind::Release { None } else { self.hit(x, y, size) }, fx, fy);
+        }
+    }
+
     /// The nearest object surface under a point of the layer (points from its corner).
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> Option<SceneHit> {
         let (from, dir) = scene::ray(Self::camera(size), x / size.0, y / size.1);
@@ -291,8 +309,31 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                 layer.shaders.time = cx.shader_time(time_ms);
             }
         }
-        if let Some(Some(hit)) = layer.pick_hit.take() {
-            layer.events.push(Event::Tapped(hit));
+        for (kind, hit) in layer.picks.take() {
+            // Only the touched object's slots see the pointer.
+            let at = hit.as_ref().map(|h| (layer.shaders.mouse_at(h.uv), h.object.clone()));
+            match (kind, hit, at) {
+                (PickKind::Tap, Some(hit), _) => layer.events.push(Event::Tapped(hit)),
+                (PickKind::Press, _, Some(([x, y], name))) => {
+                    if let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) {
+                        o.mouse = [x, y, x, y];
+                        layer.pressed = Some(name);
+                    }
+                }
+                (PickKind::Move, _, Some(([x, y], name))) if layer.pressed.as_ref() == Some(&name) => {
+                    if let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) {
+                        o.mouse[..2].copy_from_slice(&[x, y]);
+                    }
+                }
+                (PickKind::Release, ..) => {
+                    if let Some(name) = layer.pressed.take()
+                        && let Some(o) = layer.objects.iter_mut().find(|o| o.name == name)
+                    {
+                        o.mouse[2..].copy_from_slice(&[0.0, 0.0]);
+                    }
+                }
+                _ => {}
+            }
         }
         let events = std::mem::take(&mut layer.events);
         let mut touched = false;
@@ -306,7 +347,6 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                     }
                 }
                 Event::Tapped(hit) => {
-                    me.control_mut().shaders.tapped_at(hit.uv);
                     if let Some(mut handler) = me.control_mut().on_tapped.take() {
                         handler(me, state, cx, &hit);
                         me.control_mut().on_tapped.get_or_insert(handler);
@@ -378,19 +418,30 @@ impl Control for SkiaScene3D {
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
-        // Hit-tested for the app or for slots reading `iMouse`.
-        if self.on_tapped.is_none() && !self.shaders.reads_mouse(self.objects.iter().flat_map(|o| &o.materials)) {
+        // Hit-tested for the app (taps) and for slots reading `iMouse` (the press, drag and release).
+        let reads_mouse = self.shaders.reads_mouse(self.objects.iter().flat_map(|o| &o.materials));
+        if self.on_tapped.is_none() && !reads_mouse {
             return Handled::No;
         }
+        let (rect, scale) = (cx.base().rect, cx.base().scale.max(0.1));
+        let size = (rect.width() / scale, rect.height() / scale);
+        let (x, y) = ((cx.point.x - rect.left) / scale, (cx.point.y - rect.top) / scale);
+        let pointer = match gesture.kind {
+            GestureKind::Down => Some(PickKind::Press),
+            GestureKind::Panning => Some(PickKind::Move),
+            GestureKind::Up => Some(PickKind::Release),
+            _ => None,
+        };
+        if let Some(kind) = pointer.filter(|_| reads_mouse) {
+            self.ask(kind, x, y, size);
+            self.update_ticking(&mut cx.cx());
+        }
         match gesture.kind {
-            GestureKind::Tapped => {
-                let (rect, scale) = (cx.base().rect, cx.base().scale.max(0.1));
-                let size = (rect.width() / scale, rect.height() / scale);
-                let (x, y) = ((cx.point.x - rect.left) / scale, (cx.point.y - rect.top) / scale);
+            GestureKind::Tapped if self.on_tapped.is_some() => {
                 // Drawn on a GPU before: a host without one keeps the CPU ray.
-                if self.gpu_ready.get() && self.shaders.moves(self.objects.iter().flat_map(|o| &o.materials)) {
+                if self.picks_on_gpu() {
                     // Picked after the next frame, where the movement slots drew the surfaces.
-                    self.pick_at.set(Some((x / size.0, y / size.1)));
+                    self.picks.ask(PickKind::Tap, x / size.0, y / size.1);
                     self.update_ticking(&mut cx.cx());
                     return Handled::Tapped;
                 }
@@ -425,30 +476,34 @@ impl SkiaScene3D {
         }
         let scale = scale.max(0.1);
         let view_proj = Self::camera((size.width as f32 / scale, size.height as f32 / scale));
-        let visible: Vec<&Object> = self.objects.iter().filter(|o| o.visible).collect();
-        let poses: Vec<Vec<Mat4>> = visible.iter().map(|o| self.pose(o)).collect();
-        let hidden: Vec<Vec<bool>> = visible.iter().map(|o| vec![false; self.models[o.model].scene.nodes.len()]).collect();
+        // With their place in `objects`: picks are answered frames later, by that key.
+        let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| o.visible).map(|(i, o)| (i as u32, o)).collect();
+        let poses: Vec<Vec<Mat4>> = visible.iter().map(|(_, o)| self.pose(o)).collect();
+        let hidden: Vec<Vec<bool>> = visible.iter().map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()]).collect();
         let items: Vec<render::Item> = visible
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: self.field_space(o) })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key })
             .collect();
-        // A tap on moved surfaces: picked on the GPU after this frame, where they were drawn.
-        let pick = self.pick_at.take().map(|(fx, fy)| (fx * size.width as f32, fy * size.height as f32));
+        // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
+        let pick = self.picks.next((size.width as f32, size.height as f32));
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs(), pick };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
-        if let Some((x, y)) = pick {
-            let hit = match render::take_picked() {
-                Some(picked) => picked.map(|p| {
-                    let (o, scene) = (visible[p.item], &self.models[visible[p.item].model].scene);
-                    SceneHit { object: o.name.clone(), node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), normal: p.normal, uv: p.uv }
-                }),
-                // The GPU cannot pick here: the CPU ray, where the surfaces were before moving.
-                None => self.hit(x / scale, y / scale, (size.width as f32 / scale, size.height as f32 / scale)),
-            };
-            *self.pick_hit.borrow_mut() = Some(hit);
-        }
+        let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
+        self.picks.after_draw(
+            pick.is_some(),
+            (size.width as f32, size.height as f32),
+            // ponytail: an object removed or added at a lower place between a pick and its answer
+            // (a frame or two) shifts the key; key by a per-object id if games do that mid-tap.
+            |p| {
+                let o = self.objects.get(p.item as usize)?;
+                let scene = &self.models[o.model].scene;
+                Some(SceneHit { object: o.name.clone(), node: scene.nodes.get(p.node)?.name.clone(), material: scene.material_of(p.node, p.primitive), normal: p.normal, uv: p.uv })
+            },
+            // No GPU pick here: the CPU ray, where the surfaces were before moving.
+            |fx, fy| self.hit(fx * w, fy * h, (w, h)),
+        );
         self.shaders.drawn(self.labeled_materials());
         let image = image?;
         self.left_out.set(render::waiting());
@@ -697,6 +752,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             facing: 0.0,
             visible: true,
             player: Player::new(Some(scene)),
+            mouse: [0.0; 4],
             materials: vec![MaterialOverride::default(); scene.materials.len()],
         };
         match layer.objects.iter_mut().find(|o| o.name == name) {

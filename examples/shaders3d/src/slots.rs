@@ -132,7 +132,8 @@ half4 main(float2 fragCoord) {
     return half4(iPosition * -0.42 + float3(0.0, -0.25 + 0.5 * h, 0.0), 0.0);
 }";
 
-/// Checker colors with a red spot where the last tap met the surface (`iMouse`).
+/// Checker colors with a spot under the pointer (`iMouse.xy`): red while pressed (`iMouse.zw`, the
+/// press point, is 0 once released), dark red where it was let go.
 const TAP_SPOT: &str = "
 uniform float2 iResolution;
 uniform float2 iOffset;
@@ -141,19 +142,33 @@ half4 main(float2 fragCoord) {
     float2 p = (fragCoord - iOffset) / iResolution;
     float c = mod(floor(p.x * 8.0) + floor(p.y * 4.0), 2.0);
     half3 color = mix(half3(0.95, 0.72, 0.2), half3(0.18, 0.36, 0.9), c);
-    if (iMouse.z > 0.0) {
+    if (iMouse.x + iMouse.y > 0.0) {
         float2 d = p - iMouse.xy / iResolution;
         d.x = (fract(d.x + 0.5) - 0.5) * 2.0;
-        color = mix(color, half3(0.9, 0.1, 0.2), 1.0 - smoothstep(0.05, 0.06, length(d)));
+        half3 spot = iMouse.z + iMouse.w > 0.0 ? half3(0.9, 0.1, 0.2) : half3(0.45, 0.05, 0.1);
+        color = mix(color, spot, 1.0 - smoothstep(0.05, 0.06, length(d)));
     }
     return half4(color, 1.0);
 }";
 
-/// One text, a color per part: `iMaterial` is the surface's material index.
+/// One text, a color per part: `iMaterialIndex` is the surface's material index.
 const PER_PART: &str = "
-uniform float iMaterial;
+uniform int iMaterialIndex;
 half4 main(float2 fragCoord) {
-    return iMaterial < 0.5 ? half4(0.95, 0.45, 0.2, 1.0) : half4(0.25, 0.75, 0.55, 1.0);
+    return iMaterialIndex == 0 ? half4(0.95, 0.45, 0.2, 1.0) : half4(0.25, 0.75, 0.55, 1.0);
+}";
+
+/// Stripes tinting the material's own image (`iMaterialImage`) instead of replacing it.
+const TINT: &str = "
+uniform shader iMaterialImage;
+uniform float2 iMaterialImageResolution;
+uniform float2 iResolution;
+uniform float2 iOffset;
+half4 main(float2 fragCoord) {
+    float2 uv = (fragCoord - iOffset) / iResolution;
+    half4 own = iMaterialImage.eval(uv * iMaterialImageResolution);
+    half stripe = step(0.5, fract(uv.y * 10.0));
+    return half4(own.rgb * mix(half3(1.0), half3(0.3, 0.7, 1.0), stripe), own.a);
 }";
 
 const TILE: f32 = 180.0;
@@ -268,8 +283,11 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
         SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
             tile(turning(&ball).color_shader(CHECKER).glow_shader(RIM), "Rim light, 3D ball"),
             tile(turning(&ball).color_shader(HEIGHT), "Colors by height, 3D ball"),
-            tile(turning(&ball).movement_shader(BOUNCE).color_shader(TAP_SPOT), "Tap the bouncing ball"),
+            tile(turning(&ball).movement_shader(BOUNCE).color_shader(TAP_SPOT), "Press and drag on the bouncing ball"),
             tile(turning(&two).color_shader(PER_PART), "One shader, a color per part"),
+        )),
+        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+            tile(turning(&cube).material_image("box", picture_texture()).color_shader(TINT).view_angles(15.0, 10.0), "Stripes tint the cube's own image"),
         )),
     ))
 }

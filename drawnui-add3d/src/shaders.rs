@@ -69,8 +69,6 @@ pub(super) struct ShaderState {
     pub(super) time: f32,
     pub(super) uniforms: Vec<(String, Vec<f32>)>,
     pub(super) images: Vec<(String, Texture3D)>,
-    /// `iMouse`: where the last tap met the surface, in the slots' pixels.
-    pub(super) mouse: [f32; 4],
     /// Why programs did not compile (filled after a draw or `prepare` tried them).
     error: OnceCell<String>,
     /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
@@ -85,7 +83,6 @@ impl Default for ShaderState {
             time: 0.0,
             uniforms: Vec::new(),
             images: Vec::new(),
-            mouse: [0.0; 4],
             error: OnceCell::new(),
             ready: Cell::new(false),
         }
@@ -160,15 +157,14 @@ impl ShaderState {
         self.slots.animates() || materials.any(|m| m.shaders.animates())
     }
 
-    /// A slot reads `iMouse`: taps are hit-tested for it, an app handler or not.
+    /// A slot reads `iMouse`: the press, drag and release are hit-tested for it.
     pub(super) fn reads_mouse<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
         self.slots.reads("iMouse") || materials.any(|m| m.shaders.reads("iMouse"))
     }
 
-    /// A tap met the surface at `uv`: `iMouse` there, now and as the click point.
-    pub(super) fn tapped_at(&mut self, uv: [f32; 2]) {
-        let (x, y) = (uv[0] * self.size.0, uv[1] * self.size.1);
-        self.mouse = [x, y, x, y];
+    /// A texture coordinate in the slots' pixels (`fragCoord` units), as `iMouse` gives it.
+    pub(super) fn mouse_at(&self, uv: [f32; 2]) -> [f32; 2] {
+        [uv[0] * self.size.0, uv[1] * self.size.1]
     }
 
     /// A movement slot moves the surfaces (the control's or a material's): taps are picked on the GPU.
@@ -229,7 +225,7 @@ impl ShaderState {
     }
 
     pub(super) fn inputs(&self) -> render::Shaders<'_> {
-        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images, mouse: self.mouse }
+        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images }
     }
 }
 
