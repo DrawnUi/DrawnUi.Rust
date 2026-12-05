@@ -35,6 +35,8 @@ pub(super) struct Style<'a> {
     pub(super) look: super::Look,
     /// Tone mapping and exposure.
     pub(super) tone: (super::ToneMapping, f32),
+    /// Distance fog.
+    pub(super) fog: super::Fog,
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
@@ -509,6 +511,9 @@ uniform vec3 u_light;
 uniform int u_look;
 uniform int u_tone;
 uniform float u_exposure;
+uniform int u_fog;
+uniform vec3 u_fog_color;
+uniform vec2 u_fog_range;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
 uniform highp mat4 u_field;
@@ -640,6 +645,13 @@ void main() {
     }
 #endif
     lit = dui_tone(lit + glow);
+    if (u_fog != 0 && u_eye.w > 0.5) {
+        // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).
+        float d = length(u_eye.xyz - v_pos);
+        float f = u_fog == 1 ? clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-4), 0.0, 1.0)
+                             : 1.0 - exp(-u_fog_range.x * u_fog_range.x * d * d);
+        lit = mix(lit, u_fog_color, f);
+    }
 #ifdef DUI_GLOW
     vec4 dui_g = dui_glow(v_uv * u_shader_size);
     o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
@@ -1226,6 +1238,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         look: i32,
         tone: i32,
         exposure: i32,
+        fog: i32,
+        fog_color: i32,
+        fog_range: i32,
         outline: i32,
         viewport: i32,
         outline_pass: i32,
@@ -1459,6 +1474,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 look: loc("u_look"),
                 tone: loc("u_tone"),
                 exposure: loc("u_exposure"),
+                fog: loc("u_fog"),
+                fog_color: loc("u_fog_color"),
+                fog_range: loc("u_fog_range"),
                 outline: loc("u_outline"),
                 viewport: loc("u_viewport"),
                 outline_pass: loc("u_outline_pass"),
@@ -2164,6 +2182,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(u.look, style.look as i32);
                     glUniform1i(u.tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
                     glUniform1f(u.exposure, style.tone.1);
+                    let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
+                    let (fog, color, range) = match style.fog {
+                        crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
+                        crate::Fog::Linear { color, near, far } => (1, lin(color), [near, far]),
+                        crate::Fog::Exp2 { color, density } => (2, lin(color), [density, 0.0]),
+                    };
+                    glUniform1i(u.fog, fog);
+                    glUniform3fv(u.fog_color, 1, color.as_ptr());
+                    glUniform2f(u.fog_range, range[0], range[1]);
                     glUniform2f(u.viewport, size.width as f32, size.height as f32);
                     glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
                     shadow_uniforms(u, style.shadows.as_ref().filter(|_| pick == 0));

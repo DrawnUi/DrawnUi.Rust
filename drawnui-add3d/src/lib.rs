@@ -32,7 +32,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, prepare_shaders};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -56,6 +56,20 @@ pub enum ToneMapping {
     /// The ACES filmic curve (three.js `ACESFilmicToneMapping`): a bright sun and deep shadows in
     /// one image, highlights rolling off instead of clipping.
     AcesFilmic,
+}
+
+/// Distance fog (three.js `Fog` / `FogExp2`): far surfaces fade toward the fog color, as air does
+/// over a city or a landscape (aerial perspective). Distances in the units of the model and its
+/// `camera`. Drawn with the app's camera (`camera`), where the eye has a position.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Fog {
+    /// No fog (the default).
+    #[default]
+    None,
+    /// Clear up to `near`, fully the fog color from `far` on, a straight blend between.
+    Linear { color: Color, near: f32, far: f32 },
+    /// Thicker with distance, never fully clear: `1 - exp(-(density * distance)^2)`.
+    Exp2 { color: Color, density: f32 },
 }
 
 /// How smooth the edges of 3D controls are (multisampling): the app's level for every 3D control
@@ -362,6 +376,8 @@ pub struct SkiaModel3D {
     look: Look,
     /// Tone mapping and exposure (`tone_mapping`, `exposure`).
     tone: (ToneMapping, f32),
+    /// Distance fog (`fog`).
+    fog: Fog,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
@@ -476,6 +492,7 @@ impl SkiaModel3D {
             framing: RefCell::new(None),
             look: Look::Lit,
             tone: (ToneMapping::None, 1.0),
+            fog: Fog::None,
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
@@ -967,7 +984,7 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let style = render::Style { look: self.look, tone: self.tone, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -1266,6 +1283,10 @@ pub trait Model3DBuild: Sized {
     /// `toneMappingExposure`).
     fn exposure(self, exposure: f32) -> Self;
 
+    /// Distance fog toward a color (`Fog::None` by default): pick the sky's color at the horizon
+    /// and the city or landscape fades into it with distance.
+    fn fog(self, fog: Fog) -> Self;
+
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
     ///
@@ -1486,6 +1507,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn exposure(mut self, exposure: f32) -> Self {
         self.control_mut().tone.1 = exposure.max(0.0);
+        self
+    }
+
+    fn fog(mut self, fog: Fog) -> Self {
+        self.control_mut().fog = fog;
         self
     }
 
