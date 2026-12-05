@@ -5,7 +5,7 @@ use drawnui::prelude::*;
 use drawnui::skia;
 use drawnui_add3d::prelude::*;
 
-use crate::{App, caption, fit, fitted, tiles};
+use crate::{App, caption, fitted, tiles};
 
 /// Rings running out from the middle and a frame at the edge, in the control's own terms
 /// ((fragCoord - iOffset) / iResolution), so any size and place shows the same picture.
@@ -275,7 +275,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
         tiles(TILE * 4.0 + 18.0 * 3.0).children((
             tile(turning(&ball).color_shader(CHECKER).alpha_shader(STRIPES), "See-through stripes"),
             tile(turning(&two).color_shader(CHECKER).assign(&mut app.parts), "Glow on one part (right ball)"),
-            SkiaLayout::column().width_request(TILE * 2.0 + 18.0).spacing(6).observe(|me, app: &App| me.set_width_request(((TILE * 2.0 + 18.0) * fit(app, TILE * 2.0 + 18.0)).round())).children((
+            SkiaLayout::column().spacing(6).horizontal_options(LayoutOptions::Center).children((
                 fitted(TILE * 2.0 + 18.0, TILE, (SkiaScene3D::new().model_from("orb", &ball).tilt(25.0).normal_shader(BUMPS).fill().assign(&mut app.slots_field),)),
                 caption("3D field: bumps on all, glow on one"),
             )),
