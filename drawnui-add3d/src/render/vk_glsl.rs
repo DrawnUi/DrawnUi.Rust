@@ -442,7 +442,8 @@ impl Translated {
     }
 }
 
-#[cfg(test)]
+// The GL text it translates comes from `mod gl`, which macOS and iOS do not build.
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod tests {
     use super::*;
 
