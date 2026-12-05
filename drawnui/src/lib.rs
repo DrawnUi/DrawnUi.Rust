@@ -566,7 +566,7 @@ pub fn gpu_resource_cache_bytes() -> i64 {
 pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
     match gpu_resource_cache_bytes() {
         setting if setting >= 0 => setting as u64,
-        _ => screen_pixels * 4 * 6,
+        _ => screen_pixels * 4 * 3,
     }
 }
 
