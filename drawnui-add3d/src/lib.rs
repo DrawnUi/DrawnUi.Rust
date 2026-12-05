@@ -97,6 +97,10 @@ pub struct ModelHit {
     pub material: String,
     /// Where the ray met the surface, in scene units.
     pub point: [f32; 3],
+    /// The surface's direction there, facing the viewer.
+    pub normal: [f32; 3],
+    /// The texture coordinate there (glTF: 0..1, v down); slots see the tap as `iMouse` there.
+    pub uv: [f32; 2],
 }
 
 type EndedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, &str)>;
@@ -165,6 +169,10 @@ pub struct SkiaModel3D {
     nodes: Vec<NodeOverride>,
     materials: Vec<MaterialOverride>,
     events: Vec<Event>,
+    /// A tap waiting for the next frame's GPU pick (share of the width and height).
+    pick_at: Cell<Option<(f32, f32)>>,
+    /// What that pick found, for the next tick (`Some(None)`: nothing there).
+    pick_hit: RefCell<Option<Option<ModelHit>>>,
     on_ended: Option<EndedHandler>,
     on_tapped: Option<TappedHandler>,
     /// Turn around the vertical axis, degrees; tilt, degrees.
@@ -275,6 +283,8 @@ impl SkiaModel3D {
             nodes: vec![NodeOverride::default(); nodes],
             materials: vec![MaterialOverride::default(); materials],
             events: Vec::new(),
+            pick_at: Cell::new(None),
+            pick_hit: RefCell::new(None),
             on_ended: None,
             on_tapped: None,
             yaw: 20.0,
@@ -364,7 +374,7 @@ impl SkiaModel3D {
         let (lo, hi) = scene.bounds;
         // A hit closer than the point by more than a hair of the scene's size covers it.
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
-        let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|(_, _, t)| t < (p - from).dot(dir) - epsilon);
+        let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
         Some(PointOnScreen { x: fx * width / scale, y: fy * height / scale, occluded })
     }
 
@@ -424,6 +434,9 @@ impl SkiaModel3D {
     }
 
     fn wants_frames(&self) -> bool {
+        if self.pick_at.get().is_some() || self.pick_hit.borrow().is_some() {
+            return true;
+        }
         let flinging = self.fling_speed != (0.0, 0.0);
         let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.shaders_animate() || self.player.busy() || self.glide.is_some() || flinging);
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
@@ -602,8 +615,8 @@ impl SkiaModel3D {
         let scene = self.scene.as_ref()?;
         let pose = scene.world(&self.locals(scene));
         let (from, dir) = scene::ray(self.camera(scene, size), x / size.0, y / size.1);
-        let (node, primitive, t) = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
-        Some(ModelHit { node: scene.nodes[node].name.clone(), material: scene.material_of(node, primitive), point: (from + dir * t).to_array() })
+        let h = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
+        Some(ModelHit { node: scene.nodes[h.node].name.clone(), material: scene.material_of(h.node, h.primitive), point: (from + dir * h.t).to_array(), normal: h.normal.to_array(), uv: h.uv })
     }
 }
 
@@ -649,6 +662,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                 model.shaders.time = cx.shader_time(time_ms);
             }
         }
+        if let Some(Some(hit)) = model.pick_hit.take() {
+            model.events.push(Event::Tapped(hit));
+        }
         let events = std::mem::take(&mut model.events);
         let mut touched = false;
         for event in events {
@@ -661,6 +677,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                     }
                 }
                 Event::Tapped(hit) => {
+                    me.control_mut().shaders.tapped_at(hit.uv);
                     if let Some(mut handler) = me.control_mut().on_tapped.take() {
                         handler(me, state, cx, &hit);
                         me.control_mut().on_tapped.get_or_insert(handler);
@@ -718,11 +735,21 @@ impl SkiaModel3D {
         let pose = scene.world(&self.locals(scene));
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
+        // A tap on moved surfaces: picked on the GPU after this frame, where they were drawn.
+        let pick = self.pick_at.take().map(|(fx, fy)| (fx * size.width as f32, fy * size.height as f32));
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs(), pick };
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        if let Some((x, y)) = pick {
+            let hit = match render::take_picked() {
+                Some(picked) => picked.map(|p| ModelHit { node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), point: p.point, normal: p.normal, uv: p.uv }),
+                // The GPU cannot pick here: the CPU ray, where the surfaces were before moving.
+                None => self.hit(x, y, (size.width as f32, size.height as f32)),
+            };
+            *self.pick_hit.borrow_mut() = Some(hit);
+        }
         self.shaders.drawn(self.labeled_materials());
         let image = image?;
         self.left_out.set(render::waiting());
@@ -880,13 +907,22 @@ impl Control for SkiaModel3D {
                     self.start_glide();
                 }
                 let rect = cx.base().rect;
-                let hit = if self.on_tapped.is_some() { self.hit(cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height())) } else { None };
+                let (x, y, size) = (cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
+                // Hit-tested for the app or for slots reading `iMouse`; picked on the GPU where a
+                // movement slot moves the surfaces and the control has drawn on a GPU.
+                let wanted = self.on_tapped.is_some() || self.shaders.reads_mouse(self.materials.iter());
+                let gpu = wanted && self.gpu_ready.get() && self.shaders.moves(self.materials.iter());
+                if gpu {
+                    // Picked after the next frame, where the movement slot drew the surfaces.
+                    self.pick_at.set(Some((x / size.0, y / size.1)));
+                }
+                let hit = if wanted && !gpu { self.hit(x, y, size) } else { None };
                 match hit {
                     Some(hit) => {
                         self.events.push(Event::Tapped(hit));
                         Handled::Tapped
                     }
-                    None if double => Handled::Tapped,
+                    None if double || gpu => Handled::Tapped,
                     None => Handled::No,
                 }
             }
@@ -957,9 +993,16 @@ pub trait Model3DBuild: Sized {
     /// `alpha_shader`) reads: `fragCoord` = the surface's texture coordinate times `shader_size`
     /// (y down, as in 2D); `iResolution` = `shader_size`; `iImageResolution` = the size of the image
     /// given as `iImage1`, else `shader_size`; `iTime` = the app's shader time in seconds, as 2D
-    /// effects (the model asks for frames while a slot reads it); `iOffset` and `iMouse` = 0; the
-    /// app's uniforms (`shader_uniform`) and `uniform shader` children (`shader_image`, sampled as in
-    /// 2D: pixels of the image, clamped, linear). Write portable text as `(fragCoord - iOffset) /
+    /// effects (the model asks for frames while a slot reads it); `iOffset` = 0; `iMouse` = where
+    /// the last tap met the surface, `fragCoord` units in xy and zw (0 before a tap; a slot reading
+    /// it makes taps hit-test, an `on_tapped_3d` or not); `iMaterial` (`float`) = the surface's
+    /// material index in the file, -1 for none; `iPosition`, `iNormal`, `iViewDirection`
+    /// (`float3`) = the surface point, its normal facing the viewer and the direction toward the
+    /// viewer, in the lights' space (see `lights`; in `movement_shader`: the vertex and its normal
+    /// in the model's own units, no view direction); the app's uniforms (`shader_uniform`) and
+    /// `uniform shader` children (`shader_image`, sampled as in 2D: pixels of the image, clamped,
+    /// linear). Taps on a model a `movement_shader` moves are picked on the GPU, where the surfaces
+    /// were drawn. Write portable text as `(fragCoord - iOffset) /
     /// iResolution`; no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`. A text that does not
     /// compile draws the model without its slots and is reported by `error`. OpenGL (Windows, Linux)
     /// only so far; other backends draw the plain surface.

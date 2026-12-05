@@ -488,10 +488,9 @@ impl Scene {
             .collect()
     }
 
-    /// The nearest surface a ray meets: node, primitive, distance. Hidden nodes and materials are
-    /// passed through.
-    pub(super) fn ray_hit(&self, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<(usize, usize, f32)> {
-        let mut best: Option<(usize, usize, f32)> = None;
+    /// The nearest surface a ray meets. Hidden nodes and materials are passed through.
+    pub(super) fn ray_hit(&self, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
         for (i, node) in self.nodes.iter().enumerate() {
             let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)).filter(|_| !hidden[i]) else { continue };
             for (p, primitive) in mesh.iter().enumerate() {
@@ -501,10 +500,20 @@ impl Scene {
                 let at = self.posed_positions(i, primitive, pose);
                 for tri in primitive.indices.chunks_exact(3) {
                     let (Some(a), Some(b), Some(c)) = (at.get(tri[0] as usize), at.get(tri[1] as usize), at.get(tri[2] as usize)) else { continue };
-                    if let Some(t) = ray_triangle(from, dir, *a, *b, *c)
-                        && best.is_none_or(|(_, _, d)| t < d)
+                    if let Some((t, u, v)) = ray_triangle(from, dir, *a, *b, *c)
+                        && best.as_ref().is_none_or(|h| t < h.t)
                     {
-                        best = Some((i, p, t));
+                        let n = (*b - *a).cross(*c - *a).normalize_or_zero();
+                        let uv = |k: usize| primitive.uvs.get(tri[k] as usize).copied().unwrap_or([0.0; 2]);
+                        let (ua, ub, uc) = (uv(0), uv(1), uv(2));
+                        let w = 1.0 - u - v;
+                        best = Some(RayHit {
+                            node: i,
+                            primitive: p,
+                            t,
+                            normal: if n.dot(dir) > 0.0 { -n } else { n },
+                            uv: [ua[0] * w + ub[0] * u + uc[0] * v, ua[1] * w + ub[1] * u + uc[1] * v],
+                        });
                     }
                 }
             }
@@ -632,7 +641,18 @@ pub(super) fn ray(view_proj: Mat4, fx: f32, fy: f32) -> (Vec3, Vec3) {
 }
 
 /// Where a ray meets a triangle, both sides (Moller-Trumbore): the distance along the ray.
-pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+/// Where a ray meets a surface (`Scene::ray_hit`): the normal faces the ray's start, the texture
+/// coordinate is the triangle's at that point.
+pub(super) struct RayHit {
+    pub(super) node: usize,
+    pub(super) primitive: usize,
+    pub(super) t: f32,
+    pub(super) normal: Vec3,
+    pub(super) uv: [f32; 2],
+}
+
+/// Distance along the ray and the point's weights of `b` and `c` (Moller-Trumbore).
+pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
     let (e1, e2) = (b - a, c - a);
     let p = dir.cross(e2);
     let det = e1.dot(p);
@@ -651,7 +671,7 @@ pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
         return None;
     }
     let t = e2.dot(q) * inv;
-    (t > 0.0).then_some(t)
+    (t > 0.0).then_some((t, u, v))
 }
 
 /// The value of a channel at `t`, `width` floats.

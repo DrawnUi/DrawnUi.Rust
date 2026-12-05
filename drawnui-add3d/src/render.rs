@@ -37,6 +37,31 @@ pub(super) struct Style<'a> {
     pub(super) antialias: bool,
     /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
     pub(super) shaders: Shaders<'a>,
+    /// A tap to pick on the GPU after the frame (pixels from the control's corner): what a
+    /// movement slot moved is where the GPU drew it, not where the CPU ray finds it. See `take_picked`.
+    pub(super) pick: Option<(f32, f32)>,
+}
+
+/// What the GPU found under a tap (`Style::pick`): the item, its node and primitive, and the surface
+/// there (world point, normal facing the viewer, texture coordinate).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Picked {
+    pub(super) item: usize,
+    pub(super) node: usize,
+    pub(super) primitive: usize,
+    pub(super) point: [f32; 3],
+    pub(super) normal: [f32; 3],
+    pub(super) uv: [f32; 2],
+}
+
+thread_local! {
+    /// The last pick: `None` = the GPU could not pick (pick on the CPU), `Some(None)` = nothing there.
+    static PICKED: std::cell::Cell<Option<Option<Picked>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The pick the last `draw` made (`Style::pick`), once.
+pub(super) fn take_picked() -> Option<Option<Picked>> {
+    PICKED.take()
 }
 
 /// The slots of a control (each material may set its own over them) and what they read: the
@@ -48,6 +73,8 @@ pub(super) struct Shaders<'a> {
     pub(super) time: f32,
     pub(super) uniforms: &'a [(String, Vec<f32>)],
     pub(super) images: &'a [(String, Texture3D)],
+    /// `iMouse`: where the last tap met the surface, in the slots' pixels (texture coordinate x size).
+    pub(super) mouse: [f32; 4],
 }
 
 /// Compiles the program of these slots on the GPU context now, ahead of the frame that first draws it.
@@ -255,6 +282,8 @@ uniform int u_look;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
 uniform mat4 u_field;
+uniform int u_pick;
+uniform float u_pick_id;
 out vec4 o_color;
 //DUI_SLOTS
 void main() {
@@ -279,6 +308,13 @@ void main() {
     c.a *= dui_alpha(v_uv * u_shader_size).a;
 #endif
     if (c.a < 0.02) discard;
+    // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
+    // the texture coordinate and the normal's x; then the point and the normal's y.
+    if (u_pick > 0) {
+        vec3 dui_n = normalize(gl_FrontFacing ? v_nrm : -v_nrm);
+        o_color = u_pick == 1 ? vec4(dui_n.z < 0.0 ? -u_pick_id : u_pick_id, v_uv, dui_n.x) : vec4(v_pos, dui_n.y);
+        return;
+    }
     vec3 n = normalize(v_nrm);
     if (!gl_FrontFacing) n = -n;
 #ifdef DUI_NORMAL
@@ -557,6 +593,38 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         bind_sampler(unit, 0);
     }
 
+    /// The context's 1 x 1 pick target: a float color (points and normals as they are) and a depth.
+    /// `None` where the GL cannot draw into floats (GL ES and WebGL2 without color_buffer_float).
+    fn pick_target(context: &Context) -> Option<u32> {
+        if let Some(fbo) = context.pick_target.get() {
+            return (fbo != 0).then_some(fbo);
+        }
+        let floats = cfg!(not(any(target_os = "emscripten", target_os = "android"))) || has_extension("color_buffer_float");
+        let mut fbo = 0;
+        if floats {
+            // SAFETY: as `shader`; the frame's draw rebinds its own framebuffer after.
+            unsafe {
+                let (mut color, mut depth) = (0, 0);
+                glGenRenderbuffers(1, &mut color);
+                glBindRenderbuffer(RENDERBUFFER, color);
+                glRenderbufferStorage(RENDERBUFFER, 0x8814, 1, 1); // RGBA32F
+                glGenRenderbuffers(1, &mut depth);
+                glBindRenderbuffer(RENDERBUFFER, depth);
+                glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, 1, 1);
+                glGenFramebuffers(1, &mut fbo);
+                glBindFramebuffer(FRAMEBUFFER, fbo);
+                glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, color);
+                glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, depth);
+                if glCheckFramebufferStatus(FRAMEBUFFER) != 0x8CD5 {
+                    fbo = 0;
+                }
+                glBindRenderbuffer(RENDERBUFFER, 0);
+            }
+        }
+        context.pick_target.set(Some(fbo));
+        (fbo != 0).then_some(fbo)
+    }
+
     gl_api! {
         fn glCreateShader(kind: u32) -> u32;
         fn glShaderSource(shader: u32, count: i32, strings: *const *const u8, lengths: *const i32);
@@ -599,6 +667,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         fn glDeleteFramebuffers(n: i32, frames: *const u32);
         fn glDeleteRenderbuffers(n: i32, buffers: *const u32);
         fn glGetIntegerv(name: u32, out: *mut i32);
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: *mut u8);
+        fn glCheckFramebufferStatus(target: u32) -> u32;
         fn glFramebufferRenderbuffer(target: u32, attachment: u32, rb_target: u32, buffer: u32);
         fn glViewport(x: i32, y: i32, w: i32, h: i32);
         fn glClearColor(r: f32, g: f32, b: f32, a: f32);
@@ -760,6 +830,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         outline_pass: i32,
         outline_color: i32,
         field: i32,
+        pick: i32,
+        pick_id: i32,
+        /// `iMaterial` when a slot declares it: the surface's material index.
+        material: i32,
     }
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
@@ -802,6 +876,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
         /// (a texture shared with a material keeps its own mipmaps and repeat).
         child_sampler: u32,
+        /// The 1 x 1 float target of picks (0 = the GL cannot render floats: picks on the CPU).
+        pick_target: std::cell::Cell<Option<u32>>,
         /// Programs being built on the GL worker, off the UI thread.
         building: HashMap<Slots, Building>,
         /// The worker could not make its context current: programs are built in the frame.
@@ -953,6 +1029,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 outline_pass: loc("u_outline_pass"),
                 outline_color: loc("u_outline_color"),
                 field: loc("u_field"),
+                pick: loc("u_pick"),
+                pick_id: loc("u_pick_id"),
+                material: loc("iMaterial"),
             }
         }
     }
@@ -993,7 +1072,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     fn slot_finish(program: u32, decls: &[shaders::Decl], slots: &Slots) -> SlotProgram {
         {
             let loc = |name: &str| location(program, name);
-            const STANDARD: [&str; 8] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection"];
+            const STANDARD: [&str; 9] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterial"];
             let values = decls
                 .iter()
                 .filter(|d| !STANDARD.contains(&d.name.as_str()))
@@ -1153,7 +1232,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, building: HashMap::new(), worker_lost: false }
+            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), building: HashMap::new(), worker_lost: false }
         })
     }
 
@@ -1377,7 +1456,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             glUniform2f(p.resolution, w, h);
             glUniform2f(p.image_resolution, image_size[0], image_size[1]);
             glUniform2f(p.offset, 0.0, 0.0);
-            glUniform4fv(p.mouse, 1, [0f32; 4].as_ptr());
+            glUniform4fv(p.mouse, 1, shaders.mouse.as_ptr());
             for (name, at, (n, ints), len) in &p.values {
                 let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else { continue };
                 let per = if *n < 0 { n * n } else { *n } as usize;
@@ -1489,17 +1568,21 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 unbind_sampler(0);
                 // A program put in use: what it reads for the whole draw the first time (a program
                 // keeps its uniforms), the pass's own values each time.
+                // One draw of every item: `pick` 0 = the frame; 1-2 = a pick pass (see the FS)
+                // through `vp`, ids appended to `ids` in pass 1.
+                let run = |vp: Mat4, pick: i32, ids: &mut Vec<(usize, usize, usize)>| {
                 let mut primed: Vec<u32> = Vec::new();
                 let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
                     let id = p.map_or(context.program, |p| p.program);
                     glUseProgram(id);
+                    glUniform1i(u.pick, pick);
                     glUniform1i(u.outline_pass, outline_pass as i32);
                     glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
                     if primed.contains(&id) {
                         return;
                     }
                     primed.push(id);
-                    glUniformMatrix4fv(u.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
+                    glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
                     glUniform3fv(u.light, 1, light.to_array().as_ptr());
                     glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
                     glUniform1i(u.texture, 0);
@@ -1512,13 +1595,13 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 };
                 let mut joints = vec![0f32; MAX_JOINTS * 16];
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
-                let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
+                let passes: &[(bool, bool)] = if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
                 for &(outline_pass, pass_blend) in passes {
                     // The first surface of the pass puts its program in use.
                     let mut current = None::<u32>;
                     let mut u = &context.uniforms;
                     glCullFace(if outline_pass { FRONT } else { BACK });
-                    if pass_blend {
+                    if pass_blend && pick == 0 {
                         glEnable(BLEND);
                         glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
                         glDepthMask(0);
@@ -1546,7 +1629,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                             // The node's matrices go to the program of its first surface (again
                             // when a surface after it takes another program).
                             let mut node_set = false;
-                            for (p, (vao, count)) in scene.meshes[m].iter().zip(vaos) {
+                            for (pi, (p, (vao, count))) in scene.meshes[m].iter().zip(vaos).enumerate() {
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
                                 let program = programs.and_then(|v| v.get(p.material?).copied()).unwrap_or(base);
@@ -1579,6 +1662,13 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                 };
                                 if material.is_some_and(|m| m.double_sided) && !outline_pass { glDisable(CULL_FACE) } else { glEnable(CULL_FACE) }
                                 glUniform4fv(u.color, 1, color.as_ptr());
+                                if pick == 1 {
+                                    ids.push((n, i, pi));
+                                    glUniform1f(u.pick_id, ids.len() as f32);
+                                }
+                                if u.material >= 0 {
+                                    glUniform1f(u.material, p.material.map_or(-1.0, |m| m as f32));
+                                }
                                 glUniform1i(u.textured, texture.is_some() as i32);
                                 glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
                                 glUniform1i(u.skinned, (skin.is_some() && !p.joints.is_empty()) as i32);
@@ -1593,6 +1683,32 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                             }
                         }
                     }
+                }
+                };
+                run(view_proj, 0, &mut Vec::new());
+                if let Some((px, py)) = style.pick {
+                    glDisable(BLEND);
+                    glDepthMask(1);
+                    PICKED.set(pick_target(context).map(|fbo| {
+                        glBindFramebuffer(FRAMEBUFFER, fbo);
+                        glViewport(0, 0, 1, 1);
+                        // The tapped pixel made the whole 1 x 1 target.
+                        let (w, h) = (size.width as f32, size.height as f32);
+                        let (nx, ny) = ((px + 0.5) / w * 2.0 - 1.0, 1.0 - (py + 0.5) / h * 2.0);
+                        let vp = Mat4::from_scale(glam::Vec3::new(w, h, 1.0)) * Mat4::from_translation(glam::Vec3::new(-nx, -ny, 0.0)) * view_proj;
+                        let mut ids = Vec::new();
+                        let mut read = [[0f32; 4]; 2];
+                        for (mode, out) in read.iter_mut().enumerate() {
+                            glClearColor(0.0, 0.0, 0.0, 0.0);
+                            glClear(0x4000 | 0x0100);
+                            run(vp, mode as i32 + 1, &mut ids);
+                            glReadPixels(0, 0, 1, 1, RGBA, FLOAT, out.as_mut_ptr().cast());
+                        }
+                        let [[id, u, v, nx], [x, y, z, ny]] = read;
+                        let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
+                        ids.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
+                    }));
+                    glViewport(0, 0, size.width, size.height);
                 }
                 glBindVertexArray(0);
                 for k in (0..=units).filter(|_| slotted_draw) {

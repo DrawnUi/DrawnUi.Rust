@@ -149,3 +149,16 @@ fn smooth_edges_are_off_until_asked() {
     let mut built = SkiaModel3D::from_model(&Model3D::new().part("p", Mesh3D::sphere(1.0), Color::WHITE)).antialias(true);
     assert!(built.control_mut().antialias());
 }
+
+#[test]
+fn a_moved_model_still_answers_taps_where_no_gpu_draws_it() {
+    // Without a GPU (this host) a model a movement slot moves is hit where it rests.
+    let mut host = host();
+    let boss = host.ui.state.boss;
+    host.ui.tree.get_mut(boss).unwrap().set_movement_shader(Some("half4 main(float2 p) { return half4(0.3, 0.0, 0.0, 0.0); }"));
+    tap(&mut host, 200.0, 200.0);
+    let hit = host.ui.state.hits.last().cloned().expect("the boss was hit");
+    assert!(hit.uv.iter().all(|c| c.is_finite()), "{hit:?}");
+    let length = hit.normal.iter().map(|c| c * c).sum::<f32>().sqrt();
+    assert!((length - 1.0).abs() < 1e-3, "a unit normal: {hit:?}");
+}
