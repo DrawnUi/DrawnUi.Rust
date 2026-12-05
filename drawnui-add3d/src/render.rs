@@ -350,6 +350,8 @@ mod gl {
         /// With shadows: per casting light, a frame and its depth texture, and their side.
         shadow_maps: Vec<(u32, u32)>,
         shadow_map_size: i32,
+        /// What the depth maps show (`shadow_key`); `None` = to draw.
+        shadow_key: Option<u64>,
     }
 
     struct Msaa {
@@ -1729,6 +1731,23 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
     /// comparison per read), and the frame drawing into it.
+    /// What the depth maps of `casters` show: the lights' matrices, and per object its scene, the
+    /// places of its nodes, what is hidden and whether it waits for its programs.
+    fn shadow_key(casters: &[super::Caster], items: &[Item], waiting: &[bool]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h));
+        for c in casters {
+            matrix(&mut h, &c.view_proj);
+        }
+        for (item, wait) in items.iter().zip(waiting) {
+            (Rc::as_ptr(item.scene) as usize, wait, item.hidden).hash(&mut h);
+            item.pose.iter().for_each(|m| matrix(&mut h, m));
+            item.materials.iter().for_each(|m| m.hidden.hash(&mut h));
+        }
+        h.finish()
+    }
+
     fn shadow_map(size: i32) -> (u32, u32) {
         let depth = depth_texture(size);
         let mut frame = 0;
@@ -1944,7 +1963,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0 }
+            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None }
         });
         if target.size != size {
             // SAFETY: as `shader`.
@@ -2344,21 +2363,33 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             glDeleteTextures(1, &depth);
                         }
                         t.shadow_map_size = map;
+                        t.shadow_key = None;
                     }
                     while t.shadow_maps.len() < casters.len() {
                         t.shadow_maps.push(shadow_map(map));
+                        t.shadow_key = None;
                     }
-                    glColorMask(0, 0, 0, 0);
-                    glEnable(POLYGON_OFFSET_FILL);
-                    glPolygonOffset(1.5, 4.0);
-                    for (c, &(fbo, _)) in casters.iter().zip(&t.shadow_maps) {
-                        glBindFramebuffer(FRAMEBUFFER, fbo);
-                        glViewport(0, 0, map, map);
-                        glClear(0x0100);
-                        run(c.view_proj, 3, &mut Vec::new());
+                    // The depth maps stay while what they show stays (the lights, the objects' places,
+                    // what is hidden): a still scene under a moving camera draws them once. Slot
+                    // programs that move vertices or cut surfaces away (movement, alpha slots) can
+                    // change them every frame: with those, drawn every frame.
+                    let moving = |s: &Slots| s.get(crate::shaders::Slot::Movement).is_some() || s.get(crate::shaders::Slot::Alpha).is_some();
+                    let still = !moving(shaders.slots) && items.iter().all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
+                    let key = still.then(|| shadow_key(casters, items, &waiting));
+                    if key.is_none() || key != t.shadow_key {
+                        t.shadow_key = key;
+                        glColorMask(0, 0, 0, 0);
+                        glEnable(POLYGON_OFFSET_FILL);
+                        glPolygonOffset(1.5, 4.0);
+                        for (c, &(fbo, _)) in casters.iter().zip(&t.shadow_maps) {
+                            glBindFramebuffer(FRAMEBUFFER, fbo);
+                            glViewport(0, 0, map, map);
+                            glClear(0x0100);
+                            run(c.view_proj, 3, &mut Vec::new());
+                        }
+                        glDisable(POLYGON_OFFSET_FILL);
+                        glColorMask(1, 1, 1, 1);
                     }
-                    glDisable(POLYGON_OFFSET_FILL);
-                    glColorMask(1, 1, 1, 1);
                     glBindFramebuffer(FRAMEBUFFER, frame);
                     glViewport(0, 0, size.width, size.height);
                     for (k, &(_, depth)) in t.shadow_maps.iter().take(casters.len()).enumerate() {
