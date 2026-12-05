@@ -385,7 +385,7 @@ void main() {
 }";
 
     /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
-    /// are renamed around it (`shaders::slot_glsl`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
+    /// are renamed around it (`shaders::slot_code`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
     /// `dui_`. `half` is full float: SkSL only promises "at least mediump".
     const SKSL_PRELUDE: &str = "
 #define half float
@@ -449,9 +449,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             return base.to_string();
         }
         let mut own = Vec::new();
-        let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_glsl(*slot, sksl, &mut own)).collect();
+        let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own)).collect();
         if lights {
-            code.push_str(&shaders::library_glsl(super::super::lights::LIGHTS_SKSL, &mut own));
+            code.push_str(&shaders::library_code(super::super::lights::LIGHTS_SKSL, &mut own));
         }
         let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
         if lights {
@@ -463,7 +463,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         }
         let mut seen = std::collections::HashSet::new();
         own.retain(|d| seen.insert(d.name.clone()));
-        insert.push_str(&shaders::declarations(&own));
+        insert.push_str(&shaders::glsl_declarations(&own));
         insert.push_str(&code);
         for d in own {
             if !decls.iter().any(|e| e.name == d.name) {
