@@ -1403,8 +1403,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.poll();
         let shaders = &style.shaders;
         context.request(shaders.slots);
-        for m in items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())) {
-            context.request(&shaders.slots.with(&m.shaders));
+        // Per material: its program's slots and cut, when not every surface takes the control's.
+        let own = super::material_programs(items, shaders.slots);
+        for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
+            context.request(key);
         }
         for image in shaders.images.iter().map(|(_, i)| i).chain(items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref()))) {
             context.image_texture(image);
@@ -1433,7 +1435,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Objects whose programs are still being built are left out until they are.
         let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
         let all_wait = building(shaders.slots);
-        let waiting: Vec<bool> = items.iter().map(|item| all_wait || item.materials.iter().any(|m| !m.shaders.is_empty() && building(&shaders.slots.with(&m.shaders)))).collect();
+        let waiting: Vec<bool> = items
+            .iter()
+            .enumerate()
+            .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(k))))
+            .collect();
         WAITING.set(waiting.contains(&true));
         let program_of = |s: &Slots| -> Option<Rc<Program>> {
             match s.is_empty() {
@@ -1559,8 +1565,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = prim.material.and_then(|i| scene.materials.get(i));
                         let changed = prim.material.and_then(|i| item.materials.get(i));
-                        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| shaders.slots.with(&c.shaders));
-                        let Some(program) = program_of(own.as_ref().unwrap_or(shaders.slots)) else { continue };
+                        let (key, cut) = match (&own, prim.material) {
+                            (Some((keys, starts)), Some(i)) => keys.get(starts[n] + i).map_or((shaders.slots, 0.0), |(k, c)| (k, *c)),
+                            _ => (shaders.slots, 0.0),
+                        };
+                        // A cutting program that did not compile: the surface draws uncut.
+                        let Some(program) = program_of(key).or_else(|| program_of(&key.cut(false))) else { continue };
                         let blend = material.is_some_and(|m| m.blend) || program.blend;
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
@@ -1585,6 +1595,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         set("u_model", &model.to_cols_array());
                         set("u_color", &color);
                         set("u_rough", &[changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness))]);
+                        set("u_cut", &[cut]);
                         set("u_maps", &[on as f32]);
                         set("u_normal_scale", &[maps.normal.map_or(1.0, |n| n.1)]);
                         set("u_metal", &[maps.metallic]);

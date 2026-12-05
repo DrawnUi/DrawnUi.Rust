@@ -14,6 +14,54 @@ use super::shaders::Slots;
 #[allow(unused_imports)]
 use drawnui::Gpu;
 
+/// The alpha under which a surface's fragments are cut away (`discard`): its glTF MASK cutoff,
+/// 0.02 where a fragment can come out (nearly) transparent, 0 where none can. Surfaces at 0 draw
+/// through programs without `discard`, which keep the GPU's early depth test: on tiled mobile GPUs
+/// (Mali, Adreno, Apple) a `discard` anywhere in a program turns it off for all its pixels. Errs
+/// toward cutting: a surface whose fragments might cut keeps the program that does.
+pub(super) fn cut_of(material: Option<&super::scene::Material>, changed: Option<&MaterialOverride>, slots: &Slots) -> f32 {
+    const LOW: f32 = 0.02;
+    if let Some(cutoff) = material.and_then(|m| m.mask) {
+        return cutoff;
+    }
+    if material.is_some_and(|m| m.blend) || slots.get(super::shaders::Slot::Color).is_some() || slots.get(super::shaders::Slot::Alpha).is_some() {
+        return LOW;
+    }
+    let alpha = changed.and_then(|c| c.color).or(material.map(|m| m.color)).map_or(1.0, |c| c[3]);
+    let texel = match changed.and_then(|c| c.image.as_ref()) {
+        Some(image) => image.1,
+        None => material.map_or(255, |m| m.texture_alpha),
+    };
+    if alpha * texel as f32 / 255.0 < LOW { LOW } else { 0.0 }
+}
+
+/// Per object, per material of its scene: the slots of its program (a material's over the
+/// control's, marked when it cuts) and its cut (`cut_of`), flat, with each object's first index.
+/// `None` when every surface draws through the control's own program (plain models, no
+/// material slots, nothing cut): nothing is made per frame then.
+pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(Slots, f32)>, Vec<usize>)> {
+    let key = |item: &Item, i: usize, m: &super::scene::Material| {
+        let changed = item.materials.get(i);
+        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| slots.with(&c.shaders));
+        let s = own.unwrap_or_else(|| slots.clone());
+        let cut = cut_of(Some(m), changed, &s);
+        (if cut > 0.0 { s.cut(true) } else { s }, cut)
+    };
+    let any = items.iter().any(|item| {
+        item.scene.materials.iter().enumerate().any(|(i, m)| item.materials.get(i).is_some_and(|c| !c.shaders.is_empty()) || cut_of(Some(m), item.materials.get(i), slots) > 0.0)
+    });
+    if !any {
+        return None;
+    }
+    let mut keys = Vec::new();
+    let mut starts = Vec::with_capacity(items.len());
+    for item in items {
+        starts.push(keys.len());
+        keys.extend(item.scene.materials.iter().enumerate().map(|(i, m)| key(item, i, m)));
+    }
+    Some((keys, starts))
+}
+
 /// One object to draw: its scene, every node's world matrix (the object's place included), the
 /// nodes hidden and the materials changed.
 pub(super) struct Item<'a> {
@@ -506,6 +554,7 @@ in vec2 v_uv;
 in vec4 v_tan;
 uniform vec4 u_color;
 uniform float u_rough;
+uniform float u_cut;
 // The material's maps (`scene::Maps`): which are on (1 normal, 2 metallic-roughness, 4 emissive,
 // 8 occlusion), their textures and factors.
 uniform int u_maps;
@@ -597,7 +646,9 @@ void main() {
 #ifdef DUI_ALPHA
     c.a *= dui_alpha(v_uv * u_shader_size).a;
 #endif
-    if (c.a < 0.02) discard;
+#ifdef DUI_CUT
+    if (c.a < u_cut) discard;
+#endif
     if (u_pick == 3) { o_color = vec4(0.0); return; }
     // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
     // the texture coordinate and the normal's x; then the point and the normal's y.
@@ -718,8 +769,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
-    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, decls: &mut Vec<shaders::Decl>) -> String {
-        if slots.is_empty() && !lights {
+    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, decls: &mut Vec<shaders::Decl>) -> String {
+        if slots.is_empty() && !lights && !cut {
             return base.to_string();
         }
         let mut own = Vec::new();
@@ -732,6 +783,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
         if lights {
             insert.push_str("#define DUI_LIGHTS\n");
+        }
+        if cut {
+            insert.push_str("#define DUI_CUT\n");
         }
         insert.push_str(SKSL_PRELUDE);
         let mut seen = std::collections::HashSet::new();
@@ -1247,6 +1301,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         texture: i32,
         light: i32,
         rough: i32,
+        cut: i32,
         eye: i32,
         look: i32,
         tone: i32,
@@ -1483,6 +1538,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 texture: loc("u_texture"),
                 light: loc("u_light"),
                 rough: loc("u_rough"),
+                cut: loc("u_cut"),
                 eye: loc("u_eye"),
                 look: loc("u_look"),
                 tone: loc("u_tone"),
@@ -1534,8 +1590,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
         let mut decls = Vec::new();
-        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, &mut decls);
-        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, &mut decls);
+        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, &mut decls);
+        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, &mut decls);
         (vs, fs, decls)
     }
 
@@ -2101,13 +2157,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             return None;
         }
         let epoch = gpu.epoch();
+        // Per material: its program's slots and cut, when not every surface takes the control's.
+        let own = super::material_programs(items, style.shaders.slots);
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
             poll_building(context, epoch);
             let slots = style.shaders.slots;
             request_slots(gpu, context, slots);
-            for m in items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())) {
-                request_slots(gpu, context, &slots.with(&m.shaders));
+            for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
+                request_slots(gpu, context, key);
             }
             for (_, image) in style.shaders.images {
                 image_texture(context, image);
@@ -2145,18 +2203,21 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let all_wait = building(shaders.slots);
             let waiting: Vec<bool> = items
                 .iter()
-                .map(|item| all_wait || (!context.building.is_empty() && item.materials.iter().any(|m| !m.shaders.is_empty() && building(&shaders.slots.with(&m.shaders)))))
+                .enumerate()
+                .map(|(n, item)| {
+                    all_wait
+                        || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k)))
+                })
                 .collect();
             WAITING.set(waiting.contains(&true));
-            // Per object, per material: the program of its slots (a material's over the control's).
-            // Empty when no material has slots of its own (nothing made per frame for plain models).
-            let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
-            let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
-                true => items.iter().map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&shaders.slots.with(&m.shaders)) }).collect()).collect(),
-                false => Vec::new(),
-            };
+            // Per object, per material: the program of its slots (a material's over the control's)
+            // and its cut. Empty when every surface takes the control's program.
+            let programs: Vec<(Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
+                keys.iter().map(|(k, cut)| (if k.is_empty() { None } else if k == shaders.slots { base } else { slotted(k) }, *cut)).collect()
+            });
+            let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
-            let slotted_draw = base.is_some() || programs.iter().flatten().any(Option::is_some);
+            let slotted_draw = base.is_some() || programs.iter().any(|p| p.0.is_some());
             // The children's images on units 1..; a child without one reads the unit after them (empty).
             let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
             // SAFETY: as `shader`. Skia's GL state is reset below.
@@ -2255,7 +2316,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         if waiting[n] {
                             continue;
                         }
-                        let programs = programs.get(n);
+                        let first = starts.map_or(0, |s| s[n]);
                         let scene = item.scene;
                         for (i, node) in scene.nodes.iter().enumerate() {
                             let (Some(m), Some(vaos)) = (node.mesh, node.mesh.and_then(|m| gl.meshes.get(m))) else { continue };
@@ -2277,7 +2338,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             for (pi, (p, (vao, count))) in scene.meshes[m].iter().zip(vaos).enumerate() {
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
-                                let program = programs.and_then(|v| v.get(p.material?).copied()).unwrap_or(base);
+                                let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
                                 let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                                     continue;
@@ -2304,6 +2365,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 }
                                 let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                                 glUniform1f(u.rough, changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)));
+                                glUniform1f(u.cut, cut);
                                 let texture = match changed.and_then(|c| c.image.as_ref()) {
                                     Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
                                     None => material.and_then(|m| m.texture).and_then(|t| gl.textures.get(t)),
@@ -2523,6 +2585,34 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metal;
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use crate::scene::{Maps, Material};
+
+    fn material(alpha: f32, blend: bool, mask: Option<f32>, texture_alpha: u8) -> Material {
+        Material { name: String::new(), color: [1.0, 1.0, 1.0, alpha], roughness: 1.0, texture: None, double_sided: false, blend, mask, texture_alpha, maps: Maps::default() }
+    }
+
+    #[test]
+    fn only_surfaces_that_can_come_out_transparent_cut() {
+        let plain = Slots::default();
+        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), None, &plain), 0.0);
+        assert_eq!(cut_of(None, None, &plain), 0.0);
+        assert_eq!(cut_of(Some(&material(1.0, false, Some(0.5), 255)), None, &plain), 0.5);
+        assert_eq!(cut_of(Some(&material(0.5, true, None, 255)), None, &plain), 0.02);
+        assert_eq!(cut_of(Some(&material(0.01, false, None, 255)), None, &plain), 0.02);
+        // a texel at alpha 0 cuts; 0.5 color over texels at 10 / 255 or more does not
+        assert_eq!(cut_of(Some(&material(1.0, false, None, 0)), None, &plain), 0.02);
+        assert_eq!(cut_of(Some(&material(0.5, false, None, 11)), None, &plain), 0.0);
+        let over = MaterialOverride { color: Some([1.0, 1.0, 1.0, 0.0]), ..Default::default() };
+        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), Some(&over), &plain), 0.02);
+        let mut alpha_slot = Slots::default();
+        alpha_slot.0[crate::shaders::Slot::Alpha as usize] = Some("half4 main(float2 p) { return half4(1); }".into());
+        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), None, &alpha_slot), 0.02);
+    }
+}
 
 #[cfg(test)]
 mod shadow_tests {
