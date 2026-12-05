@@ -5,7 +5,7 @@ use drawnui::prelude::*;
 use drawnui::skia;
 use drawnui_add3d::prelude::*;
 
-use crate::{App, caption};
+use crate::{App, caption, fit, fitted, tiles};
 
 /// Rings running out from the middle and a frame at the edge, in the control's own terms
 /// ((fragCoord - iOffset) / iResolution), so any size and place shows the same picture.
@@ -176,7 +176,7 @@ const LEVELS: [(f32, [f32; 3]); 3] = [(0.3, [0.2, 1.0, 0.5]), (0.6, [1.0, 0.8, 0
 
 
 fn tile<C: Control>(control: Build<C>, text: &str) -> Build<SkiaLayout> {
-    SkiaLayout::column().width_request(TILE).spacing(6).children((control.width_request(TILE).height_request(TILE), caption(text)))
+    SkiaLayout::column().width_request(TILE).spacing(6).horizontal_options(LayoutOptions::Center).children((control.width_request(TILE).height_request(TILE), caption(text)))
 }
 
 /// A 2D control drawing `effect`, animated with the app's shader time.
@@ -234,7 +234,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     let (level, tint) = LEVELS[0];
     SkiaLayout::column().fill_x().spacing(14).padding(20).children((
         SkiaLabel::new("One SkSL text: 2D effects and 3D slots").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+        tiles(TILE * 4.0 + 130.0 + 18.0 * 4.0).children((
             tile(effect(app, SkiaShaderEffect::new().shader_code(GLOW)), "Glow, 2D effect"),
             tile(turning(&cube).glow_shader(GLOW).assign(&mut app.glow_cube), "Same glow on 3D cube"),
             tile(effect(app, SkiaShaderEffect::new().shader_code(LEVEL).uniform("uLevel", &[level]).uniform("uTint", &tint)).assign(&mut app.level_2d), "Bars set by the app, 2D"),
@@ -265,22 +265,22 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                 }),
             )),
         )),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+        tiles(TILE * 5.0 + 18.0 * 4.0).children((
             tile(image_2d(app), "Waving image, 2D"),
             tile(turning(&cube).color_shader(IMAGE).shader_image("iImage1", picture_texture()).view_angles(15.0, 10.0), "Same image on 3D cube"),
             tile(turning(&ball).color_shader(CHECKER), "Checker colors 3D ball"),
             tile(turning(&ring).normal_shader(BUMPS), "Bumps on 3D ring"),
             tile(turning(&ball).movement_shader(WAVE), "Waves move 3D ball"),
         )),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+        tiles(TILE * 4.0 + 18.0 * 3.0).children((
             tile(turning(&ball).color_shader(CHECKER).alpha_shader(STRIPES), "See-through stripes"),
             tile(turning(&two).color_shader(CHECKER).assign(&mut app.parts), "Glow on one part (right ball)"),
-            SkiaLayout::column().width_request(TILE * 2.0 + 18.0).spacing(6).children((
-                SkiaScene3D::new().model_from("orb", &ball).tilt(25.0).normal_shader(BUMPS).width_request(TILE * 2.0 + 18.0).height_request(TILE).assign(&mut app.slots_field),
+            SkiaLayout::column().width_request(TILE * 2.0 + 18.0).spacing(6).observe(|me, app: &App| me.set_width_request(((TILE * 2.0 + 18.0) * fit(app, TILE * 2.0 + 18.0)).round())).children((
+                fitted(TILE * 2.0 + 18.0, TILE, (SkiaScene3D::new().model_from("orb", &ball).tilt(25.0).normal_shader(BUMPS).fill().assign(&mut app.slots_field),)),
                 caption("3D field: bumps on all, glow on one"),
             )),
         )),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+        tiles(TILE * 4.0 + 18.0 * 3.0).children((
             tile(turning(&ball).color_shader(CHECKER).glow_shader(RIM), "Rim light, 3D ball"),
             tile(turning(&ball).color_shader(HEIGHT), "Colors by height, 3D ball"),
             tile(turning(&ball).movement_shader(BOUNCE).color_shader(TAP_SPOT), "Press and drag on the bouncing ball"),

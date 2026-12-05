@@ -41,6 +41,8 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .fog(Fog::Exp2 { color: HAZE, density: 0.0009 })
             .fill_x()
             .height_request(620)
+            // Landscape on a desktop, taller than wide on a phone so the towers still fill the view.
+            .observe(|me, app: &App| me.set_height_request(if app.width <= 0.0 { 620.0 } else { ((app.width - 40.0) * 0.6).clamp(420.0, 620.0) }))
             .fill_gradient(
                 SkiaGradient::new(GradientType::Linear, [Color::from_rgb(58, 110, 190), Color::from_rgb(120, 162, 215), HAZE, HAZE])
                     .color_positions(vec![0.0, 0.22, 0.42, 1.0])

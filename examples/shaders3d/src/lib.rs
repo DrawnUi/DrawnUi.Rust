@@ -18,6 +18,8 @@ pub(crate) const MUTED: Color = Color::from_rgb(190, 180, 200);
 #[derive(Default)]
 pub(crate) struct App {
     tab: usize,
+    /// The canvas' width in points (0 until the first size): narrow screens stack the tiles.
+    width: f32,
     // Slots
     effects: Vec<Handle<SkiaLayout>>,
     glow_cube: Handle<SkiaModel3D>,
@@ -44,12 +46,45 @@ pub(crate) fn caption(text: &str) -> Build<SkiaLabel> {
     SkiaLabel::new(text).font_size(12).text_color(MUTED).horizontal_options(LayoutOptions::Center)
 }
 
+/// Below this canvas width (points) the header shows only the tabs.
+const NARROW: f32 = 560.0;
+/// The screens' side padding, both sides together.
+const PADDING: f32 = 40.0;
+
+/// How much a block `width` points wide is scaled down to fit the screen (1 = as designed).
+pub(crate) fn fit(app: &App, width: f32) -> f32 {
+    if app.width <= 0.0 { 1.0 } else { ((app.width - PADDING) / width).min(1.0) }
+}
+
+/// A centered row of demo tiles `width` points wide in all; a centered column when the screen is
+/// narrower than that.
+pub(crate) fn tiles(width: f32) -> Build<SkiaLayout> {
+    SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).observe(move |me, app: &App| {
+        me.set_layout_type(if fit(app, width) < 1.0 { LayoutType::Column } else { LayoutType::Row });
+    })
+}
+
+/// A demo field drawn at `width` x `height` points, scaled down as a whole on a narrower screen.
+pub(crate) fn fitted(width: f32, height: f32, content: impl IntoChildren) -> Build<SkiaLayout> {
+    SkiaLayout::new()
+        .width_request(width)
+        .height_request(height)
+        .horizontal_options(LayoutOptions::Center)
+        .observe(move |me, app: &App| {
+            let k = fit(app, width);
+            me.set_width_request((width * k).round());
+            me.set_height_request((height * k).round());
+        })
+        .children((RescalingLayout::new(width, height).children(content),))
+}
+
 /// A header tab: filled when its screen shows.
 fn tab(caption: &str, index: usize) -> Build<SkiaButton> {
     SkiaButton::new(caption)
         .width_request(110)
         .accessibility_role(Aria::TAB)
         .observe(move |me, app: &App| {
+            me.set_width_request(if app.width > 0.0 && app.width < NARROW { 96.0 } else { 110.0 });
             me.set_background_color(if app.tab == index { ACCENT } else { QUIET });
             me.set_accessibility_is_pressed(Some(app.tab == index));
         })
@@ -65,13 +100,14 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::new().fill().background_color(PAGE).children((
         SkiaGrid::new().fill().row_spacing(0).row_definitions("Auto,*").children((
             SkiaLayout::new().fill_x().height_request(60).padding((24, 0)).background_color(HEADER).use_cache(CacheType::Image).row(0).children((
-                SkiaLayout::column().spacing(0).vertical_options(LayoutOptions::Center).children((
+                SkiaLayout::column().spacing(0).vertical_options(LayoutOptions::Center).observe(|me, app: &App| me.set_is_visible(app.width <= 0.0 || app.width >= NARROW)).children((
                     SkiaLabel::new("DrawnUI 3D Shaders").font_size(17).font_family("Semibold").text_color(Color::WHITE).accessibility_role(Aria::HEADING),
                     SkiaLabel::new("SkSL slots and lights, 2D and 3D").font_size(12).text_color(MUTED),
                 )),
                 SkiaLayout::row()
                     .spacing(8)
                     .horizontal_options(LayoutOptions::End)
+                    .observe(|me, app: &App| me.set_horizontal_options(if app.width > 0.0 && app.width < NARROW { LayoutOptions::Center } else { LayoutOptions::End }))
                     .vertical_options(LayoutOptions::Center)
                     .accessibility_role(Aria::TAB_LIST)
                     .accessibility_label("Screens")
@@ -108,7 +144,8 @@ pub fn run() {
                 .font("Semibold", "assets/OpenSans-Semibold.ttf")
                 .default_accessibility_role::<SkiaLabel>(Aria::TEXT)
                 .default_accessibility_role::<SkiaButton>(Aria::BUTTON)
-                .background(PAGE),
+                .background(PAGE)
+                .on_canvas_resized(|app: &mut App, size, _cx| app.width = size.width),
         )
     });
 }

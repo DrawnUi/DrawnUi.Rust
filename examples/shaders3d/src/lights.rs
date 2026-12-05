@@ -5,7 +5,7 @@
 use drawnui::prelude::*;
 use drawnui_add3d::prelude::*;
 
-use crate::{App, caption};
+use crate::{App, caption, fitted, tiles};
 
 /// A ball drawn in 2D: its normal worked out per pixel, shaded by the light library. The 3D orb
 /// next to it is the same ball in the same light.
@@ -107,7 +107,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
         .collect();
     SkiaLayout::column().fill_x().spacing(14).padding(20).children((
         SkiaLabel::new("One light for 3D and 2D").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+        tiles(TILE * 2.0 + 18.0).children((
             SkiaLayout::column().width_request(TILE).spacing(6).children((
                 SkiaScene3D::new().model_from("ball", &ball).tilt(PROOF_TILT).lights(&proof_lights()).width_request(TILE).height_request(TILE).assign(&mut app.lights_proof),
                 caption("3D orb: sky + sun"))),
@@ -119,10 +119,8 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                 caption("2D effect, same lights: same pixels"),
             )),
         )),
-        SkiaLayout::new()
-            .width_request(FIELD.0)
-            .height_request(FIELD.1)
-            .horizontal_options(LayoutOptions::Center)
+        fitted(FIELD.0, FIELD.1, (SkiaLayout::new()
+            .fill()
             .background_color(Color::from_rgb(14, 12, 18))
             .children((
                 SkiaLayout::new().fill().children(stones),
@@ -134,8 +132,8 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                     SkiaShape::new().shape_type(ShapeType::Circle).width_request(14).height_request(14).horizontal_options(LayoutOptions::Center).background_color(Color::from_rgb(255, 230, 170)),
                     SkiaLabel::new("light").font_size(11).text_color(MUTED).horizontal_options(LayoutOptions::Center),
                 )),
-            )),
-        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+            )),)),
+        tiles(600.0).children((
             caption("A point light over 3D orbs (SkiaScene3D) and 2D stones (sprite + normal map)"),
             SkiaButton::new("Look: Lit")
                 .width_request(130)
