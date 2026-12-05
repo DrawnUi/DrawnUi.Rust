@@ -55,12 +55,52 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     ))
 }
 
+// PROBE branch only (add3d-city-probe), never merged: GPU cost per setting on a phone. Six s after
+// the City tab shows, it switches the setting every 15 s and logs fps for each (logcat tag drawnui,
+// lines "probe ...").
+#[cfg(target_os = "android")]
+fn plog(s: &str) {
+    unsafe extern "C" {
+        fn __android_log_write(p: i32, t: *const std::ffi::c_char, x: *const std::ffi::c_char) -> i32;
+    }
+    let t = std::ffi::CString::new(s).unwrap_or_default();
+    unsafe { __android_log_write(4, c"drawnui".as_ptr(), t.as_ptr()) };
+}
+#[cfg(not(target_os = "android"))]
+fn plog(s: &str) {
+    eprintln!("{s}");
+}
+const PHASES: [&str; 7] = ["full", "aa-off", "shadows-off", "aa-off+shadows-off", "full-half-height", "aa-off+shadows-off+half-height", "full-again"];
+
 /// Moves the camera every frame.
 pub(crate) fn start(cx: &mut Cx, app: &App) {
     let city = app.city;
+    let mut probe: Option<(f64, usize, u32)> = None; // phase start ms, phase, frames
     let _ = cx.action_on_tick(city, move |time_ms, cx| {
         if let Some(mut model) = cx.get_mut(city) {
             model.set_camera(Some(camera(time_ms)));
+            let (start, phase, frames) = probe.get_or_insert((time_ms + 6000.0, usize::MAX, 0));
+            if *phase == usize::MAX {
+                if time_ms < *start {
+                    return;
+                }
+                (*start, *phase, *frames) = (time_ms, 0, 0);
+                plog("probe start 0 full");
+            }
+            *frames += 1;
+            let secs = (time_ms - *start) / 1000.0;
+            if secs >= 15.0 && *phase < PHASES.len() {
+                plog(&format!("probe {} {}: {} frames in {:.1} s = {:.2} fps, mean {:.1} ms", *phase, PHASES[*phase], *frames, secs, *frames as f64 / secs, secs * 1000.0 / *frames as f64));
+                *phase += 1;
+                (*start, *frames) = (time_ms, 0);
+                if *phase < PHASES.len() {
+                    let name = PHASES[*phase];
+                    model.set_antialias(!name.contains("aa-off"));
+                    model.set_shadows(!name.contains("shadows-off"));
+                    model.set_height_request(if name.contains("half") { 210.0 } else { 420.0 });
+                    plog(&format!("probe start {} {}", *phase, name));
+                }
+            }
         }
     });
 }
