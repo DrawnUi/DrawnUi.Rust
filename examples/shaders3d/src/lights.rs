@@ -60,13 +60,14 @@ fn proof_lights() -> [Light; 2] {
     ]
 }
 
-/// The moving light at `time_ms`: a warm bulb circling the field, plus a dim sky.
+/// The moving light at `time_ms`: a warm bulb circling the field above the orbs (their tops stand
+/// 90 points high), reaching across the whole field, plus a dim sky.
 fn field_lights(time_ms: f64) -> [Light; 2] {
     let a = (time_ms / 1000.0 * 0.8) as f32;
-    let position = [FIELD.0 * (0.5 + 0.42 * a.cos()), FIELD.1 * (0.5 + 0.38 * a.sin()), 70.0];
+    let position = [FIELD.0 * (0.5 + 0.42 * a.cos()), FIELD.1 * (0.55 + 0.33 * a.sin()), 120.0];
     [
         Light::Sky { top: Color::from_rgb(30, 34, 52), bottom: Color::from_rgb(10, 8, 14) },
-        Light::Point { position, color: Color::from_rgb(255, 210, 150), intensity: 2.2, range: 420.0 },
+        Light::Point { position, color: Color::from_rgb(255, 210, 150), intensity: 2.4, range: 800.0 },
     ]
 }
 
