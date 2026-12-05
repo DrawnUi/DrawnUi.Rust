@@ -14,6 +14,7 @@
 // tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
 
 mod layer;
+mod particles;
 mod pick;
 mod player;
 mod render;
@@ -24,6 +25,7 @@ mod shapes;
 mod warmup;
 
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
+pub use particles::{Particles3D, Weather};
 pub use scene::Texture3D;
 
 pub use shapes::{Mesh3D, Model3D};
@@ -32,7 +34,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, prepare_shaders};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, prepare_shaders, Weather};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -230,6 +232,9 @@ type View = (f32, f32, f32);
 
 /// Two taps on the control closer than this reset the view (`reset_on_double_tap`).
 const DOUBLE_TAP_MS: f64 = 300.0;
+
+/// The item key of the particles (`particles`) in a draw: never a hit.
+const PARTICLES: u32 = u32::MAX;
 /// `reset_view` glides back home in this long, seconds.
 const GLIDE_S: f32 = 0.3;
 /// The scroll's deceleration after a fling: the speed keeps this share of itself each millisecond.
@@ -416,6 +421,12 @@ pub struct SkiaModel3D {
     on_load_state: Option<LoadHandler>,
     /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
     shaders: ShaderState,
+    /// Snow or rain over the scene (`particles`), its material and, once drawn, its mesh, and the
+    /// slots' inputs with the particles' box added.
+    particles: Option<Particles3D>,
+    particle_materials: Vec<MaterialOverride>,
+    built_particles: RefCell<Option<particles::BuiltParticles>>,
+    particle_uniforms: RefCell<Vec<(String, Vec<f32>)>>,
 }
 
 impl Drop for SkiaModel3D {
@@ -515,6 +526,10 @@ impl SkiaModel3D {
             load_state: LoadState3D::Ready,
             on_load_state: None,
             shaders: ShaderState::default(),
+            particles: None,
+            particle_materials: Vec::new(),
+            built_particles: RefCell::new(None),
+            particle_uniforms: RefCell::new(Vec::new()),
         };
         let mut build = Build::new(model);
         let id = build.id();
@@ -607,12 +622,30 @@ impl SkiaModel3D {
 
     /// The material overrides with their names from the file, for messages.
     fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
-        self.scene.iter().flat_map(|s| s.materials.iter()).map(|m| format!("material '{}'", m.name)).zip(&self.materials)
+        self.scene
+            .iter()
+            .flat_map(|s| s.materials.iter())
+            .map(|m| format!("material '{}'", m.name))
+            .zip(&self.materials)
+            .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
 
-    /// A slot moves with time: its SkSL reads `iTime`.
+    fn set_particles(&mut self, particles: Option<Particles3D>) {
+        if self.particles == particles {
+            return;
+        }
+        self.particle_materials = if particles.is_some() { particles::materials() } else { Vec::new() };
+        if particles.is_none() {
+            *self.built_particles.get_mut() = None;
+        }
+        self.particles = particles;
+        // Its programs are built and checked again.
+        self.shaders.changed();
+    }
+
+    /// A slot moves with time: its SkSL reads `iTime` (falling particles do).
     fn shaders_animate(&self) -> bool {
-        self.shaders.animates(self.materials.iter())
+        self.shaders.animates(self.materials.iter().chain(&self.particle_materials))
     }
 
     fn animation_named(&self, name: &str) -> Option<usize> {
@@ -984,13 +1017,27 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
-        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let item = render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
+        let mut built = self.built_particles.borrow_mut();
+        let mut uniforms = self.particle_uniforms.borrow_mut();
+        let image = match &self.particles {
+            Some(p) => {
+                // Snow or rain: a second object over the scene, falling through the box around it.
+                let old = built.take();
+                let b = built.insert(p.build(scene.bounds, old));
+                style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
+                let falling = render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
+                render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)
+            }
+            None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
+        };
         self.picks.after_draw(
             pick.is_some(),
             (w, h),
-            |p| Some(ModelHit { node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), point: p.point, normal: p.normal, uv: p.uv }),
+            // ponytail: a particle in front of the model answers a tap as nothing; skip particles in the
+            // pick passes (render.rs) once the Metal move there has landed.
+            |p| (p.item != PARTICLES).then(|| ModelHit { node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), point: p.point, normal: p.normal, uv: p.uv }),
             // No GPU pick here: the CPU ray, where the surfaces were before moving.
             |fx, fy| self.hit(fx * w, fy * h, (w, h)),
         );
@@ -1287,6 +1334,10 @@ pub trait Model3DBuild: Sized {
     /// and the city or landscape fades into it with distance.
     fn fog(self, fog: Fog) -> Self;
 
+    /// Snow or rain over the scene: see `Particles3D`. Drawn with the scene (behind what stands in
+    /// front of it, in its fog), cast no shadows and are never tapped.
+    fn particles(self, particles: Particles3D) -> Self;
+
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
     ///
@@ -1515,6 +1566,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn particles(mut self, particles: Particles3D) -> Self {
+        self.control_mut().set_particles(Some(particles));
+        self
+    }
+
     fn glow_shader(self, sksl: impl Into<String>) -> Self {
         with_slot(self, Slot::Glow, sksl.into())
     }
@@ -1640,6 +1696,9 @@ pub trait Model3DSet {
 
     /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
+
+    /// Snow or rain over the scene (`None` = none): see `Particles3D`.
+    fn set_particles(&mut self, particles: Option<Particles3D>);
 
     /// The app's camera from now on (see `Model3DBuild::camera`); `None` goes back to the framed view.
     fn set_camera(&mut self, camera: Option<Camera3D>);
@@ -1800,6 +1859,12 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
         self.mark(Dirty::DRAW);
+    }
+
+    fn set_particles(&mut self, particles: Option<Particles3D>) {
+        self.control_mut().set_particles(particles);
+        // APPLY: the frame loop starts or stops with their fall.
+        self.mark(Dirty::DRAW_APPLY);
     }
 
     fn set_camera(&mut self, camera: Option<Camera3D>) {

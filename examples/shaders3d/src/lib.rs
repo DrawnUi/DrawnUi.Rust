@@ -11,8 +11,8 @@ mod slots;
 
 const PAGE: Color = Color::from_rgb(18, 14, 22);
 const HEADER: Color = Color::from_rgb(26, 22, 34);
-const ACCENT: Color = Color::from_rgb(124, 108, 242);
-const QUIET: Color = Color::from_rgb(48, 44, 62);
+pub(crate) const ACCENT: Color = Color::from_rgb(124, 108, 242);
+pub(crate) const QUIET: Color = Color::from_rgb(48, 44, 62);
 pub(crate) const MUTED: Color = Color::from_rgb(190, 180, 200);
 
 #[derive(Default)]
@@ -37,6 +37,8 @@ pub(crate) struct App {
     lights_toon: bool,
     // City
     city: Handle<SkiaModel3D>,
+    /// The City's weather: 0 clear, 1 snow, 2 rain.
+    city_weather: usize,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};

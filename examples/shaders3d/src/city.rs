@@ -5,7 +5,7 @@
 use drawnui::prelude::*;
 use drawnui_add3d::prelude::*;
 
-use crate::{App, caption};
+use crate::{ACCENT, App, QUIET, caption};
 
 /// The horizon's haze: the fog color and the bottom of the sky.
 const HAZE: Color = Color::from_rgb(205, 216, 228);
@@ -50,9 +50,40 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             )
             .accessibility_label("A city from above in daylight, the camera drifting around downtown")
             .assign(&mut app.city),
+        SkiaLayout::row()
+            .spacing(8)
+            .horizontal_options(LayoutOptions::Center)
+            .children((weather_button("Clear", 0), weather_button("Snow", 1), weather_button("Rain", 2))),
         caption("Sun shadows, sky reflections, ACES tone mapping, distance haze. 118k triangles, 50 materials."),
         caption("Textures: ambientCG (CC0). Cars: Riverside '88, Negotiator '80, Illinois '90, Fairheaven LT '80 and SW '84 by DanielZhabotinsky (CC BY 4.0)."),
     ))
+}
+
+/// The weather over downtown: falling through the box the camera drifts in, sized in meters.
+fn weather(index: usize) -> Option<Particles3D> {
+    let area = ([-450.0, 0.0, -450.0], [450.0, 220.0, 450.0]);
+    match index {
+        1 => Some(Particles3D::snow(20000).area(area.0, area.1).size(1.2).speed(12.0).wind(4.0, 0.0)),
+        2 => Some(Particles3D::rain(30000).area(area.0, area.1).size(6.0).speed(90.0).wind(15.0, 0.0)),
+        _ => None,
+    }
+}
+
+/// One choice of the weather switch: filled while it is on.
+fn weather_button(caption: &str, index: usize) -> Build<SkiaButton> {
+    SkiaButton::new(caption)
+        .width_request(96)
+        .accessibility_role(Aria::BUTTON)
+        .observe(move |me, app: &App| {
+            me.set_background_color(if app.city_weather == index { ACCENT } else { QUIET });
+            me.set_accessibility_is_pressed(Some(app.city_weather == index));
+        })
+        .on_tapped(move |_me, app: &mut App, cx| {
+            app.city_weather = index;
+            if let Some(mut city) = cx.get_mut(app.city) {
+                city.set_particles(weather(index));
+            }
+        })
 }
 
 /// Moves the camera every frame.

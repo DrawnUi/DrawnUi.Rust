@@ -107,6 +107,11 @@ pub struct SkiaScene3D {
     shadows: super::ShadowSettings,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
+    /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
+    particles: Option<super::Particles3D>,
+    particle_materials: Vec<MaterialOverride>,
+    built_particles: RefCell<Option<super::particles::BuiltParticles>>,
+    particle_uniforms: RefCell<Vec<(String, Vec<f32>)>>,
 }
 
 impl Drop for SkiaScene3D {
@@ -150,6 +155,10 @@ impl SkiaScene3D {
             antialias: None,
             shadows: super::ShadowSettings::default(),
             shaders: ShaderState::default(),
+            particles: None,
+            particle_materials: Vec::new(),
+            built_particles: RefCell::new(None),
+            particle_uniforms: RefCell::new(Vec::new()),
         };
         let mut build = Build::new(layer);
         let id = build.id();
@@ -216,7 +225,26 @@ impl SkiaScene3D {
 
     /// A slot moves with time: its SkSL reads `iTime`.
     fn shaders_animate(&self) -> bool {
-        self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials))
+        self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials).chain(&self.particle_materials))
+    }
+
+    fn set_particles(&mut self, particles: Option<super::Particles3D>) {
+        if self.particles == particles {
+            return;
+        }
+        self.particle_materials = if particles.is_some() { super::particles::materials() } else { Vec::new() };
+        if particles.is_none() {
+            *self.built_particles.get_mut() = None;
+        }
+        self.particles = particles;
+        self.shaders.changed();
+    }
+
+    /// A ground point (x, y) and a height to the world: an object standing at (x, y) has its foot
+    /// at (x, -y, y), its up tilted with the layer.
+    fn ground_to_world(&self) -> Mat4 {
+        let t = self.tilt.to_radians();
+        Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(0.0, -1.0, 1.0, 0.0), glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0), glam::Vec4::W)
     }
 
     /// Follows `Cx::set_lights` (`app_lights`): watches them, and takes them when they changed.
@@ -269,6 +297,7 @@ impl SkiaScene3D {
             let names = self.models[o.model].scene.materials.iter().map(move |m| format!("object '{}', material '{}'", o.name, m.name));
             names.zip(&o.materials)
         })
+        .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
 
     /// World to field space around an object (see `lights`): its tilted frame back to the ground,
@@ -294,8 +323,7 @@ impl SkiaScene3D {
         let own = self.field_space(o).transform_vector3(Vec3::from(render::OWN_LIGHT));
         // A ground point (x, y) is where an object standing there has its foot: the world point
         // (x, -y, y); height goes along an object's tilted up.
-        let t = self.tilt.to_radians();
-        let ground_to_world = Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(0.0, -1.0, 1.0, 0.0), glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0), glam::Vec4::W);
+        let ground_to_world = self.ground_to_world();
         Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size))
     }
 
@@ -529,7 +557,7 @@ impl Control for SkiaScene3D {
 impl SkiaScene3D {
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
     fn render(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
-        if size.width <= 0 || size.height <= 0 || self.objects.is_empty() {
+        if size.width <= 0 || size.height <= 0 || (self.objects.is_empty() && self.particles.is_none()) {
             return None;
         }
         let scale = scale.max(0.1);
@@ -538,7 +566,7 @@ impl SkiaScene3D {
         let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| o.visible).map(|(i, o)| (i as u32, o)).collect();
         let poses: Vec<Vec<Mat4>> = visible.iter().map(|(_, o)| self.pose(o)).collect();
         let hidden: Vec<Vec<bool>> = visible.iter().map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()]).collect();
-        let items: Vec<render::Item> = visible
+        let mut items: Vec<render::Item> = visible
             .iter()
             .zip(&poses)
             .zip(&hidden)
@@ -547,9 +575,26 @@ impl SkiaScene3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
+        let mut built = self.built_particles.borrow_mut();
+        let mut uniforms = self.particle_uniforms.borrow_mut();
+        if let Some(p) = &self.particles {
+            // Snow or rain over the field: x across, y the height over the ground, z down the field
+            // (points). By default from a height of half the layer, over every ground point that
+            // shows, those whose fall ends past the bottom edge included.
+            let ground = self.ground_to_world();
+            let height = h * 0.5 / 1.25;
+            let bounds = (Vec3::ZERO, Vec3::new(w, height, h + height * 1.25 * self.tilt.to_radians().cos()));
+            let old = built.take();
+            let b = built.insert(p.build(bounds, old));
+            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
+            // x, height, ground y to the world; the lights' space is the ground's (x, y, height)
+            let swap = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W);
+            b.pose.iter_mut().for_each(|m| *m = ground * swap);
+            items.push(render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: u32::MAX });
+        }
+        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
             pick.is_some(),
             (size.width as f32, size.height as f32),
@@ -597,6 +642,10 @@ pub trait Scene3DBuild: Sized {
     /// they stand on, from the look's own light or the app's first directional light and first
     /// spot (see `Model3DBuild::shadows`).
     fn shadows(self, on: bool) -> Self;
+
+    /// Snow or rain over the field: see `Particles3D` (units: points; x across, y the height
+    /// over the ground, z down the field).
+    fn particles(self, particles: super::Particles3D) -> Self;
 
     /// How dark full shadows on the ground are, 0 (none) to 1; 0.35 by default. The ground shows
     /// nothing but shadows: the 2D field under the layer stays as it is.
@@ -678,6 +727,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn shadows(mut self, on: bool) -> Self {
         self.control_mut().shadows.on = on;
+        self
+    }
+
+    fn particles(mut self, particles: super::Particles3D) -> Self {
+        self.control_mut().set_particles(Some(particles));
         self
     }
 
@@ -778,6 +832,9 @@ pub trait Scene3DSet {
     /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
 
+    /// Snow or rain over the field (`None` = none): see `Particles3D`.
+    fn set_particles(&mut self, particles: Option<super::Particles3D>);
+
     /// Places an object made of `model` (a name given to `model`), standing at (x, y) of the layer
     /// in points, `size` points tall; it loops its model's first animation. The same name replaces
     /// an object. False when there is no such model.
@@ -864,6 +921,12 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
         self.mark(Dirty::DRAW);
+    }
+
+    fn set_particles(&mut self, particles: Option<super::Particles3D>) {
+        self.control_mut().set_particles(particles);
+        // APPLY: the frame loop starts or stops with their fall.
+        self.mark(Dirty::DRAW_APPLY);
     }
 
     fn add(&mut self, name: &str, model: &str, x: f32, y: f32, size: f32) -> bool {

@@ -1,0 +1,281 @@
+//! Snow and rain (`particles` on `SkiaModel3D` and `SkiaScene3D`): many small shapes falling
+//! through a box, placed every frame on the GPU from time alone, as games do weather. One mesh
+//! holds them all (`Mesh3D::particles`), each particle known by its texture coordinate; a movement
+//! slot places it (fall, wind, sway, wrapping inside the box) and an alpha slot fades it in at the
+//! top, out at the bottom and at the sides it wraps over. No state per particle, nothing per frame
+//! on the CPU, and the same on every renderer that runs slots.
+
+use std::rc::Rc;
+
+use drawnui::skia::Color;
+use glam::{Mat4, Vec3};
+
+use super::scene::{MaterialOverride, Scene};
+use super::shaders::Slot;
+use super::shapes::{Mesh3D, Model3D, particle_grid};
+
+/// What falls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weather {
+    /// Flakes drifting down, swaying.
+    Snow,
+    /// Thin streaks falling fast, leaning with the wind.
+    Rain,
+}
+
+/// Snow or rain over a 3D control (`particles`): how many, where, how fast, the wind.
+///
+/// ```ignore
+/// SkiaModel3D::from_url("assets/city.glb").particles(Particles3D::snow(4000).wind(20.0, 0.0))
+/// ```
+///
+/// Units are the scene's own (a model's units; a layer's points). By default the particles fill
+/// the box around the scene, raised a quarter of its height, and their size and speed follow
+/// that box: give `area`, `size` and `speed` to set them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Particles3D {
+    weather: Weather,
+    count: u32,
+    area: Option<([f32; 3], [f32; 3])>,
+    speed: Option<f32>,
+    wind: [f32; 2],
+    size: Option<f32>,
+    color: Color,
+    opacity: f32,
+}
+
+impl Particles3D {
+    /// `count` snowflakes, white.
+    pub fn snow(count: u32) -> Particles3D {
+        Particles3D { weather: Weather::Snow, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 0.95 }
+    }
+
+    /// `count` raindrops, pale blue grey streaks.
+    pub fn rain(count: u32) -> Particles3D {
+        Particles3D { weather: Weather::Rain, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::from_rgb(190, 205, 225), opacity: 0.45 }
+    }
+
+    /// The box they fall through, lowest corner and highest; they come in at the top and wrap
+    /// around its sides.
+    pub fn area(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.area = Some((min, max));
+        self
+    }
+
+    /// How fast they fall, units per second (each particle a little faster or slower).
+    pub fn speed(mut self, units_per_second: f32) -> Self {
+        self.speed = Some(units_per_second.max(0.0));
+        self
+    }
+
+    /// The wind along x and z, units per second: snow drifts with it, rain leans into it.
+    pub fn wind(mut self, x: f32, z: f32) -> Self {
+        self.wind = [x, z];
+        self
+    }
+
+    /// A flake's width or a drop's length, in units.
+    pub fn size(mut self, units: f32) -> Self {
+        self.size = Some(units.max(0.0));
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// 0 to 1.
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn weather(&self) -> Weather {
+        self.weather
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The box they fall through, given or made from the scene's.
+    fn area_in(&self, bounds: (Vec3, Vec3)) -> (Vec3, Vec3) {
+        if let Some((lo, hi)) = self.area {
+            return (Vec3::from(lo), Vec3::from(hi));
+        }
+        let (lo, hi) = bounds;
+        let size = hi - lo;
+        let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3);
+        (lo, Vec3::new(hi.x, lo.y + height * 1.25, hi.z))
+    }
+
+    /// Size and speed: given, or from the box.
+    fn size_speed(&self, (lo, hi): (Vec3, Vec3)) -> (f32, f32) {
+        let span = hi - lo;
+        match self.weather {
+            Weather::Snow => (self.size.unwrap_or(span.x.max(span.z) / 160.0), self.speed.unwrap_or(span.y / 9.0)),
+            Weather::Rain => (self.size.unwrap_or(span.y / 14.0), self.speed.unwrap_or(span.y / 0.8)),
+        }
+    }
+}
+
+/// The slot that places a particle: from its id (its texture coordinate), time and the box.
+const MOVE: &str = "
+uniform float iTime;
+uniform float2 iResolution;
+uniform float3 iPosition;
+uniform float3 iParticleLow;
+uniform float3 iParticleBox;
+uniform float4 iParticleMotion;
+uniform float3 iParticleVary;
+float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+half4 main(float2 fragCoord) {
+    float2 id = (floor(fragCoord / iResolution * iParticleVary.z) + 0.5) / iParticleVary.z;
+    float h = hash(id);
+    float k = hash(id.yx + 0.31);
+    float t = iTime * (iParticleVary.x + iParticleVary.y * k);
+    float fall = fract(h + t * iParticleMotion.x / iParticleBox.y);
+    float sx = t * iParticleMotion.y + iParticleMotion.w * sin(t * 1.7 + h * 6.2832);
+    float sz = t * iParticleMotion.z + iParticleMotion.w * cos(t * 1.3 + k * 6.2832);
+    float3 at = iParticleLow + float3(fract(hash(id + 0.17) + sx / iParticleBox.x) * iParticleBox.x, (1.0 - fall) * iParticleBox.y,
+        fract(hash(id + 0.53) + sz / iParticleBox.z) * iParticleBox.z);
+    // a streak lies along its fall: its top is where it came from
+    float back = -iPosition.y / max(iParticleMotion.x, 0.0001);
+    return half4(at + float3(iParticleMotion.y * back, 0.0, iParticleMotion.z * back), 0.0);
+}";
+
+/// The slot that shapes a particle (a soft round flake, a streak thinning at its ends) and fades it
+/// in at the top, out at the bottom and where it wraps around a side.
+const FADE: &str = "
+uniform float iTime;
+uniform float2 iResolution;
+uniform float3 iParticleBox;
+uniform float4 iParticleMotion;
+uniform float3 iParticleVary;
+uniform float2 iParticleLook;
+float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+half4 main(float2 fragCoord) {
+    float2 cell = fragCoord / iResolution * iParticleVary.z;
+    float2 id = (floor(cell) + 0.5) / iParticleVary.z;
+    // the place on the particle, -1 to 1 across it
+    float2 p = (fract(cell) - 0.5) / 0.45;
+    float h = hash(id);
+    float k = hash(id.yx + 0.31);
+    float t = iTime * (iParticleVary.x + iParticleVary.y * k);
+    float fall = fract(h + t * iParticleMotion.x / iParticleBox.y);
+    float sx = t * iParticleMotion.y + iParticleMotion.w * sin(t * 1.7 + h * 6.2832);
+    float sz = t * iParticleMotion.z + iParticleMotion.w * cos(t * 1.3 + k * 6.2832);
+    float ex = fract(hash(id + 0.17) + sx / iParticleBox.x);
+    float ez = fract(hash(id + 0.53) + sz / iParticleBox.z);
+    float edge = min(min(ex, 1.0 - ex), min(ez, 1.0 - ez));
+    // a flake: round, soft at its rim; a streak: soft across, thinning toward both ends
+    float shape = iParticleLook.y > 0.5 ? (1.0 - smoothstep(0.2, 1.0, abs(p.x))) * (1.0 - smoothstep(0.3, 1.0, abs(p.y)))
+        : 1.0 - smoothstep(0.35, 1.0, length(p));
+    float a = iParticleLook.x * shape * smoothstep(0.0, 0.05, fall) * (1.0 - smoothstep(0.9, 1.0, fall)) * smoothstep(0.0, 0.03, edge);
+    return half4(a);
+}";
+
+/// The particles made ready for a control: their scene (rebuilt when count, look or size change),
+/// its pose, the material with the two slots, and the slots' inputs for the box.
+pub(super) struct BuiltParticles {
+    key: (u32, Weather, u32, [u8; 4]),
+    pub(super) scene: Rc<Scene>,
+    pub(super) pose: Vec<Mat4>,
+    pub(super) hidden: Vec<bool>,
+    pub(super) materials: Vec<MaterialOverride>,
+    pub(super) uniforms: [(&'static str, [f32; 4], usize); 5],
+}
+
+/// The material of the particles: the movement and fade slots (programs shared by every control).
+pub(super) fn materials() -> Vec<MaterialOverride> {
+    let mut m = MaterialOverride::default();
+    m.shaders.0[Slot::Movement as usize] = Some(Rc::from(MOVE));
+    m.shaders.0[Slot::Alpha as usize] = Some(Rc::from(FADE));
+    vec![m]
+}
+
+impl Particles3D {
+    /// Ready to draw over a scene whose box is `bounds`; `old` is kept when its mesh still fits.
+    pub(super) fn build(&self, bounds: (Vec3, Vec3), old: Option<BuiltParticles>) -> BuiltParticles {
+        let area = self.area_in(bounds);
+        let (size, speed) = self.size_speed(area);
+        let c = self.color;
+        let key = (self.count, self.weather, size.to_bits(), [c.r(), c.g(), c.b(), c.a()]);
+        let (lo, hi) = area;
+        let box_ = (hi - lo).max(Vec3::splat(1e-3));
+        let (vary, sway) = match self.weather {
+            Weather::Snow => ([0.6, 0.8], size * 4.0),
+            Weather::Rain => ([0.9, 0.2], 0.0),
+        };
+        let uniforms = [
+            ("iParticleLow", [lo.x, lo.y, lo.z, 0.0], 3),
+            ("iParticleBox", [box_.x, box_.y, box_.z, 0.0], 3),
+            ("iParticleMotion", [speed, self.wind[0], self.wind[1], sway], 4),
+            ("iParticleVary", [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
+            ("iParticleLook", [self.opacity, if self.weather == Weather::Rain { 1.0 } else { 0.0 }, 0.0, 0.0], 2),
+        ];
+        if let Some(mut old) = old
+            && old.key == key
+        {
+            old.uniforms = uniforms;
+            return old;
+        }
+        let scene = Rc::new(Model3D::new().part("particles", Mesh3D::particles(self.count, self.weather == Weather::Rain, size), c).to_scene());
+        let pose = scene.world(&scene.rest());
+        let hidden = vec![false; scene.nodes.len()];
+        BuiltParticles { key, scene, pose, hidden, materials: materials(), uniforms }
+    }
+}
+
+/// The app's slot inputs with the particles' added, kept in `cache` (rebuilt only when names change).
+pub(super) fn merged_uniforms<'a>(cache: &'a mut Vec<(String, Vec<f32>)>, app: &[(String, Vec<f32>)], ours: &[(&'static str, [f32; 4], usize)]) -> &'a [(String, Vec<f32>)] {
+    let fits = cache.len() == app.len() + ours.len()
+        && cache.iter().zip(app.iter()).all(|(a, b)| a.0 == b.0)
+        && cache[app.len()..].iter().zip(ours.iter()).all(|(a, b)| a.0 == b.0);
+    if !fits {
+        cache.clear();
+        cache.extend(app.iter().cloned());
+        cache.extend(ours.iter().map(|(n, v, k)| (n.to_string(), v[..*k].to_vec())));
+        return cache;
+    }
+    for (a, b) in cache.iter_mut().zip(app.iter()) {
+        a.1.clear();
+        a.1.extend_from_slice(&b.1);
+    }
+    for (a, (_, v, k)) in cache[app.len()..].iter_mut().zip(ours.iter()) {
+        a.1.clear();
+        a.1.extend_from_slice(&v[..*k]);
+    }
+    cache
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_is_kept_while_only_motion_changes() {
+        let bounds = (Vec3::ZERO, Vec3::new(100.0, 50.0, 100.0));
+        let a = Particles3D::snow(10).build(bounds, None);
+        let scene = Rc::clone(&a.scene);
+        let b = Particles3D::snow(10).wind(5.0, 0.0).build(bounds, Some(a));
+        assert!(Rc::ptr_eq(&scene, &b.scene));
+        assert_eq!(b.uniforms[2].1[1], 5.0);
+        let c = Particles3D::rain(10).build(bounds, Some(b));
+        assert!(!Rc::ptr_eq(&scene, &c.scene));
+        // 10 particles on a 4 x 4 grid of cells
+        assert_eq!(c.uniforms[3].1[2], 4.0);
+    }
+
+    #[test]
+    fn merged_uniforms_update_in_place() {
+        let app = vec![("iTint".to_string(), vec![1.0])];
+        let ours = [("iParticleLook", [0.5, 0.0, 0.0, 0.0], 2)];
+        let mut cache = Vec::new();
+        assert_eq!(merged_uniforms(&mut cache, &app, &ours).len(), 2);
+        let ours = [("iParticleLook", [0.7, 1.0, 0.0, 0.0], 2)];
+        let merged = merged_uniforms(&mut cache, &app, &ours);
+        assert_eq!(merged[1], ("iParticleLook".to_string(), vec![0.7, 1.0]));
+    }
+}
