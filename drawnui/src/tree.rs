@@ -1218,18 +1218,34 @@ impl Cx<'_> {
         self.tree.needs_frame = true;
     }
 
-    /// The app's lights, for every lit 2D effect and 3D control (`crate::lights`): stored, and the
-    /// controls that watch them (`watch_lights`) are drawn again. Nothing runs per frame.
+    /// The app's lights, for every lit 2D effect and 3D control (`crate::lights`): stored, and each
+    /// control that watches them (`watch_lights`) takes them (`Control::on_lights_changed`) and is
+    /// drawn again. Nothing runs per frame.
     pub fn set_lights(&mut self, lights: &[crate::lights::Light]) {
         self.tree.lights.clear();
         self.tree.lights.extend_from_slice(lights);
         self.tree.lights_revision += 1;
         let watchers = std::mem::take(&mut self.tree.light_watchers);
         let alive: Vec<ControlId> = watchers.into_iter().filter(|id| self.tree.node(*id).is_some()).collect();
+        // Each watcher takes the lights (`Control::on_lights_changed`), out of the tree meanwhile
+        // as for any hook, then is drawn again.
         for id in &alive {
+            if let Some(mut node) = self.tree.take(*id) {
+                if let Some(control) = node.kind.as_deref_mut() {
+                    control.on_lights_changed(&mut Cx { tree: &mut *self.tree });
+                }
+                self.tree.put_back(node);
+            }
             self.tree.invalidate(*id, Dirty::DRAW);
         }
+        // A watcher may have added others meanwhile.
+        let added = std::mem::take(&mut self.tree.light_watchers);
         self.tree.light_watchers = alive;
+        for id in added {
+            if !self.tree.light_watchers.contains(&id) {
+                self.tree.light_watchers.push(id);
+            }
+        }
     }
 
     /// The lights set with `set_lights`; empty before.
