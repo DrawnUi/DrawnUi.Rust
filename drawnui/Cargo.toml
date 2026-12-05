@@ -3,12 +3,12 @@ name = "drawnui"
 version = "1.7.1"
 edition.workspace = true
 license.workspace = true
-description = "DrawnUI for Rust: a Skia-drawn UI engine, the same controls and contract as DrawnUI for .NET and React, on the desktop, mobile and the web."
+description = "Cross-platform GUI for Rust: Skia-drawn controls, layouts, lists, gestures and animations for Windows, macOS, Linux, Android, iOS and the web."
 repository = "https://github.com/DrawnUi/DrawnUi.Rust"
-homepage = "https://hellorust.drawnui.net"
+homepage = "https://drawnui.net/articles/rust/"
 readme = "../README.md"
-keywords = ["ui", "gui", "skia", "drawnui", "wasm"]
-categories = ["gui", "graphics", "rendering"]
+keywords = ["gui", "ui", "skia", "cross-platform", "mobile"]
+categories = ["gui", "rendering", "graphics", "wasm"]
 # The crate is its code and the browser page script; tests and examples read files of the repository.
 include = ["Cargo.toml", "src/**", "web/**"]
 

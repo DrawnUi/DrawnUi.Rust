@@ -5,25 +5,27 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!-- No loading screen: the app draws sooner without it. -->
     <meta name="drawnui-loader" content="off" />
-    <title>DrawnUI for Rust</title>
+    <title>DrawnUI for Rust: cross-platform Rust GUI demo</title>
     <meta
       name="description"
-      content="DrawnUI for Rust draws the whole UI with Skia: layouts, controls, gestures, effects and animations, with the same engine and API as DrawnUI for .NET and React. Windows, macOS and the browser, MIT."
+      content="Rust GUI demo running in your browser: one Rust source for Windows, macOS, Linux, Android, iOS and the web, every control drawn by Skia."
     />
     <link rel="canonical" href="https://hellorust.drawnui.net/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="DrawnUI for Rust" />
     <meta property="og:url" content="https://hellorust.drawnui.net/" />
-    <meta property="og:title" content="DrawnUI for Rust" />
+    <meta property="og:title" content="DrawnUI for Rust: cross-platform Rust GUI demo" />
+    <meta property="og:image" content="https://drawnui.net/images/rust-banner.jpg" />
     <meta
       property="og:description"
-      content="DrawnUI for Rust draws the whole UI with Skia: layouts, controls, gestures, effects and animations, with the same engine and API as DrawnUI for .NET and React. Windows, macOS and the browser, MIT."
+      content="Rust GUI demo running in your browser: one Rust source for Windows, macOS, Linux, Android, iOS and the web, every control drawn by Skia."
     />
-    <meta name="twitter:card" content="summary" />
-    <meta name="twitter:title" content="DrawnUI for Rust" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="DrawnUI for Rust: cross-platform Rust GUI demo" />
+    <meta name="twitter:image" content="https://drawnui.net/images/rust-banner.jpg" />
     <meta
       name="twitter:description"
-      content="DrawnUI for Rust draws the whole UI with Skia: layouts, controls, gestures, effects and animations, with the same engine and API as DrawnUI for .NET and React. Windows, macOS and the browser, MIT."
+      content="Rust GUI demo running in your browser: one Rust source for Windows, macOS, Linux, Android, iOS and the web, every control drawn by Skia."
     />
     <link rel="icon" href="favicon.ico" />
     <style>
@@ -33,6 +35,7 @@
   </head>
   <body>
     <canvas id="canvas"></canvas>
+    <noscript><p>DrawnUI for Rust: cross-platform GUI drawn with Skia. Guide: <a href="https://drawnui.net/articles/rust/">drawnui.net/articles/rust</a>, source: <a href="https://github.com/DrawnUi/DrawnUi.Rust">github.com/DrawnUi/DrawnUi.Rust</a></p></noscript>
     <script src="hellorust.js"></script>
     <script src="drawnui_host.js"></script>
     <script>
