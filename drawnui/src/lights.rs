@@ -32,7 +32,8 @@ pub enum Light {
 }
 
 /// The light library: uniforms and functions, valid SkSL (2D) and compiled into 3D programs.
-/// `lightSurface` is the Lit look of add3d with these lights; everything is linear color.
+/// `lightSurface` is the Lit look of add3d with these lights, with an optional last `metal`
+/// argument (0..1, glTF metallic; without it 0); everything is linear color.
 pub const LIGHTS_SKSL: &str = "
 uniform float iLightCount;
 uniform float iLightKind[8];
@@ -95,23 +96,33 @@ float4 lightAt(float kind, float3 at, float3 direction, float range, float2 cone
 float lightShadow(int i, float3 position) { return 1.0; }
 
 // The Lit look: the sky, then each light's diffuse and a highlight as glossy as the surface is
-// smooth (roughness 1 = none). Linear in, linear out.
-float3 lightSurface(float3 position, float3 normal, float3 toEye, float3 albedo, float roughness) {
-    float3 lit = albedo * mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * normal.z);
+// smooth (roughness 1 = none). `metal` 0..1 (glTF metallic): the diffuse part fades to nothing
+// (albedo * (1 - metal)) and the highlight takes the surface's color and grows, as add3d's own
+// light shades metal. Linear in, linear out.
+float3 lightSurface(float3 position, float3 normal, float3 toEye, float3 albedo, float roughness, float metal) {
+    metal = saturate(metal);
+    float3 matte = albedo * (1.0 - metal);
+    float3 lit = matte * mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * normal.z);
     float gloss = 1.0 - saturate(roughness);
+    float3 shine = mix(float3(1.0), albedo, metal) * ((0.55 + 0.45 * metal) * gloss * gloss);
     for (int i = 0; i < 8; i++) {
         if (float(i) >= iLightCount) { break; }
         float4 l = lightAt(iLightKind[i], iLightPosition[i], iLightDirection[i], iLightRange[i], iLightCone[i], position);
         float diffuse = max(dot(normal, l.xyz), 0.0);
         if (diffuse <= 0.0 || l.w <= 0.0) { continue; }
         float3 light = iLightColor[i] * l.w * lightShadow(i, position);
-        lit += albedo * light * diffuse;
+        lit += matte * light * diffuse;
         if (gloss > 0.01) {
             float s = pow(max(dot(normal, normalize(l.xyz + toEye)), 0.0), mix(6.0, 90.0, gloss * gloss));
-            lit += light * 0.55 * gloss * gloss * s;
+            lit += light * shine * s;
         }
     }
     return lit;
+}
+
+// The Lit look of a surface that is not metal.
+float3 lightSurface(float3 position, float3 normal, float3 toEye, float3 albedo, float roughness) {
+    return lightSurface(position, normal, toEye, albedo, roughness, 0.0);
 }
 
 // The Toon look: two tones, lit and shade, from the sky plus the strongest light arriving here.
