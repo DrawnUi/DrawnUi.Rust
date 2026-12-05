@@ -39,34 +39,20 @@ impl Mesh3D {
         self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    /// `count` particles for `Particles3D`, all around 0: each one a few crossed quads seen from
-    /// both sides (a flake: three across the axes, `size` wide; a drop: two upright, `size` long),
-    /// every vertex facing up so all are lit alike. The texture coordinates hold both the particle
-    /// and the place on it: particle i owns the cell (i % grid, i / grid) of a `grid` x `grid`
-    /// square (`particle_grid`), its corners inside that cell (see `particles`).
-    pub(super) fn particles(count: u32, rain: bool, size: f32) -> Mesh3D {
+    /// `count` particles for `Particles3D`: one quad each, its four corners all at 0 and facing
+    /// up (all lit alike); the movement slot spreads them toward the camera (`particles`). The
+    /// texture coordinates hold both the particle and the corner: particle i owns the cell
+    /// (i % grid, i / grid) of a `grid` x `grid` square (`particle_grid`), its corners inside it.
+    pub(super) fn particles(count: u32) -> Mesh3D {
         let mut mesh = Mesh3D::default();
         let grid = particle_grid(count);
-        let up = Vec3::Y;
-        let (h, w) = if rain { (size * 0.5, size * 0.04) } else { (size * 0.5, size * 0.5) };
         // Inside the cell, clear of its edges: the cell is found again with floor() on the GPU.
         let (lo, hi) = (0.05, 0.95);
         for i in 0..count {
             let (cx, cy) = ((i % grid) as f32, (i / grid) as f32);
             let at = |u: f32, v: f32| [(cx + u) / grid as f32, (cy + v) / grid as f32];
             // bottom left, bottom right, top right, top left (v down)
-            let uvs = [at(lo, hi), at(hi, hi), at(hi, lo), at(lo, lo)];
-            let mut quads = vec![
-                [Vec3::new(-w, -h, 0.0), Vec3::new(w, -h, 0.0), Vec3::new(w, h, 0.0), Vec3::new(-w, h, 0.0)],
-                [Vec3::new(0.0, -h, w), Vec3::new(0.0, -h, -w), Vec3::new(0.0, h, -w), Vec3::new(0.0, h, w)],
-            ];
-            if !rain {
-                quads.push([Vec3::new(-w, 0.0, w), Vec3::new(w, 0.0, w), Vec3::new(w, 0.0, -w), Vec3::new(-w, 0.0, -w)]);
-            }
-            for [a, b, c, d] in quads {
-                mesh.quad(a, b, c, d, up, uvs);
-                mesh.quad(a, d, c, b, up, [uvs[0], uvs[3], uvs[2], uvs[1]]);
-            }
+            mesh.quad(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::Y, [at(lo, hi), at(hi, hi), at(hi, lo), at(lo, lo)]);
         }
         mesh
     }

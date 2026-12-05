@@ -1026,6 +1026,7 @@ impl SkiaModel3D {
                 // Snow or rain: a second object over the scene, falling through the box around it.
                 let old = built.take();
                 let b = built.insert(p.build(scene.bounds, old));
+                b.face(view_proj);
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
                 let falling = render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
                 render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)

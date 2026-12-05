@@ -1,14 +1,15 @@
 //! Snow and rain (`particles` on `SkiaModel3D` and `SkiaScene3D`): many small shapes falling
 //! through a box, placed every frame on the GPU from time alone, as games do weather. One mesh
-//! holds them all (`Mesh3D::particles`), each particle known by its texture coordinate; a movement
-//! slot places it (fall, wind, sway, wrapping inside the box) and an alpha slot fades it in at the
-//! top, out at the bottom and at the sides it wraps over. No state per particle, nothing per frame
-//! on the CPU, and the same on every renderer that runs slots.
+//! holds them all (`Mesh3D::particles`), one quad each, known by its texture coordinate; a movement
+//! slot places it (fall, wind, sway, wrapping inside the box) and turns it to the camera (a flake)
+//! or along its fall (a drop), and an alpha slot shapes it and fades it in at the top, out at the
+//! bottom and at the sides it wraps over. No state per particle, two vectors per frame from the
+//! CPU, and the same on every renderer that runs slots.
 
 use std::rc::Rc;
 
 use drawnui::skia::Color;
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 
 use super::scene::{MaterialOverride, Scene};
 use super::shaders::Slot;
@@ -124,14 +125,18 @@ impl Particles3D {
 const MOVE: &str = "
 uniform float iTime;
 uniform float2 iResolution;
-uniform float3 iPosition;
 uniform float3 iParticleLow;
 uniform float3 iParticleBox;
 uniform float4 iParticleMotion;
 uniform float3 iParticleVary;
+uniform float3 iParticleRight;
+uniform float3 iParticleUp;
 float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 half4 main(float2 fragCoord) {
-    float2 id = (floor(fragCoord / iResolution * iParticleVary.z) + 0.5) / iParticleVary.z;
+    float2 cell = fragCoord / iResolution * iParticleVary.z;
+    float2 id = (floor(cell) + 0.5) / iParticleVary.z;
+    // the corner, -1 to 1 across the particle (v down)
+    float2 p = (fract(cell) - 0.5) / 0.45;
     float h = hash(id);
     float k = hash(id.yx + 0.31);
     float t = iTime * (iParticleVary.x + iParticleVary.y * k);
@@ -140,9 +145,8 @@ half4 main(float2 fragCoord) {
     float sz = t * iParticleMotion.z + iParticleMotion.w * cos(t * 1.3 + k * 6.2832);
     float3 at = iParticleLow + float3(fract(hash(id + 0.17) + sx / iParticleBox.x) * iParticleBox.x, (1.0 - fall) * iParticleBox.y,
         fract(hash(id + 0.53) + sz / iParticleBox.z) * iParticleBox.z);
-    // a streak lies along its fall: its top is where it came from
-    float back = -iPosition.y / max(iParticleMotion.x, 0.0001);
-    return half4(at + float3(iParticleMotion.y * back, 0.0, iParticleMotion.z * back), 0.0);
+    // the corner, spread across the camera's view (a flake) or along the fall (a drop)
+    return half4(at + iParticleRight * p.x - iParticleUp * p.y, 0.0);
 }";
 
 /// The slot that shapes a particle (a soft round flake, a streak thinning at its ends) and fades it
@@ -179,12 +183,44 @@ half4 main(float2 fragCoord) {
 /// The particles made ready for a control: their scene (rebuilt when count, look or size change),
 /// its pose, the material with the two slots, and the slots' inputs for the box.
 pub(super) struct BuiltParticles {
-    key: (u32, Weather, u32, [u8; 4]),
+    key: (u32, [u8; 4]),
     pub(super) scene: Rc<Scene>,
+    /// The node holding the mesh, half the width and height, the fall in mesh units (`face`).
+    node: usize,
+    half: (f32, f32),
+    fall: Option<Vec3>,
     pub(super) pose: Vec<Mat4>,
     pub(super) hidden: Vec<bool>,
     pub(super) materials: Vec<MaterialOverride>,
-    pub(super) uniforms: [(&'static str, [f32; 4], usize); 5],
+    pub(super) uniforms: [(&'static str, [f32; 4], usize); 7],
+}
+
+impl BuiltParticles {
+    /// Turns the quads for this frame's camera: a flake faces it, a drop lies along its fall and
+    /// turns about it toward the camera. `pose` must be set first.
+    pub(super) fn face(&mut self, view_proj: Mat4) {
+        let to_world = Mat3::from_mat4(self.pose.get(self.node).copied().unwrap_or(Mat4::IDENTITY));
+        let to_mesh = to_world.inverse();
+        // the screen's right and up in the world, and the way toward the viewer
+        let right = view_proj.row(0).truncate().normalize_or(Vec3::X);
+        let up = view_proj.row(1).truncate().normalize_or(Vec3::Y);
+        let toward = right.cross(up);
+        let (r, u) = match self.fall {
+            Some(fall) => {
+                let along = (to_world * -fall).normalize_or(up);
+                let mut side = along.cross(toward).normalize_or(right);
+                // the same turn as right and up, so the quad faces the camera
+                if side.cross(along).dot(toward) < 0.0 {
+                    side = -side;
+                }
+                (side, along)
+            }
+            None => (right, up),
+        };
+        let (r, u) = (to_mesh * r * self.half.0, to_mesh * u * self.half.1);
+        self.uniforms[5].1 = [r.x, r.y, r.z, 0.0];
+        self.uniforms[6].1 = [u.x, u.y, u.z, 0.0];
+    }
 }
 
 /// The material of the particles: the movement and fade slots (programs shared by every control).
@@ -202,7 +238,7 @@ impl Particles3D {
         let area = self.area_in(bounds);
         let (size, speed) = self.size_speed(area);
         let c = self.color;
-        let key = (self.count, self.weather, size.to_bits(), [c.r(), c.g(), c.b(), c.a()]);
+        let key = (self.count, [c.r(), c.g(), c.b(), c.a()]);
         let (lo, hi) = area;
         let box_ = (hi - lo).max(Vec3::splat(1e-3));
         let (vary, sway) = match self.weather {
@@ -215,17 +251,24 @@ impl Particles3D {
             ("iParticleMotion", [speed, self.wind[0], self.wind[1], sway], 4),
             ("iParticleVary", [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
             ("iParticleLook", [self.opacity, if self.weather == Weather::Rain { 1.0 } else { 0.0 }, 0.0, 0.0], 2),
+            ("iParticleRight", [0.0; 4], 3),
+            ("iParticleUp", [0.0; 4], 3),
         ];
+        let (half, fall) = match self.weather {
+            Weather::Snow => ((size * 0.5, size * 0.5), None),
+            Weather::Rain => ((size * 0.04, size * 0.5), Some(Vec3::new(self.wind[0], -speed, self.wind[1]).normalize_or(Vec3::NEG_Y))),
+        };
         if let Some(mut old) = old
             && old.key == key
         {
-            old.uniforms = uniforms;
+            (old.uniforms, old.half, old.fall) = (uniforms, half, fall);
             return old;
         }
-        let scene = Rc::new(Model3D::new().part("particles", Mesh3D::particles(self.count, self.weather == Weather::Rain, size), c).to_scene());
+        let scene = Rc::new(Model3D::new().part("particles", Mesh3D::particles(self.count), c).to_scene());
         let pose = scene.world(&scene.rest());
         let hidden = vec![false; scene.nodes.len()];
-        BuiltParticles { key, scene, pose, hidden, materials: materials(), uniforms }
+        let node = scene.nodes.iter().position(|n| n.mesh.is_some()).unwrap_or(0);
+        BuiltParticles { key, scene, node, half, fall, pose, hidden, materials: materials(), uniforms }
     }
 }
 
@@ -263,8 +306,14 @@ mod tests {
         let b = Particles3D::snow(10).wind(5.0, 0.0).build(bounds, Some(a));
         assert!(Rc::ptr_eq(&scene, &b.scene));
         assert_eq!(b.uniforms[2].1[1], 5.0);
-        let c = Particles3D::rain(10).build(bounds, Some(b));
+        let mut c = Particles3D::rain(10).build(bounds, Some(b));
         assert!(!Rc::ptr_eq(&scene, &c.scene));
+        // a drop straight down, seen from the front: across the screen and up it
+        c.face(Mat4::IDENTITY);
+        assert!(c.uniforms[5].1[0] > 0.0 && c.uniforms[6].1[1] > 0.0);
+        let mut s = Particles3D::snow(10).size(2.0).build(bounds, None);
+        s.face(Mat4::IDENTITY);
+        assert_eq!((s.uniforms[5].1, s.uniforms[6].1), ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]));
         // 10 particles on a 4 x 4 grid of cells
         assert_eq!(c.uniforms[3].1[2], 4.0);
     }

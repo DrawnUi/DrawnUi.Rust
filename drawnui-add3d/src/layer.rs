@@ -588,10 +588,11 @@ impl SkiaScene3D {
             let bounds = (Vec3::ZERO, Vec3::new(w, height, h + height * 1.25 * self.tilt.to_radians().cos()));
             let old = built.take();
             let b = built.insert(p.build(bounds, old));
-            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
             // x, height, ground y to the world; the lights' space is the ground's (x, y, height)
             let swap = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W);
             b.pose.iter_mut().for_each(|m| *m = ground * swap);
+            b.face(view_proj);
+            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
             items.push(render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES });
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
