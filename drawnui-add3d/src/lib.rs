@@ -211,6 +211,33 @@ const GLIDE_S: f32 = 0.3;
 const FLING_DECELERATION: f32 = 0.998;
 
 /// An outline color for the shader: sRGB, as given.
+/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowSettings {
+    pub(crate) on: bool,
+    /// How dark the floor's shadows are, 0 = no floor.
+    pub(crate) ground: f32,
+    /// 0 = hard edges, 1 = very soft.
+    pub(crate) soft: f32,
+}
+
+impl Default for ShadowSettings {
+    fn default() -> Self {
+        ShadowSettings { on: false, ground: 0.35, soft: 0.5 }
+    }
+}
+
+/// The box around `bounds` (lo, hi) moved by `m`.
+pub(crate) fn moved_bounds(m: Mat4, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for i in 0..8 {
+        let p = m.transform_point3(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
+        a = a.min(p);
+        b = b.max(p);
+    }
+    (a, b)
+}
+
 fn outline_color(c: Color) -> [f32; 4] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }
@@ -284,6 +311,7 @@ pub struct SkiaModel3D {
     outline: (f32, Color),
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
     antialias: Option<bool>,
+    shadows: ShadowSettings,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
     /// to it; drags and pinches never change it.
     home: View,
@@ -392,6 +420,7 @@ impl SkiaModel3D {
             look: Look::Lit,
             outline: (0.0, Color::BLACK),
             antialias: None,
+            shadows: ShadowSettings::default(),
             home: (20.0, 10.0, 1.0),
             glide: None,
             pinch_zoom: false,
@@ -859,9 +888,13 @@ impl SkiaModel3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let (w, h) = (size.width as f32, size.height as f32);
         let pick = self.picks.next((w, h));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
+        let shadows = self.shadows.on.then(|| {
+            let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
+            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
+        });
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -1131,6 +1164,18 @@ pub trait Model3DBuild: Sized {
     /// time stays the same.
     fn antialias(self, on: bool) -> Self;
 
+    /// Shadows (off by default): the model shadows itself and, with `ground_shadow`, a floor under
+    /// it, from the look's own light or, lit by the app (`lights`, `app_lights`), from the first
+    /// directional light and the first spot. Costs a depth pass per casting light each frame.
+    fn shadows(self, on: bool) -> Self;
+
+    /// How dark the shadow on the floor under the model is where it is full, 0 (no floor) to 1;
+    /// 0.35 by default. The floor shows nothing but shadows: whatever is behind the control stays.
+    fn ground_shadow(self, darkness: f32) -> Self;
+
+    /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
+    fn shadow_softness(self, softness: f32) -> Self;
+
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
     ///
@@ -1324,6 +1369,21 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn shadows(mut self, on: bool) -> Self {
+        self.control_mut().shadows.on = on;
+        self
+    }
+
+    fn ground_shadow(mut self, darkness: f32) -> Self {
+        self.control_mut().shadows.ground = darkness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_softness(mut self, softness: f32) -> Self {
+        self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
     fn glow_shader(self, sksl: impl Into<String>) -> Self {
         with_slot(self, Slot::Glow, sksl.into())
     }
@@ -1446,6 +1506,9 @@ pub trait Model3DSet {
 
     /// An outline around every shape, `width` points (0 = none), from now on.
     fn set_outline(&mut self, width: f32, color: Color);
+
+    /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
+    fn set_shadows(&mut self, on: bool);
 
     /// Loops the animation with this name, blending into it; false when the scene has none such.
     fn play(&mut self, name: &str) -> bool;
@@ -1597,6 +1660,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_outline(&mut self, width: f32, color: Color) {
         self.control_mut().outline = (width.max(0.0), color);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shadows(&mut self, on: bool) {
+        self.control_mut().shadows.on = on;
         self.mark(Dirty::DRAW);
     }
 

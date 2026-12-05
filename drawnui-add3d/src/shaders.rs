@@ -69,6 +69,8 @@ pub(super) struct ShaderState {
     pub(super) time: f32,
     pub(super) uniforms: Vec<(String, Vec<f32>)>,
     pub(super) images: Vec<(String, Texture3D)>,
+    /// The app's lights as set (`set_lights`), for the shadows they cast.
+    pub(super) lights: Vec<Light>,
     /// Why programs did not compile (filled after a draw or `prepare` tried them).
     error: OnceCell<String>,
     /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
@@ -83,6 +85,7 @@ impl Default for ShaderState {
             time: 0.0,
             uniforms: Vec::new(),
             images: Vec::new(),
+            lights: Vec::new(),
             error: OnceCell::new(),
             ready: Cell::new(false),
         }
@@ -121,6 +124,7 @@ impl ShaderState {
     /// The app's lights (see `lights`); none = the look's own light again.
     pub(super) fn set_lights(&mut self, lights: &[Light]) {
         let on = !lights.is_empty();
+        self.lights = lights.to_vec();
         if on != self.slots.1 {
             self.slots.1 = on;
             self.changed();

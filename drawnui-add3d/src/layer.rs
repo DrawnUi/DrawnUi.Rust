@@ -102,6 +102,7 @@ pub struct SkiaScene3D {
     outline: (f32, Color),
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
     antialias: Option<bool>,
+    shadows: super::ShadowSettings,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
 }
@@ -143,6 +144,7 @@ impl SkiaScene3D {
             look: super::Look::Lit,
             outline: (0.0, Color::BLACK),
             antialias: None,
+            shadows: super::ShadowSettings::default(),
             shaders: ShaderState::default(),
         };
         let mut build = Build::new(layer);
@@ -270,6 +272,24 @@ impl SkiaScene3D {
     fn field_space(&self, o: &Object) -> Mat4 {
         let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         Mat4::from_translation(Vec3::new(o.x, o.y, 0.0)) * swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians())) * Mat4::from_translation(-Vec3::new(o.x, -o.y, o.y))
+    }
+
+    /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`
+    /// without objects.
+    fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for (_, o) in objects {
+            let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        let (_, o) = objects.first()?;
+        let own = self.field_space(o).transform_vector3(Vec3::from(render::OWN_LIGHT));
+        // A ground point (x, y) is where an object standing there has its foot: the world point
+        // (x, -y, y); height goes along an object's tilted up.
+        let t = self.tilt.to_radians();
+        let ground_to_world = Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(0.0, -1.0, 1.0, 0.0), glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0), glam::Vec4::W);
+        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size))
     }
 
     /// Every node's world matrix of an object, its place included.
@@ -519,7 +539,8 @@ impl SkiaScene3D {
             .collect();
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
+        let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         self.picks.after_draw(
@@ -564,6 +585,18 @@ pub trait Scene3DBuild: Sized {
 
     /// Smooth edges for this layer only, on or off (see `Model3DBuild::antialias`).
     fn antialias(self, on: bool) -> Self;
+
+    /// Shadows (off by default): objects shadow each other and, with `ground_shadow`, the ground
+    /// they stand on, from the look's own light or the app's first directional light and first
+    /// spot (see `Model3DBuild::shadows`).
+    fn shadows(self, on: bool) -> Self;
+
+    /// How dark full shadows on the ground are, 0 (none) to 1; 0.35 by default. The ground shows
+    /// nothing but shadows: the 2D field under the layer stays as it is.
+    fn ground_shadow(self, darkness: f32) -> Self;
+
+    /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
+    fn shadow_softness(self, softness: f32) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
@@ -624,6 +657,21 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn antialias(mut self, on: bool) -> Self {
         self.control_mut().antialias = Some(on);
+        self
+    }
+
+    fn shadows(mut self, on: bool) -> Self {
+        self.control_mut().shadows.on = on;
+        self
+    }
+
+    fn ground_shadow(mut self, darkness: f32) -> Self {
+        self.control_mut().shadows.ground = darkness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_softness(mut self, softness: f32) -> Self {
+        self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
         self
     }
 
@@ -695,6 +743,9 @@ pub trait Scene3DSet {
 
     /// An outline around every shape, `width` points (0 = none), from now on.
     fn set_outline(&mut self, width: f32, color: Color);
+
+    /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
+    fn set_shadows(&mut self, on: bool);
 
     /// Places an object made of `model` (a name given to `model`), standing at (x, y) of the layer
     /// in points, `size` points tall; it loops its model's first animation. The same name replaces
@@ -776,6 +827,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_outline(&mut self, width: f32, color: Color) {
         self.control_mut().outline = (width.max(0.0), color);
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_shadows(&mut self, on: bool) {
+        self.control_mut().shadows.on = on;
         self.mark(Dirty::DRAW);
     }
 

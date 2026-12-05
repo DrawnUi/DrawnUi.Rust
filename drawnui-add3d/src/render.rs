@@ -45,7 +45,106 @@ pub(super) struct Style<'a> {
     /// A point to pick on the GPU after the frame: what a movement slot moved is where the GPU
     /// drew it, not where the CPU ray finds it. See `take_picks`.
     pub(super) pick: Option<PickRequest>,
+    /// Shadows cast by the lights (`shadows(true)`), with the floor that shows them.
+    pub(super) shadows: Option<Shadows>,
 }
+
+/// Lights casting shadows at most, per control: the first sun and the first spot.
+pub(super) const MAX_CASTERS: usize = 2;
+
+/// A control's shadows: the lights casting them, how soft their edges are, and the floor under the
+/// objects that shows only their shadows. Everything in field space (the lights' space), where every
+/// object of a layer stands on one ground, however each is tilted toward the viewer.
+pub(super) struct Shadows {
+    pub(super) casters: Vec<Caster>,
+    /// The side of each depth map, texels: about 1.5 per pixel of the control, 512 to 2048.
+    pub(super) map: i32,
+    /// Edge softness: the depth map read at 4 x 4 points this many texels apart.
+    pub(super) soft: f32,
+    /// The floor's darkness under a full shadow (0 = no floor), its corners in field space, and
+    /// field space to the world the camera sees, for points of the floor.
+    pub(super) ground: f32,
+    pub(super) ground_quad: [glam::Vec3; 4],
+    pub(super) ground_to_world: Mat4,
+}
+
+/// A light casting shadows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Caster {
+    /// Its index among the app's lights as the light library counts them (`Sky` not counted);
+    /// -1 = the look's own key light.
+    pub(super) light: i32,
+    /// Field space to its depth map's clip space.
+    pub(super) view_proj: Mat4,
+    /// How far a point moves along its normal before the test, field units: about a texel and a
+    /// half of the map there, so a surface does not shadow itself in stripes.
+    pub(super) bias: f32,
+}
+
+/// The shadows of objects within `bounds` (field space) lit by `lights` (field space; empty = the
+/// look's own key light, `own_light` toward it): a shadow map for the first directional light and
+/// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none.
+pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, ground: f32, ground_to_world: Mat4, size: ISize) -> Shadows {
+    use drawnui::lights::Light;
+    use glam::Vec3;
+    let (lo, hi) = bounds;
+    let center = (lo + hi) * 0.5;
+    let radius = ((hi - lo).length() * 0.5).max(1e-4);
+    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, 2048);
+    let bias = |extent: f32| extent / map as f32 * 1.5;
+    let up = |d: Vec3| if d.z.abs() < 0.95 { Vec3::Z } else { Vec3::Y };
+    let sun = |to_light: Vec3, light: i32| {
+        let l = to_light.normalize_or(Vec3::Z);
+        let view = Mat4::look_at_rh(center + l * radius * 3.0, center, up(l));
+        // Deep enough to reach the floor where long shadows fall.
+        Caster { light, view_proj: Mat4::orthographic_rh_gl(-radius, radius, -radius, radius, radius * 0.5, radius * 14.0) * view, bias: bias(2.0 * radius) }
+    };
+    let spot = |position: Vec3, direction: Vec3, range: f32, outer: f32, light: i32| {
+        let d = direction.normalize_or(-Vec3::Z);
+        let distance = (center - position).length();
+        let far = if range > 0.0 { range } else { distance + radius * 8.0 };
+        let near = (far * 0.002).max(radius * 0.01);
+        let fov = (outer * 2.0 + 4.0).clamp(10.0, 160.0).to_radians();
+        let view = Mat4::look_at_rh(position, position + d, up(d));
+        Caster { light, view_proj: Mat4::perspective_rh_gl(fov, 1.0, near, far) * view, bias: bias(2.0 * distance.max(radius) * (fov * 0.5).tan()) }
+    };
+    let mut casters = Vec::new();
+    let (mut have_sun, mut have_spot, mut index) = (false, false, 0);
+    for light in lights {
+        if index == drawnui::lights::MAX_LIGHTS as i32 {
+            break;
+        }
+        match *light {
+            Light::Sky { .. } => continue,
+            Light::Directional { direction, .. } if !have_sun => {
+                have_sun = true;
+                casters.push(sun(-Vec3::from(direction), index));
+            }
+            Light::Spot { position, direction, range, outer, .. } if !have_spot => {
+                have_spot = true;
+                casters.push(spot(Vec3::from(position), Vec3::from(direction), range, outer, index));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if lights.is_empty() {
+        casters.push(sun(own_light, -1));
+    }
+    let (x, y, z, r) = (center.x, center.y, lo.z, radius * 6.0);
+    Shadows {
+        casters,
+        map,
+        // Reads up to 3 texels apart stay smooth (each is itself a 2 x 2 comparison); farther, steps show.
+        soft: 0.5 + 2.5 * soft.clamp(0.0, 1.0),
+        ground,
+        ground_quad: [Vec3::new(x - r, y - r, z), Vec3::new(x + r, y - r, z), Vec3::new(x + r, y + r, z), Vec3::new(x - r, y + r, z)],
+        ground_to_world,
+    }
+}
+
+/// The look's own key light, toward it, in world space (the GL program's `u_light`).
+pub(super) const OWN_LIGHT: [f32; 3] = [0.4, 0.8, 0.6];
 
 /// A point to pick (pixels from the control's corner) and the control's tag for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,6 +343,9 @@ mod gl {
         /// With `antialias`: the multisampled frame drawn into, its color and depth buffers, its
         /// samples and size; resolved into `color` after each draw.
         msaa: Option<Msaa>,
+        /// With shadows: per casting light, a frame and its depth texture, and their side.
+        shadow_maps: Vec<(u32, u32)>,
+        shadow_map_size: i32,
     }
 
     struct Msaa {
@@ -267,6 +369,8 @@ uniform mat4 u_joints[64];
 uniform bool u_skinned;
 uniform float u_outline;
 uniform vec2 u_viewport;
+uniform highp int u_pick;
+uniform highp mat4 u_field;
 out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
@@ -293,6 +397,8 @@ void main() {
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
     gl_Position = u_view_proj * world;
+    // A shadow map: the point in field space, seen from the light (`u_view_proj` there).
+    if (u_pick == 3) { gl_Position = u_view_proj * (u_field * world); return; }
     if (u_outline > 0.0) {
         // The outline pass: the back faces pushed out along their smoothed normals (one per
         // position, so hard edges do not split), a fixed number of pixels on screen.
@@ -304,7 +410,75 @@ void main() {
     }
 }";
 
-    const FS: &str = "#version 300 es
+    /// Shadow maps read by a surface or the floor: up to `MAX_CASTERS`, each with field space to its
+    /// map, the app light it belongs to (-1 = the look's own) and its bias; edges softened by reading
+    /// 4 x 4 points `u_shadow_soft` texels apart, each a hardware 2 x 2 comparison.
+    macro_rules! shadow_glsl {
+        () => {
+            "
+uniform int u_shadow_count;
+uniform highp mat4 u_shadow_vp[2];
+uniform int u_shadow_light[2];
+uniform highp float u_shadow_bias[2];
+uniform float u_shadow_soft;
+uniform highp sampler2DShadow u_shadow0;
+uniform highp sampler2DShadow u_shadow1;
+float dui_shadow_map(int s, highp vec3 fp, vec3 fn) {
+    highp vec4 c = u_shadow_vp[s] * vec4(fp + fn * u_shadow_bias[s], 1.0);
+    if (c.w <= 0.0) return 1.0;
+    highp vec3 p = c.xyz / c.w * 0.5 + 0.5;
+    if (p.z >= 1.0 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) return 1.0;
+    highp vec2 step = u_shadow_soft / vec2(textureSize(u_shadow0, 0));
+    float sum = 0.0;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            highp vec3 q = vec3(p.xy + (vec2(float(x), float(y)) - 1.5) * step, p.z);
+            sum += s == 0 ? texture(u_shadow0, q) : texture(u_shadow1, q);
+        }
+    }
+    return sum / 16.0;
+}
+// How much of light `light` (-1 = the look's own) reaches field point `fp` with normal `fn`.
+float dui_light_shadow(int light, highp vec3 fp, vec3 fn) {
+    float k = 1.0;
+    for (int s = 0; s < 2; s++) {
+        if (s >= u_shadow_count) break;
+        if (u_shadow_light[s] == light) k = dui_shadow_map(s, fp, fn);
+    }
+    return k;
+}
+"
+        };
+    }
+
+    /// The floor under a control's objects that shows only their shadows (`Shadows::ground`):
+    /// field-space corners in, black out as dark as the shadow there.
+    const GROUND_VS: &str = "#version 300 es
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_view_proj;
+uniform mat4 u_ground_to_world;
+out vec3 v_field;
+void main() {
+    v_field = a_pos;
+    gl_Position = u_view_proj * (u_ground_to_world * vec4(a_pos, 1.0));
+}";
+
+    const GROUND_FS: &str = concat!("#version 300 es
+precision highp float;
+in vec3 v_field;
+uniform float u_ground;
+out vec4 o_color;
+", shadow_glsl!(), "
+void main() {
+    float k = 1.0;
+    for (int s = 0; s < 2; s++) {
+        if (s >= u_shadow_count) break;
+        k = min(k, dui_shadow_map(s, v_field, vec3(0.0, 0.0, 1.0)));
+    }
+    o_color = vec4(0.0, 0.0, 0.0, (1.0 - k) * u_ground);
+}");
+
+    const FS: &str = concat!("#version 300 es
 precision mediump float;
 in vec3 v_nrm;
 in vec3 v_pos;
@@ -318,10 +492,11 @@ uniform vec3 u_light;
 uniform int u_look;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
-uniform mat4 u_field;
-uniform int u_pick;
+uniform highp mat4 u_field;
+uniform highp int u_pick;
 uniform float u_pick_id;
 out vec4 o_color;
+", shadow_glsl!(), "
 //DUI_SLOTS
 void main() {
     if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
@@ -345,6 +520,7 @@ void main() {
     c.a *= dui_alpha(v_uv * u_shader_size).a;
 #endif
     if (c.a < 0.02) discard;
+    if (u_pick == 3) { o_color = vec4(0.0); return; }
     // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
     // the texture coordinate and the normal's x; then the point and the normal's y.
     if (u_pick > 0) {
@@ -358,6 +534,7 @@ void main() {
     n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
 #endif
     float sun = max(dot(n, u_light), 0.0);
+    if (u_shadow_count > 0) sun *= dui_light_shadow(-1, (u_field * vec4(v_pos, 1.0)).xyz, normalize(mat3(u_field) * n));
     float sky = 0.5 + 0.5 * n.y;
     vec3 lit;
 #ifdef DUI_LIGHTS
@@ -390,7 +567,7 @@ void main() {
 #else
     o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
 #endif
-}";
+}");
 
     /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
     /// are renamed around it (`shaders::slot_code`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
@@ -459,7 +636,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         let mut own = Vec::new();
         let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own)).collect();
         if lights {
-            code.push_str(&shaders::library_code(super::super::lights::LIGHTS_SKSL, &mut own));
+            // The library's shadow hook (1 in 2D) reads this surface's shadow maps.
+            let lib = drawnui::lights::LIGHTS_SKSL.replacen(drawnui::lights::LIGHT_SHADOW_SKSL, "float lightShadow(int i, float3 position) { return dui_light_shadow(i, position, normalize(mat3(u_field) * v_nrm)); }", 1);
+            code.push_str(&shaders::library_code(&lib, &mut own));
         }
         let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
         if lights {
@@ -780,6 +959,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     }
 
     gl_api! {
+        fn glPolygonOffset(factor: f32, units: f32);
+        fn glDrawArrays(mode: u32, first: i32, count: i32);
+        fn glDrawBuffers(n: i32, buffers: *const u32);
+        fn glDeleteTextures(n: i32, textures: *const u32);
         fn glCreateShader(kind: u32) -> u32;
         fn glShaderSource(shader: u32, count: i32, strings: *const *const u8, lengths: *const i32);
         fn glCompileShader(shader: u32);
@@ -874,6 +1057,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     const COLOR_BUFFER_BIT: u32 = 0x4000;
     const NEAREST: u32 = 0x2600;
     const DEPTH_TEST: u32 = 0x0B71;
+    const POLYGON_OFFSET_FILL: u32 = 0x8037;
     const CULL_FACE: u32 = 0x0B44;
     const BLEND: u32 = 0x0BE2;
     const SCISSOR_TEST: u32 = 0x0C11;
@@ -992,6 +1176,14 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         material_image: i32,
         material_image_resolution: i32,
         mouse: i32,
+        /// The shadow maps a surface reads (`shadow_glsl!`).
+        shadow_count: i32,
+        shadow_vp: i32,
+        shadow_light: i32,
+        shadow_bias: i32,
+        shadow_soft: i32,
+        shadow0: i32,
+        shadow1: i32,
     }
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
@@ -1023,6 +1215,11 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         epoch: u32,
         program: u32,
         uniforms: Uniforms,
+        /// The shadow floor's program, made the first time a control asks for one.
+        ground: Option<Ground>,
+        /// A 1 x 1 compared depth texture on the shadow units when no map is there: a shadow sampler
+        /// must always find a depth texture (WebGL refuses the draw otherwise, read or not).
+        no_shadow: u32,
         /// Programs with SkSL slots, by their texts; `Err` = why it did not compile.
         slotted: HashMap<Slots, Result<SlotProgram, String>>,
         // ponytail: a model whose scene is gone keeps its GL objects until the context goes; delete
@@ -1194,6 +1391,13 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 material_image: loc("iMaterialImage"),
                 material_image_resolution: loc("iMaterialImageResolution"),
                 mouse: loc("iMouse"),
+                shadow_count: loc("u_shadow_count"),
+                shadow_vp: loc("u_shadow_vp"),
+                shadow_light: loc("u_shadow_light"),
+                shadow_bias: loc("u_shadow_bias"),
+                shadow_soft: loc("u_shadow_soft"),
+                shadow0: loc("u_shadow0"),
+                shadow1: loc("u_shadow1"),
             }
         }
     }
@@ -1386,6 +1590,97 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     }
 
     /// The context's GL objects, made at its first use (a new context after a GPU reset).
+    /// The shadow floor's program (`GROUND_VS`, `GROUND_FS`) and its four corners' buffer.
+    struct Ground {
+        program: u32,
+        uniforms: Uniforms,
+        to_world: i32,
+        darkness: i32,
+        vao: u32,
+        vbo: u32,
+    }
+
+    fn ground_program() -> Ground {
+        // SAFETY: as `compile`; the vertex array is unbound again before returning.
+        unsafe {
+            let (vs, fs) = (check(compile(0x8B31, GROUND_VS)), check(compile(0x8B30, GROUND_FS)));
+            let program = glCreateProgram();
+            glAttachShader(program, vs);
+            glAttachShader(program, fs);
+            glLinkProgram(program);
+            let (mut vao, mut vbo) = (0, 0);
+            glGenVertexArrays(1, &mut vao);
+            glGenBuffers(1, &mut vbo);
+            glBindVertexArray(vao);
+            glBindBuffer(ARRAY_BUFFER, vbo);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 3, FLOAT, 0, 12, 0);
+            glBindVertexArray(0);
+            glBindBuffer(ARRAY_BUFFER, 0);
+            Ground { program, uniforms: uniforms(program), to_world: location(program, "u_ground_to_world"), darkness: location(program, "u_ground"), vao, vbo }
+        }
+    }
+
+    /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
+    /// comparison per read), and the frame drawing into it.
+    fn shadow_map(size: i32) -> (u32, u32) {
+        let depth = depth_texture(size);
+        let mut frame = 0;
+        // SAFETY: as `shader`; the frame is left bound, the caller binds its own next.
+        unsafe {
+            glGenFramebuffers(1, &mut frame);
+            glBindFramebuffer(FRAMEBUFFER, frame);
+            glFramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, depth, 0);
+            // Depth only: no color to draw into (desktop GL calls a frame without one incomplete otherwise).
+            glDrawBuffers(1, [0u32].as_ptr());
+        }
+        (frame, depth)
+    }
+
+    /// A `size` square depth texture that `texture()` compares, linear: unbound again after.
+    fn depth_texture(size: i32) -> u32 {
+        let mut depth = 0;
+        // SAFETY: as `shader`.
+        unsafe {
+            glGenTextures(1, &mut depth);
+            glBindTexture(TEXTURE_2D, depth);
+            glTexImage2D(TEXTURE_2D, 0, DEPTH_COMPONENT24 as i32, size, size, 0, 0x1902, UNSIGNED_INT, std::ptr::null());
+            glTexParameteri(TEXTURE_2D, 0x2801, 0x2601); // MIN_FILTER LINEAR
+            glTexParameteri(TEXTURE_2D, 0x2800, 0x2601); // MAG_FILTER LINEAR
+            glTexParameteri(TEXTURE_2D, 0x2802, 0x812F); // WRAP_S CLAMP_TO_EDGE
+            glTexParameteri(TEXTURE_2D, 0x2803, 0x812F); // WRAP_T CLAMP_TO_EDGE
+            glTexParameteri(TEXTURE_2D, 0x884C, 0x884E); // COMPARE_MODE COMPARE_REF_TO_TEXTURE
+            glTexParameteri(TEXTURE_2D, 0x884D, 0x0203); // COMPARE_FUNC LEQUAL
+            glBindTexture(TEXTURE_2D, 0);
+        }
+        depth
+    }
+
+    /// The shadow maps a program reads (units `SHADOW_UNIT` and after); none = no shadows.
+    unsafe fn shadow_uniforms(u: &Uniforms, shadows: Option<&Shadows>) {
+        let casters = shadows.map_or(&[][..], |s| &s.casters[..]);
+        // SAFETY: as `shader`; locations of the program in use (-1 = not read: ignored).
+        unsafe {
+            glUniform1i(u.shadow_count, casters.len() as i32);
+            glUniform1i(u.shadow0, SHADOW_UNIT as i32);
+            glUniform1i(u.shadow1, SHADOW_UNIT as i32 + 1);
+            if let Some(s) = shadows.filter(|_| !casters.is_empty()) {
+                let n = casters.len() as i32;
+                let vp: Vec<f32> = casters.iter().flat_map(|c| c.view_proj.to_cols_array()).collect();
+                let light: Vec<i32> = casters.iter().map(|c| c.light).collect();
+                let bias: Vec<f32> = casters.iter().map(|c| c.bias).collect();
+                glUniformMatrix4fv(u.shadow_vp, n, 0, vp.as_ptr());
+                glUniform1iv(u.shadow_light, n, light.as_ptr());
+                glUniform1fv(u.shadow_bias, n, bias.as_ptr());
+                glUniform1f(u.shadow_soft, s.soft);
+            }
+        }
+    }
+
+    /// The first texture unit of the shadow maps: above the material's, the slots' children and
+    /// `iMaterialImage` (GL ES 3 has 16 for a fragment shader).
+    const SHADOW_UNIT: u32 = 14;
+
     fn context(slot: &mut Option<Context>, epoch: u32) -> &mut Context {
         if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
             *slot = None;
@@ -1393,7 +1688,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false }
+            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false }
         })
     }
 
@@ -1542,7 +1837,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None }
+            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0 }
         });
         if target.size != size {
             // SAFETY: as `shader`.
@@ -1687,12 +1982,15 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     }
                 }
             }
+            if style.shadows.as_ref().is_some_and(|s| s.ground > 0.0) && context.ground.is_none() {
+                context.ground = Some(ground_program());
+            }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
         let (resolved, color) = ensure_target(target, epoch, size);
         let msaa = ensure_msaa(target, style.samples, size);
         let frame = msaa.unwrap_or(resolved);
-        let light = Vec3::new(0.4, 0.8, 0.6).normalize();
+        let light = Vec3::from(super::OWN_LIGHT).normalize();
         CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
             let shaders = &style.shaders;
@@ -1740,6 +2038,11 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     let texture = shaders.images.get(k as usize).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
                     glBindTexture(TEXTURE_2D, texture);
                 }
+                for k in 0..MAX_CASTERS as u32 {
+                    glActiveTexture(TEXTURE0 + SHADOW_UNIT + k);
+                    unbind_sampler(SHADOW_UNIT + k);
+                    glBindTexture(TEXTURE_2D, context.no_shadow);
+                }
                 glActiveTexture(TEXTURE0);
                 unbind_sampler(0);
                 // A program put in use: what it reads for the whole draw the first time (a program
@@ -1765,13 +2068,17 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     glUniform1i(u.look, style.look as i32);
                     glUniform2f(u.viewport, size.width as f32, size.height as f32);
                     glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
+                    shadow_uniforms(u, style.shadows.as_ref().filter(|_| pick == 0));
                     if let Some(p) = p {
                         slot_inputs(p, shaders, image_size, units);
                     }
                 };
                 let mut joints = vec![0f32; MAX_JOINTS * 16];
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
-                let passes: &[(bool, bool)] = if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
+                let passes: &[(bool, bool)] = if pick == 3 {
+                    // A shadow map: what blocks the light, opaque surfaces only.
+                    &[(false, false)]
+                } else if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
                 for &(outline_pass, pass_blend) in passes {
                     // The first surface of the pass puts its program in use.
                     let mut current = None::<u32>;
@@ -1879,7 +2186,60 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     }
                 }
                 };
+                // Shadows first: each casting light's depth map, the objects seen from the light.
+                let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
+                if let Some(map) = style.shadows.as_ref().filter(|_| !casters.is_empty()).map(|s| s.map) {
+                    let t = target.as_mut().expect("made above");
+                    if t.shadow_map_size != map {
+                        for (frame, depth) in t.shadow_maps.drain(..) {
+                            glDeleteFramebuffers(1, &frame);
+                            glDeleteTextures(1, &depth);
+                        }
+                        t.shadow_map_size = map;
+                    }
+                    while t.shadow_maps.len() < casters.len() {
+                        t.shadow_maps.push(shadow_map(map));
+                    }
+                    glColorMask(0, 0, 0, 0);
+                    glEnable(POLYGON_OFFSET_FILL);
+                    glPolygonOffset(1.5, 4.0);
+                    for (c, &(fbo, _)) in casters.iter().zip(&t.shadow_maps) {
+                        glBindFramebuffer(FRAMEBUFFER, fbo);
+                        glViewport(0, 0, map, map);
+                        glClear(0x0100);
+                        run(c.view_proj, 3, &mut Vec::new());
+                    }
+                    glDisable(POLYGON_OFFSET_FILL);
+                    glColorMask(1, 1, 1, 1);
+                    glBindFramebuffer(FRAMEBUFFER, frame);
+                    glViewport(0, 0, size.width, size.height);
+                    for (k, &(_, depth)) in t.shadow_maps.iter().take(casters.len()).enumerate() {
+                        glActiveTexture(TEXTURE0 + SHADOW_UNIT + k as u32);
+                        unbind_sampler(SHADOW_UNIT + k as u32);
+                        glBindTexture(TEXTURE_2D, depth);
+                    }
+                    glActiveTexture(TEXTURE0);
+                }
                 run(view_proj, 0, &mut Vec::new());
+                // The floor showing the shadows, over what is drawn, under nothing that stands on it.
+                if let (Some(s), Some(g)) = (style.shadows.as_ref().filter(|s| s.ground > 0.0 && !s.casters.is_empty()), context.ground.as_ref()) {
+                    glUseProgram(g.program);
+                    glUniformMatrix4fv(g.uniforms.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
+                    glUniformMatrix4fv(g.to_world, 1, 0, s.ground_to_world.to_cols_array().as_ptr());
+                    glUniform1f(g.darkness, s.ground);
+                    shadow_uniforms(&g.uniforms, Some(s));
+                    let quad: Vec<f32> = s.ground_quad.iter().flat_map(|v| v.to_array()).collect();
+                    glBindVertexArray(g.vao);
+                    glBindBuffer(ARRAY_BUFFER, g.vbo);
+                    glBufferData(ARRAY_BUFFER, (quad.len() * 4) as isize, quad.as_ptr().cast(), 0x88E8); // DYNAMIC_DRAW
+                    glEnable(BLEND);
+                    glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+                    glDepthMask(0);
+                    glDisable(CULL_FACE);
+                    glDrawArrays(0x0006, 0, 4); // TRIANGLE_FAN
+                    glDepthMask(1);
+                    glDisable(BLEND);
+                }
                 let target = target.as_mut().expect("made above");
                 // A pick read earlier: answered once the GPU has its pixels (never waited for).
                 if let Some(p) = &target.pending
@@ -1937,6 +2297,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);
                 }
+                for k in 0..MAX_CASTERS as u32 {
+                    glActiveTexture(TEXTURE0 + SHADOW_UNIT + k);
+                    glBindTexture(TEXTURE_2D, 0);
+                }
                 glActiveTexture(TEXTURE0);
                 glBindTexture(TEXTURE_2D, 0);
                 glUseProgram(0);
@@ -1962,3 +2326,42 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metal;
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+    use drawnui::lights::Light;
+    use drawnui::skia::Color;
+    use glam::Vec3;
+
+    fn bounds() -> (Vec3, Vec3) {
+        (Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 2.0))
+    }
+
+    #[test]
+    fn the_first_sun_and_the_first_spot_cast_counted_as_the_light_library_counts() {
+        let spot = Light::Spot { position: [0.0, 0.0, 5.0], direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0, range: 0.0, inner: 20.0, outer: 30.0 };
+        let sun = Light::Directional { direction: [0.3, 0.2, -1.0], color: Color::WHITE, intensity: 1.0 };
+        let lights = [Light::Sky { top: Color::WHITE, bottom: Color::BLACK }, Light::Point { position: [0.0; 3], color: Color::WHITE, intensity: 1.0, range: 0.0 }, spot, sun, sun, spot];
+        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, 0.35, Mat4::IDENTITY, ISize::new(300, 200));
+        // Sky is not counted: point 0, spot 1, sun 2; the second sun and spot cast nothing.
+        assert_eq!(s.casters.iter().map(|c| c.light).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(s.map, 512);
+        // The objects' center lands inside each map.
+        for c in &s.casters {
+            let p = c.view_proj * Vec3::new(0.0, 0.0, 1.0).extend(1.0);
+            let p = p.truncate() / p.w;
+            assert!(p.abs().max_element() < 1.0, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
+        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900));
+        assert_eq!(s.casters.len(), 1);
+        assert_eq!(s.casters[0].light, -1);
+        assert_eq!(s.map, 2048);
+        // The floor sits under the lowest point.
+        assert!(s.ground_quad.iter().all(|v| v.z == 0.0));
+    }
+}
