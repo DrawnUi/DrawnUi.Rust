@@ -608,6 +608,57 @@ fn write_binding(out: &mut [u8], b: &shaders::Binding, values: &[f32]) {
     }
 }
 
+/// The one thread that compiles slot programs, off the thread that draws: a program is built
+/// while the app lays out and the frames before it is ready leave its objects out, as the GL
+/// worker does. One thread, not one per program: a page with a dozen slot texts would otherwise
+/// start a dozen compiles at once.
+struct Worker {
+    jobs: std::sync::mpsc::Sender<Job>,
+    done: std::sync::Arc<Mutex<Vec<(u64, Result<SlotProgram, String>)>>>,
+}
+
+/// One program to compile: its number, the device, its MSL and where its uniforms go.
+struct Job {
+    id: u64,
+    device: Retained<Device>,
+    source: String,
+    layout: SlotLayout,
+}
+
+static WORKER: std::sync::OnceLock<Worker> = std::sync::OnceLock::new();
+
+fn worker() -> &'static Worker {
+    WORKER.get_or_init(|| {
+        let (jobs, take) = std::sync::mpsc::channel::<Job>();
+        let done = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let out = done.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = take.recv() {
+                let built = match Pipelines::new(&job.device, &job.source) {
+                    Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
+                    Err(log) => {
+                        eprintln!("SkiaModel3D SkSL: {log}");
+                        Err(log)
+                    }
+                };
+                let Ok(mut out) = out.lock() else { break };
+                out.push((job.id, built));
+            }
+        });
+        Worker { jobs, done }
+    })
+}
+
+thread_local! {
+    /// See `super::waiting`: the last draw left objects out, their programs still being built.
+    static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The last `draw` left objects out: their programs are still being built on the worker.
+pub(in super::super) fn waiting() -> bool {
+    WAITING.get()
+}
+
 static START: Once = Once::new();
 static STARTED: Mutex<Option<JoinHandle<Option<Program>>>> = Mutex::new(None);
 
@@ -638,6 +689,9 @@ pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
             *slot = Context::new(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
+            // Also where a control that is not drawing takes in what the worker finished: a
+            // hidden model would otherwise wait for a frame that never comes.
+            context.poll_building();
             context.slot_program(slots);
         }
     });
@@ -693,6 +747,10 @@ struct Context {
     blank_child: Texture,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     slotted: HashMap<Slots, Result<SlotProgram, String>>,
+    /// Programs the worker is still compiling, by the number it will answer with.
+    building: HashMap<Slots, u64>,
+    /// The number of the next program handed to the worker.
+    next_job: u64,
     /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
     color_textures: HashMap<[u8; 4], Texture>,
     // ponytail: a model whose scene is gone keeps its buffers until the context goes, as on WebGL.
@@ -833,6 +891,8 @@ impl Context {
             blank,
             blank_child,
             slotted: HashMap::new(),
+            building: HashMap::new(),
+            next_job: 0,
             color_textures: HashMap::new(),
             models: HashMap::new(),
             images: HashMap::new(),
@@ -843,14 +903,48 @@ impl Context {
         &self.program.device
     }
 
-    /// The program of these slots, built the first time they are drawn or prepared. Nothing for
-    /// slots that are empty: those surfaces draw through the plain program.
+    /// The program of these slots, handed to the worker the first time they are drawn or
+    /// prepared. Nothing for slots that are empty: those surfaces draw through the plain program.
+    /// The MSL is written here, where the slots' text lives; only the compile goes to the worker.
     fn slot_program(&mut self, slots: &Slots) {
-        if slots.is_empty() || self.slotted.contains_key(slots) {
+        if slots.is_empty() || self.slotted.contains_key(slots) || self.building.contains_key(slots) {
             return;
         }
-        let built = SlotProgram::new(self.device(), slots);
-        self.slotted.insert(slots.clone(), built);
+        let (source, layout) = slot_sources(slots);
+        let id = self.next_job;
+        self.next_job += 1;
+        let job = Job { id, device: self.program.device.clone(), source, layout };
+        match worker().jobs.send(job) {
+            Ok(()) => {
+                self.building.insert(slots.clone(), id);
+            }
+            // No worker (it stopped): compile here rather than never draw the slots.
+            Err(job) => {
+                let job = job.0;
+                let built = match Pipelines::new(&job.device, &job.source) {
+                    Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
+                    Err(log) => Err(log),
+                };
+                self.slotted.insert(slots.clone(), built);
+            }
+        }
+    }
+
+    /// Programs the worker finished become the context's, with the compiler's text for any that
+    /// did not build.
+    fn poll_building(&mut self) {
+        if self.building.is_empty() {
+            return;
+        }
+        let Ok(mut done) = worker().done.lock() else { return };
+        if done.is_empty() {
+            return;
+        }
+        for (id, built) in done.drain(..) {
+            let Some(slots) = self.building.iter().find(|(_, at)| **at == id).map(|(s, _)| s.clone()) else { continue };
+            self.building.remove(&slots);
+            self.slotted.insert(slots, built);
+        }
     }
 
     /// `iMaterialImage` on a surface without a texture reads a 1 x 1 of the color it draws.
@@ -1039,6 +1133,8 @@ struct Pass<'a> {
     style: &'a Style<'a>,
     /// The samples a pixel the frame draws with (1 = none); a pick always draws with one.
     samples: usize,
+    /// Per item: its program is still being built, so it is not drawn this frame.
+    waiting: Vec<bool>,
 }
 
 impl<'a> Pass<'a> {
@@ -1097,6 +1193,9 @@ impl<'a> Pass<'a> {
             let mut current: Option<*const SlotProgram> = None;
             let mut started = false;
             for (n, (item, gpu_model)) in self.items.iter().zip(self.models).enumerate() {
+                if self.waiting.get(n).copied().unwrap_or(false) {
+                    continue;
+                }
                 let scene = item.scene;
                 for (i, node) in scene.nodes.iter().enumerate() {
                     let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
@@ -1246,6 +1345,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             *slot = Context::new(gpu, epoch);
         }
         let context = slot.as_mut()?;
+        context.poll_building();
         for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
             context.image(image);
         }
@@ -1280,6 +1380,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         };
         let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
         let base = slotted(&slots);
+        // Objects whose programs the worker is still building are left out until they are, so a
+        // surface is never drawn plain for a frame or two and then with its slots.
+        let building = |s: &Slots| !context.building.is_empty() && context.building.contains_key(s);
+        let all_wait = building(&slots);
+        let waiting: Vec<bool> = items
+            .iter()
+            .map(|item| all_wait || (!context.building.is_empty() && item.materials.iter().any(|m| !m.shaders.is_empty() && building(&slots.with(&m.shaders)))))
+            .collect();
+        WAITING.set(waiting.contains(&true));
         // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
         let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
         let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
@@ -1290,7 +1399,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
             base.into_iter().chain(programs.iter().flatten().flatten().copied()).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, samples: samples.max(1) };
+        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, samples: samples.max(1), waiting };
 
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         let mut frame = Frame {
@@ -1480,6 +1589,30 @@ mod tests {
         assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
         pipelines.get(&device, false, 2);
         assert_eq!(pipelines.sets.borrow().len(), made);
+    }
+
+    /// The worker compiles a program off the thread that draws and hands it back by its number.
+    #[test]
+    fn the_worker_builds_a_program_off_the_frame() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let (source, layout) = slot_sources(&demo_slots());
+        let children = layout.children.clone();
+        worker().jobs.send(Job { id: 7, device, source, layout }).expect("the worker takes the job");
+        let waited = std::time::Instant::now();
+        let built = loop {
+            // One lock, dropped before the next turn: the worker needs it to answer.
+            let taken = {
+                let mut done = worker().done.lock().expect("the worker is alive");
+                done.iter().position(|(id, _)| *id == 7).map(|at| done.remove(at).1)
+            };
+            if let Some(built) = taken {
+                break built;
+            }
+            assert!(waited.elapsed() < std::time::Duration::from_secs(30), "the worker did not answer");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let program = built.expect("every slot compiles");
+        assert_eq!(program.layout.children, children, "the layout comes back with the program");
     }
 
     /// A slot that does not compile hands back the compiler's text, so a control shows the message

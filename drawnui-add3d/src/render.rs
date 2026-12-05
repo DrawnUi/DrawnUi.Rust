@@ -138,7 +138,7 @@ pub(super) fn waiting() -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     return gl::WAITING.get();
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    false
+    return metal::waiting();
 }
 
 /// Samples for smooth edges at `asked` (0, 2, 4), at most what the device has; 0 = none.
