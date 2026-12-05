@@ -13,6 +13,7 @@ mod bakes;
 mod control;
 pub mod effects;
 pub mod controls;
+pub mod lights;
 mod fonts;
 mod gestures;
 mod gpu;
@@ -52,6 +53,7 @@ pub use waker::Waker;
 
 /// Everything an app needs: `use drawnui::prelude::*;`
 pub mod prelude {
+    pub use crate::lights::{LIGHTS_SKSL, Light, ShaderLights};
     pub use crate::controls::backdrop::{BackdropBuild, BackdropSet, SkiaBackdrop};
     pub use crate::controls::shader_carousel::{CarouselTransition, ShaderCarouselBuild, ShaderCarouselSet, SkiaShaderCarousel};
     pub use crate::controls::button::{ButtonBuild, ButtonLook, ButtonSet, SkiaButton, SkiaTouchAnimation};
