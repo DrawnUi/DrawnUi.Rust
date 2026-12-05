@@ -74,6 +74,14 @@ pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
     }
 }
 
+/// The last `draw` left objects out: their programs are still being built on the GL worker.
+pub(super) fn waiting() -> bool {
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    return gl::WAITING.get();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    false
+}
+
 /// Samples for smooth edges: 4, or the most the device has below that; 0 = none (fewer than 2).
 pub(super) fn msaa_samples(max: i32) -> i32 {
     if max < 2 { 0 } else { max.min(4) }
@@ -201,6 +209,12 @@ out vec2 v_uv;
 //DUI_SLOTS
 void main() {
     vec3 dui_p = a_pos;
+#ifdef DUI_INPUTS
+    // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
+    iPosition = a_pos;
+    iNormal = a_nrm;
+    iViewDirection = vec3(0.0);
+#endif
 #ifdef DUI_MOVEMENT
     dui_p += dui_movement(a_uv * u_shader_size).xyz;
 #endif
@@ -245,6 +259,13 @@ out vec4 o_color;
 //DUI_SLOTS
 void main() {
     if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
+#ifdef DUI_INPUTS
+    // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
+    // normal facing the viewer and the direction toward the viewer.
+    iPosition = (u_field * vec4(v_pos, 1.0)).xyz;
+    iNormal = normalize(mat3(u_field) * (gl_FrontFacing ? v_nrm : -v_nrm));
+    iViewDirection = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - iPosition : mat3(u_field) * u_eye.xyz);
+#endif
 #ifdef DUI_COLOR
     // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
     vec4 dui_c = dui_color(v_uv * u_shader_size);
@@ -326,6 +347,12 @@ vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
 vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
 uniform vec2 u_shader_size;
+// The 3D inputs a slot reads by declaring them as uniforms (`uniform float3 iPosition;`): in 2D they
+// stay uniforms the app sets, on a 3D surface they are the point's own (see main).
+#define DUI_INPUTS
+vec3 iPosition;
+vec3 iNormal;
+vec3 iViewDirection;
 // SkSL `child.eval(p)`: p in the image's pixels, y down, clamped to its edge, linear, premultiplied.
 vec4 dui_eval(sampler2D s, vec2 p) {
     vec2 size = max(vec2(textureSize(s, 0)), vec2(1.0));
@@ -369,6 +396,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         if slots.iter().any(|(slot, _)| *slot == Slot::Normal) {
             insert.push_str(PERTURB);
         }
+        let mut seen = std::collections::HashSet::new();
+        own.retain(|d| seen.insert(d.name.clone()));
         insert.push_str(&shaders::declarations(&own));
         insert.push_str(&code);
         for d in own {
@@ -555,6 +584,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         fn glTexParameteri(target: u32, name: u32, value: i32);
         fn glTexParameterf(target: u32, name: u32, value: f32);
         fn glGetString(name: u32) -> *const u8;
+        fn glGetStringi(name: u32, index: u32) -> *const u8;
         fn glGetFloatv(name: u32, out: *mut f32);
         fn glGenerateMipmap(target: u32);
         fn glActiveTexture(unit: u32);
@@ -772,6 +802,75 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
         /// (a texture shared with a material keeps its own mipmaps and repeat).
         child_sampler: u32,
+        /// Programs being built on the GL worker, off the UI thread.
+        building: HashMap<Slots, Building>,
+        /// The worker could not make its context current: programs are built in the frame.
+        worker_lost: bool,
+    }
+
+    /// A program built off the UI thread; its uniforms are looked up on the frame's context once
+    /// it is linked.
+    struct Building {
+        job: Job,
+        decls: Vec<shaders::Decl>,
+    }
+
+    enum Job {
+        /// Compiled and linked by the GL worker (`drawnui::GlWorker`), desktop GL.
+        Worker { ticket: drawnui::GlTicket, result: std::sync::Arc<std::sync::Mutex<Option<Result<u32, String>>>> },
+        /// Handed to the browser, which compiles it in its GPU process; asked whether it is done
+        /// with KHR_parallel_shader_compile, which never waits.
+        Parallel { program: u32, vs: u32, fs: u32 },
+    }
+
+    impl Job {
+        fn finished(&self) -> bool {
+            match self {
+                Job::Worker { ticket, .. } => ticket.is_done() || ticket.is_lost(),
+                Job::Parallel { program, .. } => {
+                    let mut done = 0;
+                    // SAFETY: as `compile`; COMPLETION_STATUS_KHR never blocks.
+                    unsafe { glGetProgramiv(*program, 0x91B1, &mut done) };
+                    done != 0
+                }
+            }
+        }
+    }
+
+    /// The GL compiles programs on its own threads and tells when one is linked without waiting
+    /// for it (KHR / ARB_parallel_shader_compile): browsers, and desktop drivers that have it.
+    fn parallel_compile() -> bool {
+        has_extension("parallel_shader_compile")
+    }
+
+    /// The context has an extension whose name contains `part`. Read once (GL 3 / ES 3 / WebGL2
+    /// list them one by one: a core profile answers GL_EXTENSIONS as one string with nothing).
+    fn has_extension(part: &str) -> bool {
+        thread_local! {
+            static LIST: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+        }
+        LIST.with(|list| {
+            list.get_or_init(|| {
+                // SAFETY: as `shader`; each name is a NUL-terminated string the GL keeps.
+                unsafe {
+                    let mut n = 0;
+                    glGetIntegerv(0x821D, &mut n); // NUM_EXTENSIONS
+                    (0..n.max(0) as u32)
+                        .filter_map(|i| {
+                            let name = glGetStringi(0x1F03, i);
+                            (!name.is_null()).then(|| std::ffi::CStr::from_ptr(name.cast()).to_string_lossy().into_owned())
+                        })
+                        .collect()
+                }
+            })
+            .iter()
+            .any(|name| name.contains(part))
+        })
+    }
+
+    thread_local! {
+        /// See `super::waiting`.
+        pub(super) static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     thread_local! {
@@ -859,11 +958,19 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     }
 
     /// The program with these SkSL slots, compiled and linked now; `Err` = the GL's log.
-    fn slot_program(slots: &Slots) -> Result<SlotProgram, String> {
+    /// The vertex and fragment sources of these slots, in the context's language, and the uniforms
+    /// they declare.
+    fn slot_sources(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
         let mut decls = Vec::new();
-        let vs_source = with_slots(VS, &stage(&[Slot::Movement]), false, &mut decls);
-        let fs_source = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, &mut decls);
+        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, &mut decls);
+        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, &mut decls);
+        (source(&vs).into_owned(), source(&fs).into_owned(), decls)
+    }
+
+    /// The program of these slots, built on the frame's context now.
+    fn slot_program(slots: &Slots) -> Result<SlotProgram, String> {
+        let (vs_source, fs_source, decls) = slot_sources(slots);
         // SAFETY: as `compile`.
         unsafe {
             let (vs, fs) = (compile(0x8B31, &vs_source), compile(0x8B30, &fs_source));
@@ -877,15 +984,23 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 eprintln!("SkiaModel3D SkSL: {log}");
                 return Err(log);
             }
+            Ok(slot_finish(program, &decls, slots))
+        }
+    }
+
+    /// A linked program of these slots (of this context's share group), with its uniforms looked
+    /// up on the frame's context.
+    fn slot_finish(program: u32, decls: &[shaders::Decl], slots: &Slots) -> SlotProgram {
+        {
             let loc = |name: &str| location(program, name);
-            const STANDARD: [&str; 5] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse"];
+            const STANDARD: [&str; 8] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection"];
             let values = decls
                 .iter()
                 .filter(|d| !STANDARD.contains(&d.name.as_str()))
                 .filter_map(|d| Some((d.name.clone(), loc(&d.name), shaders::kind(&d.ty)?, d.array.trim_matches(['[', ']']).parse().unwrap_or(1))))
                 .collect();
             let children = decls.iter().filter(|d| d.ty == "shader").map(|d| (d.name.clone(), loc(&d.name))).collect();
-            Ok(SlotProgram {
+            SlotProgram {
                 uniforms: uniforms(program),
                 size: loc("u_shader_size"),
                 time: loc("iTime"),
@@ -897,7 +1012,136 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 children,
                 blend: slots.get(Slot::Alpha).is_some(),
                 program,
-            })
+            }
+        }
+    }
+
+    /// Hands the program of these slots to the GL worker; false when there is none to take it.
+    fn submit(gpu: &Gpu, context: &mut Context, slots: &Slots) -> bool {
+        if parallel_compile() {
+            let (vs, fs, decls) = slot_sources(slots);
+            // SAFETY: as `compile`; nothing here waits for the compiler.
+            let job = unsafe {
+                let (vs, fs) = (compile(0x8B31, &vs), compile(0x8B30, &fs));
+                let program = glCreateProgram();
+                glAttachShader(program, vs);
+                glAttachShader(program, fs);
+                glLinkProgram(program);
+                Job::Parallel { program, vs, fs }
+            };
+            context.building.insert(slots.clone(), Building { job, decls });
+            return true;
+        }
+        if context.worker_lost {
+            return false;
+        }
+        let Some(worker) = gpu.gl_worker() else { return false };
+        if worker.epoch() != gpu.epoch() {
+            return false;
+        }
+        let (vs, fs, decls) = slot_sources(slots);
+        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out = result.clone();
+        let ticket = worker.submit(move |load| {
+            let built = build_on_worker(load, &vs, &fs);
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
+        });
+        context.building.insert(slots.clone(), Building { job: Job::Worker { ticket, result }, decls });
+        true
+    }
+
+    /// On the worker's context: compiles and links, and waits for both there, off the UI thread.
+    fn build_on_worker(load: drawnui::GlLoad<'_>, vs: &str, fs: &str) -> Result<u32, String> {
+        macro_rules! gl {
+            ($name:literal: $ty:ty) => {{
+                let at = load($name);
+                if at.is_null() {
+                    return Err(concat!($name, " is missing").to_string());
+                }
+                // SAFETY: the worker context's function of that name, with this signature.
+                unsafe { std::mem::transmute::<*const std::ffi::c_void, $ty>(at) }
+            }};
+        }
+        let create_shader = gl!("glCreateShader": unsafe extern "system" fn(u32) -> u32);
+        let shader_source = gl!("glShaderSource": unsafe extern "system" fn(u32, i32, *const *const u8, *const i32));
+        let compile_shader = gl!("glCompileShader": unsafe extern "system" fn(u32));
+        let shader_iv = gl!("glGetShaderiv": unsafe extern "system" fn(u32, u32, *mut i32));
+        let shader_log = gl!("glGetShaderInfoLog": unsafe extern "system" fn(u32, i32, *mut i32, *mut u8));
+        let create_program = gl!("glCreateProgram": unsafe extern "system" fn() -> u32);
+        let attach = gl!("glAttachShader": unsafe extern "system" fn(u32, u32));
+        let link = gl!("glLinkProgram": unsafe extern "system" fn(u32));
+        let program_iv = gl!("glGetProgramiv": unsafe extern "system" fn(u32, u32, *mut i32));
+        // SAFETY: GL calls on the worker's current context, with valid pointers.
+        unsafe {
+            let shader = |kind: u32, text: &str| {
+                let s = create_shader(kind);
+                let (ptr, len) = (text.as_ptr(), text.len() as i32);
+                shader_source(s, 1, &ptr, &len);
+                compile_shader(s);
+                s
+            };
+            let failed = |s: u32| {
+                let mut ok = 0;
+                shader_iv(s, 0x8B81, &mut ok);
+                (ok == 0).then(|| {
+                    let mut log = vec![0u8; 1024];
+                    let mut n = 0;
+                    shader_log(s, 1024, &mut n, log.as_mut_ptr());
+                    String::from_utf8_lossy(&log[..n.max(0) as usize]).into_owned()
+                })
+            };
+            let (v, f) = (shader(0x8B31, vs), shader(0x8B30, fs));
+            let program = create_program();
+            attach(program, v);
+            attach(program, f);
+            link(program);
+            let mut ok = 0;
+            program_iv(program, 0x8B82, &mut ok);
+            match failed(v).or_else(|| failed(f)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+                Some(log) => Err(log),
+                None => Ok(program),
+            }
+        }
+    }
+
+    /// Programs the worker finished become the context's; a lost worker hands its programs back
+    /// to the frame.
+    fn poll_building(context: &mut Context, epoch: u32) {
+        let finished: Vec<Slots> = context.building.iter().filter(|(_, b)| b.job.finished()).map(|(s, _)| s.clone()).collect();
+        for slots in finished {
+            let Some(b) = context.building.remove(&slots) else { continue };
+            let built = match b.job {
+                Job::Worker { ticket, .. } if ticket.is_lost() => {
+                    context.worker_lost = true;
+                    continue;
+                }
+                Job::Worker { ticket, .. } if ticket.epoch() != epoch => continue,
+                Job::Worker { result, .. } => result.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(|| Err("the GL worker built nothing".to_string())),
+                Job::Parallel { program, vs, fs } => {
+                    let mut ok = 0;
+                    // SAFETY: as `compile`; the browser finished compiling and linking.
+                    unsafe { glGetProgramiv(program, 0x8B82, &mut ok) };
+                    match failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+                        Some(log) => Err(log),
+                        None => Ok(program),
+                    }
+                }
+            };
+            let program = built.map(|p| slot_finish(p, &b.decls, &slots));
+            if let Err(log) = &program {
+                eprintln!("SkiaModel3D SkSL: {log}");
+            }
+            context.slotted.insert(slots, program);
+        }
+    }
+
+    /// The program of these slots asked for: on the GL worker when there is one, else built now.
+    fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) {
+        if slots.is_empty() || context.slotted.contains_key(slots) || context.building.contains_key(slots) {
+            return;
+        }
+        if !submit(gpu, context, slots) {
+            ensure_slots(context, slots);
         }
     }
 
@@ -909,7 +1153,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler }
+            Context { epoch, program, uniforms, slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, building: HashMap::new(), worker_lost: false }
         })
     }
 
@@ -927,7 +1171,11 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             return;
         }
         let epoch = gpu.epoch();
-        CONTEXT.with_borrow_mut(|slot| ensure_slots(context(slot, epoch), slots));
+        CONTEXT.with_borrow_mut(|slot| {
+            let context = context(slot, epoch);
+            poll_building(context, epoch);
+            request_slots(gpu, context, slots);
+        });
     }
 
     /// The program of these slots on the current context (`super::slots_state`); no GL context
@@ -935,6 +1183,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
         CONTEXT.with_borrow(|c| match c {
             None => Some(Ok(())),
+            Some(c) if c.building.contains_key(slots) => None,
             Some(c) => c.slotted.get(slots).map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
         })
     }
@@ -947,16 +1196,12 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         }
         MAX.with(|max| {
             *max.get().get_or_insert_with(|| {
-                // SAFETY: as `shader`; GL_EXTENSIONS is a NUL-terminated string the GL keeps.
-                unsafe {
-                    let list = glGetString(0x1F03);
-                    let has = !list.is_null() && std::ffi::CStr::from_ptr(list.cast()).to_string_lossy().contains("texture_filter_anisotropic");
-                    let mut most = 0.0;
-                    if has {
-                        glGetFloatv(0x84FF, &mut most); // MAX_TEXTURE_MAX_ANISOTROPY_EXT
-                    }
-                    most.min(8.0)
+                let mut most = 0.0;
+                if has_extension("texture_filter_anisotropic") {
+                    // SAFETY: as `shader`.
+                    unsafe { glGetFloatv(0x84FF, &mut most) }; // MAX_TEXTURE_MAX_ANISOTROPY_EXT
                 }
+                most.min(8.0)
             })
         })
     }
@@ -1175,10 +1420,11 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         let epoch = gpu.epoch();
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
+            poll_building(context, epoch);
             let slots = style.shaders.slots;
-            ensure_slots(context, slots);
+            request_slots(gpu, context, slots);
             for m in items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())) {
-                ensure_slots(context, &slots.with(&m.shaders));
+                request_slots(gpu, context, &slots.with(&m.shaders));
             }
             for (_, image) in style.shaders.images {
                 image_texture(context, image);
@@ -1197,6 +1443,14 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             let shaders = &style.shaders;
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
             let base = slotted(shaders.slots);
+            // Objects whose programs the worker is still building are left out until they are.
+            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
+            let all_wait = building(shaders.slots);
+            let waiting: Vec<bool> = items
+                .iter()
+                .map(|item| all_wait || (!context.building.is_empty() && item.materials.iter().any(|m| !m.shaders.is_empty() && building(&shaders.slots.with(&m.shaders)))))
+                .collect();
+            WAITING.set(waiting.contains(&true));
             // Per object, per material: the program of its slots (a material's over the control's).
             // Empty when no material has slots of its own (nothing made per frame for plain models).
             let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
@@ -1270,6 +1524,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                         glDepthMask(0);
                     }
                     for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
+                        if waiting[n] {
+                            continue;
+                        }
                         let programs = programs.get(n);
                         let scene = item.scene;
                         for (i, node) in scene.nodes.iter().enumerate() {

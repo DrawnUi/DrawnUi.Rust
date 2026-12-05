@@ -366,9 +366,13 @@ fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<S
 }
 
 /// `uniform` lines for `decls`, SkSL children as GLSL samplers.
+/// The 3D inputs: declared as uniforms in a slot's text, the surface point's own values in 3D.
+pub(super) const INPUTS: [&str; 3] = ["iPosition", "iNormal", "iViewDirection"];
+
 pub(super) fn declarations(decls: &[Decl]) -> String {
     decls
         .iter()
+        .filter(|d| !INPUTS.contains(&d.name.as_str()))
         .map(|d| format!("uniform {} {}{};\n", if d.ty == "shader" { "sampler2D" } else { d.ty.as_str() }, d.name, d.array))
         .collect()
 }

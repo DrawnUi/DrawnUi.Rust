@@ -149,6 +149,10 @@ pub struct SkiaModel3D {
     target: RefCell<Option<render::Target>>,
     /// It rendered once (on screen or ahead, `prefetch_near`): its model and images are on the GPU.
     gpu_ready: Cell<bool>,
+    /// The last frame left objects out: their programs were still being built off the UI thread.
+    left_out: Cell<bool>,
+    /// Redraws it once those programs are built.
+    waker: Option<drawnui::Waker>,
     /// Waiting to render ahead (`LayoutCx::request_idle_gpu`).
     prefetch_queued: bool,
     /// The animation asked for by name before the first frame (`Build::animation`).
@@ -260,6 +264,8 @@ impl SkiaModel3D {
             error,
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
+            left_out: Cell::new(false),
+            waker: None,
             prefetch_queued: false,
             start_animation: None,
             last_ms: None,
@@ -716,6 +722,7 @@ impl SkiaModel3D {
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.shaders.drawn(self.labeled_materials());
         let image = image?;
+        self.left_out.set(render::waiting());
         self.gpu_ready.set(true);
         Some(image)
     }
@@ -724,6 +731,7 @@ impl SkiaModel3D {
 impl Control for SkiaModel3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
         render::start_program();
+        self.waker.get_or_insert_with(|| cx.waker());
         if self.scene.is_some() {
             self.start_named_animation();
         }
@@ -759,6 +767,11 @@ impl Control for SkiaModel3D {
         // compile takes 70-230 ms on desktop GL, which compiles in the call).
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
+        }
+        if self.left_out.take()
+            && let Some(waker) = &self.waker
+        {
+            waker.invalidate(self.id, Dirty::DRAW);
         }
         if self.gpu_ready.get() {
             // Slots or lights set later (an object added, a material given a slot) are built

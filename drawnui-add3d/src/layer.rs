@@ -63,6 +63,10 @@ pub struct SkiaScene3D {
     target: RefCell<Option<render::Target>>,
     /// It rendered once (on screen or ahead): its models and images are on the GPU.
     gpu_ready: Cell<bool>,
+    /// The last frame left objects out: their programs were still being built off the UI thread.
+    left_out: Cell<bool>,
+    /// Redraws it once those programs are built.
+    waker: Option<drawnui::Waker>,
     /// Waiting to render ahead (`LayoutCx::request_idle_gpu`).
     prefetch_queued: bool,
     /// Forward tilt of every object, degrees: how much of its top the player sees.
@@ -99,6 +103,8 @@ impl SkiaScene3D {
             objects: Vec::new(),
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
+            left_out: Cell::new(false),
+            waker: None,
             prefetch_queued: false,
             tilt: 15.0,
             playing: true,
@@ -306,6 +312,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
 impl Control for SkiaScene3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
         render::start_program();
+        self.waker.get_or_insert_with(|| cx.waker());
         self.load_urls(cx);
         self.update_ticking(cx);
     }
@@ -329,6 +336,11 @@ impl Control for SkiaScene3D {
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
+        }
+        if self.left_out.take()
+            && let Some(waker) = &self.waker
+        {
+            waker.invalidate(self.id, Dirty::DRAW);
         }
         if self.gpu_ready.get() {
             // Slots or lights set later (an object added, a material given a slot) are built
@@ -402,6 +414,7 @@ impl SkiaScene3D {
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.shaders.drawn(self.labeled_materials());
         let image = image?;
+        self.left_out.set(render::waiting());
         self.gpu_ready.set(true);
         Some(image)
     }
