@@ -215,6 +215,10 @@ impl Sizes {
 // ---------------------------------------------------------------- the list
 
 /// What a MeasureVisible list measures in one frame besides the rows on screen, against its
+/// Rows bound ahead of the viewport per frame (`show_slots`): a screen of them in one frame cost
+/// a 55 ms frame on a Mali-G57 phone at the start of a fling.
+const PRELOAD_BINDS_PER_FRAME: usize = 2;
+
 /// `measure_budget`: rows that came in above the viewport, then rows ahead. A frame starts at the
 /// list's measure, or at its arrange when it was not measured.
 #[derive(Clone, Copy)]
@@ -1368,18 +1372,27 @@ impl Items {
         });
         let mut changed = false;
         let mut seen_range: Option<(usize, usize)> = None;
+        // Rows ahead are bound a few a frame, so a screen of them never lands in one frame; the
+        // rows in view always get theirs at once.
+        let mut ahead_left = PRELOAD_BINDS_PER_FRAME;
+        let mut ahead_waiting = false;
         for index in 0..self.slots.len() {
             let base = cx.child_base(self.slots[index].node);
             let r = base.rect;
             let inside = |a: &Rect| r.right > a.left && r.left < a.right && r.bottom > a.top && r.top < a.bottom;
-            if base.p.is_visible && area.is_none_or(|a| inside(&a)) {
+            let in_view = base.p.is_visible && area.is_none_or(|a| inside(&a));
+            if in_view {
                 seen_range = Some(seen_range.map_or((index, index), |(first, _)| (first, index)));
             }
             let has_view = self.slots[index].view.is_some();
             let area = if has_view { keep } else { bound };
             let seen = base.p.is_visible && area.is_none_or(|a| inside(&a));
             match (seen, has_view) {
+                (true, false) if !in_view && ahead_left == 0 => ahead_waiting = true,
                 (true, false) => {
+                    if !in_view {
+                        ahead_left -= 1;
+                    }
                     self.attach(cx, index);
                     changed = true;
                 }
@@ -1393,6 +1406,15 @@ impl Items {
             }
         }
         self.seen_range = seen_range;
+        // Rows ahead still to bind: this arrange runs again on the next frame, which binds the next few.
+        if ahead_waiting {
+            cx.tree.needs_frame = true;
+            let mut current = Some(cx.id);
+            while let Some(node) = current.and_then(|c| cx.tree.node_mut(c)) {
+                node.base.need_arrange = true;
+                current = node.parent;
+            }
+        }
         if changed {
             let in_use = self.slots.iter().filter(|s| s.view.is_some()).count();
             self.trim_pool(cx, in_use, pool_size);
