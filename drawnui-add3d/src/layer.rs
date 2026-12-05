@@ -74,6 +74,8 @@ pub struct SkiaScene3D {
     left_out: Cell<bool>,
     /// Redraws it once those programs are built.
     waker: Option<drawnui::Waker>,
+    /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
+    app_lights: Option<u64>,
     /// Waiting to render ahead (`LayoutCx::request_idle_gpu`).
     prefetch_queued: bool,
     /// Forward tilt of every object, degrees: how much of its top the player sees.
@@ -116,6 +118,7 @@ impl SkiaScene3D {
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
             waker: None,
+            app_lights: None,
             prefetch_queued: false,
             tilt: 15.0,
             playing: true,
@@ -200,6 +203,17 @@ impl SkiaScene3D {
     /// A slot moves with time: its SkSL reads `iTime`.
     fn shaders_animate(&self) -> bool {
         self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials))
+    }
+
+    /// Follows `Cx::set_lights` (`app_lights`): watches them, and takes them when they changed.
+    fn follow_lights(&mut self, cx: &mut Cx) {
+        let Some(seen) = self.app_lights else { return };
+        cx.watch_lights(self.id);
+        let revision = cx.lights_revision();
+        if seen != revision {
+            self.app_lights = Some(revision);
+            self.shaders.set_lights(cx.lights());
+        }
     }
 
     fn update_ticking(&mut self, cx: &mut Cx) {
@@ -370,6 +384,11 @@ impl Control for SkiaScene3D {
         self.waker.get_or_insert_with(|| cx.waker());
         self.load_urls(cx);
         self.update_ticking(cx);
+        self.follow_lights(cx);
+    }
+
+    fn on_lights_changed(&mut self, cx: &mut Cx) {
+        self.follow_lights(cx);
     }
 
     fn arrange(&mut self, cx: &mut LayoutCx) {
@@ -552,6 +571,10 @@ pub trait Scene3DBuild: Sized {
     /// height (see `Model3DBuild::lights`).
     fn lights(self, lights: &[super::Light]) -> Self;
 
+    /// Lit by the app's lights set with `Cx::set_lights`, followed whenever the app sets them again
+    /// (see `Model3DBuild::app_lights`).
+    fn app_lights(self, on: bool) -> Self;
+
     /// Runs when an object's animation played with `play_once` or `hold` ended: the object's name
     /// and the animation's.
     fn on_animation_ended<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &str, &str) + 'static) -> Self;
@@ -634,6 +657,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn lights(mut self, lights: &[super::Light]) -> Self {
         self.control_mut().shaders.set_lights(lights);
+        self
+    }
+
+    fn app_lights(mut self, on: bool) -> Self {
+        self.control_mut().app_lights = on.then_some(u64::MAX);
         self
     }
 

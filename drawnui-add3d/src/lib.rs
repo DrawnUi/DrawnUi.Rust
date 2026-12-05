@@ -161,6 +161,8 @@ pub struct SkiaModel3D {
     left_out: Cell<bool>,
     /// Redraws it once those programs are built.
     waker: Option<drawnui::Waker>,
+    /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
+    app_lights: Option<u64>,
     /// Waiting to render ahead (`LayoutCx::request_idle_gpu`).
     prefetch_queued: bool,
     /// The animation asked for by name before the first frame (`Build::animation`).
@@ -279,6 +281,7 @@ impl SkiaModel3D {
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
             waker: None,
+            app_lights: None,
             prefetch_queued: false,
             start_animation: None,
             last_ms: None,
@@ -518,6 +521,17 @@ impl SkiaModel3D {
 
     fn set_zoom_clamped(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(self.zoom_range.0, self.zoom_range.1);
+    }
+
+    /// Follows `Cx::set_lights` (`app_lights`): watches them, and takes them when they changed.
+    fn follow_lights(&mut self, cx: &mut Cx) {
+        let Some(seen) = self.app_lights else { return };
+        cx.watch_lights(self.id);
+        let revision = cx.lights_revision();
+        if seen != revision {
+            self.app_lights = Some(revision);
+            self.shaders.set_lights(cx.lights());
+        }
     }
 
     fn update_ticking(&mut self, cx: &mut Cx) {
@@ -792,6 +806,11 @@ impl Control for SkiaModel3D {
         }
         self.load_source(cx);
         self.update_ticking(cx);
+        self.follow_lights(cx);
+    }
+
+    fn on_lights_changed(&mut self, cx: &mut Cx) {
+        self.follow_lights(cx);
     }
 
     fn arrange(&mut self, cx: &mut LayoutCx) {
@@ -1074,6 +1093,10 @@ pub trait Model3DBuild: Sized {
     /// light. OpenGL only so far.
     fn lights(self, lights: &[Light]) -> Self;
 
+    /// Lit by the app's lights set with `Cx::set_lights` (shared with lit 2D effects), followed
+    /// whenever the app sets them again, in place of `lights`. Nothing runs per frame.
+    fn app_lights(self, on: bool) -> Self;
+
     /// A custom uniform of the slots, as `SkiaShaderEffect::uniform`: 1 float for `float`, 2 for
     /// `float2`, n x 2 for `float2[n]`, 16 for `float4x4`. A name no slot declares is skipped.
     fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
@@ -1240,6 +1263,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn lights(mut self, lights: &[Light]) -> Self {
         self.control_mut().shaders.set_lights(lights);
+        self
+    }
+
+    fn app_lights(mut self, on: bool) -> Self {
+        self.control_mut().app_lights = on.then_some(u64::MAX);
         self
     }
 
@@ -1743,6 +1771,35 @@ mod tests {
         let punch = scene.animations.iter().position(|a| a.name == "CharacterArmature|Punch");
         let (a, b) = (scene.pose(punch, 0.0), scene.pose(punch, 0.4));
         assert!(a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)), "the bones move");
+    }
+
+    #[test]
+    fn a_model_on_app_lights_follows_cx_set_lights_and_an_other_does_not() {
+        use drawnui::prelude::*;
+        use drawnui::testing::Headless;
+        #[derive(Default)]
+        struct App {
+            follows: Handle<SkiaModel3D>,
+            own: Handle<SkiaModel3D>,
+        }
+        let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
+        let ui = Ui::new(App::default(), move |app: &mut App| {
+            SkiaLayout::row().children((
+                SkiaModel3D::from_model(&ball).app_lights(true).width_request(50).height_request(50).assign(&mut app.follows),
+                SkiaModel3D::from_model(&ball).width_request(50).height_request(50).assign(&mut app.own),
+            ))
+        });
+        let mut host = Headless::new(ui, 120, 60, 1.0);
+        host.settle();
+        let (follows, own) = (host.ui.state.follows, host.ui.state.own);
+        let lit = |host: &mut Headless<App>, h: Handle<SkiaModel3D>| host.ui.tree.cx().get_mut(h).expect("there").control_mut().shaders.lit();
+        assert!(!lit(&mut host, follows), "no app lights yet: the look's own light");
+        let sun = Light::Directional { direction: [0.0, 1.0, -1.0], color: Color::WHITE, intensity: 1.0 };
+        host.ui.tree.cx().set_lights(&[sun]);
+        assert!(lit(&mut host, follows), "takes the app's lights");
+        assert!(!lit(&mut host, own), "a model without app_lights keeps its own");
+        host.ui.tree.cx().set_lights(&[]);
+        assert!(!lit(&mut host, follows), "no lights again: the look's own light");
     }
 
     #[test]
