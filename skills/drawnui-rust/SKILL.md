@@ -676,6 +676,12 @@ worker's context), do the work in the frame instead; `ticket.epoch() != gpu.epoc
 died with a lost context, make them again. The first `gl_worker()` call makes the context (about
 15 ms, once): ask for it while the app loads. Jobs run one at a time, in order, and never use Skia.
 
+Work after frames that belongs to no control (a loading screen compiling the shaders of models
+that do not exist yet): `cx.queue_gpu_task(|g| ...)` is called after frames with the GPU context
+(`g.gpu`, its `gl_worker()` included), the same budget as `Control::idle_gpu`, and answers the
+same (`Wait` / `Later` again after the next frame, `Worked`, `Done` removed). Frames are asked for
+only while tasks wait; without a GPU context tasks are never called.
+
 ## A subtree at its own scale (recording overlays)
 
 A control can lay one child out at another size and scale than the screen's, e.g. an overlay
