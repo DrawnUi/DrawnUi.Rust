@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use drawnui::Gpu;
 
-use super::lights::Light;
+use drawnui::lights::Light;
 use super::render;
 use super::scene::{MaterialOverride, Texture3D};
 
@@ -125,7 +125,7 @@ impl ShaderState {
             self.slots.1 = on;
             self.changed();
         }
-        for (name, values) in super::lights::uniforms(lights) {
+        for (name, values) in drawnui::lights::light_uniforms(lights) {
             self.set_uniform(name, &values);
         }
     }

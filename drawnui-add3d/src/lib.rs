@@ -18,7 +18,7 @@ mod pick;
 mod player;
 mod render;
 mod scene;
-mod lights;
+use drawnui::lights;
 mod shaders;
 mod shapes;
 mod warmup;
@@ -31,7 +31,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
-    pub use crate::lights::{LIGHTS_SKSL, Light, ShaderLights};
+    pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
     pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
 }
 
