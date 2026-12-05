@@ -168,7 +168,7 @@ impl Default for Images {
             events: Vec::new(),
             preloads: Vec::new(),
             done: Vec::new(),
-            budget: Self::DEFAULT_BUDGET,
+            budget: Self::default_budget(),
             used: 0,
             tick: 0,
             max_age: Self::DEFAULT_MAX_AGE,
@@ -186,6 +186,17 @@ impl Images {
     /// scrolls back without a reload; 22 photos of 1080 x 1350 (a phone's full width, about ten
     /// screens) fit too. With the same bytes again as textures it stays within a mobile browser tab.
     pub const DEFAULT_BUDGET: usize = 128 << 20;
+
+    /// The budget a new image manager starts with: sized to the device on Android as Coil sizes
+    /// its memory cache (20 % of the app's `memoryClass`, 15 % on a low-RAM device: about 51 MB on
+    /// a phone with a 256 MB class), `DEFAULT_BUDGET` elsewhere. `set_budget` pins another.
+    pub fn default_budget() -> usize {
+        #[cfg(target_os = "android")]
+        if let Some(bytes) = crate::host_desktop::android_image_budget() {
+            return bytes;
+        }
+        Self::DEFAULT_BUDGET
+    }
 
     /// How long a decoded picture is served from the cache: 30 min (DrawnUi.Net
     /// CacheLongevitySecs), so a file changed on its server shows after that at the latest.

@@ -55,6 +55,21 @@ pub(crate) fn android_app() -> Option<crate::AndroidApp> {
     ANDROID_APP.lock().unwrap().clone()
 }
 
+/// Android: the decoded-picture cache sized to the device (`Images::default_budget`), Coil's rule:
+/// 20 % of the app's `memoryClass` (15 % on a low-RAM device). Logged once. `None` when the
+/// activity or the call is not there.
+#[cfg(target_os = "android")]
+pub(crate) fn android_image_budget() -> Option<usize> {
+    static BUDGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let (class_mb, low_ram) = android::memory_class()?;
+        let percent = if low_ram { 15 } else { 20 };
+        let bytes = (class_mb.max(0) as usize) * percent / 100 * 1024 * 1024;
+        android::log(&format!("drawnui: picture cache {} MB ({percent} % of memoryClass {class_mb} MB{})", bytes >> 20, if low_ram { ", low RAM" } else { "" }));
+        Some(bytes)
+    })
+}
+
 /// How long after a size change frames wait for the GPU before they are presented.
 const RESIZE_SYNC: Duration = Duration::from_millis(500);
 
@@ -1879,6 +1894,55 @@ mod android {
                     delete(env, local);
                 }
             }
+        }
+    }
+
+    /// `ActivityManager.getMemoryClass()` (MB) and `isLowRamDevice()` of the activity's process.
+    /// `None` when a call throws.
+    pub(super) fn memory_class() -> Option<(i32, bool)> {
+        use jni_sys::{JNIEnv, JavaVM, jobject, jvalue};
+        use std::ptr::{null, null_mut};
+        let app = super::android_app()?;
+        let (vm, activity) = (app.vm_as_ptr() as *mut JavaVM, app.activity_as_ptr() as jobject);
+        // SAFETY: as `display_refresh_rate`: framework methods present at every API level, on the
+        // activity, from a thread attached to its VM; each call checked for a thrown exception,
+        // local references deleted.
+        unsafe {
+            let mut env: *mut JNIEnv = null_mut();
+            ((**vm).AttachCurrentThread?)(vm, &mut env as *mut *mut JNIEnv as *mut *mut std::ffi::c_void, null_mut());
+            let e = &**env;
+            let failed = |env: *mut JNIEnv| {
+                let thrown = (e.ExceptionCheck.unwrap())(env) != 0;
+                if thrown {
+                    (e.ExceptionClear.unwrap())(env);
+                }
+                thrown
+            };
+            let method = |obj: jobject, name: &std::ffi::CStr, signature: &std::ffi::CStr| {
+                let class = (e.GetObjectClass?)(env, obj);
+                let method = (e.GetMethodID?)(env, class, name.as_ptr(), signature.as_ptr());
+                (e.DeleteLocalRef?)(env, class);
+                if method.is_null() || failed(env) { None } else { Some(method) }
+            };
+            let service = (e.NewStringUTF?)(env, c"activity".as_ptr());
+            let get = method(activity, c"getSystemService", c"(Ljava/lang/String;)Ljava/lang/Object;");
+            let manager = get.and_then(|id| {
+                let args = [jvalue { l: service }];
+                let result = (e.CallObjectMethodA?)(env, activity, id, args.as_ptr());
+                if failed(env) || result.is_null() { None } else { Some(result) }
+            });
+            (e.DeleteLocalRef?)(env, service);
+            let manager = manager?;
+            let class_mb = method(manager, c"getMemoryClass", c"()I").and_then(|id| {
+                let v = (e.CallIntMethodA?)(env, manager, id, null());
+                (!failed(env)).then_some(v)
+            });
+            let low_ram = method(manager, c"isLowRamDevice", c"()Z").and_then(|id| {
+                let v = (e.CallBooleanMethodA?)(env, manager, id, null());
+                (!failed(env)).then_some(v != 0)
+            });
+            (e.DeleteLocalRef?)(env, manager);
+            Some((class_mb?, low_ram.unwrap_or(false)))
         }
     }
 
