@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DrawnUI 3D Shaders: SkSL slots and lights, 2D and 3D, in Rust</title>
+    <meta name="description" content="One SkSL shader text drawn as a 2D effect and on 3D models, and one set of lights shading 3D models and 2D sprites alike. Made with DrawnUI for Rust." />
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#120e16" />
+    <meta name="drawnui-loader-title" content="DrawnUI 3D Shaders" />
+    <link rel="icon" href="favicon.ico" />
+    <link rel="preload" as="fetch" crossorigin href="assets/OpenSans-Regular.ttf" />
+    <link rel="preload" as="fetch" crossorigin href="assets/OpenSans-Semibold.ttf" />
+    <style>
+      html, body { margin: 0; height: 100%; background: #120e16; overflow: hidden; }
+      canvas { width: 100vw; height: 100vh; height: 100dvh; display: block; touch-action: none; }
+      :root {
+        --drawnui-loader-background: radial-gradient(ellipse at 50% 55%, #241f45 0%, #0e1018 65%);
+        --drawnui-loader-title: linear-gradient(#ffffff, #c9c0ff 55%, #7c6cf2);
+        --drawnui-loader-track: #221f3a;
+        --drawnui-loader-fill: linear-gradient(90deg, #7c6cf2, #c9c0ff);
+        --drawnui-loader-glow: #7c6cf2;
+        --drawnui-loader-glow-soft: rgba(124, 108, 242, 0.45);
+        --drawnui-loader-glow-strong: rgba(124, 108, 242, 0.8);
+        --drawnui-loader-text: #8b86a8;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <noscript>
+      <h1>DrawnUI 3D Shaders</h1>
+      <p>One SkSL shader text drawn as a 2D effect and on 3D models, and one set of lights for 3D models and 2D sprites. Needs JavaScript and WebGL 2.</p>
+    </noscript>
+    <script src="shaders3d.js"></script>
+    <script src="drawnui_host.js"></script>
+    <script>
+      DrawnUi.start({
+        canvas: document.getElementById("canvas"),
+        create: createDrawnUi,
+      });
+    </script>
+  </body>
+</html>

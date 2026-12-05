@@ -1,0 +1,12 @@
+[package]
+name = "shaders3d"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+drawnui = { path = "../../drawnui" }
+drawnui-add3d = { path = "../../drawnui-add3d" }
+
+[build-dependencies]
+embed-resource = "3"

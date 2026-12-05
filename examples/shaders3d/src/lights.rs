@@ -1,9 +1,11 @@
-//! One set of lights on 3D models and 2D sprites: the same light math (`LIGHTS_SKSL`) shades a 3D
-//! orb and a 2D effect, and a point light moving over a field lights 3D orbs and normal-mapped 2D
-//! stones alike. Run from the repository root: `cargo run -p drawnui-add3d --example lights`.
+//! The Lights screen: one set of lights on 3D models and 2D sprites. The same light math
+//! (`LIGHTS_SKSL`) shades a 3D orb and a 2D effect, and a point light moving over a field lights 3D
+//! orbs and normal-mapped 2D stones alike.
 
 use drawnui::prelude::*;
 use drawnui_add3d::prelude::*;
+
+use crate::{App, caption};
 
 /// A ball drawn in 2D: its normal worked out per pixel, shaded by the light library. The 3D orb
 /// next to it is the same ball in the same light.
@@ -49,7 +51,7 @@ const FIELD_TILT: f32 = 60.0;
 const STONE_SIZE: f32 = 120.0;
 const STONES: [(f32, f32); 3] = [(70.0, 40.0), (330.0, 170.0), (590.0, 40.0)];
 const ORBS: [(f32, f32); 3] = [(110.0, 250.0), (390.0, 95.0), (670.0, 250.0)];
-const MUTED: Color = Color::from_rgb(190, 180, 200);
+use crate::MUTED;
 
 fn proof_lights() -> [Light; 2] {
     [
@@ -68,18 +70,6 @@ fn field_lights(time_ms: f64) -> [Light; 2] {
     ]
 }
 
-#[derive(Default)]
-struct App {
-    proof: Handle<SkiaScene3D>,
-    field: Handle<SkiaScene3D>,
-    stones: Vec<Handle<SkiaLayout>>,
-    bulb: Handle<SkiaLayout>,
-    toon: bool,
-}
-
-fn caption(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(MUTED).horizontal_options(LayoutOptions::Center)
-}
 
 /// A caption placed on the field, centered under the point (x, y).
 fn field_caption(text: &str, x: f32, y: f32) -> Build<SkiaLabel> {
@@ -96,10 +86,11 @@ fn lit_effect(code: &str, lights: &[Light], origin: (f32, f32), tilt: f32) -> Sk
     effect
 }
 
-fn build(app: &mut App) -> Build<SkiaLayout> {
+/// The screen's content; `start` sets up what needs the built tree.
+pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     let ball = Model3D::new().part("ball", Mesh3D::sphere(0.6), ALBEDO);
     let (r, g, b) = (ALBEDO.r() as f32 / 255.0, ALBEDO.g() as f32 / 255.0, ALBEDO.b() as f32 / 255.0);
-    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/");
+    let assets = "assets/";
     let stones: Vec<_> = STONES
         .iter()
         .map(|&(x, y)| {
@@ -110,15 +101,15 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             effect.set_uniform("uSize", &[STONE_SIZE, STONE_SIZE]);
             effect.set_uniform("uHeight", &[6.0]);
             let built = SkiaLayout::new().width_request(STONE_SIZE).height_request(STONE_SIZE).margin((x, y, 0.0, 0.0)).visual_effect(effect).assign(&mut handle);
-            app.stones.push(handle);
+            app.lights_stones.push(handle);
             built
         })
         .collect();
-    SkiaLayout::column().fill().spacing(14).padding(20).children((
+    SkiaLayout::column().fill_x().spacing(14).padding(20).children((
         SkiaLabel::new("One light for 3D and 2D").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
         SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
             SkiaLayout::column().width_request(TILE).spacing(6).children((
-                SkiaScene3D::new().model_from("ball", &ball).tilt(PROOF_TILT).lights(&proof_lights()).width_request(TILE).height_request(TILE).assign(&mut app.proof),
+                SkiaScene3D::new().model_from("ball", &ball).tilt(PROOF_TILT).lights(&proof_lights()).width_request(TILE).height_request(TILE).assign(&mut app.lights_proof),
                 caption("3D orb: sky + sun"))),
             SkiaLayout::column().width_request(TILE).spacing(6).children((
                 SkiaLayout::new()
@@ -135,11 +126,11 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             .background_color(Color::from_rgb(14, 12, 18))
             .children((
                 SkiaLayout::new().fill().children(stones),
-                SkiaScene3D::new().model_from("orb", &ball).tilt(FIELD_TILT).lights(&field_lights(0.0)).fill().assign(&mut app.field),
+                SkiaScene3D::new().model_from("orb", &ball).tilt(FIELD_TILT).lights(&field_lights(0.0)).fill().assign(&mut app.lights_field),
                 SkiaLayout::new().fill().children(
                     STONES.iter().map(|&(x, y)| field_caption("2D stone (normal map)", x + STONE_SIZE / 2.0, y + STONE_SIZE + 2.0)).chain(ORBS.iter().map(|&(x, y)| field_caption("3D orb", x, y + 48.0))).collect::<Vec<_>>(),
                 ),
-                SkiaLayout::column().width_request(BULB_W).spacing(2).assign(&mut app.bulb).children((
+                SkiaLayout::column().width_request(BULB_W).spacing(2).assign(&mut app.lights_bulb).children((
                     SkiaShape::new().shape_type(ShapeType::Circle).width_request(14).height_request(14).horizontal_options(LayoutOptions::Center).background_color(Color::from_rgb(255, 230, 170)),
                     SkiaLabel::new("light").font_size(11).text_color(MUTED).horizontal_options(LayoutOptions::Center),
                 )),
@@ -148,53 +139,44 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             caption("A point light over 3D orbs (SkiaScene3D) and 2D stones (sprite + normal map)"),
             SkiaButton::new("Look: Lit")
                 .width_request(130)
-                .observe(|me, app: &App| me.set_text(if app.toon { "Look: Toon" } else { "Look: Lit" }))
+                .observe(|me, app: &App| me.set_text(if app.lights_toon { "Look: Toon" } else { "Look: Lit" }))
                 .on_tapped(|_me, app: &mut App, cx| {
-                    app.toon = !app.toon;
-                    if let Some(mut field) = cx.get_mut(app.field) {
-                        field.set_look(if app.toon { Look::Toon } else { Look::Lit });
+                    app.lights_toon = !app.lights_toon;
+                    if let Some(mut field) = cx.get_mut(app.lights_field) {
+                        field.set_look(if app.lights_toon { Look::Toon } else { Look::Lit });
                     }
                 }),
         )),
     ))
 }
 
-fn main() {
-    drawnui::run_sized("Lights", 1000.0, 800.0, || {
-        let mut handles = None;
-        let mut ui = Ui::new(App::default(), |app| {
-            let root = build(app);
-            handles = Some((app.proof, app.field, app.stones.clone(), app.bulb));
-            root
-        });
-        let (proof, field, stones, bulb) = handles.expect("built");
-        if let Some(mut layer) = ui.tree.cx().get_mut(proof) {
-            let radius = TILE * 0.4;
-            layer.add("ball", "ball", TILE / 2.0, TILE / 2.0 + radius * PROOF_TILT.to_radians().cos(), radius * 2.0);
+/// Places the balls and orbs and moves the light every frame.
+pub(crate) fn start(cx: &mut Cx, app: &App) {
+    let (proof, field, stones, bulb) = (app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb);
+    if let Some(mut layer) = cx.get_mut(proof) {
+        let radius = TILE * 0.4;
+        layer.add("ball", "ball", TILE / 2.0, TILE / 2.0 + radius * PROOF_TILT.to_radians().cos(), radius * 2.0);
+    }
+    if let Some(mut layer) = cx.get_mut(field) {
+        for (i, &(x, y)) in ORBS.iter().enumerate() {
+            layer.add(&format!("orb{i}"), "orb", x, y, 90.0);
         }
-        if let Some(mut layer) = ui.tree.cx().get_mut(field) {
-            for (i, &(x, y)) in ORBS.iter().enumerate() {
-                layer.add(&format!("orb{i}"), "orb", x, y, 90.0);
+    }
+    let _ = cx.action_on_tick(field, move |time_ms, cx| {
+        let lights = field_lights(time_ms);
+        if let Some(mut layer) = cx.get_mut(field) {
+            layer.set_lights(&lights);
+        }
+        for (&stone, &(x, y)) in stones.iter().zip(&STONES) {
+            if let Some(mut layout) = cx.get_mut(stone)
+                && let Some(effect) = layout.effect_mut::<SkiaShaderEffect>()
+            {
+                effect.set_lights(&lights, (-x, -y), 1.0, FIELD_TILT);
             }
         }
-        let _ = ui.tree.cx().action_on_tick(field, move |time_ms, cx| {
-            let lights = field_lights(time_ms);
-            if let Some(mut layer) = cx.get_mut(field) {
-                layer.set_lights(&lights);
-            }
-            for (&stone, &(x, y)) in stones.iter().zip(&STONES) {
-                if let Some(mut layout) = cx.get_mut(stone)
-                    && let Some(effect) = layout.effect_mut::<SkiaShaderEffect>()
-                {
-                    effect.set_lights(&lights, (-x, -y), 1.0, FIELD_TILT);
-                }
-            }
-            if let (Some(mut marker), Light::Point { position: [x, y, z], .. }) = (cx.get_mut(bulb), lights[1]) {
-                marker.set_translation_x(x - BULB_W / 2.0);
-                marker.set_translation_y(y - z * FIELD_TILT.to_radians().cos() - 7.0);
-            }
-        });
-        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/model3d/assets/OpenSans-Regular.ttf");
-        Box::new(ui.font("Default", font).background(Color::from_rgb(18, 14, 22)).show_fps(true))
+        if let (Some(mut marker), Light::Point { position: [x, y, z], .. }) = (cx.get_mut(bulb), lights[1]) {
+            marker.set_translation_x(x - BULB_W / 2.0);
+            marker.set_translation_y(y - z * FIELD_TILT.to_radians().cos() - 7.0);
+        }
     });
 }
