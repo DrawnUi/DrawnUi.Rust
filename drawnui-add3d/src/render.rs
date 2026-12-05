@@ -120,6 +120,23 @@ pub(super) struct Shadows {
     pub(super) ground_to_world: Mat4,
 }
 
+/// What the depth maps of `casters` show: the lights' matrices, and per object its scene, the
+/// places of its nodes, what is hidden and whether it waits for its programs.
+pub(super) fn shadow_key(casters: &[Caster], items: &[Item], waiting: &[bool]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h));
+    for c in casters {
+        matrix(&mut h, &c.view_proj);
+    }
+    for (item, wait) in items.iter().zip(waiting) {
+        (Rc::as_ptr(item.scene) as usize, wait, item.hidden).hash(&mut h);
+        item.pose.iter().for_each(|m| matrix(&mut h, m));
+        item.materials.iter().for_each(|m| m.hidden.hash(&mut h));
+    }
+    h.finish()
+}
+
 /// A light casting shadows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Caster {
@@ -1803,22 +1820,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
     }
 
-    /// What the depth maps of `casters` show: the lights' matrices, and per object its scene, the
-    /// places of its nodes, what is hidden and whether it waits for its programs.
-    pub(super) fn shadow_key(casters: &[super::Caster], items: &[Item], waiting: &[bool]) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h));
-        for c in casters {
-            matrix(&mut h, &c.view_proj);
-        }
-        for (item, wait) in items.iter().zip(waiting) {
-            (Rc::as_ptr(item.scene) as usize, wait, item.hidden).hash(&mut h);
-            item.pose.iter().for_each(|m| matrix(&mut h, m));
-            item.materials.iter().for_each(|m| m.hidden.hash(&mut h));
-        }
-        h.finish()
-    }
 
     /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
     /// comparison per read), and the frame drawing into it.
@@ -2455,7 +2456,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     // change them every frame: with those, drawn every frame.
                     let moving = |s: &Slots| s.get(crate::shaders::Slot::Movement).is_some() || s.get(crate::shaders::Slot::Alpha).is_some();
                     let still = !moving(shaders.slots) && items.iter().all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
-                    let key = still.then(|| shadow_key(casters, items, &waiting));
+                    let key = still.then(|| super::shadow_key(casters, items, &waiting));
                     if key.is_none() || key != t.shadow_key {
                         t.shadow_key = key;
                         glColorMask(0, 0, 0, 0);

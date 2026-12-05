@@ -1456,7 +1456,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             context.shadow_maps(t, casters.len().min(MAX_CASTERS), s.map)?;
             let moving = |s: &Slots| s.get(Slot::Movement).is_some() || s.get(Slot::Alpha).is_some();
             let still = !moving(shaders.slots) && items.iter().all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
-            let key = still.then(|| super::gl::shadow_key(casters, items, &waiting));
+            let key = still.then(|| super::shadow_key(casters, items, &waiting));
             draw_maps = key.is_none() || key != t.shadow_key;
             t.shadow_key = key;
         }
