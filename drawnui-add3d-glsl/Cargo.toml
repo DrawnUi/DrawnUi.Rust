@@ -1,0 +1,16 @@
+[package]
+name = "drawnui-add3d-glsl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The 3D add-on's GL ES to Vulkan SPIR-V translator as a C library, for DrawnUI for .NET on Android"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+# The translator's own tests run in drawnui-add3d, where its GL programs are.
+test = false
+
+[dependencies]
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
+

@@ -368,7 +368,7 @@ pub(super) fn write_file(path: &std::path::Path, bytes: &[u8]) {
 impl Translated {
     const MAGIC: u32 = 0x5649_5544; // "DUIV"
 
-    fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let u = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
         let text = |out: &mut Vec<u8>, t: &str| {

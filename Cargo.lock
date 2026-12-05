@@ -898,6 +898,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "drawnui-add3d-glsl"
+version = "0.1.0"
+dependencies = [
+ "naga",
+]
+
+[[package]]
 name = "drawnui-audio"
 version = "0.1.0"
 dependencies = [
