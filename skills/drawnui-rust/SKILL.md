@@ -548,7 +548,9 @@ At most 5 pictures load at once (`Images::MAX_IN_FLIGHT`); the rest wait in line
 control shows first, preloads last. A load nobody waits for anymore (a recycled cell moved on to
 another item while its picture loaded) is dropped: taken out of the line, or, if it is already
 loading, stopped, its slot going at once to the next picture; the picture loads again if a control
-asks for it later. Preloads are kept.
+asks for it later. Preloads are kept. While a scroll flings faster than its
+`velocity_image_loader_lock` (2500 points a second), downloads from the web wait; pictures already
+on the device (the disk cache, local files) load at once, as at rest.
 
 With the `http` feature, pictures downloaded from the web are also kept on disk between app starts
 and loaded from there, on every platform except the browser (which has its own HTTP cache): the
