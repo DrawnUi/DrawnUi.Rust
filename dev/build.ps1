@@ -19,6 +19,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
+    & "$PSScriptRoot\fetch-assets.ps1" -Example $Example
     $common = @("build", "--release", "-p", $Example)
     if ($Features) { $common += @("--features", $Features) }
 
@@ -51,6 +52,7 @@ try {
     Copy-Item "$built\$Example.js", "$built\$Example.wasm", "$root\drawnui\web\drawnui_host.js" $out -Force
     Copy-Item "$root\examples\$Example\web\*" $out -Recurse -Force
     Copy-Item "$root\examples\$Example\assets" $out -Recurse -Force
+    Get-ChildItem "$out\assets" -Filter *.fetch -Recurse -ErrorAction SilentlyContinue | Remove-Item
 
     # Version stamps. The page is checked with the server on every load, but a browser may keep
     # .js, images and fonts for hours (a zone's browser cache TTL): a returning visitor would run

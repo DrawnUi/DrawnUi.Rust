@@ -2,3 +2,6 @@ target/
 # Gradle's local cache (the Android builds)
 .gradle/
 .wrangler/
+
+# Large app files fetched by dev/fetch-assets.ps1 (see the .fetch beside each)
+examples/shaders3d/assets/city.glb
