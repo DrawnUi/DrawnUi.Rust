@@ -783,6 +783,8 @@ pub struct Tree {
     pub(crate) text_selection: Vec<ControlId>,
     /// Controls waiting for GPU work after a frame (`LayoutCx::request_idle_gpu`), in order.
     pub(crate) idle_gpu: Vec<ControlId>,
+    /// GPU work of the app or an add-on after frames, with no control (`Cx::queue_gpu_task`).
+    pub(crate) gpu_tasks: Vec<GpuTask>,
     /// The image manager: loads, the decoded bitmaps by source, `preload`.
     pub images: crate::images::Images,
     /// Asset loads of controls (SVG, Lottie, shader sources): urls out, bytes back.
@@ -1195,7 +1197,22 @@ pub struct Cx<'a> {
     pub(crate) tree: &'a mut Tree,
 }
 
+/// A task of `Cx::queue_gpu_task`.
+pub(crate) type GpuTask = Box<dyn FnMut(&mut crate::control::IdleGpuCx<'_>) -> crate::control::IdleGpu>;
+
 impl Cx<'_> {
+    /// GPU work after frames that belongs to no control (DrawnUI `Super.QueueGpuTask`): shaders
+    /// compiled while a loading screen shows, before the controls that use them exist. `task` is
+    /// called after a frame, as `Control::idle_gpu` is and with the same budget (`IdleGpuCx::fits`;
+    /// `rect` is empty, the canvas height is given), after the controls waiting there, and answers
+    /// the same: `Wait` or `Later` (called again after the next frame), `Worked` (it did work: no
+    /// other task runs after this frame), `Done` (removed). Frames are asked for only while tasks
+    /// wait; an empty queue costs nothing. Without a GPU context (the CPU) tasks are never called.
+    pub fn queue_gpu_task(&mut self, task: impl FnMut(&mut crate::control::IdleGpuCx<'_>) -> crate::control::IdleGpu + 'static) {
+        self.tree.gpu_tasks.push(Box::new(task));
+        self.tree.needs_frame = true;
+    }
+
     /// For add-on controls: runs `f` with the control of type `T` as `me` and the app state, the
     /// control out of the tree meanwhile, as for any handler. This is how a control calls the
     /// handlers the app gave it (from a frame function or after a gesture). `None` when the control

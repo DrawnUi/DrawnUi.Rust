@@ -3297,9 +3297,41 @@ impl Tree {
 /// After a frame: the first control waiting for idle GPU work that does some (`Control::idle_gpu`).
 /// Controls under a hidden ancestor are not asked. Nothing at all on the CPU.
 fn idle_gpu(tree: &mut Tree, gpu: &mut Gpu, canvas_height: f32, frame_ms: f32) {
-    if tree.idle_gpu.is_empty() || gpu.backend().is_none() {
+    if (tree.idle_gpu.is_empty() && tree.gpu_tasks.is_empty()) || gpu.backend().is_none() {
         return;
     }
+    if !idle_gpu_controls(tree, gpu, canvas_height, frame_ms) {
+        gpu_tasks(tree, gpu, canvas_height, frame_ms);
+    }
+    // Tasks waiting (`Cx::queue_gpu_task`): the next frame comes for them.
+    if !tree.gpu_tasks.is_empty() {
+        tree.needs_frame = true;
+    }
+}
+
+/// `Cx::queue_gpu_task`'s tasks after a frame, in order, until one works.
+fn gpu_tasks(tree: &mut Tree, gpu: &mut Gpu, canvas_height: f32, frame_ms: f32) {
+    let mut tasks = std::mem::take(&mut tree.gpu_tasks);
+    let mut i = 0;
+    while i < tasks.len() {
+        let mut cx = IdleGpuCx { gpu: &mut *gpu, rect: Rect::default(), canvas_height, scale: 1.0, frame_ms };
+        match tasks[i](&mut cx) {
+            IdleGpu::Wait | IdleGpu::Later => i += 1,
+            IdleGpu::Done => {
+                drop(tasks.remove(i));
+            }
+            IdleGpu::Worked => {
+                drop(tasks.remove(i));
+                break;
+            }
+        }
+    }
+    tasks.append(&mut tree.gpu_tasks);
+    tree.gpu_tasks = tasks;
+}
+
+/// The controls of `request_idle_gpu`; true when one worked (nothing else works after this frame).
+fn idle_gpu_controls(tree: &mut Tree, gpu: &mut Gpu, canvas_height: f32, frame_ms: f32) -> bool {
     let mut i = 0;
     while i < tree.idle_gpu.len() {
         let id = tree.idle_gpu[i];
@@ -3329,10 +3361,11 @@ fn idle_gpu(tree: &mut Tree, gpu: &mut Gpu, canvas_height: f32, frame_ms: f32) {
             }
             IdleGpu::Worked => {
                 tree.idle_gpu.remove(i);
-                return;
+                return true;
             }
         }
     }
+    false
 }
 
 /// Where a control is drawn on the canvas, pixels: its rect through every render matrix and
