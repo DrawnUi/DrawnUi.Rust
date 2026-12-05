@@ -6,6 +6,7 @@
 use drawnui::prelude::*;
 
 mod city;
+mod fillprobe;
 mod lights;
 mod slots;
 
@@ -90,6 +91,10 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 }
 
 pub fn run() {
+    // Probe branch: the app starts the fill-rate probe instead of the sample.
+    if true {
+        return fillprobe::run();
+    }
     drawnui::run_sized("DrawnUI 3D Shaders", 1100.0, 860.0, || {
         let mut built = None;
         let mut ui = Ui::new(App::default(), |app| {
