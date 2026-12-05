@@ -99,6 +99,27 @@ half4 main(float2 fragCoord) {
     return half4(s < 0.35 ? 0.0 : (s < 0.6 ? 0.45 : 1.0));
 }";
 
+/// A rim of light where the surface turns away from the viewer (3D inputs: iNormal, iViewDirection).
+const RIM: &str = "
+uniform float3 iNormal;
+uniform float3 iViewDirection;
+
+half4 main(float2 fragCoord) {
+    float rim = pow(1.0 - saturate(dot(iNormal, iViewDirection)), 3.0);
+    return half4(half3(0.3, 0.8, 1.0) * rim, 1.0);
+}";
+
+/// Colors by height (3D input iPosition: z up, the model framed in radius 1): bands stay level
+/// while the ball turns.
+const HEIGHT: &str = "
+uniform float3 iPosition;
+
+half4 main(float2 fragCoord) {
+    float h = saturate(iPosition.z + 0.5);
+    float3 c = mix(float3(0.15, 0.3, 0.9), float3(0.95, 0.75, 0.2), h);
+    return half4(c * (0.8 + 0.2 * step(0.5, fract(h * 6.0))), 1.0);
+}";
+
 const DARK: Color = Color::from_rgb(28, 26, 34);
 const WHITE3D: Color = Color::from_rgb(220, 220, 225);
 const TILE: f32 = 180.0;
@@ -209,6 +230,10 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                 SkiaScene3D::new().model_from("orb", &ball).tilt(25.0).normal_shader(BUMPS).width_request(TILE * 2.0 + 18.0).height_request(TILE).assign(&mut app.slots_field),
                 caption("3D field: bumps on all, glow on one"),
             )),
+        )),
+        SkiaLayout::row().spacing(18).horizontal_options(LayoutOptions::Center).children((
+            tile(turning(&ball).color_shader(CHECKER).glow_shader(RIM), "Rim light, 3D ball"),
+            tile(turning(&ball).color_shader(HEIGHT), "Colors by height, 3D ball"),
         )),
     ))
 }

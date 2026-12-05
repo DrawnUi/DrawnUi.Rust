@@ -333,10 +333,6 @@ impl Control for SkiaScene3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
-        // Programs the app asked for ahead (`prepare_shaders`) come first.
-        if super::warmup::drain(cx.gpu) {
-            return IdleGpu::Later;
-        }
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
@@ -412,7 +408,7 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: if self.shaders.lit() { self.field_space(o) } else { Mat4::IDENTITY } })
+            .map(|((o, pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: self.field_space(o) })
             .collect();
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);

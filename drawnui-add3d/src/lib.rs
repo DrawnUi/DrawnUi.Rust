@@ -719,7 +719,8 @@ impl SkiaModel3D {
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
         let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs() };
-        let field = if self.shaders.lit() { self.light_space() } else { Mat4::IDENTITY };
+        // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
+        let field = self.light_space();
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.shaders.drawn(self.labeled_materials());
@@ -764,10 +765,6 @@ impl Control for SkiaModel3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
-        // Programs the app asked for ahead (`prepare_shaders`) come first.
-        if crate::warmup::drain(cx.gpu) {
-            return IdleGpu::Later;
-        }
         // The slots' programs are built after the first frames, wherever the model is, as games
         // build their shaders while loading: not in the frame that first shows the model (a cold
         // compile takes 70-230 ms on desktop GL, which compiles in the call).

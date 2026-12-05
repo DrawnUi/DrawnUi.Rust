@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use drawnui::{Cx, Gpu};
+use drawnui::{Cx, Gpu, IdleGpu};
 
 use super::render;
 use super::shaders::{Slot, Slots};
@@ -89,21 +89,26 @@ thread_local! {
 /// (see the 3D skill). Opt-in: call it while the loading screen shows, then wait for
 /// `is_done` (or go on: a surface whose program is not built yet shows once it is).
 pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
-    let _ = cx;
     let slots: Vec<Slots> = sets.iter().map(|s| s.0.clone()).filter(|s| !s.is_empty()).collect();
-    PENDING.with_borrow_mut(|pending| {
+    let idle = PENDING.with_borrow_mut(|pending| {
+        let idle = pending.is_empty();
         for s in &slots {
             if !pending.contains(s) {
                 pending.push(s.clone());
             }
         }
+        idle && !pending.is_empty()
     });
+    // One task drains the queue (no 3D control needs to exist yet); it ends once all are built.
+    if idle {
+        cx.queue_gpu_task(|cx| if drain(cx.gpu) { IdleGpu::Later } else { IdleGpu::Done });
+    }
     render::start_program();
     ShaderWarmup(Rc::new(slots))
 }
 
 /// After a frame, with the GPU: asks for every pending program; true while some are not built.
-pub(super) fn drain(gpu: &mut Gpu) -> bool {
+fn drain(gpu: &mut Gpu) -> bool {
     PENDING.with_borrow_mut(|pending| {
         for s in pending.iter() {
             render::prepare_slots(gpu, s);
