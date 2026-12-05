@@ -142,7 +142,7 @@ impl Program {
     /// The GL program `vs` + `fs` on the device, with the pipelines a draw asks for at the app's
     /// antialias level made now (`ground`: the shadow floor's).
     fn build(dev: &Dev, vs: &str, fs: &str, blend: bool, ground: bool) -> Result<Program, String> {
-        let t = vk_glsl::translate(vs, fs)?;
+        let t = vk_glsl::translate_cached(vs, fs, cache_dir())?;
         if t.blocks[VS_BLOCK].size as u64 > BLOCK_RANGE || t.blocks[FS_BLOCK].size as u64 > BLOCK_RANGE {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
         }
@@ -816,7 +816,14 @@ impl Context {
         let (vs, fs, _) = super::gl::slot_texts(slots);
         let dev = self.prep.dev.clone();
         let blend = slots.get(Slot::Alpha).is_some();
-        self.building.insert(slots.clone(), std::thread::spawn(move || Program::build(&dev, &vs, &fs, blend, false)));
+        self.building.insert(
+            slots.clone(),
+            std::thread::spawn(move || {
+                let program = Program::build(&dev, &vs, &fs, blend, false);
+                save_pipelines(&dev);
+                program
+            }),
+        );
     }
 
     /// Takes the programs the threads finished.
@@ -981,7 +988,9 @@ impl Prepared {
             let uniform = |b: usize| vk::DescriptorSetLayoutBinding::default().binding(b as u32).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(stages);
             let bindings = [uniform(VS_BLOCK), uniform(FS_BLOCK), uniform(JOINTS)];
             let uniforms_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
-            let cache = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).ok()?;
+            // The pipelines an earlier launch built (the driver ignores data of another device or driver).
+            let saved = cache_dir().and_then(|d| std::fs::read(d.join(PIPELINES)).ok()).unwrap_or_default();
+            let cache = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&saved), None).ok()?;
             let single = render_pass(&device, vk::SampleCountFlags::TYPE_1, depth_format)?;
             let multi = |count: vk::SampleCountFlags| if samples.contains(count) { render_pass(&device, count, depth_format) } else { Some(vk::RenderPass::null()) };
             let (two, four) = (multi(vk::SampleCountFlags::TYPE_2)?, multi(vk::SampleCountFlags::TYPE_4)?);
@@ -1036,6 +1045,7 @@ impl Prepared {
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| eprintln!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
             let ground = built(super::gl::GROUND_VS, super::gl::GROUND_FS, true)?;
+            save_pipelines(&dev);
             Some(Self {
                 device_handle: handles.device,
                 dev,
@@ -1067,6 +1077,36 @@ fn sample_count(have: vk::SampleCountFlags, asked: u32) -> vk::SampleCountFlags 
         _ => (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2),
     };
     [asked, other].into_iter().find(|s| have.contains(*s)).unwrap_or(vk::SampleCountFlags::TYPE_1)
+}
+
+/// The pipeline cache's file in `cache_dir`.
+const PIPELINES: &str = "pipelines.bin";
+
+/// Where compiled programs (`vk_glsl::translate_cached`) and the pipeline cache are kept: the app's
+/// cache folder. `None` = not found, nothing kept.
+fn cache_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        // ponytail: the package from the process name, the folder of Android's first user; another
+        // user's process cannot write there and keeps nothing. Take the folder from the host (the
+        // AndroidApp) if drawnui ever exposes it.
+        let name = std::fs::read("/proc/self/cmdline").ok()?;
+        let package = String::from_utf8(name.split(|b| *b == 0 || *b == b':').next()?.to_vec()).ok()?;
+        let dir = std::path::Path::new("/data/data").join(package).join("cache");
+        dir.is_dir().then(|| dir.join("drawnui-3d"))
+    })
+    .as_deref()
+}
+
+/// Writes the pipeline cache to its file (each finished build, so the next launch starts warm).
+fn save_pipelines(dev: &Dev) {
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(dir) = cache_dir() else { return };
+    let _one = SAVING.lock();
+    // SAFETY: the live cache; reading its data is safe beside pipelines being built with it.
+    if let Ok(data) = unsafe { dev.device.get_pipeline_cache_data(dev.cache) } {
+        vk_glsl::write_file(&dir.join(PIPELINES), &data);
+    }
 }
 
 static START: std::sync::Once = std::sync::Once::new();

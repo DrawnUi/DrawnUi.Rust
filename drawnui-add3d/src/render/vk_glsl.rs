@@ -337,9 +337,130 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
     out
 }
 
+/// `translate`, kept in `dir` by a hash of the texts and of this translator: a second launch reads
+/// the program instead of compiling it. `None` = no cache. A file that does not read back is
+/// compiled again and written over.
+pub(super) fn translate_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<Translated, String> {
+    let Some(dir) = dir else { return translate(vs, fs) };
+    // Whatever changes the output: this file (the text pass) and naga's version.
+    let fnv = |basis: u64| {
+        [include_str!("vk_glsl.rs"), "naga 27", vs, fs].iter().flat_map(|t| t.bytes().chain([0])).fold(basis, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    };
+    let path = dir.join(format!("{:016x}{:016x}.spv", fnv(0xcbf29ce484222325), fnv(0x84222325cbf29ce4)));
+    if let Some(t) = std::fs::read(&path).ok().and_then(|b| Translated::decode(&b)) {
+        return Ok(t);
+    }
+    let t = translate(vs, fs)?;
+    write_file(&path, &t.encode());
+    Ok(t)
+}
+
+/// Writes `bytes` to `path` whole or not at all (a temporary file renamed over it); errors are
+/// ignored: a cache that cannot be written only costs the compile next time.
+pub(super) fn write_file(path: &std::path::Path, bytes: &[u8]) {
+    let Some(dir) = path.parent() else { return };
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+impl Translated {
+    const MAGIC: u32 = 0x5649_5544; // "DUIV"
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let u = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let text = |out: &mut Vec<u8>, t: &str| {
+            u(out, t.len() as u32);
+            out.extend_from_slice(t.as_bytes());
+        };
+        u(&mut out, Self::MAGIC);
+        for words in [&self.vs, &self.fs] {
+            u(&mut out, words.len() as u32);
+            words.iter().for_each(|w| u(&mut out, *w));
+        }
+        for b in &self.blocks {
+            u(&mut out, b.size);
+            u(&mut out, b.members.len() as u32);
+            for (name, m) in &b.members {
+                text(&mut out, name);
+                for v in [m.offset, m.int as u32, m.rows, m.columns, m.count, m.stride] {
+                    u(&mut out, v);
+                }
+            }
+        }
+        u(&mut out, self.textures.len() as u32);
+        for t in &self.textures {
+            text(&mut out, &t.name);
+            u(&mut out, t.binding);
+            u(&mut out, t.shadow as u32);
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Translated> {
+        struct Reader<'a>(&'a [u8]);
+        impl Reader<'_> {
+            fn take(&mut self, n: usize) -> Option<&[u8]> {
+                let (head, rest) = (self.0.get(..n)?, self.0.get(n..)?);
+                self.0 = rest;
+                Some(head)
+            }
+            fn u(&mut self) -> Option<u32> {
+                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+            }
+            fn words(&mut self) -> Option<Vec<u32>> {
+                let n = self.u()? as usize;
+                (n <= self.0.len() / 4).then_some(())?;
+                (0..n).map(|_| self.u()).collect()
+            }
+            fn text(&mut self) -> Option<String> {
+                let n = self.u()? as usize;
+                String::from_utf8(self.take(n)?.to_vec()).ok()
+            }
+        }
+        let mut r = Reader(bytes);
+        if r.u()? != Self::MAGIC {
+            return None;
+        }
+        let (vs, fs) = (r.words()?, r.words()?);
+        let mut blocks: [Block; 3] = Default::default();
+        for b in &mut blocks {
+            b.size = r.u()?;
+            for _ in 0..r.u()? {
+                let name = r.text()?;
+                let [offset, int, rows, columns, count, stride] = [r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?];
+                b.members.insert(name, Member { offset, int: int != 0, rows, columns, count, stride });
+            }
+        }
+        let mut textures = Vec::new();
+        for _ in 0..r.u()? {
+            textures.push(Tex { name: r.text()?, binding: r.u()?, shadow: r.u()? != 0 });
+        }
+        r.0.is_empty().then_some(Translated { vs, fs, blocks, textures })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_program_reads_back_as_compiled() {
+        let (vs, fs, _) = super::super::gl::slot_texts(&Default::default());
+        let dir = std::env::temp_dir().join(format!("add3d-vk-test-{}", std::process::id()));
+        let first = translate_cached(&vs, &fs, Some(&dir)).expect("compiles");
+        let files: Vec<_> = std::fs::read_dir(&dir).expect("written").collect();
+        assert_eq!(files.len(), 1);
+        let second = translate_cached(&vs, &fs, Some(&dir)).expect("reads back");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((first.vs, first.fs, first.textures), (second.vs, second.fs, second.textures));
+        for (a, b) in first.blocks.iter().zip(&second.blocks) {
+            assert_eq!((a.size, &a.members), (b.size, &b.members));
+        }
+        assert!(Translated::decode(&[1, 2, 3]).is_none());
+    }
 
     #[test]
     fn values_land_where_std140_puts_them() {
