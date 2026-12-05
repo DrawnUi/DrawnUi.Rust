@@ -32,7 +32,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
+    pub use crate::{Antialias3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -51,7 +51,7 @@ pub enum Look {
 /// that does not set its own (`antialias`). A setting for players too, as in a game's graphics
 /// menu: `set_antialias` changes it while the app runs and every 3D control redraws at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Antialias {
+pub enum Antialias3D {
     /// Hard edges; nothing extra drawn or kept.
     Off,
     /// 2 samples a pixel.
@@ -61,37 +61,37 @@ pub enum Antialias {
     X4,
 }
 
-impl Antialias {
+impl Antialias3D {
     /// Samples a pixel.
     fn samples(self) -> u32 {
         match self {
-            Antialias::Off => 0,
-            Antialias::X2 => 2,
-            Antialias::X4 => 4,
+            Antialias3D::Off => 0,
+            Antialias3D::X2 => 2,
+            Antialias3D::X4 => 4,
         }
     }
 }
 
-static ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Antialias::X4 as u8);
+static ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Antialias3D::X4 as u8);
 
 thread_local! {
     /// The 3D controls alive, redrawn when the level changes.
     static SMOOTHED: RefCell<Vec<(ControlId, drawnui::Waker)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The smooth-edges level of every 3D control that does not set its own (`Antialias::X4` until
+/// The smooth-edges level of every 3D control that does not set its own (`Antialias3D::X4` until
 /// the app sets another).
-pub fn antialias_level() -> Antialias {
+pub fn antialias_level() -> Antialias3D {
     match ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Antialias::Off,
-        1 => Antialias::X2,
-        _ => Antialias::X4,
+        0 => Antialias3D::Off,
+        1 => Antialias3D::X2,
+        _ => Antialias3D::X4,
     }
 }
 
 /// Sets the smooth-edges level of every 3D control that does not set its own; they all redraw at
 /// the new level.
-pub fn set_antialias(level: Antialias) {
+pub fn set_antialias(level: Antialias3D) {
     if ANTIALIAS.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
         return;
     }
@@ -1892,14 +1892,14 @@ mod tests {
 
     #[test]
     fn the_app_level_smooths_every_control_that_does_not_choose_its_own() {
-        assert_eq!(antialias_level(), Antialias::X4, "4x by default");
+        assert_eq!(antialias_level(), Antialias3D::X4, "4x by default");
         assert_eq!(antialias_samples(None), 4);
-        set_antialias(Antialias::X2);
+        set_antialias(Antialias3D::X2);
         assert_eq!(antialias_samples(None), 2);
-        set_antialias(Antialias::Off);
+        set_antialias(Antialias3D::Off);
         assert_eq!(antialias_samples(None), 0);
         assert_eq!(antialias_samples(Some(true)), 4, "a control's own choice wins");
-        set_antialias(Antialias::X4);
+        set_antialias(Antialias3D::X4);
         assert_eq!(antialias_samples(Some(false)), 0);
     }
 
