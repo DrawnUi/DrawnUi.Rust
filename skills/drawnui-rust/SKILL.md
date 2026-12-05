@@ -566,10 +566,10 @@ would make it late. A picture already loaded shows at once. `drawnui::set_image_
 sets the budget (default 2 ms; 0: every picture at once).
 
 GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
-6 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
-window is on, the browser's screen, a phone's screen without its system bars): 54 MB on a
-1080 x 2186 phone area, 84 MB on a 2560 x 1440 monitor. Android's own UI renderer uses 12;
-measured on an Android phone, 6 keeps the same frames and placeholders with about half the GPU
+3 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
+window is on, the browser's screen, a phone's screen without its system bars): 27 MB on a
+1080 x 2186 phone area, 42 MB on a 2560 x 1440 monitor. Measured on an Android phone with photo
+lists and feeds, 3 screens keep the same frames and placeholders as larger budgets with less GPU
 memory. What lies past the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
 Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
