@@ -30,6 +30,96 @@ pub struct Gpu {
     /// Where the context's GL functions are (desktop and Android GL; the web links them).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     gl_loader: Option<std::rc::Rc<dyn Fn(&str) -> *const std::ffi::c_void>>,
+    /// Makes the GL worker (`gl_worker`) the first time it is asked for; the host's.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    gl_worker_maker: Option<Box<dyn Fn(u32) -> Option<GlWorker>>>,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    gl_worker: std::cell::OnceCell<Option<GlWorker>>,
+}
+
+/// What a GL worker job gets: loads a GL function of the worker's context by name.
+pub type GlLoad<'a> = &'a dyn Fn(&str) -> *const std::ffi::c_void;
+type GlJob = (Box<dyn FnOnce(GlLoad<'_>) + Send>, std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+/// A thread with a GL context of its own in the share group of the frame's context
+/// (`Gpu::gl_worker`): GL work too slow for a frame (compiling and linking shader programs,
+/// uploading big buffers) runs there, and what it makes is used by the frame's context once its
+/// ticket is done. Jobs run one at a time, in the order submitted, and never touch Skia.
+pub struct GlWorker {
+    jobs: std::sync::mpsc::Sender<GlJob>,
+    epoch: u32,
+}
+
+/// A job of a `GlWorker`.
+pub struct GlTicket {
+    /// 0 waiting or running, 1 done (finished on the GPU), 2 never ran (the worker is gone).
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    epoch: u32,
+}
+
+impl GlWorker {
+    /// A worker running the jobs it receives on its thread; `jobs` feeds it.
+    pub(crate) fn new(jobs: std::sync::mpsc::Sender<GlJob>, epoch: u32) -> Self {
+        Self { jobs, epoch }
+    }
+
+    /// Runs `job` on the worker with its context current; `load` gives its GL functions. Objects
+    /// the job makes (programs, shaders, buffers, textures) can be used on the frame's context once
+    /// the ticket `is_done`: the worker waits for the GPU to finish the job first (glFinish).
+    pub fn submit(&self, job: impl FnOnce(GlLoad<'_>) + Send + 'static) -> GlTicket {
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        if self.jobs.send((Box::new(job), state.clone())).is_err() {
+            state.store(2, std::sync::atomic::Ordering::Release);
+        }
+        GlTicket { state, epoch: self.epoch }
+    }
+
+    /// The GPU context epoch the worker shares objects with (`Gpu::epoch`).
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+impl GlTicket {
+    /// The job ran and the GPU finished it: its objects can be used (when `epoch` is still the
+    /// context's). Cheap: poll it after frames.
+    pub fn is_done(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
+
+    /// The job never ran: the worker went away with its context, or its context could not be made
+    /// current on this driver. Do the work on the frame's context instead.
+    pub fn is_lost(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == 2
+    }
+
+    /// The GPU context epoch the job's objects belong to; another `Gpu::epoch` means they died with
+    /// the old context.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+/// A worker whose context never became current: every job it is given reports lost.
+pub(crate) fn lose_gl_jobs(jobs: std::sync::mpsc::Receiver<GlJob>) {
+    for (_, state) in jobs {
+        state.store(2, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The worker thread's loop: each job with the context current, glFinish, then its ticket done.
+/// Jobs left when the worker is dropped are dropped too, their tickets lost.
+pub(crate) fn run_gl_jobs(jobs: std::sync::mpsc::Receiver<GlJob>, load: GlLoad<'_>) {
+    let finish = load("glFinish");
+    // SAFETY: glFinish of the current context, `void glFinish(void)`.
+    let finish: Option<unsafe extern "system" fn()> = (!finish.is_null()).then(|| unsafe { std::mem::transmute(finish) });
+    for (job, state) in jobs {
+        job(load);
+        if let Some(finish) = finish {
+            unsafe { finish() };
+        }
+        state.store(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The GPU API a context draws with (`Gpu::backend`).
@@ -118,6 +208,10 @@ impl Gpu {
             metal: None,
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             gl_loader: None,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            gl_worker_maker: None,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            gl_worker: std::cell::OnceCell::new(),
         }
     }
 
@@ -469,6 +563,23 @@ impl Gpu {
 
     /// Keeps where the context's GL functions are, for `gl_proc_address`.
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    /// How the host makes a GL worker for this context (`gl_worker`), given the context's epoch.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub(crate) fn with_gl_worker_maker(mut self, make: Box<dyn Fn(u32) -> Option<GlWorker>>) -> Self {
+        self.gl_worker_maker = Some(make);
+        self
+    }
+
+    /// A thread with its own GL context in the share group of the frame's context, for GL work too
+    /// slow for a frame (shader programs compiled and linked off the UI thread). Made the first
+    /// time it is asked for (a context creation, then its thread starts on its own), and kept with
+    /// this context; `None` where there is none: not GL (Metal, Vulkan, the CPU), the web, or a GL
+    /// driver that refuses a shared context. Jobs report `is_lost` if the worker cannot start.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn gl_worker(&self) -> Option<&GlWorker> {
+        self.gl_worker.get_or_init(|| self.gl_worker_maker.as_ref().and_then(|make| make(self.epoch))).as_ref()
+    }
+
     pub(crate) fn with_gl_loader(mut self, loader: std::rc::Rc<dyn Fn(&str) -> *const std::ffi::c_void>) -> Self {
         self.gl_loader = Some(loader);
         self
