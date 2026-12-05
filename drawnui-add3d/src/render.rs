@@ -535,6 +535,15 @@ vec3 dui_normal_map(vec3 n) {
     vec3 b = cross(n, t) * sign(v_tan.w);
     return normalize(mat3(t, b, n) * m);
 }
+// What a surface mirrors of `env` (the sky in the reflected direction, linear): glass and lacquer
+// at grazing angles (Schlick, 4% head-on), metal in its own color; rough surfaces mirror nothing.
+// ponytail: a sky gradient stands in for an environment map (IBL).
+vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough) {
+    float gloss = 1.0 - clamp(rough, 0.0, 1.0);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - clamp(n_dot_v, 0.0, 1.0), 5.0);
+    return env * f * gloss * gloss;
+}
 //DUI_SLOTS
 void main() {
     if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
@@ -590,7 +599,12 @@ void main() {
     vec3 dui_eye = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - dui_fp : mat3(u_field) * u_eye.xyz);
     if (u_look == 2) lit = c.rgb;
     else if (u_look == 1) lit = lightToon(dui_fp, dui_fn, c.rgb);
-    else lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb, rough);
+    else {
+        // Metal lights little by diffuse light; smooth surfaces mirror the app's sky.
+        lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb * (1.0 - 0.8 * metal), rough);
+        vec3 dui_r = reflect(-dui_eye, dui_fn);
+        lit += dui_reflect(mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+    }
 #else
     if (u_look == 2) lit = c.rgb;                                  // flat: the color as it is
     else if (u_look == 1) lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);  // toon: lit and shade, two tones
@@ -598,7 +612,6 @@ void main() {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
         // material is smooth (glTF roughness 1 = none).
         // Metal (glTF metallic 1): little diffuse light, the sky and the highlight in its own color.
-        // ponytail: no environment to reflect yet, the sky stands in for it.
         float fill = max(dot(n, normalize(vec3(-u_light.x, 0.3, -u_light.z))), 0.0);
         lit = c.rgb * ((0.24 + 0.20 * sky) * ao + mix(0.68 * sun + 0.22 * fill, 0.2 * sun, metal));
         float gloss = 1.0 - clamp(rough, 0.0, 1.0);
@@ -607,6 +620,10 @@ void main() {
             float s = pow(max(dot(n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, gloss * gloss));
             lit += mix(vec3(1.0), c.rgb, metal) * ((0.55 + 0.45 * metal) * gloss * gloss * s);
         }
+        // Smooth surfaces mirror a neutral sky: ground below, light above.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        vec3 r = reflect(-v, n);
+        lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
     }
 #endif
     lit += glow;
