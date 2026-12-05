@@ -519,7 +519,7 @@ impl SkiaScene3D {
             .collect();
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: super::antialias_samples(self.antialias) > 0, samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         self.picks.after_draw(

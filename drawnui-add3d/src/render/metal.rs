@@ -19,7 +19,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice, MTLCullMode,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLWinding,
 };
@@ -438,63 +438,95 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
-/// The compiled shaders: the pipelines for opaque and blended passes, single sampled and with
-/// `samples` (0 = the device has no multisampling), and the one a pick reads.
+/// The compiled shaders: the library, and the pipelines made from it as each sample count is
+/// first asked for.
 struct Program {
     device: Retained<Device>,
-    samples: usize,
+    /// The most samples a pixel this device has (1 = no multisampling).
+    max: usize,
     pipelines: Pipelines,
 }
 
-/// [opaque, opaque multisampled, blended, blended multisampled, pick].
-type Pipelines = [Option<Pipeline>; 5];
-
-fn pipeline_index(blend: bool, msaa: bool) -> usize {
-    blend as usize * 2 + msaa as usize
+/// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
+/// carries the one a pick reads too, 2 and 4 are made the first time the app asks for them.
+struct Pipelines {
+    vs: Retained<ProtocolObject<dyn MTLFunction>>,
+    fs: Retained<ProtocolObject<dyn MTLFunction>>,
+    /// Per sample count: [opaque, blended, pick].
+    sets: RefCell<HashMap<usize, [Option<Pipeline>; 3]>>,
 }
 
-/// The pipeline a pick pass draws through: one float pixel, nothing blended.
-const PICK_PIPELINE: usize = 4;
+fn pipeline_index(blend: bool) -> usize {
+    blend as usize
+}
+
+/// Where the pipeline a pick pass draws through sits, in the single-sampled set.
+const PICK_PIPELINE: usize = 2;
 /// The pick target's format: the point and the normal as they are, not as 8-bit color.
 const PICK_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA32Float;
 
-/// The pipelines of one shader source, built on `device`; `Err` = what the compiler said, as the
-/// GL path hands back its log.
-fn pipelines(device: &Device, source: &str, samples: usize) -> Result<Pipelines, String> {
-    let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
-    let (Some(vs), Some(fs)) = (library.newFunctionWithName(&NSString::from_str("vs")), library.newFunctionWithName(&NSString::from_str("fs"))) else {
-        return Err("the shaders have no vs or fs".to_string());
-    };
-    let make = |blend: bool, count: usize, pick: bool| -> Result<Pipeline, String> {
-        let d = MTLRenderPipelineDescriptor::new();
-        d.setVertexFunction(Some(&vs));
-        d.setFragmentFunction(Some(&fs));
-        // SAFETY: index 0 always exists.
-        let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setPixelFormat(if pick { PICK_FORMAT } else { MTLPixelFormat::RGBA8Unorm });
-        if blend {
-            color.setBlendingEnabled(true);
-            color.setSourceRGBBlendFactor(MTLBlendFactor::One);
-            color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-            color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-            color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+impl Pipelines {
+    /// The source compiled, with the single-sampled pipelines ready; `Err` = what the compiler
+    /// said, as the GL path hands back its log.
+    fn new(device: &Device, source: &str) -> Result<Self, String> {
+        let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
+        let (Some(vs), Some(fs)) = (library.newFunctionWithName(&NSString::from_str("vs")), library.newFunctionWithName(&NSString::from_str("fs"))) else {
+            return Err("the shaders have no vs or fs".to_string());
+        };
+        let me = Pipelines { vs, fs, sets: RefCell::new(HashMap::new()) };
+        match me.make(device, 1) {
+            Some(set) if set[0].is_some() => Ok(me),
+            _ => Err("the shaders made no pipeline".to_string()),
         }
-        d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
-        d.setRasterSampleCount(count);
-        device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())
-    };
-    let multi = |blend| if samples > 1 { make(blend, samples, false).ok() } else { None };
-    Ok([Some(make(false, 1, false)?), multi(false), make(true, 1, false).ok(), multi(true), make(false, 1, true).ok()])
+    }
+
+    /// The pipelines at this sample count, made and kept the first time it is asked for.
+    fn make(&self, device: &Device, samples: usize) -> Option<[Option<Pipeline>; 3]> {
+        if let Some(set) = self.sets.borrow().get(&samples) {
+            return Some(set.clone());
+        }
+        let one = |blend: bool, pick: bool| -> Option<Pipeline> {
+            let d = MTLRenderPipelineDescriptor::new();
+            d.setVertexFunction(Some(&self.vs));
+            d.setFragmentFunction(Some(&self.fs));
+            // SAFETY: index 0 always exists.
+            let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setPixelFormat(if pick { PICK_FORMAT } else { MTLPixelFormat::RGBA8Unorm });
+            if blend {
+                color.setBlendingEnabled(true);
+                color.setSourceRGBBlendFactor(MTLBlendFactor::One);
+                color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+                color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            }
+            d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+            d.setRasterSampleCount(if pick { 1 } else { samples });
+            device
+                .newRenderPipelineStateWithDescriptor_error(&d)
+                .map_err(|e| eprintln!("SkiaModel3D pipeline: {}", e.localizedDescription()))
+                .ok()
+        };
+        // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
+        let set = [one(false, false), one(true, false), (samples == 1).then(|| one(false, true)).flatten()];
+        self.sets.borrow_mut().insert(samples, set.clone());
+        Some(set)
+    }
+
+    /// The pipeline for this pass, at this sample count.
+    fn get(&self, device: &Device, blend: bool, samples: usize) -> Option<Pipeline> {
+        self.make(device, samples)?[pipeline_index(blend)].clone()
+    }
+
+    fn pick(&self, device: &Device) -> Option<Pipeline> {
+        self.make(device, 1)?[PICK_PIPELINE].clone()
+    }
 }
 
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
-        let samples = super::msaa_samples(max as i32) as usize;
-        let pipelines = pipelines(&device, SHADERS, samples)
-            .map_err(|e| eprintln!("SkiaModel3D shader: {e}"))
-            .ok()?;
-        Some(Self { device, samples, pipelines })
+        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| eprintln!("SkiaModel3D shader: {e}")).ok()?;
+        Some(Self { device, max, pipelines })
     }
 }
 
@@ -506,9 +538,9 @@ struct SlotProgram {
 
 impl SlotProgram {
     /// Built on `device` now; `Err` = why the slots did not compile, for `slots_state`.
-    fn new(device: &Device, samples: usize, slots: &Slots) -> Result<Self, String> {
+    fn new(device: &Device, slots: &Slots) -> Result<Self, String> {
         let (source, layout) = slot_sources(slots);
-        match pipelines(device, &source, samples) {
+        match Pipelines::new(device, &source) {
             Ok(pipelines) => Ok(Self { pipelines, layout }),
             Err(log) => {
                 eprintln!("SkiaModel3D SkSL: {log}");
@@ -678,6 +710,8 @@ thread_local! {
 pub(in super::super) struct Target {
     epoch: u32,
     size: ISize,
+    /// The samples a pixel its multisampled textures hold (0 or 1 = none).
+    samples: usize,
     color: Texture,
     depth: Texture,
     msaa: Option<(Texture, Texture)>,
@@ -815,7 +849,7 @@ impl Context {
         if slots.is_empty() || self.slotted.contains_key(slots) {
             return;
         }
-        let built = SlotProgram::new(self.device(), self.program.samples, slots);
+        let built = SlotProgram::new(self.device(), slots);
         self.slotted.insert(slots.clone(), built);
     }
 
@@ -894,11 +928,10 @@ impl Context {
         self.images.insert(key, (Rc::downgrade(&image.0), t));
     }
 
-    /// The control's frame at `size` for this context, made again when either changed; the
-    /// multisampled part with `antialias` on a device that has it, dropped when it is off.
-    fn target<'a>(&self, slot: &'a mut Option<Target>, size: ISize, antialias: bool) -> Option<&'a Target> {
-        let samples = if antialias { self.program.samples } else { 0 };
-        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.msaa.is_some() == (samples > 1);
+    /// The control's frame at `size` with `samples` a pixel for this context, made again when any
+    /// of them changed: the level the app asks for can change while it runs.
+    fn target<'a>(&self, slot: &'a mut Option<Target>, size: ISize, samples: usize) -> Option<&'a Target> {
+        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.samples == samples;
         if !slot.as_ref().is_some_and(fits) {
             let device = self.device();
             let msaa = match samples > 1 {
@@ -912,6 +945,7 @@ impl Context {
             *slot = Some(Target {
                 epoch: self.epoch,
                 size,
+                samples,
                 color: render_texture(device, MTLPixelFormat::RGBA8Unorm, size, 1, true)?,
                 depth: render_texture(device, MTLPixelFormat::Depth32Float, size, 1, false)?,
                 msaa,
@@ -941,7 +975,7 @@ fn bind_slots<'a>(
     let big = (uniforms.len() > MAX_SET_BYTES).then(|| buffer(context.device(), uniforms)).flatten();
     // SAFETY: the bound objects outlive the encoder; the indices are the ones `slot_sources` wrote.
     unsafe {
-        let mut bind = |fragment: bool, index: usize| {
+        let bind = |fragment: bool, index: usize| {
             match (&big, NonNull::new(uniforms.as_ptr() as *mut c_void)) {
                 (Some(b), _) if fragment => encoder.setFragmentBuffer_offset_atIndex(Some(b), 0, index),
                 (Some(b), _) => encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index),
@@ -1003,7 +1037,8 @@ struct Pass<'a> {
     programs: Vec<Vec<Option<&'a SlotProgram>>>,
     uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)>,
     style: &'a Style<'a>,
-    msaa: bool,
+    /// The samples a pixel the frame draws with (1 = none); a pick always draws with one.
+    samples: usize,
 }
 
 impl<'a> Pass<'a> {
@@ -1028,7 +1063,8 @@ impl<'a> Pass<'a> {
     fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>) {
         let context = self.context;
         let style = self.style;
-        let msaa = self.msaa && pick == 0;
+        let device = context.device();
+        let samples = if pick > 0 { 1 } else { self.samples };
         frame.view_proj = vp.to_cols_array();
         frame.pick = pick;
         encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
@@ -1045,8 +1081,11 @@ impl<'a> Pass<'a> {
         let passes: &[(bool, bool)] = if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
         for &(outline_pass, pass_blend) in passes {
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
-            let index = if pick > 0 { PICK_PIPELINE } else { pipeline_index(pass_blend, msaa) };
-            if context.program.pipelines[index].is_none() {
+            let plain = match pick > 0 {
+                true => context.program.pipelines.pick(device),
+                false => context.program.pipelines.get(device, pass_blend, samples),
+            };
+            if plain.is_none() {
                 continue;
             }
             encoder.setDepthStencilState(Some(&context.depth[if pick > 0 { 0 } else { pass_blend as usize }]));
@@ -1097,8 +1136,12 @@ impl<'a> Pass<'a> {
                             started = true;
                             current = at;
                             let set = program.map_or(&context.program.pipelines, |p| &p.pipelines);
-                            let Some(pipeline) = set[index].as_ref() else { continue };
-                            encoder.setRenderPipelineState(pipeline);
+                            let pipeline = match pick > 0 {
+                                true => set.pick(device),
+                                false => set.get(device, pass_blend, samples),
+                            };
+                            let Some(pipeline) = pipeline else { continue };
+                            encoder.setRenderPipelineState(&pipeline);
                             if let Some(program) = program {
                                 bind_slots(encoder, context, program, self.uniforms_of(program), &|name| self.child(name));
                             }
@@ -1228,14 +1271,13 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
-        context.target(target, size, style.antialias)?;
+        let samples = super::msaa_level(style.samples, context.program.max as i32) as usize;
+        context.target(target, size, samples)?;
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {
             let t = target.as_ref()?;
             (t.color.clone(), t.depth.clone(), t.msaa.clone())
         };
-        let msaa = msaa_pair.is_some();
-
         let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
         let base = slotted(&slots);
         // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
@@ -1248,7 +1290,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
             base.into_iter().chain(programs.iter().flatten().flatten().copied()).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, msaa };
+        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, samples: samples.max(1) };
 
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         let mut frame = Frame {
@@ -1416,13 +1458,37 @@ mod tests {
         }
     }
 
+    /// One library, a pipeline per sample count: the app can change the level while it runs, and
+    /// the count it asks for next is made then and kept.
+    #[test]
+    fn a_pipeline_is_made_for_each_sample_count_asked_for() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
+        let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
+        assert_eq!(pipelines.sets.borrow().len(), 1, "only the single-sampled set until another is asked for");
+        assert!(pipelines.pick(&device).is_some(), "a pick draws through the single-sampled set");
+        for samples in [2, 4] {
+            if samples > max {
+                continue;
+            }
+            for blend in [false, true] {
+                assert!(pipelines.get(&device, blend, samples).is_some(), "{samples} samples, blend {blend}");
+            }
+        }
+        // Each count once: asking again hands back what was made.
+        let made = pipelines.sets.borrow().len();
+        assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
+        pipelines.get(&device, false, 2);
+        assert_eq!(pipelines.sets.borrow().len(), made);
+    }
+
     /// A slot that does not compile hands back the compiler's text, so a control shows the message
     /// instead of drawing nothing.
     #[test]
     fn a_broken_slot_reports_the_compiler() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false);
-        let error = SlotProgram::new(&device, 1, &slots).err().expect("the slot does not compile");
+        let error = SlotProgram::new(&device, &slots).err().expect("the slot does not compile");
         assert!(error.contains("nonsense"), "{error}");
     }
 }

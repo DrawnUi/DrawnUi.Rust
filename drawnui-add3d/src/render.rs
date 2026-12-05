@@ -37,10 +37,8 @@ pub(super) struct Style<'a> {
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
     pub(super) outline_color: [f32; 4],
-    /// Smooth edges: drawn multisampled, then resolved into the control's texture.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // Metal reads it until it takes `samples`
-    pub(super) antialias: bool,
-    /// Samples a pixel for smooth edges (0 = none, 2, 4), as near as the device has.
+    /// Samples a pixel for smooth edges (0 = none, 2, 4), as near as the device has: drawn
+    /// multisampled, then resolved into the control's texture.
     pub(super) samples: u32,
     /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
     pub(super) shaders: Shaders<'a>,
@@ -141,12 +139,6 @@ pub(super) fn waiting() -> bool {
     return gl::WAITING.get();
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     false
-}
-
-/// Samples for smooth edges: 4, or the most the device has below that; 0 = none (fewer than 2).
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // Metal reads it until it takes `samples`
-pub(super) fn msaa_samples(max: i32) -> i32 {
-    msaa_level(4, max)
 }
 
 /// Samples for smooth edges at `asked` (0, 2, 4), at most what the device has; 0 = none.

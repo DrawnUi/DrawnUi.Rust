@@ -859,7 +859,7 @@ impl SkiaModel3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let (w, h) = (size.width as f32, size.height as f32);
         let pick = self.picks.next((w, h));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: antialias_samples(self.antialias) > 0, samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
@@ -1910,12 +1910,14 @@ mod tests {
     }
 
     #[test]
-    fn smooth_edges_take_4_samples_or_the_most_the_device_has() {
-        assert_eq!(render::msaa_samples(16), 4);
-        assert_eq!(render::msaa_samples(4), 4);
-        assert_eq!(render::msaa_samples(2), 2);
-        assert_eq!(render::msaa_samples(1), 0, "one sample is no smoothing: the plain path");
-        assert_eq!(render::msaa_samples(0), 0);
+    fn smooth_edges_take_the_level_asked_for_or_the_most_the_device_has() {
+        assert_eq!(render::msaa_level(4, 16), 4);
+        assert_eq!(render::msaa_level(4, 4), 4);
+        assert_eq!(render::msaa_level(4, 2), 2, "a device with 2 gives 2 where 4 was asked");
+        assert_eq!(render::msaa_level(2, 16), 2, "and never more than was asked");
+        assert_eq!(render::msaa_level(0, 16), 0, "off stays off on any device");
+        assert_eq!(render::msaa_level(4, 1), 0, "one sample is no smoothing: the plain path");
+        assert_eq!(render::msaa_level(4, 0), 0);
     }
 
     #[test]
