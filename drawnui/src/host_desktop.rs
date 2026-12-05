@@ -705,7 +705,12 @@ impl Desktop {
         let width = (size.width as i32 - left.max(0) - right.max(0)).max(0) as u32;
         let height = (size.height as i32 - top.max(0) - bottom.max(0)).max(0) as u32;
         crate::set_screen_pixels(width, height);
-        android::log(&format!("drawnui: GPU resource cache budget {} MB ({width} x {height} pixels)", crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels()) >> 20));
+        // Logged when it changes (the insets are read again after every resize and resume).
+        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let budget = crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels());
+        if LOGGED.swap(budget, std::sync::atomic::Ordering::Relaxed) != budget {
+            android::log(&format!("drawnui: GPU resource cache budget {} MB ({width} x {height} pixels)", budget >> 20));
+        }
         let scale = self.window.scale_factor();
         let points = |px: i32| (px.max(0) as f64 / scale) as f32;
         let insets = crate::Thickness { left: points(left), top: points(top), right: points(right), bottom: points(bottom) };
