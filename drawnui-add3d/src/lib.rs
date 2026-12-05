@@ -610,7 +610,9 @@ impl SkiaModel3D {
             return true;
         }
         let flinging = self.fling_speed != (0.0, 0.0);
-        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.shaders_animate() || self.player.busy() || self.glide.is_some() || flinging);
+        // Under the app's camera the framed view's own motion shows nothing.
+        let view_moves = self.app_camera.is_none() && (self.auto_rotate != 0.0 || self.glide.is_some() || flinging);
+        let moving = !self.off_screen && (view_moves || self.shaders_animate() || self.player.busy());
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
         !self.events.is_empty() || (self.scene.is_some() && (moving || unreported))
     }
@@ -1057,6 +1059,11 @@ impl Control for SkiaModel3D {
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
+        // The app's camera owns the view (as a three.js camera without OrbitControls): drags,
+        // pinches, the wheel and double taps pass on to what is around; taps still hit.
+        if self.app_camera.is_some() && gesture.kind != GestureKind::Tapped {
+            return Handled::No;
+        }
         let handled = match gesture.kind {
             GestureKind::Down => {
                 (self.drag, self.pinch) = (None, None);
@@ -1134,7 +1141,7 @@ impl Control for SkiaModel3D {
                 Handled::Yes
             }
             GestureKind::Tapped => {
-                let double = self.reset_on_double_tap && self.last_tap_ms.is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
+                let double = self.reset_on_double_tap && self.app_camera.is_none() && self.last_tap_ms.is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
                 self.last_tap_ms = if double { None } else { Some(gesture.time_ms) };
                 if double {
                     self.start_glide();
@@ -1222,8 +1229,8 @@ pub trait Model3DBuild: Sized {
     fn antialias(self, on: bool) -> Self;
 
     /// The app's own camera in place of the framed view (see `Camera3D`): for a level or a room the
-    /// app moves through. Drags, zoom and auto-rotate no longer move the view; set `orbit(false)` so
-    /// a drag inside a scroll scrolls.
+    /// app moves through. While it is set, drags, pinches, the wheel and double taps leave the view
+    /// alone and go on to what is around (a scroll scrolls); taps still answer `on_tapped_3d`.
     fn camera(self, camera: Camera3D) -> Self;
 
     /// Shadows (off by default): the model shadows itself and, with `ground_shadow`, a floor under
@@ -1739,8 +1746,13 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     }
 
     fn set_camera(&mut self, camera: Option<Camera3D>) {
-        if self.control_mut().app_camera != camera {
-            self.control_mut().app_camera = camera;
+        let model = self.control_mut();
+        if model.app_camera != camera {
+            if camera.is_some() {
+                // A fling or glide under way stops: the framed view is where it was when it comes back.
+                (model.fling_speed, model.glide) = ((0.0, 0.0), None);
+            }
+            model.app_camera = camera;
             self.mark(Dirty::DRAW);
         }
     }

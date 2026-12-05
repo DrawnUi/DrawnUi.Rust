@@ -579,7 +579,7 @@ fn a_double_tap_counts_by_when_the_taps_happened() {
 fn an_app_camera_replaces_the_framed_view_and_a_follow_catches_up() {
     // From the right of the ball, looking at its middle: its right side faces the viewer.
     let camera = Camera3D::new([6.0, 0.0, 0.0], [0.0, 0.0, 0.0], 40.0, 0.1, 100.0);
-    let mut host = single(SkiaModel3D::from_model(&ball()).camera(camera));
+    let mut host = single(SkiaModel3D::from_model(&ball()).camera(camera).pinch_zoom(true).reset_on_double_tap(true));
     let middle = model(&host).screen_position([0.0, 0.0, 0.0]).unwrap();
     assert!((middle.x - 100.0).abs() < 0.5 && (middle.y - 100.0).abs() < 0.5, "{middle:?}");
     assert!(!model(&host).screen_position([1.0, 0.0, 0.0]).unwrap().occluded, "the side toward the camera shows");
@@ -595,6 +595,18 @@ fn an_app_camera_replaces_the_framed_view_and_a_follow_catches_up() {
         assert!((a.position[k] - b.position[k]).abs() < 1e-3 && (a.look_at[k] - b.look_at[k]).abs() < 1e-3, "{a:?} {b:?}");
     }
     assert!((a.look_at[0] - 3.0).abs() < 0.05, "{a:?}");
+
+    // Drags, the wheel and double taps leave the app's view alone (no orbit(false) needed).
+    let view = model(&host).view();
+    host.pan((60.0, 100.0), (140.0, 140.0), 160.0, 8);
+    drawnui::App::wheel_zoom(&mut host.ui);
+    host.wheel(100.0, 100.0, 2.0);
+    host.tap(100.0, 100.0);
+    host.tap(100.0, 100.0);
+    host.settle();
+    assert_eq!(model(&host).view(), view, "the hidden framed view did not move");
+    let middle = model(&host).screen_position([0.0, 0.0, 0.0]).unwrap();
+    assert!((middle.x - 100.0).abs() < 0.5, "{middle:?}");
 
     // Back to the framed view: the front of the ball faces the viewer again.
     let handle = host.ui.state.model;
