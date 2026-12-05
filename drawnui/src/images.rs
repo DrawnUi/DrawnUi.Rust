@@ -304,14 +304,22 @@ impl Images {
     /// with `App::image`. A source leaves the queue only here, so every control that asked for it
     /// during the frame is in its one request: the box is the largest any of them needs.
     pub fn take_requests(&mut self) -> Vec<ImageRequest> {
-        // A fast fling: the cells flying by start nothing; the ones where it slows or stops load then.
-        if self.is_loading_locked() {
+        // The app's own lock holds every load.
+        if self.locked {
             return std::mem::take(&mut self.outbox);
         }
-        while self.flying.len() < Self::MAX_IN_FLIGHT
-            && let Some(source) = self.queue.pop_front()
-        {
-            self.normal = self.normal.saturating_sub(1);
+        // A fast fling: downloads from the web wait (the cells flying by start none; the ones where
+        // it slows or stops load then). What is on the device (the disk cache, local files) loads
+        // as it would at rest: a few milliseconds, off the frame thread, as Coil and Glide do.
+        let flinging = !self.holds.is_empty();
+        let mut at = 0;
+        while self.flying.len() < Self::MAX_IN_FLIGHT && at < self.queue.len() {
+            if flinging && !on_device(&self.queue[at]) {
+                at += 1;
+                continue;
+            }
+            let Some(source) = self.queue.remove(at) else { break };
+            self.normal -= (at < self.normal) as usize;
             let loading = self.entries.get_mut(&source).and_then(|entry| entry.loading.as_mut());
             let Some(loading) = loading else { continue };
             loading.flying = true;
@@ -762,6 +770,23 @@ fn give(tree: &mut Tree, h: Handover) {
     me.mark(if measure { Dirty::MEASURE } else { Dirty::DRAW });
     if handled {
         tree.images.events.push((h.control, h.source, true));
+    }
+}
+
+/// The picture loads without the network: a local file or app asset, or a web address already in
+/// the disk cache. In the browser everything goes through the network (its own HTTP cache).
+fn on_device(source: &str) -> bool {
+    let web = source.starts_with("http://") || source.starts_with("https://");
+    if !web {
+        return !cfg!(target_os = "emscripten");
+    }
+    #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+    {
+        crate::image_disk_cache::enabled() && crate::image_disk_cache::path(source).exists()
+    }
+    #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+    {
+        false
     }
 }
 
