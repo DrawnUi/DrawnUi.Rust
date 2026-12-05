@@ -88,6 +88,8 @@ struct Object {
     int textured;
     /// `iMaterialIndex`: the surface's material, -1 for none.
     int material;
+    /// The alpha under which the surface is cut away (DUI_CUT programs only).
+    float cut;
 };
 
 struct VOut {
@@ -174,7 +176,9 @@ fragment float4 fs(VOut in [[stage_in]],
 #ifdef DUI_ALPHA
     c.a *= dui.dui_alpha(in.uv * f.shader_size).a;
 #endif
-    if (c.a < 0.02) discard_fragment();
+#ifdef DUI_CUT
+    if (c.a < o.cut) discard_fragment();
+#endif
     // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
     // the texture coordinate and the normal's x; then the point and the normal's y.
     if (f.pick > 0) {
@@ -331,6 +335,9 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
     if slots.1 {
         insert.push_str("#define DUI_LIGHTS\n");
     }
+    if slots.2 {
+        insert.push_str("#define DUI_CUT\n");
+    }
     // The fragment stage builds a context when anything in it draws through the slots.
     let fs_used = fs_slots.iter().any(|&s| text(s).is_some()) || slots.1;
     if fs_used {
@@ -416,7 +423,7 @@ struct Object {
     skinned: i32,
     textured: i32,
     material: i32,
-    _pad: i32,
+    cut: f32,
 }
 
 /// Where a slot program's uniforms and children go, and what its surfaces need.
@@ -1118,8 +1125,10 @@ struct Pass<'a> {
     items: &'a [Item<'a>],
     models: &'a [Rc<Model>],
     base: Option<&'a SlotProgram>,
-    /// Per item, per material: the program of its slots. Empty when no material sets its own.
-    programs: Vec<Vec<Option<&'a SlotProgram>>>,
+    /// Per material of each item (from `starts`): the program of its slots and its cut. Empty
+    /// when every surface takes the control's program.
+    programs: Vec<(Option<&'a SlotProgram>, f32)>,
+    starts: Vec<usize>,
     uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)>,
     style: &'a Style<'a>,
     /// The samples a pixel the frame draws with (1 = none); a pick always draws with one.
@@ -1209,7 +1218,7 @@ impl<'a> Pass<'a> {
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = p.material.and_then(|i| scene.materials.get(i));
                         let changed = p.material.and_then(|i| item.materials.get(i));
-                        let program = p.material.and_then(|at| self.programs.get(n).and_then(|v| v.get(at).copied())).unwrap_or(self.base);
+                        let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
                         // An alpha slot makes the surface see-through: it draws with the blended ones.
                         let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
@@ -1266,7 +1275,7 @@ impl<'a> Pass<'a> {
                             skinned: (skin.is_some() && !p.joints.is_empty()) as i32,
                             textured: texture.is_some() as i32,
                             material: p.material.map_or(-1, |m| m as i32),
-                            _pad: 0,
+                            cut,
                         };
                         let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => MTLCullMode::Front,
@@ -1343,8 +1352,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The programs of the control's slots, and of each material's over them.
         let slots = style.shaders.slots.clone();
         context.slot_program(&slots);
-        let combined: Vec<Slots> = items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())).map(|m| slots.with(&m.shaders)).collect();
-        for one in &combined {
+        // Per material: its program's slots and cut, when not every surface takes the control's.
+        let own = super::material_programs(items, &slots);
+        for (one, _) in own.iter().flat_map(|(keys, _)| keys) {
             context.slot_program(one);
         }
         for (_, image) in style.shaders.images {
@@ -1377,20 +1387,20 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let all_wait = building(&slots);
         let waiting: Vec<bool> = items
             .iter()
-            .map(|item| all_wait || (!context.building.is_empty() && item.materials.iter().any(|m| !m.shaders.is_empty() && building(&slots.with(&m.shaders)))))
+            .enumerate()
+            .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
             .collect();
         WAITING.set(waiting.contains(&true));
-        // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
-        let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
-        let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
-            true => items.iter().map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&slots.with(&m.shaders)) }).collect()).collect(),
-            false => Vec::new(),
+        // Empty when every surface takes the control's program: nothing is made per frame then.
+        let (programs, starts): (Vec<(Option<&SlotProgram>, f32)>, Vec<usize>) = match own {
+            Some((keys, starts)) => (keys.iter().map(|(k, cut)| (if k.is_empty() { None } else if *k == slots { base } else { slotted(k) }, *cut)).collect(), starts),
+            None => (Vec::new(), Vec::new()),
         };
         // Each program's uniforms, written once for the frame (what changes per surface is in `Object`).
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
-            base.into_iter().chain(programs.iter().flatten().flatten().copied()).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, samples: samples.max(1), waiting };
+            base.into_iter().chain(programs.iter().filter_map(|p| p.0)).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), waiting };
 
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         let mut frame = Frame {
@@ -1519,7 +1529,7 @@ mod tests {
         let alpha = "uniform float iTime;\nuniform float2 iResolution;\n\
              half4 main(float2 fragCoord) { return half4(fract(fragCoord.y / iResolution.y * 8.0 + iTime) < 0.35 ? 0.0 : 1.0); }";
         // Glow, Color, Normal, Movement, Alpha, and the app's lights on.
-        Slots([Some(glow.into()), Some(color.into()), Some(normal.into()), Some(movement.into()), Some(alpha.into())], true)
+        Slots([Some(glow.into()), Some(color.into()), Some(normal.into()), Some(movement.into()), Some(alpha.into())], true, false)
     }
 
     /// The MSL the slots make compiles on this machine's device, which is the only real check that
@@ -1537,7 +1547,7 @@ mod tests {
                 panic!("{what} did not compile as MSL:\n{log}\n{listing}");
             }
         }
-        for (what, slots) in [("every slot and the lights", demo_slots()), ("the lights alone", Slots(Default::default(), true))] {
+        for (what, slots) in [("every slot and the lights", demo_slots()), ("the lights alone", Slots(Default::default(), true, false))] {
             let (source, layout) = slot_sources(&slots);
             if let Err(log) = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None).map_err(|e| e.localizedDescription().to_string()) {
                 // The numbered source makes the compiler's line numbers readable.
@@ -1611,7 +1621,7 @@ mod tests {
     #[test]
     fn a_broken_slot_reports_the_compiler() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
-        let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false);
+        let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false, false);
         // The way the worker builds one: the MSL first, then the compile.
         let error = Pipelines::new(&device, &slot_sources(&slots).0).err().expect("the slot does not compile");
         assert!(error.contains("nonsense"), "{error}");

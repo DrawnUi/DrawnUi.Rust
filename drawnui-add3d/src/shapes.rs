@@ -423,6 +423,8 @@ impl Model3D {
                 texture: None,
                 double_sided: false,
                 blend: p.color.a() < 255,
+                mask: None,
+                texture_alpha: 255,
                 maps: Default::default(),
             })
             .collect();

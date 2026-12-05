@@ -34,18 +34,24 @@ pub(super) struct MaterialOverride {
 /// many materials and controls show it. It wraps by the surface's texture coordinates (glTF's, or
 /// those of the shapes made in code) and is multiplied by the material's color.
 #[derive(Clone)]
-pub struct Texture3D(pub(super) Rc<(Vec<u8>, u32, u32)>);
+pub struct Texture3D(pub(super) Rc<(Vec<u8>, u32, u32)>, pub(super) u8);
 
 impl Texture3D {
     /// From encoded bytes (PNG, JPEG, WebP); `None` when they are not an image.
     pub fn decode(encoded: &[u8]) -> Option<Texture3D> {
-        decode_image(encoded).map(|i| Texture3D(Rc::new(i)))
+        decode_image(encoded).map(|i| {
+            let low = min_alpha(&i.0);
+            Texture3D(Rc::new(i), low)
+        })
     }
 
     /// From a Skia image in memory (decoded, or drawn on a raster surface); `None` for an image that
     /// lives on the GPU only.
     pub fn from_image(image: &drawnui::skia::Image) -> Option<Texture3D> {
-        pixels(image).map(|i| Texture3D(Rc::new(i)))
+        pixels(image).map(|i| {
+            let low = min_alpha(&i.0);
+            Texture3D(Rc::new(i), low)
+        })
     }
 
     /// Width and height in pixels.
@@ -168,7 +174,16 @@ pub(super) struct Material {
     pub(super) texture: Option<usize>,
     pub(super) double_sided: bool,
     pub(super) blend: bool,
+    /// glTF MASK: the alpha under which the surface is cut away.
+    pub(super) mask: Option<f32>,
+    /// The lowest alpha of its base texture (255 without one): whether a texel can cut it away.
+    pub(super) texture_alpha: u8,
     pub(super) maps: Maps,
+}
+
+/// The lowest alpha of RGBA pixels (255 for none).
+pub(super) fn min_alpha(rgba: &[u8]) -> u8 {
+    rgba.iter().skip(3).step_by(4).copied().min().unwrap_or(255)
 }
 
 /// A glTF material's maps besides its base color: images by index in `Scene::images`, all read
@@ -295,7 +310,7 @@ impl Scene {
             .collect::<Result<_, _>>()?;
         let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
 
-        let images = gltf
+        let images: Vec<(Vec<u8>, u32, u32)> = gltf
             .images()
             .map(|image| {
                 let encoded: Vec<u8> = match image.source() {
@@ -320,6 +335,8 @@ impl Scene {
                     texture: pbr.base_color_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
                     blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
+                    mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask).then(|| m.alpha_cutoff().unwrap_or(0.5)),
+                    texture_alpha: pbr.base_color_texture().and_then(|t| images.get(t.texture().source().index())).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
                     maps: Maps {
                         normal: m.normal_texture().map(|t| (t.texture().source().index(), t.scale())),
                         metal_rough: pbr.metallic_roughness_texture().map(|t| t.texture().source().index()),

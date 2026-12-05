@@ -32,7 +32,7 @@ impl Slot {
 /// The SkSL text of each slot (`None` = the plain surface for that slot), and whether the
 /// surfaces are lit by the app's lights (`set_lights`).
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool);
+pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool);
 
 impl Slots {
     pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
@@ -40,7 +40,13 @@ impl Slots {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none) && !self.1
+        self.0.iter().all(Option::is_none) && !self.1 && !self.2
+    }
+
+    /// These slots in the program that cuts surfaces away (`discard` under `u_cut`), or the one
+    /// that never does (see `render::cut_of`).
+    pub(super) fn cut(&self, on: bool) -> Slots {
+        Slots(self.0.clone(), self.1, on)
     }
 
     /// These slots with the ones `over` sets in their place (a material's over its model's).
@@ -48,7 +54,7 @@ impl Slots {
         if over.is_empty() {
             return self.clone();
         }
-        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1)
+        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2)
     }
 
     /// A slot reads `iTime`: the surface moves with time.
