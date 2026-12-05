@@ -363,6 +363,7 @@ layout(location=2) in vec2 a_uv;
 layout(location=3) in vec4 a_joints;
 layout(location=4) in vec4 a_weights;
 layout(location=5) in vec3 a_outline_nrm;
+layout(location=6) in vec4 a_tangent;
 uniform mat4 u_model;
 uniform mat4 u_view_proj;
 uniform mat4 u_joints[64];
@@ -374,6 +375,7 @@ uniform highp mat4 u_field;
 out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
+out vec4 v_tan;
 //DUI_SLOTS
 void main() {
     vec3 dui_p = a_pos;
@@ -393,6 +395,7 @@ void main() {
     }
     mat4 m = u_model * skin;
     v_nrm = mat3(m) * a_nrm;
+    v_tan = vec4(mat3(m) * a_tangent.xyz, a_tangent.w);
     v_uv = a_uv;
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
@@ -483,8 +486,20 @@ precision mediump float;
 in vec3 v_nrm;
 in vec3 v_pos;
 in vec2 v_uv;
+in vec4 v_tan;
 uniform vec4 u_color;
 uniform float u_rough;
+// The material's maps (`scene::Maps`): which are on (1 normal, 2 metallic-roughness, 4 emissive,
+// 8 occlusion), their textures and factors.
+uniform int u_maps;
+uniform sampler2D u_normal_map;
+uniform float u_normal_scale;
+uniform sampler2D u_mr_map;
+uniform float u_metal;
+uniform vec3 u_emissive;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform float u_occlusion_strength;
 uniform vec4 u_eye;
 uniform bool u_textured;
 uniform sampler2D u_texture;
@@ -497,6 +512,29 @@ uniform highp int u_pick;
 uniform float u_pick_id;
 out vec4 o_color;
 ", shadow_glsl!(), "
+// A tangent-space normal map's color (rgb = n * 0.5 + 0.5, green up, as glTF normal textures) on
+// normal `n`, its frame from the surface's texture coordinates on screen.
+vec3 dui_perturb(vec3 n, vec3 rgb) {
+    vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
+    vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
+    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float scale = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+    vec3 m = rgb * 2.0 - 1.0;
+    // v runs down the image, the map's green up.
+    return normalize(mat3(t * scale, -b * scale, n) * m);
+}
+// The material's normal map on `n`: along the file's tangents (w = the bitangent's sign, 0 = none),
+// else as `dui_perturb`.
+vec3 dui_normal_map(vec3 n) {
+    vec3 m = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
+    m.xy *= u_normal_scale;
+    if (v_tan.w == 0.0) return dui_perturb(n, m * 0.5 + 0.5);
+    vec3 t = normalize(v_tan.xyz - n * dot(n, v_tan.xyz));
+    vec3 b = cross(n, t) * sign(v_tan.w);
+    return normalize(mat3(t, b, n) * m);
+}
 //DUI_SLOTS
 void main() {
     if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
@@ -530,6 +568,14 @@ void main() {
     }
     vec3 n = normalize(v_nrm);
     if (!gl_FrontFacing) n = -n;
+    float rough = u_rough;
+    float metal = u_metal;
+    float ao = 1.0;
+    vec3 glow = u_emissive;
+    if ((u_maps & 1) != 0) n = dui_normal_map(n);
+    if ((u_maps & 2) != 0) { vec4 mr = texture(u_mr_map, v_uv); rough *= mr.g; metal *= mr.b; }
+    if ((u_maps & 4) != 0) glow *= pow(texture(u_emissive_map, v_uv).rgb, vec3(2.2));
+    if ((u_maps & 8) != 0) ao = 1.0 + u_occlusion_strength * (texture(u_occlusion_map, v_uv).r - 1.0);
 #ifdef DUI_NORMAL
     n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
 #endif
@@ -544,23 +590,26 @@ void main() {
     vec3 dui_eye = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - dui_fp : mat3(u_field) * u_eye.xyz);
     if (u_look == 2) lit = c.rgb;
     else if (u_look == 1) lit = lightToon(dui_fp, dui_fn, c.rgb);
-    else lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb, u_rough);
+    else lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb, rough);
 #else
     if (u_look == 2) lit = c.rgb;                                  // flat: the color as it is
     else if (u_look == 1) lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);  // toon: lit and shade, two tones
     else {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
         // material is smooth (glTF roughness 1 = none).
+        // Metal (glTF metallic 1): little diffuse light, the sky and the highlight in its own color.
+        // ponytail: no environment to reflect yet, the sky stands in for it.
         float fill = max(dot(n, normalize(vec3(-u_light.x, 0.3, -u_light.z))), 0.0);
-        lit = c.rgb * (0.24 + 0.20 * sky + 0.68 * sun + 0.22 * fill);
-        float gloss = 1.0 - clamp(u_rough, 0.0, 1.0);
+        lit = c.rgb * ((0.24 + 0.20 * sky) * ao + mix(0.68 * sun + 0.22 * fill, 0.2 * sun, metal));
+        float gloss = 1.0 - clamp(rough, 0.0, 1.0);
         if (gloss > 0.01 && sun > 0.0) {
             vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
             float s = pow(max(dot(n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, gloss * gloss));
-            lit += vec3(0.55 * gloss * gloss * s);
+            lit += mix(vec3(1.0), c.rgb, metal) * ((0.55 + 0.45 * metal) * gloss * gloss * s);
         }
     }
 #endif
+    lit += glow;
 #ifdef DUI_GLOW
     vec4 dui_g = dui_glow(v_uv * u_shader_size);
     o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
@@ -611,21 +660,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 }
 ";
 
-    /// A normal slot's color as a tangent-space normal map (rgb = n * 0.5 + 0.5, green up, as glTF
-    /// normal textures), its frame from the surface's texture coordinates on screen.
-    const PERTURB: &str = "
-vec3 dui_perturb(vec3 n, vec3 rgb) {
-    vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
-    vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
-    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
-    vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
-    vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
-    float scale = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
-    vec3 m = rgb * 2.0 - 1.0;
-    // v runs down the image, the map's green up.
-    return normalize(mat3(t * scale, -b * scale, n) * m);
-}
-";
 
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
@@ -645,9 +679,6 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             insert.push_str("#define DUI_LIGHTS\n");
         }
         insert.push_str(SKSL_PRELUDE);
-        if slots.iter().any(|(slot, _)| *slot == Slot::Normal) {
-            insert.push_str(PERTURB);
-        }
         let mut seen = std::collections::HashSet::new();
         own.retain(|d| seen.insert(d.name.clone()));
         insert.push_str(&shaders::glsl_declarations(&own));
@@ -1184,7 +1215,21 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         shadow_soft: i32,
         shadow0: i32,
         shadow1: i32,
+        /// The material's maps (`scene::Maps`), on units `MAP_UNIT` and after.
+        maps: i32,
+        normal_map: i32,
+        normal_scale: i32,
+        mr_map: i32,
+        metal: i32,
+        emissive: i32,
+        emissive_map: i32,
+        occlusion_map: i32,
+        occlusion_strength: i32,
     }
+
+    /// The first texture unit of a material's maps: normal, metallic-roughness, emissive, occlusion.
+    // ponytail: below SHADOW_UNIT, above the slots' children while a slot reads at most 7 images.
+    const MAP_UNIT: u32 = 10;
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
     struct Model {
@@ -1398,6 +1443,15 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 shadow_soft: loc("u_shadow_soft"),
                 shadow0: loc("u_shadow0"),
                 shadow1: loc("u_shadow1"),
+                maps: loc("u_maps"),
+                normal_map: loc("u_normal_map"),
+                normal_scale: loc("u_normal_scale"),
+                mr_map: loc("u_mr_map"),
+                metal: loc("u_metal"),
+                emissive: loc("u_emissive"),
+                emissive_map: loc("u_emissive_map"),
+                occlusion_map: loc("u_occlusion_map"),
+                occlusion_strength: loc("u_occlusion_strength"),
             }
         }
     }
@@ -1797,6 +1851,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                             attribute(3, bytes(&p.joints), 4);
                             attribute(4, bytes(&p.weights), 4);
                             attribute(5, bytes(&super::outline_normals(p)), 3);
+                            attribute(6, bytes(&p.tangents), 4);
                             buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
                             glBindVertexArray(0);
                             (vao, p.indices.len() as i32)
@@ -2043,6 +2098,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     unbind_sampler(SHADOW_UNIT + k);
                     glBindTexture(TEXTURE_2D, context.no_shadow);
                 }
+                for k in 0..4 {
+                    unbind_sampler(MAP_UNIT + k);
+                }
                 glActiveTexture(TEXTURE0);
                 unbind_sampler(0);
                 // A program put in use: what it reads for the whole draw the first time (a program
@@ -2065,6 +2123,10 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     glUniform3fv(u.light, 1, light.to_array().as_ptr());
                     glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
                     glUniform1i(u.texture, 0);
+                    glUniform1i(u.normal_map, MAP_UNIT as i32);
+                    glUniform1i(u.mr_map, MAP_UNIT as i32 + 1);
+                    glUniform1i(u.emissive_map, MAP_UNIT as i32 + 2);
+                    glUniform1i(u.occlusion_map, MAP_UNIT as i32 + 3);
                     glUniform1i(u.look, style.look as i32);
                     glUniform2f(u.viewport, size.width as f32, size.height as f32);
                     glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
@@ -2170,10 +2232,33 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                     glBindTexture(TEXTURE_2D, own);
                                     glActiveTexture(TEXTURE0);
                                 }
+                                let maps = material.map_or_else(Default::default, |m| m.maps);
+                                let map = |unit: u32, image: Option<usize>| -> i32 {
+                                    let t = image.and_then(|i| gl.textures.get(i)).copied();
+                                    if t.is_some() {
+                                        glActiveTexture(TEXTURE0 + MAP_UNIT + unit);
+                                        glBindTexture(TEXTURE_2D, t.unwrap_or(0));
+                                    }
+                                    (t.is_some() as i32) << unit
+                                };
+                                let on = if pick == 0 {
+                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0))
+                                } else {
+                                    0
+                                };
+                                glActiveTexture(TEXTURE0);
+                                glUniform1i(u.maps, on);
+                                glUniform1f(u.normal_scale, maps.normal.map_or(1.0, |n| n.1));
+                                glUniform1f(u.metal, maps.metallic);
+                                glUniform3fv(u.emissive, 1, maps.emissive.as_ptr());
+                                glUniform1f(u.occlusion_strength, maps.occlusion.map_or(1.0, |o| o.1));
                                 glUniform1i(u.textured, texture.is_some() as i32);
                                 glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
                                 glUniform1i(u.skinned, (skin.is_some() && !p.joints.is_empty()) as i32);
                                 glBindVertexArray(*vao);
+                                if p.tangents.is_empty() {
+                                    glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
+                                }
                                 if p.joints.is_empty() {
                                     glDisableVertexAttribArray(3);
                                     glDisableVertexAttribArray(4);
@@ -2297,8 +2382,8 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);
                 }
-                for k in 0..MAX_CASTERS as u32 {
-                    glActiveTexture(TEXTURE0 + SHADOW_UNIT + k);
+                for unit in (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32) {
+                    glActiveTexture(TEXTURE0 + unit);
                     glBindTexture(TEXTURE_2D, 0);
                 }
                 glActiveTexture(TEXTURE0);

@@ -405,6 +405,7 @@ impl Model3D {
                     // Only a mesh that gave one for every vertex keeps its own outline directions.
                     outline_normals: if p.mesh.outline.len() == n { p.mesh.outline.clone() } else { Vec::new() },
                     uvs: if p.mesh.uvs.len() == n { p.mesh.uvs.clone() } else { vec![[0.0, 0.0]; n] },
+                    tangents: Vec::new(),
                     joints: Vec::new(),
                     weights: Vec::new(),
                     indices: p.mesh.indices.clone(),
@@ -422,6 +423,7 @@ impl Model3D {
                 texture: None,
                 double_sided: false,
                 blend: p.color.a() < 255,
+                maps: Default::default(),
             })
             .collect();
         Scene::assemble(nodes, meshes, materials)

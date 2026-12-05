@@ -151,6 +151,9 @@ pub(super) struct Primitive {
     /// The directions an outline pushes each vertex along; empty = the normals averaged per position.
     pub(super) outline_normals: Vec<[f32; 3]>,
     pub(super) uvs: Vec<[f32; 2]>,
+    /// glTF TANGENT (xyz, w = the bitangent's sign); empty = none, the normal map takes its frame
+    /// from the texture coordinates on screen.
+    pub(super) tangents: Vec<[f32; 4]>,
     pub(super) joints: Vec<[f32; 4]>,
     pub(super) weights: Vec<[f32; 4]>,
     pub(super) indices: Vec<u32>,
@@ -165,6 +168,29 @@ pub(super) struct Material {
     pub(super) texture: Option<usize>,
     pub(super) double_sided: bool,
     pub(super) blend: bool,
+    pub(super) maps: Maps,
+}
+
+/// A glTF material's maps besides its base color: images by index in `Scene::images`, all read
+/// at the first texture coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Maps {
+    /// Tangent-space normal map and its scale.
+    pub(super) normal: Option<(usize, f32)>,
+    /// Metallic (blue) and roughness (green), times `metallic` and the material's roughness.
+    pub(super) metal_rough: Option<usize>,
+    pub(super) metallic: f32,
+    /// Light the surface gives off, linear, times `emissive_map` (sRGB) when there is one.
+    pub(super) emissive: [f32; 3],
+    pub(super) emissive_map: Option<usize>,
+    /// Ambient occlusion (red) and how much of it shows.
+    pub(super) occlusion: Option<(usize, f32)>,
+}
+
+impl Default for Maps {
+    fn default() -> Self {
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None }
+    }
 }
 
 pub(super) struct Skin {
@@ -294,6 +320,14 @@ impl Scene {
                     texture: pbr.base_color_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
                     blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
+                    maps: Maps {
+                        normal: m.normal_texture().map(|t| (t.texture().source().index(), t.scale())),
+                        metal_rough: pbr.metallic_roughness_texture().map(|t| t.texture().source().index()),
+                        metallic: pbr.metallic_factor(),
+                        emissive: m.emissive_factor().map(|v| v * m.emissive_strength().unwrap_or(1.0)),
+                        emissive_map: m.emissive_texture().map(|t| t.texture().source().index()),
+                        occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
+                    },
                 }
             })
             .collect();
@@ -309,10 +343,12 @@ impl Scene {
                         let n = positions.len();
                         let normals = reader.read_normals().map_or_else(|| vec![[0.0, 1.0, 0.0]; n], |r| r.collect());
                         let uvs = reader.read_tex_coords(0).map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().collect());
+                        let tangents = reader.read_tangents().map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
+                        let tangents = if tangents.len() == n { tangents } else { Vec::new() };
                         let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
                         let weights = reader.read_weights(0).map_or_else(Vec::new, |r| r.into_f32().collect());
                         let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, joints, weights, indices, material: p.material().index() };
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, tangents, joints, weights, indices, material: p.material().index() };
                         // Vertex colors are folded into the material color only when uniform; a
                         // per-vertex color set is left out (ponytail above).
                         if primitive.joints.len() != n || primitive.weights.len() != n {

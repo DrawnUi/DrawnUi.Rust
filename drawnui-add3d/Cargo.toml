@@ -17,7 +17,7 @@ include = ["src/**/*", "README.md", "CHANGELOG.md"]
 # On release: the drawnui version that has it.
 drawnui = { path = "../drawnui", version = "1.0.1" }
 # The glTF reader without its image decoders (Skia decodes), and the vector math for poses and cameras.
-gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 glam = "0.30"
 
 # Metal on macOS and iOS: the shaders, buffers, textures and passes, on the device and queue Skia
