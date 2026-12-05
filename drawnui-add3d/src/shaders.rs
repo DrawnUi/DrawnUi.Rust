@@ -389,6 +389,7 @@ fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<S
 /// The 3D inputs: declared as uniforms in a slot's text, the surface point's own values in 3D.
 pub(super) const INPUTS: [&str; 3] = ["iPosition", "iNormal", "iViewDirection"];
 
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))] // the GL path reads it
 pub(super) fn glsl_declarations(decls: &[Decl]) -> String {
     decls
         .iter()
@@ -399,11 +400,13 @@ pub(super) fn glsl_declarations(decls: &[Decl]) -> String {
 
 /// Names a slot may declare that change per surface: they live in the Metal path's `Object`, not in
 /// its uniform buffer, so a surface changes them without writing the buffer again.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
 pub(super) const PER_SURFACE: [(&str, &str); 3] = [("iMouse", "mouse"), ("iMaterialIndex", "material"), ("iMaterialImageResolution", "material_image_resolution")];
 
 /// Where one hoisted uniform sits in the Metal path's uniform buffer, and how its values are
 /// written there (`components` and `ints` as `kind`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
 pub(super) struct Binding {
     pub(super) name: String,
     pub(super) offset: usize,
@@ -421,6 +424,7 @@ pub(super) struct Binding {
 /// slot's text read them (`iTime` -> `u.iTime`, a per-surface name -> `o.mouse`), the `#undef`s
 /// that close them again, and where each one is written.
 #[derive(Default, Debug)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
 pub(super) struct MslUniforms {
     pub(super) fields: String,
     pub(super) defines: String,
@@ -436,6 +440,7 @@ pub(super) struct MslUniforms {
 /// A three-component uniform inside an array is `packed_float3`, 12 bytes with no padding, so the
 /// app's values go in exactly as GL takes them (`glUniform3fv`: 3 floats per element). A single
 /// one is a plain `float3`, which MSL pads to 16: there is only one element, so nothing shifts.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
 fn msl_type(components: i32, ints: bool, array: bool) -> (String, usize, usize, usize) {
     let scalar = if ints { "int" } else { "float" };
     match components {
@@ -452,6 +457,7 @@ fn msl_type(components: i32, ints: bool, array: bool) -> (String, usize, usize, 
 
 /// The uniform struct and its `#define`s for these declarations. The 3D inputs and the
 /// `uniform shader` children are left out: they are members of `DuiCtx` under their own names.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
 pub(super) fn msl_uniforms(decls: &[Decl]) -> MslUniforms {
     let mut out = MslUniforms::default();
     let mut align = 4;

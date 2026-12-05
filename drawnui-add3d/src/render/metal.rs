@@ -537,18 +537,6 @@ struct SlotProgram {
 }
 
 impl SlotProgram {
-    /// Built on `device` now; `Err` = why the slots did not compile, for `slots_state`.
-    fn new(device: &Device, slots: &Slots) -> Result<Self, String> {
-        let (source, layout) = slot_sources(slots);
-        match Pipelines::new(device, &source) {
-            Ok(pipelines) => Ok(Self { pipelines, layout }),
-            Err(log) => {
-                eprintln!("SkiaModel3D SkSL: {log}");
-                Err(log)
-            }
-        }
-    }
-
     /// The uniform buffer of this program for a frame: every binding written where it belongs.
     /// The standard inputs come from the control, the rest from what the app set by name.
     fn uniforms(&self, shaders: &super::Shaders, image_size: [f32; 2]) -> Vec<u8> {
@@ -614,8 +602,11 @@ fn write_binding(out: &mut [u8], b: &shaders::Binding, values: &[f32]) {
 /// start a dozen compiles at once.
 struct Worker {
     jobs: std::sync::mpsc::Sender<Job>,
-    done: std::sync::Arc<Mutex<Vec<(u64, Result<SlotProgram, String>)>>>,
+    done: std::sync::Arc<Mutex<Vec<Built>>>,
 }
+
+/// A program the worker finished, by the number its job was given.
+type Built = (u64, Result<SlotProgram, String>);
 
 /// One program to compile: its number, the device, its MSL and where its uniforms go.
 struct Job {
@@ -630,7 +621,7 @@ static WORKER: std::sync::OnceLock<Worker> = std::sync::OnceLock::new();
 fn worker() -> &'static Worker {
     WORKER.get_or_init(|| {
         let (jobs, take) = std::sync::mpsc::channel::<Job>();
-        let done = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let done: std::sync::Arc<Mutex<Vec<Built>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
         let out = done.clone();
         std::thread::spawn(move || {
             while let Ok(job) = take.recv() {
@@ -1139,7 +1130,7 @@ struct Pass<'a> {
 
 impl<'a> Pass<'a> {
     fn uniforms_of(&self, program: &SlotProgram) -> &[u8] {
-        self.uniform_bytes.iter().find(|(at, _)| *at == program as *const SlotProgram).map_or(&[][..], |(_, v)| v.as_slice())
+        self.uniform_bytes.iter().find(|(at, _)| std::ptr::eq(*at, program)).map_or(&[][..], |(_, v)| v.as_slice())
     }
 
     /// The image the app gave for a child, or transparent black where it gave none, which is what
@@ -1621,7 +1612,8 @@ mod tests {
     fn a_broken_slot_reports_the_compiler() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false);
-        let error = SlotProgram::new(&device, &slots).err().expect("the slot does not compile");
+        // The way the worker builds one: the MSL first, then the compile.
+        let error = Pipelines::new(&device, &slot_sources(&slots).0).err().expect("the slot does not compile");
         assert!(error.contains("nonsense"), "{error}");
     }
 }
