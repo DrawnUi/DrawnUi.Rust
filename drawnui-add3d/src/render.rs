@@ -2657,7 +2657,7 @@ mod shadow_tests {
 #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod vk_tests {
     use super::super::shaders::{Slot, Slots};
-    use super::vk_glsl::{FS_BLOCK, JOINTS, VS_BLOCK, translate};
+    use super::vk_glsl::{FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
 
     fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {
         let mut s = Slots::default();
@@ -2669,7 +2669,7 @@ mod vk_tests {
     }
 
     #[test]
-    fn every_gl_program_translates_for_vulkan() {
+    fn every_gl_program_translates_for_vulkan_and_metal() {
         let glow = "uniform float iTime;\nuniform float2 iResolution;\nuniform shader iImage1;\nhalf4 main(float2 p) { return iImage1.eval(p) * sin(iTime + p.x / iResolution.x); }";
         let color = "uniform float3 uTint[2];\nuniform int uMode;\nuniform float3x3 uMat;\nhalf4 main(float2 p) { return half4(uMode == 1 ? uTint[1] : uMat * uTint[0], 1.0); }";
         let image = "uniform shader iMaterialImage;\nuniform float2 iMaterialImageResolution;\nuniform float iMaterialIndex;\nhalf4 main(float2 p) { return iMaterialImage.eval(p) + iMaterialIndex / iMaterialImageResolution.x; }";
@@ -2695,8 +2695,19 @@ mod vk_tests {
             if s.1 {
                 assert!(t.blocks[FS_BLOCK].members.keys().any(|k| k.starts_with("iLight")), "lights read their uniforms");
             }
+            // Metal: the same layout, at most 16 samplers a stage.
+            let m = translate_msl(&vs, &fs).unwrap_or_else(|e| panic!("metal {s:?}: {e}"));
+            assert_eq!((m.textures, m.blocks[FS_BLOCK].size), (t.textures.clone(), t.blocks[FS_BLOCK].size), "{s:?}");
+            assert!(t.textures.len() <= 16, "{s:?}: {} textures", t.textures.len());
+            assert!(m.vs.contains(&m.vs_entry) && m.fs.contains("sample_compare"), "{s:?}");
+            if let Ok(dir) = std::env::var("DUI_MSL_DUMP") {
+                let n = sets.iter().position(|x| std::ptr::eq(x, s)).unwrap_or(0);
+                let _ = std::fs::write(format!("{dir}/p{n}.vs.metal"), &m.vs);
+                let _ = std::fs::write(format!("{dir}/p{n}.fs.metal"), &m.fs);
+            }
         }
         let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
         assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
+        translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor on Metal");
     }
 }

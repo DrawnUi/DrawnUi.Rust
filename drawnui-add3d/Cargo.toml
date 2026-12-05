@@ -38,5 +38,5 @@ ash = "0.38"
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
 
 [dev-dependencies]
-# Tests translate every GL program for Vulkan on any machine.
-naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
+# Tests translate every GL program for Vulkan and Metal on any machine.
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }
