@@ -1,9 +1,11 @@
 //! DrawnUI shaders on 3D: one SkSL text runs as a 2D effect and as a slot of a 3D surface (Slots),
-//! and one set of lights shades 3D models and 2D sprites alike (Lights). A header with the two
-//! screens' tabs; the hidden screen asks for no frames.
+//! one set of lights shades 3D models and 2D sprites alike (Lights), and a daylight city shows
+//! shadows, tone mapping and haze on one glTF (City). A header with the screens' tabs; hidden
+//! screens ask for no frames.
 
 use drawnui::prelude::*;
 
+mod city;
 mod lights;
 mod slots;
 
@@ -31,6 +33,8 @@ pub(crate) struct App {
     lights_stones: Vec<Handle<SkiaLayout>>,
     lights_bulb: Handle<SkiaLayout>,
     lights_toon: bool,
+    // City
+    city: Handle<SkiaModel3D>,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -71,9 +75,9 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                     .vertical_options(LayoutOptions::Center)
                     .accessibility_role(Aria::TAB_LIST)
                     .accessibility_label("Screens")
-                    .children((tab("Slots", 0), tab("Lights", 1))),
+                    .children((tab("Slots", 0), tab("Lights", 1), tab("City", 2))),
             )),
-            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1))),
+            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(city::page(app), 2))),
         )),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
@@ -90,14 +94,15 @@ pub fn run() {
         let mut built = None;
         let mut ui = Ui::new(App::default(), |app| {
             let root = build(app);
-            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb));
+            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city));
             root
         });
-        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, ..App::default() };
+        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city) = built.expect("built");
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, ..App::default() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);
+        city::start(cx, &handles);
         Box::new(
             ui.font("Default", "assets/OpenSans-Regular.ttf")
                 .font("Semibold", "assets/OpenSans-Semibold.ttf")
