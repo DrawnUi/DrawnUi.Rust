@@ -785,6 +785,11 @@ pub struct Tree {
     pub(crate) idle_gpu: Vec<ControlId>,
     /// GPU work of the app or an add-on after frames, with no control (`Cx::queue_gpu_task`).
     pub(crate) gpu_tasks: Vec<GpuTask>,
+    /// The app's lights (`Cx::set_lights`), the number of times they were set, and the controls
+    /// drawn again when they change (`Cx::watch_lights`).
+    pub(crate) lights: Vec<crate::lights::Light>,
+    pub(crate) lights_revision: u64,
+    pub(crate) light_watchers: Vec<ControlId>,
     /// The image manager: loads, the decoded bitmaps by source, `preload`.
     pub images: crate::images::Images,
     /// Asset loads of controls (SVG, Lottie, shader sources): urls out, bytes back.
@@ -1211,6 +1216,38 @@ impl Cx<'_> {
     pub fn queue_gpu_task(&mut self, task: impl FnMut(&mut crate::control::IdleGpuCx<'_>) -> crate::control::IdleGpu + 'static) {
         self.tree.gpu_tasks.push(Box::new(task));
         self.tree.needs_frame = true;
+    }
+
+    /// The app's lights, for every lit 2D effect and 3D control (`crate::lights`): stored, and the
+    /// controls that watch them (`watch_lights`) are drawn again. Nothing runs per frame.
+    pub fn set_lights(&mut self, lights: &[crate::lights::Light]) {
+        self.tree.lights.clear();
+        self.tree.lights.extend_from_slice(lights);
+        self.tree.lights_revision += 1;
+        let watchers = std::mem::take(&mut self.tree.light_watchers);
+        let alive: Vec<ControlId> = watchers.into_iter().filter(|id| self.tree.node(*id).is_some()).collect();
+        for id in &alive {
+            self.tree.invalidate(*id, Dirty::DRAW);
+        }
+        self.tree.light_watchers = alive;
+    }
+
+    /// The lights set with `set_lights`; empty before.
+    pub fn lights(&self) -> &[crate::lights::Light] {
+        &self.tree.lights
+    }
+
+    /// Grows each time `set_lights` is called: a control compares it with the one it drew with.
+    pub fn lights_revision(&self) -> u64 {
+        self.tree.lights_revision
+    }
+
+    /// Draws `id` again whenever `set_lights` is called; a removed control is forgotten.
+    pub fn watch_lights(&mut self, id: impl Into<ControlId>) {
+        let id = id.into();
+        if !self.tree.light_watchers.contains(&id) {
+            self.tree.light_watchers.push(id);
+        }
     }
 
     /// For add-on controls: runs `f` with the control of type `T` as `me` and the app state, the
