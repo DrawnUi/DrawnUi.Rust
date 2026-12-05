@@ -117,6 +117,8 @@ struct Parts {
     color: Img,
     depth: Img,
     msaa: Option<(Img, Img)>,
+    /// Samples a pixel of `msaa` (TYPE_1 without).
+    samples: vk::SampleCountFlags,
     framebuffer: vk::Framebuffer,
 }
 
@@ -445,10 +447,11 @@ impl Context {
     }
 
     /// The control's frame at `size` for this context, made again when either changed; the
-    /// multisampled part with `antialias` on a device that has it.
-    fn target(&self, slot: &mut Option<Target>, size: ISize, antialias: bool, serial: u64) -> Option<()> {
-        let msaa = antialias && self.prep.samples != vk::SampleCountFlags::TYPE_1;
-        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.parts.as_ref().is_some_and(|p| p.msaa.is_some() == msaa);
+    /// multisampled part with `samples` (0 = none) as near as the device has.
+    fn target(&self, slot: &mut Option<Target>, size: ISize, samples: u32, serial: u64) -> Option<()> {
+        let samples = self.prep.sample_count(samples);
+        let msaa = samples != vk::SampleCountFlags::TYPE_1;
+        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.parts.as_ref().is_some_and(|p| p.samples == samples);
         if slot.as_ref().is_some_and(fits) {
             return Some(());
         }
@@ -464,8 +467,8 @@ impl Context {
         let depth = self.image(self.prep.depth_format, size, 1, vk::SampleCountFlags::TYPE_1, depth_usage, depth_aspect)?;
         let ms = match msaa {
             true => Some((
-                self.image(COLOR_FORMAT, size, 1, self.prep.samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?,
-                self.image(self.prep.depth_format, size, 1, self.prep.samples, depth_usage, depth_aspect)?,
+                self.image(COLOR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?,
+                self.image(self.prep.depth_format, size, 1, samples, depth_usage, depth_aspect)?,
             )),
             false => None,
         };
@@ -473,7 +476,7 @@ impl Context {
             Some((c, d)) => vec![c.view, d.view, color.view],
             None => vec![color.view, depth.view],
         };
-        let pass = self.prep.passes[msaa as usize];
+        let pass = self.prep.passes[pass_index(samples)];
         let framebuffer = unsafe {
             self.prep.device
                 .create_framebuffer(
@@ -482,7 +485,7 @@ impl Context {
                 )
                 .ok()?
         };
-        *slot = Some(Target { epoch: self.epoch, size, parts: Some(Parts { color, depth, msaa: ms, framebuffer }), serial, retired: self.retired.clone() });
+        *slot = Some(Target { epoch: self.epoch, size, parts: Some(Parts { color, depth, msaa: ms, samples, framebuffer }), serial, retired: self.retired.clone() });
         Some(())
     }
 
@@ -615,11 +618,22 @@ struct Prepared {
     pipeline_layout: vk::PipelineLayout,
     shaders: [vk::ShaderModule; 2],
     cache: vk::PipelineCache,
-    passes: [vk::RenderPass; 2],
+    /// Single sampled, 2 and 4 samples (null where the device has none).
+    passes: [vk::RenderPass; 3],
+    /// What the device has (color and depth), single sampled included.
     samples: vk::SampleCountFlags,
     depth_format: vk::Format,
     sampler: vk::Sampler,
-    pipelines: HashMap<(bool, bool, i32), vk::Pipeline>,
+    pipelines: HashMap<(u32, bool, i32), vk::Pipeline>,
+}
+
+/// The slot of a sample count in `Prepared::passes`.
+fn pass_index(samples: vk::SampleCountFlags) -> usize {
+    match samples {
+        vk::SampleCountFlags::TYPE_2 => 1,
+        vk::SampleCountFlags::TYPE_4 => 2,
+        _ => 0,
+    }
 }
 
 /// SAFETY (whole impl): Vulkan calls on the device Skia draws with; the objects made here are
@@ -633,10 +647,7 @@ impl Prepared {
             let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(handles.device));
             let memory = instance.get_physical_device_memory_properties(physical);
             let limits = instance.get_physical_device_properties(physical).limits;
-            let samples = [vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2]
-                .into_iter()
-                .find(|s| limits.framebuffer_color_sample_counts.contains(*s) && limits.framebuffer_depth_sample_counts.contains(*s))
-                .unwrap_or(vk::SampleCountFlags::TYPE_1);
+            let samples = (limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts & (vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4)) | vk::SampleCountFlags::TYPE_1;
             let depth_format = [vk::Format::D32_SFLOAT, vk::Format::X8_D24_UNORM_PACK32, vk::Format::D24_UNORM_S8_UINT, vk::Format::D16_UNORM]
                 .into_iter()
                 .find(|f| instance.get_physical_device_format_properties(physical, *f).optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT))?;
@@ -671,7 +682,8 @@ impl Prepared {
             let shaders = [module(VS)?, module(FS)?];
             let cache = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).ok()?;
             let single = render_pass(&device, vk::SampleCountFlags::TYPE_1, depth_format)?;
-            let multi = if samples != vk::SampleCountFlags::TYPE_1 { render_pass(&device, samples, depth_format)? } else { vk::RenderPass::null() };
+            let multi = |count: vk::SampleCountFlags| if samples.contains(count) { render_pass(&device, count, depth_format) } else { Some(vk::RenderPass::null()) };
+            let (two, four) = (multi(vk::SampleCountFlags::TYPE_2)?, multi(vk::SampleCountFlags::TYPE_4)?);
             let sampler = device
                 .create_sampler(
                     &vk::SamplerCreateInfo::default()
@@ -699,16 +711,17 @@ impl Prepared {
                 pipeline_layout,
                 shaders,
                 cache,
-                passes: [single, multi],
+                passes: [single, two, four],
                 samples,
                 depth_format,
                 sampler,
                 pipelines: HashMap::new(),
             };
-            // Every pipeline a draw can ask for: single sampled and multisampled, opaque and
-            // blended, each cull mode.
-            let multisampled: &[bool] = if samples != vk::SampleCountFlags::TYPE_1 { &[false, true] } else { &[false] };
-            for &msaa in multisampled {
+            // Every pipeline a draw can ask for at the app's level: single sampled and
+            // multisampled, opaque and blended, each cull mode (other levels: made when asked).
+            let level = prepared.sample_count(crate::antialias_level().samples());
+            let counts: &[vk::SampleCountFlags] = if level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, level] } else { &[vk::SampleCountFlags::TYPE_1] };
+            for &msaa in counts {
                 for blend in [false, true] {
                     for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT, vk::CullModeFlags::NONE] {
                         prepared.pipeline(msaa, blend, cull)?;
@@ -719,9 +732,20 @@ impl Prepared {
         }
     }
 
-    /// The pipeline for a pass: multisampled or not, blended or not, its cull mode.
-    fn pipeline(&mut self, msaa: bool, blend: bool, cull: vk::CullModeFlags) -> Option<vk::Pipeline> {
-        let key = (msaa, blend, cull.as_raw() as i32);
+    /// The sample count the device has for `samples` asked (0 = none): itself, else the other
+    /// multisampled one it has, else single sampled.
+    fn sample_count(&self, samples: u32) -> vk::SampleCountFlags {
+        let (asked, other) = match samples {
+            0 | 1 => return vk::SampleCountFlags::TYPE_1,
+            2 => (vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4),
+            _ => (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2),
+        };
+        [asked, other].into_iter().find(|s| self.samples.contains(*s)).unwrap_or(vk::SampleCountFlags::TYPE_1)
+    }
+
+    /// The pipeline for a pass: its sample count, blended or not, its cull mode.
+    fn pipeline(&mut self, msaa: vk::SampleCountFlags, blend: bool, cull: vk::CullModeFlags) -> Option<vk::Pipeline> {
+        let key = (msaa.as_raw(), blend, cull.as_raw() as i32);
         if let Some(p) = self.pipelines.get(&key) {
             return Some(*p);
         }
@@ -749,7 +773,7 @@ impl Prepared {
             .cull_mode(cull)
             .front_face(vk::FrontFace::CLOCKWISE)
             .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(if msaa { self.samples } else { vk::SampleCountFlags::TYPE_1 });
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(!blend).depth_compare_op(vk::CompareOp::LESS);
         let attachment = [vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(blend)
@@ -774,7 +798,7 @@ impl Prepared {
             .color_blend_state(&blending)
             .dynamic_state(&dynamic)
             .layout(self.pipeline_layout)
-            .render_pass(self.passes[msaa as usize])];
+            .render_pass(self.passes[pass_index(msaa)])];
         // SAFETY: valid descriptions on the live device; the cache is used by this owner only.
         let pipeline = unsafe { self.device.create_graphics_pipelines(self.cache, &info, None) }
             .map_err(|(_, e)| eprintln!("SkiaModel3D pipeline: {e}"))
@@ -889,11 +913,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             context.material_image(image);
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
-        context.target(target, size, style.antialias, serial)?;
+        context.target(target, size, style.samples, serial)?;
         let frame_target = target.as_mut()?;
         frame_target.serial = serial;
         let parts = frame_target.parts.as_ref()?;
         let msaa = parts.msaa.is_some();
+        let samples = parts.samples;
 
         // The uniforms of this draw: the frame of each pass, then the joints of each skinned node.
         let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
@@ -959,7 +984,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             ];
             let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: size.width as u32, height: size.height as u32 } };
             let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(context.prep.passes[msaa as usize])
+                .render_pass(context.prep.passes[pass_index(samples)])
                 .framebuffer(parts.framebuffer)
                 .render_area(area)
                 .clear_values(&clear[..if msaa { 3 } else { 2 }]);
@@ -999,7 +1024,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 (false, true) => vk::CullModeFlags::NONE,
                                 (false, false) => vk::CullModeFlags::BACK,
                             };
-                            let Some(pipeline) = context.prep.pipeline(msaa, pass_blend, cull) else { continue };
+                            let Some(pipeline) = context.prep.pipeline(samples, pass_blend, cull) else { continue };
                             if bound != Some(pipeline) {
                                 device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
                                 bound = Some(pipeline);

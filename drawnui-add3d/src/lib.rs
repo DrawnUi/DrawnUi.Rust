@@ -32,7 +32,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
+    pub use crate::{Antialias, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -45,6 +45,80 @@ pub enum Look {
     Toon,
     /// Each color as it is, no shading: an illustration (with `outline`).
     Flat,
+}
+
+/// How smooth the edges of 3D controls are (multisampling): the app's level for every 3D control
+/// that does not set its own (`antialias`). A setting for players too, as in a game's graphics
+/// menu: `set_antialias` changes it while the app runs and every 3D control redraws at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Antialias {
+    /// Hard edges; nothing extra drawn or kept.
+    Off,
+    /// 2 samples a pixel.
+    X2,
+    /// 4 samples a pixel (the default), or the most the device has.
+    #[default]
+    X4,
+}
+
+impl Antialias {
+    /// Samples a pixel.
+    fn samples(self) -> u32 {
+        match self {
+            Antialias::Off => 0,
+            Antialias::X2 => 2,
+            Antialias::X4 => 4,
+        }
+    }
+}
+
+static ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Antialias::X4 as u8);
+
+thread_local! {
+    /// The 3D controls alive, redrawn when the level changes.
+    static SMOOTHED: RefCell<Vec<(ControlId, drawnui::Waker)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The smooth-edges level of every 3D control that does not set its own (`Antialias::X4` until
+/// the app sets another).
+pub fn antialias_level() -> Antialias {
+    match ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Antialias::Off,
+        1 => Antialias::X2,
+        _ => Antialias::X4,
+    }
+}
+
+/// Sets the smooth-edges level of every 3D control that does not set its own; they all redraw at
+/// the new level.
+pub fn set_antialias(level: Antialias) {
+    if ANTIALIAS.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
+/// A 3D control follows the level from its first props on (`set_antialias` redraws it).
+fn follow_antialias(id: ControlId, waker: &drawnui::Waker) {
+    SMOOTHED.with_borrow_mut(|controls| controls.push((id, waker.clone())));
+}
+
+/// A 3D control went.
+fn unfollow_antialias(id: ControlId) {
+    let _ = SMOOTHED.try_with(|controls| controls.borrow_mut().retain(|(c, _)| *c != id));
+}
+
+/// Samples a pixel for a control: its own choice (`antialias`: on = 4) or the app's level.
+fn antialias_samples(own: Option<bool>) -> u32 {
+    match own {
+        Some(true) => 4,
+        Some(false) => 0,
+        None => antialias_level().samples(),
+    }
 }
 
 use std::any::Any;
@@ -208,8 +282,8 @@ pub struct SkiaModel3D {
     look: Look,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
-    /// Smooth edges (multisampling).
-    antialias: bool,
+    /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
+    antialias: Option<bool>,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
     /// to it; drags and pinches never change it.
     home: View,
@@ -241,6 +315,14 @@ pub struct SkiaModel3D {
     on_load_state: Option<LoadHandler>,
     /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
     shaders: ShaderState,
+}
+
+impl Drop for SkiaModel3D {
+    fn drop(&mut self) {
+        if self.waker.is_some() {
+            unfollow_antialias(self.id);
+        }
+    }
 }
 
 impl SkiaModel3D {
@@ -309,7 +391,7 @@ impl SkiaModel3D {
             framing: RefCell::new(None),
             look: Look::Lit,
             outline: (0.0, Color::BLACK),
-            antialias: false,
+            antialias: None,
             home: (20.0, 10.0, 1.0),
             glide: None,
             pinch_zoom: false,
@@ -345,9 +427,9 @@ impl SkiaModel3D {
         self.scene.as_ref().map_or(Vec::new(), |s| s.nodes.iter().map(|n| n.name.clone()).collect())
     }
 
-    /// Smooth edges on (`antialias`).
+    /// Smooth edges on: its own choice (`antialias`), else the app's level (`set_antialias`).
     pub fn antialias(&self) -> bool {
-        self.antialias
+        antialias_samples(self.antialias) > 0
     }
 
     /// Where loading from a url stands (`Ready` for a model given as bytes or made in code).
@@ -777,7 +859,7 @@ impl SkiaModel3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let (w, h) = (size.width as f32, size.height as f32);
         let pick = self.picks.next((w, h));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs(), pick };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: antialias_samples(self.antialias) > 0, samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
@@ -800,7 +882,11 @@ impl SkiaModel3D {
 impl Control for SkiaModel3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
         render::start_program();
-        self.waker.get_or_insert_with(|| cx.waker());
+        if self.waker.is_none() {
+            let waker = cx.waker();
+            follow_antialias(self.id, &waker);
+            self.waker = Some(waker);
+        }
         if self.scene.is_some() {
             self.start_named_animation();
         }
@@ -1039,8 +1125,10 @@ pub trait Model3DBuild: Sized {
     /// An outline around every shape, `width` points, like an illustration's stroke.
     fn outline(self, width: f32, color: Color) -> Self;
 
-    /// Smooth edges (4x multisampling, or the most the device has). Off by default: on costs about
-    /// 28 more bytes of GPU memory per pixel of the control; the CPU time stays the same.
+    /// Smooth edges for this control only, on (4x multisampling, or the most the device has) or
+    /// off, whatever the app's level (`set_antialias`, 4x by default). Smoothing costs GPU memory
+    /// on desktop and in the browser (about 28 more bytes per pixel of the control at 4x); the CPU
+    /// time stays the same.
     fn antialias(self, on: bool) -> Self;
 
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
@@ -1232,7 +1320,7 @@ impl Model3DBuild for Build<SkiaModel3D> {
     }
 
     fn antialias(mut self, on: bool) -> Self {
-        self.control_mut().antialias = on;
+        self.control_mut().antialias = Some(on);
         self
     }
 
@@ -1425,7 +1513,7 @@ pub trait Model3DSet {
     /// there is no such material.
     fn set_material_image(&mut self, name: &str, image: Option<Texture3D>) -> bool;
 
-    /// Smooth edges on or off (see `Model3DBuild::antialias`).
+    /// Smooth edges on or off for this control only (see `Model3DBuild::antialias`).
     fn set_antialias(&mut self, on: bool);
 
     /// See `Model3DBuild::glow_shader`; `None` = no glow, the plain shader.
@@ -1613,7 +1701,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     }
 
     fn set_antialias(&mut self, on: bool) {
-        self.control_mut().antialias = on;
+        self.control_mut().antialias = Some(on);
         self.mark(Dirty::DRAW);
     }
 
@@ -1800,6 +1888,19 @@ mod tests {
         assert!(!lit(&mut host, own), "a model without app_lights keeps its own");
         host.ui.tree.cx().set_lights(&[]);
         assert!(!lit(&mut host, follows), "no lights again: the look's own light");
+    }
+
+    #[test]
+    fn the_app_level_smooths_every_control_that_does_not_choose_its_own() {
+        assert_eq!(antialias_level(), Antialias::X4, "4x by default");
+        assert_eq!(antialias_samples(None), 4);
+        set_antialias(Antialias::X2);
+        assert_eq!(antialias_samples(None), 2);
+        set_antialias(Antialias::Off);
+        assert_eq!(antialias_samples(None), 0);
+        assert_eq!(antialias_samples(Some(true)), 4, "a control's own choice wins");
+        set_antialias(Antialias::X4);
+        assert_eq!(antialias_samples(Some(false)), 0);
     }
 
     #[test]

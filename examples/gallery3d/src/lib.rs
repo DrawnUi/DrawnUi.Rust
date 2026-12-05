@@ -704,7 +704,6 @@ fn viewer(source: Source, handle: &mut Handle<SkiaModel3D>) -> Build<SkiaModel3D
         .min_zoom(0.55)
         .max_zoom(1.8)
         .reset_on_double_tap(true)
-        .antialias(true)
         .fill()
         .assign(handle)
         .on_view_changed(|me, app: &mut App, cx| {
@@ -989,7 +988,6 @@ fn card_flip(app: &mut App) -> Build<SkiaShape> {
                 .accessibility_role(Aria::IMG).accessibility_label("Drawn Rewards Gold card, 3D view")
                 .view_angles(0.0, 0.0)
                 .tilt_to_pointer(14.0)
-                .antialias(true)
                 .fill()
                 .assign(&mut app.card)
                 .on_tapped_3d(|_me, app: &mut App, _cx, _hit| flip(app)), cover(app, FONTS, STAGE, 14.0, false))),
@@ -1146,7 +1144,6 @@ fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
             .min_zoom(0.6)
             .max_zoom(2.2)
             .reset_on_double_tap(true)
-            .antialias(true)
             .material_image("earth", Texture3D::decode(EARTH).expect("the Earth picture"))
             .fill()
             .assign(&mut app.globe)
@@ -2135,8 +2132,6 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                 shaded(&product_box(), 28.0, 18.0)
                     .accessibility_role(Aria::IMG).accessibility_label("Product box, 3D view")
                     .auto_rotate(40.0)
-                    // Smooth edges (multisampling): the box's straight edges show steps without it.
-                    .antialias(true)
                     .assign(&mut app.product)
                     .on_tapped_3d(|_me, app: &mut App, cx, _hit| next_label(app, cx)),
                 cover(app, FONTS, STAGE, 12.0, false),

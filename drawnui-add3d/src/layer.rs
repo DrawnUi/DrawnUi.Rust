@@ -100,10 +100,18 @@ pub struct SkiaScene3D {
     look: super::Look,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
-    /// Smooth edges (multisampling).
-    antialias: bool,
+    /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
+    antialias: Option<bool>,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
+}
+
+impl Drop for SkiaScene3D {
+    fn drop(&mut self) {
+        if self.waker.is_some() {
+            super::unfollow_antialias(self.id);
+        }
+    }
 }
 
 impl SkiaScene3D {
@@ -134,7 +142,7 @@ impl SkiaScene3D {
             urls: Vec::new(),
             look: super::Look::Lit,
             outline: (0.0, Color::BLACK),
-            antialias: false,
+            antialias: None,
             shaders: ShaderState::default(),
         };
         let mut build = Build::new(layer);
@@ -381,7 +389,11 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
 impl Control for SkiaScene3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
         render::start_program();
-        self.waker.get_or_insert_with(|| cx.waker());
+        if self.waker.is_none() {
+            let waker = cx.waker();
+            super::follow_antialias(self.id, &waker);
+            self.waker = Some(waker);
+        }
         self.load_urls(cx);
         self.update_ticking(cx);
         self.follow_lights(cx);
@@ -507,7 +519,7 @@ impl SkiaScene3D {
             .collect();
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: self.antialias, shaders: self.shaders.inputs(), pick };
+        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), antialias: super::antialias_samples(self.antialias) > 0, samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         self.picks.after_draw(
@@ -550,7 +562,7 @@ pub trait Scene3DBuild: Sized {
     /// An outline around every shape, `width` points, like an illustration's stroke.
     fn outline(self, width: f32, color: Color) -> Self;
 
-    /// Smooth edges (see `Model3DBuild::antialias`); off by default.
+    /// Smooth edges for this layer only, on or off (see `Model3DBuild::antialias`).
     fn antialias(self, on: bool) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
@@ -611,7 +623,7 @@ impl Scene3DBuild for Build<SkiaScene3D> {
     }
 
     fn antialias(mut self, on: bool) -> Self {
-        self.control_mut().antialias = on;
+        self.control_mut().antialias = Some(on);
         self
     }
 
@@ -729,7 +741,7 @@ pub trait Scene3DSet {
     /// Stops or resumes every animation of the layer.
     fn set_playing(&mut self, on: bool);
 
-    /// Smooth edges on or off.
+    /// Smooth edges on or off for this layer only.
     fn set_antialias(&mut self, on: bool);
 
     /// The layer's SkSL slots (see `Model3DBuild::glow_shader`); `None` = the plain surface again.
@@ -878,7 +890,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     }
 
     fn set_antialias(&mut self, on: bool) {
-        self.control_mut().antialias = on;
+        self.control_mut().antialias = Some(on);
         self.mark(Dirty::DRAW);
     }
 

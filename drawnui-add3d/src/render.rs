@@ -38,7 +38,10 @@ pub(super) struct Style<'a> {
     /// Outline color, sRGB, premultiplied by the shader.
     pub(super) outline_color: [f32; 4],
     /// Smooth edges: drawn multisampled, then resolved into the control's texture.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // Metal reads it until it takes `samples`
     pub(super) antialias: bool,
+    /// Samples a pixel for smooth edges (0 = none, 2, 4), as near as the device has.
+    pub(super) samples: u32,
     /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
     pub(super) shaders: Shaders<'a>,
     /// A point to pick on the GPU after the frame: what a movement slot moved is where the GPU
@@ -141,8 +144,14 @@ pub(super) fn waiting() -> bool {
 }
 
 /// Samples for smooth edges: 4, or the most the device has below that; 0 = none (fewer than 2).
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // Metal reads it until it takes `samples`
 pub(super) fn msaa_samples(max: i32) -> i32 {
-    if max < 2 { 0 } else { max.min(4) }
+    msaa_level(4, max)
+}
+
+/// Samples for smooth edges at `asked` (0, 2, 4), at most what the device has; 0 = none.
+pub(super) fn msaa_level(asked: u32, max: i32) -> i32 {
+    if asked < 2 || max < 2 { 0 } else { (asked as i32).min(max) }
 }
 
 /// One normal per position, the average of the normals there: an outline pushed along them
@@ -250,6 +259,7 @@ mod gl {
         color: u32,
         depth: u32,
         size: ISize,
+        samples: i32,
     }
 
     const VS: &str = "#version 300 es
@@ -1560,15 +1570,15 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
         (target.frame, target.color)
     }
 
-    /// The multisampled frame to draw into when `antialias` is on (made or resized here), `None`
-    /// when off or the device has no multisampling; turning it off frees its buffers.
-    fn ensure_msaa(target: &mut Option<Target>, on: bool, size: ISize) -> Option<u32> {
+    /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
+    /// another count here), `None` at 0 or when the device has no multisampling; 0 frees its buffers.
+    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize) -> Option<u32> {
         let target = target.as_mut()?;
-        let samples = if on {
+        let samples = if asked > 0 {
             let mut max = 0;
             // SAFETY: as `shader`.
             unsafe { glGetIntegerv(MAX_SAMPLES, &mut max) };
-            super::msaa_samples(max)
+            super::msaa_level(asked, max)
         } else {
             0
         };
@@ -1589,9 +1599,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 glGenFramebuffers(1, &mut frame);
                 glGenRenderbuffers(2, buffers.as_mut_ptr());
             }
-            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0) }
+            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0), samples: 0 }
         });
-        if msaa.size != size {
+        if msaa.size != size || msaa.samples != samples {
             // SAFETY: as `shader`.
             unsafe {
                 glBindRenderbuffer(RENDERBUFFER, msaa.color);
@@ -1603,6 +1613,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                 glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, msaa.depth);
             }
             msaa.size = size;
+            msaa.samples = samples;
         }
         Some(msaa.frame)
     }
@@ -1687,7 +1698,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
             items.iter().map(|item| model(context, item.scene)).collect()
         });
         let (resolved, color) = ensure_target(target, epoch, size);
-        let msaa = ensure_msaa(target, style.antialias, size);
+        let msaa = ensure_msaa(target, style.samples, size);
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         CONTEXT.with_borrow(|context| {
