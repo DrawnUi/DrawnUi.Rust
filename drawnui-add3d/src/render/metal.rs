@@ -25,18 +25,37 @@ use objc2_metal::{
 };
 
 use super::super::scene::{Scene, Texture3D};
+use super::super::shaders::{self, Slot, Slots};
 use super::{Item, Style};
 use drawnui::Gpu;
 use drawnui::skia::{ISize, Image};
 
 /// Joint matrices a skinned mesh may use, as in the WebGL2 path.
 const MAX_JOINTS: usize = 64;
+/// The sampler the slots read their children through: clamped, linear, no mipmaps, as 2D effects
+/// sample them. Index 0 is the material's own (repeating, mipmapped).
+const CHILD_SAMPLER: usize = 1;
+/// Where the slots' uniform buffer is bound in each stage, after the buffers the stage already takes.
+const VERTEX_SLOT_UNIFORMS: usize = 9;
+const FRAGMENT_SLOT_UNIFORMS: usize = 2;
+/// `setBytes` takes at most 4 KB; a bigger uniform struct goes in a buffer of its own.
+const MAX_SET_BYTES: usize = 4096;
 
 /// The WebGL2 shaders in Metal's language. The vertex stage ends by moving GL's depth (-1..1)
 /// into Metal's (0..1), so the projections stay the same for both.
+///
+/// `//DUI_SLOTS` is where the SkSL slots go (`slot_sources`): the prelude, their uniforms and their
+/// functions, with `DUI_<SLOT>` defined for each, exactly as the GL path inserts them. Without
+/// slots the text compiles as it stands and nothing below is reached, so a plain model draws
+/// through the same pipelines as before.
 const SHADERS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+
+// Replaced by the slots' insert: the uniform buffer, the children and the sampler the entry points
+// take, and how a slot's context is built from them.
+#define DUI_VS_ARGS
+#define DUI_FS_ARGS
 
 struct Frame {
     float4x4 view_proj;
@@ -44,17 +63,31 @@ struct Frame {
     float4 light;
     float4 outline_color;
     float2 viewport;
+    /// The slots' virtual size: `fragCoord` = uv * size, as `u_shader_size` on GL.
+    float2 shader_size;
     float outline;
     int look;
     int outline_pass;
+    /// A pick pass: 0 = the frame, 1 and 2 = the two passes a pick reads (see `fs`).
+    int pick;
 };
 
 struct Object {
     float4x4 model;
+    /// World to the lights' space, as `u_field` on GL.
+    float4x4 field;
     float4 color;
+    /// `iMouse` of the item's slots.
+    float4 mouse;
+    /// `iMaterialImageResolution` of this surface.
+    float2 material_image_resolution;
     float rough;
+    /// This surface's number in a pick pass (`iMaterialIndex` is below it).
+    float pick_id;
     int skinned;
     int textured;
+    /// `iMaterialIndex`: the surface's material, -1 for none.
+    int material;
 };
 
 struct VOut {
@@ -63,6 +96,8 @@ struct VOut {
     float3 pos;
     float2 uv;
 };
+
+//DUI_SLOTS
 
 vertex VOut vs(uint vid [[vertex_id]],
                const device packed_float3* positions [[buffer(0)]],
@@ -73,7 +108,14 @@ vertex VOut vs(uint vid [[vertex_id]],
                const device packed_float3* outline_normals [[buffer(5)]],
                constant Frame& f [[buffer(6)]],
                constant Object& o [[buffer(7)]],
-               constant float4x4* joint_matrices [[buffer(8)]]) {
+               constant float4x4* joint_matrices [[buffer(8)]]
+               DUI_VS_ARGS) {
+    float3 dui_p = float3(positions[vid]);
+#ifdef DUI_MOVEMENT
+    // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
+    DuiCtx dui = DUI_CTX(dui_p, float3(normals[vid]), float3(0.0));
+    dui_p += dui.dui_movement(uvs[vid] * f.shader_size).xyz;
+#endif
     float4x4 skin = float4x4(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
     if (o.skinned != 0) {
         float4 j = joints[vid];
@@ -86,7 +128,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     VOut out;
     out.nrm = m3 * float3(normals[vid]);
     out.uv = uvs[vid];
-    float4 world = m * float4(float3(positions[vid]), 1.0);
+    float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
     float4 p = f.view_proj * world;
     if (f.outline > 0.0) {
@@ -107,18 +149,53 @@ fragment float4 fs(VOut in [[stage_in]],
                    constant Frame& f [[buffer(0)]],
                    constant Object& o [[buffer(1)]],
                    texture2d<float> image [[texture(0)]],
-                   sampler smp [[sampler(0)]]) {
+                   sampler smp [[sampler(0)]]
+                   DUI_FS_ARGS) {
     if (f.outline_pass != 0) { return float4(f.outline_color.rgb * f.outline_color.a, f.outline_color.a); }
+    float3 n = normalize(front ? in.nrm : -in.nrm);
+#ifdef DUI_SLOTS
+    // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
+    // normal facing the viewer and the direction toward the viewer.
+    float3x3 dui_f3 = float3x3(o.field[0].xyz, o.field[1].xyz, o.field[2].xyz);
+    float3 dui_ip = (o.field * float4(in.pos, 1.0)).xyz;
+    float3 dui_in = normalize(dui_f3 * n);
+    float3 dui_iv = normalize(f.eye.w > 0.5 ? (o.field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : dui_f3 * f.eye.xyz);
+    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv);
+#endif
+#ifdef DUI_COLOR
+    // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
+    float4 dui_c = dui.dui_color(in.uv * f.shader_size);
+    float4 c = float4(pow(dui_c.rgb / max(dui_c.a, 1e-5), float3(2.2)), dui_c.a);
+#else
     float4 c = o.color;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (o.textured != 0) { float4 t = image.sample(smp, in.uv); c *= float4(pow(t.rgb, float3(2.2)), t.a); }
+#endif
+#ifdef DUI_ALPHA
+    c.a *= dui.dui_alpha(in.uv * f.shader_size).a;
+#endif
     if (c.a < 0.02) discard_fragment();
-    float3 n = normalize(in.nrm);
-    if (!front) n = -n;
+    // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
+    // the texture coordinate and the normal's x; then the point and the normal's y.
+    if (f.pick > 0) {
+        return f.pick == 1 ? float4(n.z < 0.0 ? -o.pick_id : o.pick_id, in.uv, n.x) : float4(in.pos, n.y);
+    }
+#ifdef DUI_NORMAL
+    n = dui_perturb(n, dui.dui_normal(in.uv * f.shader_size).rgb, in.pos, in.uv);
+#endif
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
+#ifdef DUI_LIGHTS
+    // The app's lights (lights::LIGHTS_SKSL), in their own space.
+    float3 dui_fp = (o.field * float4(in.pos, 1.0)).xyz;
+    float3 dui_fn = normalize(dui_f3 * n);
+    float3 dui_eye = normalize(f.eye.w > 0.5 ? (o.field * float4(f.eye.xyz, 1.0)).xyz - dui_fp : dui_f3 * f.eye.xyz);
+    if (f.look == 2) lit = c.rgb;
+    else if (f.look == 1) lit = dui.lightToon(dui_fp, dui_fn, c.rgb);
+    else lit = dui.lightSurface(dui_fp, dui_fn, dui_eye, c.rgb, o.rough);
+#else
     if (f.look == 2) {
         lit = c.rgb;
     } else if (f.look == 1) {
@@ -133,9 +210,181 @@ fragment float4 fs(VOut in [[stage_in]],
             lit += float3(0.55 * gloss * gloss * s);
         }
     }
+#endif
+#ifdef DUI_GLOW
+    float4 dui_g = dui.dui_glow(in.uv * f.shader_size);
+    return float4(min(pow(lit, float3(1.0 / 2.2)) + dui_g.rgb, float3(1.0)) * c.a, c.a);
+#else
     return float4(pow(lit, float3(1.0 / 2.2)) * c.a, c.a);
+#endif
 }
 "#;
+
+/// SkSL's names in MSL, for the slots: their text compiles as written. MSL already spells SkSL's
+/// types (`float2`, `float3x3`, `int2`) and has `saturate`, so only `half` needs mapping — to full
+/// float, as the GL path does, which is also what keeps the two paths' pixels the same. The four
+/// functions below are the ones SkSL has and MSL does not; `mod` is GLSL's, not C's `fmod`, which
+/// differs for negative values.
+const MSL_PRELUDE: &str = r#"
+#define half float
+#define half2 float2
+#define half3 float3
+#define half4 float4
+#define half2x2 float2x2
+#define half3x3 float3x3
+#define half4x4 float4x4
+static inline float  mod(float x, float y)   { return x - y * floor(x / y); }
+static inline float2 mod(float2 x, float2 y) { return x - y * floor(x / y); }
+static inline float3 mod(float3 x, float3 y) { return x - y * floor(x / y); }
+static inline float4 mod(float4 x, float4 y) { return x - y * floor(x / y); }
+static inline float2 mod(float2 x, float y)  { return x - y * floor(x / y); }
+static inline float3 mod(float3 x, float y)  { return x - y * floor(x / y); }
+static inline float4 mod(float4 x, float y)  { return x - y * floor(x / y); }
+static inline float  inversesqrt(float x)    { return rsqrt(x); }
+static inline float2 inversesqrt(float2 x)   { return rsqrt(x); }
+static inline float3 inversesqrt(float3 x)   { return rsqrt(x); }
+static inline float4 inversesqrt(float4 x)   { return rsqrt(x); }
+static inline float  radians(float d)        { return d * (M_PI_F / 180.0); }
+static inline float2 radians(float2 d)       { return d * (M_PI_F / 180.0); }
+static inline float3 radians(float3 d)       { return d * (M_PI_F / 180.0); }
+static inline float  degrees(float r)        { return r * (180.0 / M_PI_F); }
+static inline float  atan(float y, float x)  { return atan2(y, x); }
+"#;
+
+/// A normal slot's color as a tangent-space normal map (rgb = n * 0.5 + 0.5, green up, as glTF
+/// normal textures), its frame from the surface's texture coordinates on screen. The GL path's
+/// `PERTURB` with MSL's names for the screen-space derivatives.
+const MSL_PERTURB: &str = r#"
+static float3 dui_perturb(float3 n, float3 rgb, float3 pos, float2 uv) {
+    float3 dp1 = dfdx(pos), dp2 = dfdy(pos);
+    float2 duv1 = dfdx(uv), duv2 = dfdy(uv);
+    float3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    float3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float scale = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+    float3 m = rgb * 2.0 - 1.0;
+    // v runs down the image, the map's green up.
+    return normalize(float3x3(t * scale, -b * scale, n) * m);
+}
+"#;
+
+/// `child.eval(p)` of a slot: p in the image's pixels, y down, clamped to its edge, linear,
+/// premultiplied, as the GL path's `dui_eval`.
+const MSL_EVAL: &str = r#"
+    float4 dui_eval(texture2d<float> s, float2 p) const {
+        float2 size = max(float2(s.get_width(), s.get_height()), float2(1.0));
+        float4 t = s.sample(dui_child_sampler, clamp(p, float2(0.5), size - 0.5) / size);
+        return float4(t.rgb * t.a, t.a);
+    }
+"#;
+
+/// GLSL numbers the texts a shader was built from, so `#line 1 2` means "line 1 of the second
+/// text" and a slot's compile errors carry its own line numbers. MSL takes a C `#line`, whose
+/// second word is a file name in quotes, so the number becomes a name here; the lines a slot's
+/// author wrote still come back in the compiler's messages.
+fn msl_lines(code: &str) -> String {
+    code.lines()
+        .map(|line| match line.trim_start().strip_prefix("#line ") {
+            Some(rest) => match rest.trim().split_once(char::is_whitespace) {
+                Some((at, text)) => format!("#line {at} \"slot {}\"\n", text.trim()),
+                None => format!("{line}\n"),
+            },
+            None => format!("{line}\n"),
+        })
+        .collect()
+}
+
+/// The shaders for these slots, and where their uniforms and children go.
+///
+/// MSL has no global uniforms, so a slot's text cannot read `iTime` where it stands: the uniforms
+/// go in a `DuiU` buffer, the children and the 3D inputs are members of a `DuiCtx`, every slot
+/// function is a member of it too, and a `#define` per name points each one at its place (the same
+/// shape Skia's own Metal backend uses). The `#define`s are closed again right after the struct, or
+/// they would rewrite `u.…` in the entry points below them.
+fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
+    let fs_slots = [Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow];
+    let text = |slot: Slot| slots.get(slot).map(|s| (slot, &**s));
+    let mut decls = Vec::new();
+    let movement = text(Slot::Movement);
+    let vs_code: String = movement.iter().map(|(slot, sksl)| msl_lines(&shaders::slot_code(*slot, sksl, &mut decls))).collect();
+    let mut fs_code: String = fs_slots.iter().filter_map(|&s| text(s)).map(|(slot, sksl)| msl_lines(&shaders::slot_code(slot, sksl, &mut decls))).collect();
+    if slots.1 {
+        fs_code.push_str(&msl_lines(&shaders::library_code(drawnui::lights::LIGHTS_SKSL, &mut decls)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    decls.retain(|d| seen.insert(d.name.clone()));
+    let u = shaders::msl_uniforms(&decls);
+    // The children in binding order: `iMaterialImage` last, as the GL path puts it on the unit
+    // after the given images.
+    let mut children: Vec<String> = decls.iter().filter(|d| d.ty == "shader" && d.name != "iMaterialImage").map(|d| d.name.clone()).collect();
+    if decls.iter().any(|d| d.ty == "shader" && d.name == "iMaterialImage") {
+        children.push("iMaterialImage".to_string());
+    }
+
+    let mut insert = String::new();
+    for &(slot, _) in fs_slots.iter().filter_map(|&s| text(s)).collect::<Vec<_>>().iter() {
+        insert.push_str(&format!("#define DUI_{}\n", slot.name().to_uppercase()));
+    }
+    if movement.is_some() {
+        insert.push_str("#define DUI_MOVEMENT\n");
+    }
+    if slots.1 {
+        insert.push_str("#define DUI_LIGHTS\n");
+    }
+    // The fragment stage builds a context when anything in it draws through the slots.
+    let fs_used = fs_slots.iter().any(|&s| text(s).is_some()) || slots.1;
+    if fs_used {
+        insert.push_str("#define DUI_SLOTS\n");
+    }
+    insert.push_str(MSL_PRELUDE);
+    insert.push_str("struct DuiU {\n");
+    insert.push_str(&u.fields);
+    // A struct with no members is not MSL: an unused word keeps the buffer valid.
+    if u.fields.is_empty() {
+        insert.push_str("    float dui_unused;\n");
+    }
+    insert.push_str("};\n");
+    insert.push_str(&u.defines);
+    insert.push_str("struct DuiCtx {\n    constant DuiU& u;\n    constant Object& o;\n");
+    for child in &children {
+        insert.push_str(&format!("    texture2d<float> {child};\n"));
+    }
+    insert.push_str("    sampler dui_child_sampler;\n");
+    for input in shaders::INPUTS {
+        insert.push_str(&format!("    float3 {input};\n"));
+    }
+    insert.push_str(MSL_EVAL);
+    insert.push_str(&vs_code);
+    insert.push_str(&fs_code);
+    insert.push_str("};\n");
+    insert.push_str(&u.undefs);
+    // How the entry points take them, and how a slot's context is built.
+    let args = |buffer: usize| {
+        let mut args = format!(", constant DuiU& u [[buffer({buffer})]]");
+        for (i, child) in children.iter().enumerate() {
+            args.push_str(&format!(", texture2d<float> dui_{i} [[texture({})]]", i + 1));
+            let _ = child;
+        }
+        args.push_str(&format!(", sampler dui_smp [[sampler({CHILD_SAMPLER})]]"));
+        args
+    };
+    insert.push_str("#undef DUI_VS_ARGS\n#undef DUI_FS_ARGS\n");
+    insert.push_str(&format!("#define DUI_VS_ARGS {}\n", args(VERTEX_SLOT_UNIFORMS)));
+    insert.push_str(&format!("#define DUI_FS_ARGS {}\n", args(FRAGMENT_SLOT_UNIFORMS)));
+    let built: String = (0..children.len()).map(|i| format!("dui_{i}, ")).collect();
+    insert.push_str(&format!("#define DUI_CTX(p, n, v) DuiCtx{{u, o, {built}dui_smp, p, n, v}}\n"));
+    if slots.get(Slot::Normal).is_some() {
+        insert.push_str(MSL_PERTURB);
+    }
+    let layout = SlotLayout {
+        bindings: u.bindings,
+        size: u.size,
+        children,
+        blend: slots.get(Slot::Alpha).is_some(),
+        vertex: movement.is_some(),
+    };
+    (SHADERS.replacen("//DUI_SLOTS\n", &insert, 1), layout)
+}
 
 /// `Frame` of the shaders: what every object of a pass shares.
 #[repr(C)]
@@ -146,10 +395,11 @@ struct Frame {
     light: [f32; 4],
     outline_color: [f32; 4],
     viewport: [f32; 2],
+    shader_size: [f32; 2],
     outline: f32,
     look: i32,
     outline_pass: i32,
-    _pad: [i32; 3],
+    pick: i32,
 }
 
 /// `Object` of the shaders: one primitive's place and material.
@@ -157,11 +407,30 @@ struct Frame {
 #[derive(Clone, Copy)]
 struct Object {
     model: [f32; 16],
+    field: [f32; 16],
     color: [f32; 4],
+    mouse: [f32; 4],
+    material_image_resolution: [f32; 2],
     rough: f32,
+    pick_id: f32,
     skinned: i32,
     textured: i32,
+    material: i32,
     _pad: i32,
+}
+
+/// Where a slot program's uniforms and children go, and what its surfaces need.
+struct SlotLayout {
+    /// The app's uniforms and the standard inputs, by their place in the uniform buffer.
+    bindings: Vec<shaders::Binding>,
+    /// The uniform buffer's size in bytes.
+    size: usize,
+    /// The `uniform shader` children in binding order (`iMaterialImage` last).
+    children: Vec<String>,
+    /// An alpha slot: drawn with the blended surfaces.
+    blend: bool,
+    /// A movement slot: the vertex stage takes the uniforms and the children too.
+    vertex: bool,
 }
 
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -170,50 +439,140 @@ type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 /// The compiled shaders: the pipelines for opaque and blended passes, single sampled and with
-/// `samples` (0 = the device has no multisampling).
+/// `samples` (0 = the device has no multisampling), and the one a pick reads.
 struct Program {
     device: Retained<Device>,
     samples: usize,
-    /// [opaque, opaque multisampled, blended, blended multisampled].
-    pipelines: [Option<Pipeline>; 4],
+    pipelines: Pipelines,
 }
+
+/// [opaque, opaque multisampled, blended, blended multisampled, pick].
+type Pipelines = [Option<Pipeline>; 5];
 
 fn pipeline_index(blend: bool, msaa: bool) -> usize {
     blend as usize * 2 + msaa as usize
 }
 
+/// The pipeline a pick pass draws through: one float pixel, nothing blended.
+const PICK_PIPELINE: usize = 4;
+/// The pick target's format: the point and the normal as they are, not as 8-bit color.
+const PICK_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA32Float;
+
+/// The pipelines of one shader source, built on `device`; `Err` = what the compiler said, as the
+/// GL path hands back its log.
+fn pipelines(device: &Device, source: &str, samples: usize) -> Result<Pipelines, String> {
+    let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
+    let (Some(vs), Some(fs)) = (library.newFunctionWithName(&NSString::from_str("vs")), library.newFunctionWithName(&NSString::from_str("fs"))) else {
+        return Err("the shaders have no vs or fs".to_string());
+    };
+    let make = |blend: bool, count: usize, pick: bool| -> Result<Pipeline, String> {
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(Some(&vs));
+        d.setFragmentFunction(Some(&fs));
+        // SAFETY: index 0 always exists.
+        let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setPixelFormat(if pick { PICK_FORMAT } else { MTLPixelFormat::RGBA8Unorm });
+        if blend {
+            color.setBlendingEnabled(true);
+            color.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+        d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        d.setRasterSampleCount(count);
+        device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())
+    };
+    let multi = |blend| if samples > 1 { make(blend, samples, false).ok() } else { None };
+    Ok([Some(make(false, 1, false)?), multi(false), make(true, 1, false).ok(), multi(true), make(false, 1, true).ok()])
+}
+
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), None)
-            .map_err(|e| eprintln!("SkiaModel3D shader: {}", e.localizedDescription()))
-            .ok()?;
-        let vs = library.newFunctionWithName(&NSString::from_str("vs"))?;
-        let fs = library.newFunctionWithName(&NSString::from_str("fs"))?;
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let samples = super::msaa_samples(max as i32) as usize;
-        let make = |blend: bool, count: usize| -> Option<Pipeline> {
-            let d = MTLRenderPipelineDescriptor::new();
-            d.setVertexFunction(Some(&vs));
-            d.setFragmentFunction(Some(&fs));
-            // SAFETY: index 0 always exists.
-            let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-            if blend {
-                color.setBlendingEnabled(true);
-                color.setSourceRGBBlendFactor(MTLBlendFactor::One);
-                color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-                color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-                color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-            }
-            d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
-            d.setRasterSampleCount(count);
-            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D pipeline: {}", e.localizedDescription())).ok()
-        };
-        let multi = |blend| if samples > 1 { make(blend, samples) } else { None };
-        let pipelines = [make(false, 1), multi(false), make(true, 1), multi(true)];
-        pipelines[0].as_ref()?;
+        let pipelines = pipelines(&device, SHADERS, samples)
+            .map_err(|e| eprintln!("SkiaModel3D shader: {e}"))
+            .ok()?;
         Some(Self { device, samples, pipelines })
+    }
+}
+
+/// A program with SkSL slots: its pipelines and where its uniforms and children go.
+struct SlotProgram {
+    pipelines: Pipelines,
+    layout: SlotLayout,
+}
+
+impl SlotProgram {
+    /// Built on `device` now; `Err` = why the slots did not compile, for `slots_state`.
+    fn new(device: &Device, samples: usize, slots: &Slots) -> Result<Self, String> {
+        let (source, layout) = slot_sources(slots);
+        match pipelines(device, &source, samples) {
+            Ok(pipelines) => Ok(Self { pipelines, layout }),
+            Err(log) => {
+                eprintln!("SkiaModel3D SkSL: {log}");
+                Err(log)
+            }
+        }
+    }
+
+    /// The uniform buffer of this program for a frame: every binding written where it belongs.
+    /// The standard inputs come from the control, the rest from what the app set by name.
+    fn uniforms(&self, shaders: &super::Shaders, image_size: [f32; 2]) -> Vec<u8> {
+        let mut out = vec![0u8; self.layout.size];
+        let [w, h] = shaders.size;
+        for binding in &self.layout.bindings {
+            let standard: &[f32] = match binding.name.as_str() {
+                "iTime" => &[shaders.time],
+                "iResolution" => &[w, h],
+                "iOffset" => &[0.0, 0.0],
+                "iImageResolution" => &image_size,
+                _ => &[],
+            };
+            let values = match standard.is_empty() {
+                false => standard,
+                true => match shaders.uniforms.iter().find(|(n, _)| *n == binding.name) {
+                    Some((_, v)) => v.as_slice(),
+                    None => continue,
+                },
+            };
+            write_binding(&mut out, binding, values);
+        }
+        out
+    }
+}
+
+/// One uniform's values into the buffer. A matrix's columns are 16 bytes apart in MSL while the app
+/// gives them as 9 or 16 tight floats, so each column is written at its own place; everything else
+/// goes in element by element at the stride `msl_uniforms` worked out.
+fn write_binding(out: &mut [u8], b: &shaders::Binding, values: &[f32]) {
+    let per = if b.components < 0 { (b.components * b.components) as usize } else { b.components as usize };
+    if per == 0 {
+        return;
+    }
+    let put = |out: &mut [u8], at: usize, src: &[f32]| {
+        for (k, v) in src.iter().enumerate() {
+            let to = at + k * 4;
+            if to + 4 > out.len() {
+                return;
+            }
+            let bytes = if b.ints { (*v as i32).to_ne_bytes() } else { v.to_ne_bytes() };
+            out[to..to + 4].copy_from_slice(&bytes);
+        }
+    };
+    for i in 0..(values.len() / per).min(b.len.max(1)) {
+        let element = &values[i * per..i * per + per];
+        let at = b.offset + i * b.stride;
+        match b.components < 0 {
+            true => {
+                let m = (-b.components) as usize;
+                for (c, column) in element.chunks(m).enumerate() {
+                    put(out, at + c * b.column, column);
+                }
+            }
+            false => put(out, at, element),
+        }
     }
 }
 
@@ -230,6 +589,34 @@ pub(in super::super) fn start_program() {
             *slot = Some(job);
         }
     });
+}
+
+/// The programs of these slots, built now on the context of the thread that draws. Called while
+/// the app is idle, ahead of the frame that first draws them.
+pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
+    if slots.is_empty() {
+        return;
+    }
+    let epoch = gpu.epoch();
+    CONTEXT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            *slot = Context::new(gpu, epoch);
+        }
+        if let Some(context) = slot.as_mut() {
+            context.slot_program(slots);
+        }
+    });
+}
+
+/// Whether the program of these slots is built, and the compiler's text when it would not build.
+pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
+    if slots.is_empty() {
+        return Some(Ok(()));
+    }
+    CONTEXT.with_borrow(|context| context.as_ref()?.slotted.get(slots).map(|built| built.as_ref().map(|_| ()).map_err(Clone::clone)))
 }
 
 /// The program for `device`: the one started early when it was made on it, else made now.
@@ -264,8 +651,18 @@ struct Context {
     /// Depth test with writes (opaque and outline) and without (blended).
     depth: [Retained<ProtocolObject<dyn MTLDepthStencilState>>; 2],
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
+    /// (a texture shared with a material keeps its own mipmaps and repeat).
+    child_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// A white pixel, bound where nothing is textured.
     blank: Texture,
+    /// Transparent black, bound for a child the app gave no image: what an empty texture unit
+    /// reads on GL.
+    blank_child: Texture,
+    /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
+    slotted: HashMap<Slots, Result<SlotProgram, String>>,
+    /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
+    color_textures: HashMap<[u8; 4], Texture>,
     // ponytail: a model whose scene is gone keeps its buffers until the context goes, as on WebGL.
     models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
     /// Images put on materials from code (`set_material_image`), by their pixels' address.
@@ -284,6 +681,12 @@ pub(in super::super) struct Target {
     color: Texture,
     depth: Texture,
     msaa: Option<(Texture, Texture)>,
+}
+
+/// A linear color as 8-bit sRGB (how images are stored), alpha as it is; as the GL path's.
+fn srgb8(c: [f32; 4]) -> [u8; 4] {
+    let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    [e(c[0]), e(c[1]), e(c[2]), (c[3].clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 
 fn bytes<T>(v: &[T]) -> &[u8] {
@@ -364,12 +767,53 @@ impl Context {
         // Text and fine lines on a surface at an angle (a tilted card) stay sharp.
         s.setMaxAnisotropy(8);
         let sampler = device.newSamplerStateWithDescriptor(&s)?;
+        let c = MTLSamplerDescriptor::new();
+        c.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        c.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        c.setMipFilter(MTLSamplerMipFilter::NotMipmapped);
+        c.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        c.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let child_sampler = device.newSamplerStateWithDescriptor(&c)?;
         let blank = texture(&device, &queue, &(vec![255; 4], 1, 1))?;
-        Some(Self { epoch, queue, program, depth, sampler, blank, models: HashMap::new(), images: HashMap::new() })
+        let blank_child = texture(&device, &queue, &(vec![0; 4], 1, 1))?;
+        Some(Self {
+            epoch,
+            queue,
+            program,
+            depth,
+            sampler,
+            child_sampler,
+            blank,
+            blank_child,
+            slotted: HashMap::new(),
+            color_textures: HashMap::new(),
+            models: HashMap::new(),
+            images: HashMap::new(),
+        })
     }
 
     fn device(&self) -> &Device {
         &self.program.device
+    }
+
+    /// The program of these slots, built the first time they are drawn or prepared. Nothing for
+    /// slots that are empty: those surfaces draw through the plain program.
+    fn slot_program(&mut self, slots: &Slots) {
+        if slots.is_empty() || self.slotted.contains_key(slots) {
+            return;
+        }
+        let built = SlotProgram::new(self.device(), self.program.samples, slots);
+        self.slotted.insert(slots.clone(), built);
+    }
+
+    /// `iMaterialImage` on a surface without a texture reads a 1 x 1 of the color it draws.
+    fn color_texture(&mut self, color: [f32; 4]) {
+        let key = srgb8(color);
+        if self.color_textures.contains_key(&key) {
+            return;
+        }
+        let Some(t) = texture(self.device(), &self.queue, &(key.to_vec(), 1, 1)) else { return };
+        self.color_textures.insert(key, t);
     }
 
     /// The scene's model on this context, uploaded the first time any control draws it.
@@ -463,6 +907,54 @@ impl Context {
     }
 }
 
+/// The color a surface draws: the material's, or what the app put over it.
+fn color_of(changed: Option<&super::super::scene::MaterialOverride>, material: Option<&super::super::scene::Material>) -> [f32; 4] {
+    changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color))
+}
+
+/// A slot program's uniforms, children and sampler, bound for the surfaces that follow. The vertex
+/// stage takes them too when a movement slot moves the vertices.
+fn bind_slots<'a>(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    context: &'a Context,
+    program: &SlotProgram,
+    uniforms: &[u8],
+    child: &dyn Fn(&str) -> &'a Texture,
+    pick: bool,
+) {
+    let layout = &program.layout;
+    let big = (uniforms.len() > MAX_SET_BYTES).then(|| buffer(context.device(), uniforms)).flatten();
+    // SAFETY: the bound objects outlive the encoder; the indices are the ones `slot_sources` wrote.
+    unsafe {
+        let mut bind = |fragment: bool, index: usize| {
+            match (&big, NonNull::new(uniforms.as_ptr() as *mut c_void)) {
+                (Some(b), _) if fragment => encoder.setFragmentBuffer_offset_atIndex(Some(b), 0, index),
+                (Some(b), _) => encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index),
+                (None, Some(ptr)) if fragment => encoder.setFragmentBytes_length_atIndex(ptr, uniforms.len(), index),
+                (None, Some(ptr)) => encoder.setVertexBytes_length_atIndex(ptr, uniforms.len(), index),
+                (None, None) => {}
+            }
+            for (i, name) in layout.children.iter().enumerate() {
+                // `iMaterialImage` is bound per surface: its own texture, not one of the app's.
+                let t = if name == "iMaterialImage" { &context.blank_child } else { child(name) };
+                match fragment {
+                    true => encoder.setFragmentTexture_atIndex(Some(t), i + 1),
+                    false => encoder.setVertexTexture_atIndex(Some(t), i + 1),
+                }
+            }
+            match fragment {
+                true => encoder.setFragmentSamplerState_atIndex(Some(&context.child_sampler), CHILD_SAMPLER),
+                false => encoder.setVertexSamplerState_atIndex(Some(&context.child_sampler), CHILD_SAMPLER),
+            }
+        };
+        bind(true, FRAGMENT_SLOT_UNIFORMS);
+        if layout.vertex {
+            bind(false, VERTEX_SLOT_UNIFORMS);
+        }
+    }
+    let _ = pick;
+}
+
 fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T, index: usize, fragment: bool) {
     let ptr = NonNull::from(value).cast::<c_void>();
     let len = std::mem::size_of::<T>();
@@ -492,6 +984,30 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let context = slot.as_mut()?;
         for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
             context.image(image);
+        }
+        // The programs of the control's slots, and of each material's over them.
+        let slots = style.shaders.slots.clone();
+        context.slot_program(&slots);
+        let combined: Vec<Slots> = items
+            .iter()
+            .flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty()))
+            .map(|m| slots.with(&m.shaders))
+            .collect();
+        for one in &combined {
+            context.slot_program(one);
+        }
+        for (_, image) in style.shaders.images {
+            context.image(image);
+        }
+        // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
+        let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+        if reads_image(&slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+            for item in items {
+                let colors: Vec<[f32; 4]> = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color)).collect();
+                for color in colors.into_iter().chain([[0.8, 0.8, 0.8, 1.0]]) {
+                    context.color_texture(color);
+                }
+            }
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
@@ -531,10 +1047,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             light: light.extend(0.0).to_array(),
             outline_color: style.outline_color,
             viewport: [size.width as f32, size.height as f32],
+            shader_size: style.shaders.size,
             outline: 0.0,
             look: style.look as i32,
             outline_pass: 0,
-            _pad: [0; 3],
+            pick: 0,
         };
         let identity = Mat4::IDENTITY.to_cols_array();
         let mut joints = vec![identity; MAX_JOINTS];
@@ -544,17 +1061,48 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             // Bound for every draw: Metal checks each binding the shaders name.
             encoder.setVertexBytes_length_atIndex(NonNull::from(&identity).cast(), std::mem::size_of_val(&identity), 8);
         }
+        // The program of a surface: the control's slots, with a material's own over them; none =
+        // the plain program. A program that did not compile draws plain, and `slots_state` says why.
+        let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
+        let base = slotted(&slots);
+        // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
+        let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
+        let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
+            true => items
+                .iter()
+                .map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&slots.with(&m.shaders)) }).collect())
+                .collect(),
+            false => Vec::new(),
+        };
+        // The uniform buffer of each program, written once for the frame (the values that change
+        // per surface are in `Object`).
+        let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
+        let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> = base
+            .into_iter()
+            .chain(programs.iter().flatten().flatten().copied())
+            .map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size)))
+            .collect();
+        let uniforms_of = |p: &SlotProgram| uniform_bytes.iter().find(|(at, _)| *at == p as *const SlotProgram).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+        // The children of a program: the images the app gave, transparent where it gave none, and
+        // `iMaterialImage` last (bound per surface).
+        let child_texture = |name: &str| -> &Texture {
+            style.shaders.images.iter().find(|(n, _)| n == name).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(&context.blank_child, |e| &e.1)
+        };
         // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
         let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
         for &(outline_pass, pass_blend) in passes {
-            let Some(pipeline) = context.program.pipelines[pipeline_index(pass_blend, msaa)].as_ref() else { continue };
-            encoder.setRenderPipelineState(pipeline);
+            if context.program.pipelines[pipeline_index(pass_blend, msaa)].is_none() {
+                continue;
+            }
             encoder.setDepthStencilState(Some(&context.depth[pass_blend as usize]));
             frame.outline = if outline_pass { style.outline } else { 0.0 };
             frame.outline_pass = outline_pass as i32;
             set_bytes(&encoder, &frame, 6, false);
             set_bytes(&encoder, &frame, 0, true);
-            for (item, gpu_model) in items.iter().zip(&models) {
+            // The first surface of the pass puts its program in use.
+            let mut current: Option<*const SlotProgram> = None;
+            let mut started = false;
+            for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
                 let scene = item.scene;
                 for (i, node) in scene.nodes.iter().enumerate() {
                     let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
@@ -573,25 +1121,65 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         // SAFETY: `joints` lives through the call, which copies it.
                         unsafe { encoder.setVertexBytes_length_atIndex(NonNull::from(&joints[0]).cast(), used * 64, 8) };
                     }
-                    for (p, gpu_p) in scene.meshes[m].iter().zip(primitives) {
+                    for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = p.material.and_then(|i| scene.materials.get(i));
                         let changed = p.material.and_then(|i| item.materials.get(i));
-                        if changed.is_some_and(|c| c.hidden) || material.is_some_and(|m| m.blend) != pass_blend {
+                        let program = p.material.and_then(|at| programs.get(n).and_then(|v| v.get(at).copied())).unwrap_or(base);
+                        // An alpha slot makes the surface see-through: it draws with the blended ones.
+                        let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                        if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                             continue;
                         }
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
                             None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)),
                         };
+                        // The program in use, and what it reads for the whole pass: its pipeline,
+                        // its uniforms and its children. Only when it changes.
+                        let at = program.map(|p| p as *const SlotProgram);
+                        if !started || current != at {
+                            started = true;
+                            current = at;
+                            let set = program.map_or(&context.program.pipelines, |p| &p.pipelines);
+                            let Some(pipeline) = set[pipeline_index(pass_blend, msaa)].as_ref() else { continue };
+                            encoder.setRenderPipelineState(pipeline);
+                            if let Some(program) = program {
+                                bind_slots(&encoder, context, program, uniforms_of(program), &child_texture, false);
+                            }
+                        }
+                        let own_image = || -> (&Texture, [f32; 2]) {
+                            match changed.and_then(|c| c.image.as_ref()) {
+                                Some(image) => (texture.unwrap_or(&context.blank_child), [image.0.1 as f32, image.0.2 as f32]),
+                                None => {
+                                    let size = material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or([1.0, 1.0], |i| [i.1 as f32, i.2 as f32]);
+                                    match texture {
+                                        Some(t) => (t, size),
+                                        // No texture: a 1 x 1 of the color it draws, sRGB as images are.
+                                        None => (context.color_textures.get(&srgb8(color_of(changed, material))).unwrap_or(&context.blank_child), [1.0, 1.0]),
+                                    }
+                                }
+                            }
+                        };
+                        let reads_own = program.is_some_and(|p| p.layout.children.last().is_some_and(|c| c == "iMaterialImage"));
+                        let (own, own_size) = match reads_own {
+                            true => own_image(),
+                            false => (&context.blank_child, [1.0, 1.0]),
+                        };
                         let object = Object {
                             model: model.to_cols_array(),
-                            color: changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color)),
+                            field: item.field.to_cols_array(),
+                            color: color_of(changed, material),
+                            mouse: item.mouse,
+                            material_image_resolution: own_size,
                             rough: changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)),
+                            pick_id: 0.0,
                             skinned: (skin.is_some() && !p.joints.is_empty()) as i32,
                             textured: texture.is_some() as i32,
+                            material: p.material.map_or(-1, |m| m as i32),
                             _pad: 0,
                         };
+                        let _ = pi;
                         let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => MTLCullMode::Front,
                             (false, true) => MTLCullMode::None,
@@ -606,6 +1194,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index);
                             }
                             encoder.setFragmentTexture_atIndex(Some(texture.unwrap_or(&context.blank)), 0);
+                            if reads_own {
+                                let index = program.map_or(0, |p| p.layout.children.len());
+                                encoder.setFragmentTexture_atIndex(Some(own), index);
+                            }
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(MTLPrimitiveType::Triangle, gpu_p.count, MTLIndexType::UInt32, &gpu_p.indices, 0);
                         }
                     }
@@ -619,4 +1211,81 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // target keeps it, and Skia keeps what it draws from until its frame ends.
         unsafe { gpu.import_metal_texture(color, size, SurfaceOrigin::TopLeft, ColorType::RGBA8888) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot per stage, with the inputs the shaders3d pages use: an image child, the material's
+    /// own image, the 3D inputs, `iMouse`, `iMaterialIndex`, a custom uniform and an array.
+    fn demo_slots() -> Slots {
+        let glow = "uniform float iTime;\nuniform float2 iResolution;\nuniform float2 iOffset;\nuniform float3 iNormal;\nuniform float3 iViewDirection;\n\
+             half4 main(float2 fragCoord) {\n    float2 p = (fragCoord - iOffset) / iResolution - 0.5;\n\
+             float rim = pow(1.0 - saturate(dot(iNormal, iViewDirection)), 3.0);\n\
+             return half4(half3(0.1, 0.9, 1.0) * mod(length(p) * 8.0 + iTime, 2.0) + rim, 1.0);\n}";
+        let color = "uniform shader iImage1;\nuniform shader iMaterialImage;\nuniform float2 iMaterialImageResolution;\n\
+             uniform float2 iResolution;\nuniform float2 iOffset;\nuniform float4 iMouse;\nuniform int iMaterialIndex;\n\
+             uniform float uLevel;\nuniform float3 uTint;\n\
+             half4 main(float2 fragCoord) {\n    float2 uv = (fragCoord - iOffset) / iResolution;\n\
+             half4 own = iMaterialImage.eval(uv * iMaterialImageResolution);\n\
+             half4 img = iImage1.eval(uv * iResolution);\n\
+             half3 c = mix(half3(uTint) * uLevel, own.rgb + img.rgb, step(0.5, fract(uv.y * 10.0)));\n\
+             if (iMouse.x + iMouse.y > 0.0) { c *= 0.5; }\n\
+             return half4(iMaterialIndex == 0 ? c : c.bgr, 1.0);\n}";
+        let normal = "uniform float2 iResolution;\nhalf4 main(float2 fragCoord) {\n    float2 p = fragCoord / iResolution * 6.2831853;\n\
+             float3 n = normalize(float3(-cos(p.x), sin(p.y), 1.0));\n    return half4(n * 0.5 + 0.5, 1.0);\n}";
+        let movement = "uniform float iTime;\nuniform float3 iPosition;\n\
+             half4 main(float2 fragCoord) { return half4(iPosition * -0.42 + float3(0.0, abs(sin(iTime)), 0.0), 0.0); }";
+        let alpha = "uniform float iTime;\nuniform float2 iResolution;\n\
+             half4 main(float2 fragCoord) { return half4(fract(fragCoord.y / iResolution.y * 8.0 + iTime) < 0.35 ? 0.0 : 1.0); }";
+        // Glow, Color, Normal, Movement, Alpha, and the app's lights on.
+        Slots([Some(glow.into()), Some(color.into()), Some(normal.into()), Some(movement.into()), Some(alpha.into())], true)
+    }
+
+    /// The MSL the slots make compiles on this machine's device, which is the only real check that
+    /// the emitter is right: Metal's compiler is the one that runs at draw time.
+    #[test]
+    fn the_slots_compile_as_msl() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("no Metal device here: the MSL was not compiled");
+            return;
+        };
+        // The plain shaders first: what every model without slots draws through.
+        for (what, source) in [("the plain shaders", SHADERS.to_string()), ("every slot and the lights", slot_sources(&demo_slots()).0)] {
+            if let Err(log) = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None).map_err(|e| e.localizedDescription().to_string()) {
+                let listing: String = source.lines().enumerate().map(|(i, l)| format!("{:4} {l}\n", i + 1)).collect();
+                panic!("{what} did not compile as MSL:\n{log}\n{listing}");
+            }
+        }
+        for (what, slots) in [("every slot and the lights", demo_slots()), ("the lights alone", Slots(Default::default(), true))] {
+            let (source, layout) = slot_sources(&slots);
+            if let Err(log) = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None).map_err(|e| e.localizedDescription().to_string()) {
+                // The numbered source makes the compiler's line numbers readable.
+                let listing: String = source.lines().enumerate().map(|(i, l)| format!("{:4} {l}\n", i + 1)).collect();
+                panic!("{what} did not compile as MSL:\n{log}\n{listing}");
+            }
+            if slots.get(Slot::Color).is_some() {
+                assert_eq!(layout.children, ["iImage1", "iMaterialImage"], "the material's own image is bound last");
+                assert!(layout.blend && layout.vertex, "an alpha slot blends, a movement slot moves vertices");
+                for name in ["iTime", "iResolution", "uTint", "iLightColor"] {
+                    assert!(layout.bindings.iter().any(|b| b.name == name), "{name} in {:?}", layout.bindings.iter().map(|b| &b.name).collect::<Vec<_>>());
+                }
+                // Per-surface values are not in the buffer: they come off `Object`.
+                for name in shaders::PER_SURFACE.map(|(n, _)| n) {
+                    assert!(!layout.bindings.iter().any(|b| b.name == name), "{name} is per surface");
+                }
+            }
+        }
+    }
+
+    /// A slot that does not compile hands back the compiler's text, so a control shows the message
+    /// instead of drawing nothing.
+    #[test]
+    fn a_broken_slot_reports_the_compiler() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false);
+        let error = SlotProgram::new(&device, 1, &slots).err().expect("the slot does not compile");
+        assert!(error.contains("nonsense"), "{error}");
+    }
 }

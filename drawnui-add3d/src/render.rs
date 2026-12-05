@@ -111,7 +111,7 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     gl::prepare_slots(gpu, slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let _ = (gpu, slots);
+    metal::prepare_slots(gpu, slots);
 }
 
 /// The program of these slots on this GPU context: `None` = not built yet, `Some(Err)` = why it
@@ -120,10 +120,7 @@ pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     return gl::slots_state(slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        let _ = slots;
-        Some(Ok(()))
-    }
+    return metal::slots_state(slots);
 }
 
 /// The last `draw` left objects out: their programs are still being built on the GL worker.
