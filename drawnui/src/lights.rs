@@ -90,6 +90,10 @@ float4 lightAt(float kind, float3 at, float3 direction, float range, float2 cone
     return float4(normalize(toLight), amount);
 }
 
+// How much of light i reaches `position` past what stands in its way: 1 here; a 3D surface with
+// shadows swaps in its shadow maps.
+float lightShadow(int i, float3 position) { return 1.0; }
+
 // The Lit look: the sky, then each light's diffuse and a highlight as glossy as the surface is
 // smooth (roughness 1 = none). Linear in, linear out.
 float3 lightSurface(float3 position, float3 normal, float3 toEye, float3 albedo, float roughness) {
@@ -100,7 +104,7 @@ float3 lightSurface(float3 position, float3 normal, float3 toEye, float3 albedo,
         float4 l = lightAt(iLightKind[i], iLightPosition[i], iLightDirection[i], iLightRange[i], iLightCone[i], position);
         float diffuse = max(dot(normal, l.xyz), 0.0);
         if (diffuse <= 0.0 || l.w <= 0.0) { continue; }
-        float3 light = iLightColor[i] * l.w;
+        float3 light = iLightColor[i] * l.w * lightShadow(i, position);
         lit += albedo * light * diffuse;
         if (gloss > 0.01) {
             float s = pow(max(dot(normal, normalize(l.xyz + toEye)), 0.0), mix(6.0, 90.0, gloss * gloss));
@@ -122,12 +126,18 @@ float3 lightToon(float3 position, float3 normal, float3 albedo) {
         if (strength > best) {
             best = strength;
             color = iLightColor[i] * l.w;
-            tone = max(dot(normal, l.xyz), 0.0) > 0.35 ? 1.0 : 0.62;
+            // A shadowed surface takes the shade tone.
+            float shade = lightShadow(i, position);
+            tone = max(dot(normal, l.xyz), 0.0) * shade > 0.35 ? 1.0 : 0.62;
         }
     }
     return albedo * (0.5 * (iSkyTop + iSkyBottom) + color) * tone;
 }
 ";
+
+/// The shadow hook's definition in `LIGHTS_SKSL`, exactly: a 3D program with shadow maps replaces
+/// this line with its own `lightShadow`; everywhere else every light reaches every surface.
+pub const LIGHT_SHADOW_SKSL: &str = "float lightShadow(int i, float3 position) { return 1.0; }";
 
 fn srgb_linear(c: Color, intensity: f32) -> [f32; 3] {
     let f = |v: u8| (v as f32 / 255.0).powf(2.2) * intensity;
@@ -208,6 +218,11 @@ impl ShaderLights for SkiaShaderEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shadow_hook_is_in_the_library_once() {
+        assert_eq!(LIGHTS_SKSL.matches(LIGHT_SHADOW_SKSL).count(), 1);
+    }
 
     #[test]
     fn packs_lights_and_sky() {
