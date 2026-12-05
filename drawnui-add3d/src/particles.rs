@@ -192,6 +192,7 @@ pub(super) fn materials() -> Vec<MaterialOverride> {
     let mut m = MaterialOverride::default();
     m.shaders.0[Slot::Movement as usize] = Some(Rc::from(MOVE));
     m.shaders.0[Slot::Alpha as usize] = Some(Rc::from(FADE));
+    m.own_slots = true;
     vec![m]
 }
 

@@ -42,7 +42,7 @@ pub(super) fn cut_of(material: Option<&super::scene::Material>, changed: Option<
 pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(Slots, f32)>, Vec<usize>)> {
     let key = |item: &Item, i: usize, m: &super::scene::Material| {
         let changed = item.materials.get(i);
-        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| slots.with(&c.shaders));
+        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| c.slots_over(slots));
         let s = own.unwrap_or_else(|| slots.clone());
         let cut = cut_of(Some(m), changed, &s);
         (if cut > 0.0 { s.cut(true) } else { s }, cut)
@@ -2315,6 +2315,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                     for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
                         if waiting[n] {
+                            continue;
+                        }
+                        // Snow and rain are never picked: a tap goes through them.
+                        if pick > 0 && item.key == crate::PARTICLES {
                             continue;
                         }
                         let first = starts.map_or(0, |s| s[n]);

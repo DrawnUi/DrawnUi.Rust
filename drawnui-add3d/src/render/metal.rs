@@ -1512,6 +1512,10 @@ impl<'a> Pass<'a> {
                 if self.waiting.get(n).copied().unwrap_or(false) {
                     continue;
                 }
+                // Snow and rain are never picked: a tap goes through them.
+                if pick > 0 && item.key == crate::PARTICLES {
+                    continue;
+                }
                 let scene = item.scene;
                 for (i, node) in scene.nodes.iter().enumerate() {
                     let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };

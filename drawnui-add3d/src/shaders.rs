@@ -155,7 +155,7 @@ impl ShaderState {
             all.push((self.slots.clone(), None));
         }
         for (label, m) in materials.filter(|(_, m)| !m.shaders.is_empty()) {
-            let slots = self.slots.with(&m.shaders);
+            let slots = m.slots_over(&self.slots);
             if !all.iter().any(|(s, _)| *s == slots) {
                 all.push((slots, Some(label)));
             }

@@ -27,6 +27,15 @@ pub(super) struct MaterialOverride {
     pub(super) roughness: Option<f32>,
     /// SkSL slots of this material, over the control's (`set_material_glow_shader`, ...).
     pub(super) shaders: super::shaders::Slots,
+    /// Only these slots, never the control's (snow and rain keep their own look).
+    pub(super) own_slots: bool,
+}
+
+impl MaterialOverride {
+    /// The slots this material draws with: its own over the control's, or its own alone.
+    pub(super) fn slots_over(&self, control: &super::shaders::Slots) -> super::shaders::Slots {
+        if self.own_slots { super::shaders::Slots(self.shaders.0.clone(), control.1, control.2) } else { control.with(&self.shaders) }
+    }
 }
 
 /// An image to put on a material (`set_material_image`): a PNG / JPEG / WebP file, or any Skia
