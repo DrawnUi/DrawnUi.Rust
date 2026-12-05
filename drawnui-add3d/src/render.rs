@@ -82,6 +82,15 @@ pub(super) struct Picked {
     pub(super) uv: [f32; 2],
 }
 
+/// The two pixels a pick pass wrote, as what the GPU found there: the surface they name (the
+/// first pixel's signed id), the point, the normal and the texture coordinate. Both backends read
+/// the same encoding, written by the fragment shaders' pick block.
+pub(super) fn picked(surfaces: &[(u32, usize, usize)], read: [[f32; 4]; 2]) -> Option<Picked> {
+    let [[id, u, v, nx], [x, y, z, ny]] = read;
+    let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
+    surfaces.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
+}
+
 thread_local! {
     static PICKS: std::cell::RefCell<PickReport> = std::cell::RefCell::new(PickReport::default());
 }
@@ -628,12 +637,6 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
     }
 
     /// The pick's two pixels (see the FS) as what it found.
-    fn picked(surfaces: &[(u32, usize, usize)], read: [[f32; 4]; 2]) -> Option<Picked> {
-        let [[id, u, v, nx], [x, y, z, ny]] = read;
-        let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
-        surfaces.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
-    }
-
     /// A linear color as 8-bit sRGB (how images are stored), alpha as it is.
     fn srgb8(c: [f32; 4]) -> [u8; 4] {
         let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
@@ -1880,7 +1883,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                     && let Some(read) = read_back(p.fence, target.pick_buffer)
                 {
                     let p = target.pending.take().expect("checked");
-                    PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Found(picked(&p.surfaces, read)))));
+                    PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Found(super::picked(&p.surfaces, read)))));
                 }
                 if let Some(request) = style.pick {
                     let taken = target.pending.is_none();
@@ -1919,7 +1922,7 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
                                 glBindBuffer(PIXEL_PACK_BUFFER, 0);
                                 target.pending = Some(Picking { request, fence: fence_sync(), surfaces });
                             } else {
-                                PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Found(picked(&surfaces, read)))));
+                                PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Found(super::picked(&surfaces, read)))));
                             }
                             glViewport(0, 0, size.width, size.height);
                         }

@@ -18,7 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice, MTLCullMode,
+    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice, MTLCullMode,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLWinding,
@@ -681,6 +681,19 @@ pub(in super::super) struct Target {
     color: Texture,
     depth: Texture,
     msaa: Option<(Texture, Texture)>,
+    /// The 1 x 1 float target a pick draws into, its depth, and the buffer its two pixels are
+    /// copied to; made the first time the control is picked on.
+    pick: Option<(Texture, Texture, Buffer)>,
+    /// A pick whose pixels the GPU is still writing: nothing waits for it.
+    pending: Option<Picking>,
+}
+
+/// A pick on its way back: what it asked, the surfaces its first pass numbered, and the command
+/// buffer whose end means the pixels are there.
+struct Picking {
+    request: super::PickRequest,
+    surfaces: Vec<(u32, usize, usize)>,
+    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
 /// A linear color as 8-bit sRGB (how images are stored), alpha as it is; as the GL path's.
@@ -895,12 +908,15 @@ impl Context {
                 )),
                 false => None,
             };
+            let pick = slot.take().and_then(|t| t.pick);
             *slot = Some(Target {
                 epoch: self.epoch,
                 size,
                 color: render_texture(device, MTLPixelFormat::RGBA8Unorm, size, 1, true)?,
                 depth: render_texture(device, MTLPixelFormat::Depth32Float, size, 1, false)?,
                 msaa,
+                pick,
+                pending: None,
             });
         }
         slot.as_ref()
@@ -920,7 +936,6 @@ fn bind_slots<'a>(
     program: &SlotProgram,
     uniforms: &[u8],
     child: &dyn Fn(&str) -> &'a Texture,
-    pick: bool,
 ) {
     let layout = &program.layout;
     let big = (uniforms.len() > MAX_SET_BYTES).then(|| buffer(context.device(), uniforms)).flatten();
@@ -952,7 +967,6 @@ fn bind_slots<'a>(
             bind(false, VERTEX_SLOT_UNIFORMS);
         }
     }
-    let _ = pick;
 }
 
 fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T, index: usize, fragment: bool) {
@@ -968,91 +982,56 @@ fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T
     }
 }
 
-/// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
-pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
-    if size.width <= 0 || size.height <= 0 {
-        return None;
+/// A pick's own target: one float pixel (the point and the normal as they are, not as colour), its
+/// depth, and the buffer the two passes' pixels are copied into.
+fn pick_target(device: &Device) -> Option<(Texture, Texture, Buffer)> {
+    let one = ISize::new(1, 1);
+    let color = render_texture(device, PICK_FORMAT, one, 1, false)?;
+    let depth = render_texture(device, MTLPixelFormat::Depth32Float, one, 1, false)?;
+    // Shared: the CPU reads it without a copy once the GPU is done.
+    let buffer = device.newBufferWithLength_options(32, MTLResourceOptions::StorageModeShared)?;
+    Some((color, depth, buffer))
+}
+
+/// What every pass of a draw shares: the frame's objects, their programs and what those read.
+struct Pass<'a> {
+    context: &'a Context,
+    items: &'a [Item<'a>],
+    models: &'a [Rc<Model>],
+    base: Option<&'a SlotProgram>,
+    /// Per item, per material: the program of its slots. Empty when no material sets its own.
+    programs: Vec<Vec<Option<&'a SlotProgram>>>,
+    uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)>,
+    style: &'a Style<'a>,
+    msaa: bool,
+}
+
+impl<'a> Pass<'a> {
+    fn uniforms_of(&self, program: &SlotProgram) -> &[u8] {
+        self.uniform_bytes.iter().find(|(at, _)| *at == program as *const SlotProgram).map_or(&[][..], |(_, v)| v.as_slice())
     }
-    let epoch = gpu.epoch();
-    CONTEXT.with_borrow_mut(|slot| {
-        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
-            *slot = None;
-        }
-        if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
-        }
-        let context = slot.as_mut()?;
-        for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
-            context.image(image);
-        }
-        // The programs of the control's slots, and of each material's over them.
-        let slots = style.shaders.slots.clone();
-        context.slot_program(&slots);
-        let combined: Vec<Slots> = items
+
+    /// The image the app gave for a child, or transparent black where it gave none, which is what
+    /// an empty texture unit reads on GL.
+    fn child(&self, name: &str) -> &'a Texture {
+        self.style
+            .shaders
+            .images
             .iter()
-            .flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty()))
-            .map(|m| slots.with(&m.shaders))
-            .collect();
-        for one in &combined {
-            context.slot_program(one);
-        }
-        for (_, image) in style.shaders.images {
-            context.image(image);
-        }
-        // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
-        let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
-        if reads_image(&slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
-            for item in items {
-                let colors: Vec<[f32; 4]> = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color)).collect();
-                for color in colors.into_iter().chain([[0.8, 0.8, 0.8, 1.0]]) {
-                    context.color_texture(color);
-                }
-            }
-        }
-        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
-        let context = &*context;
-        let frame_target = context.target(target, size, style.antialias)?;
-        let msaa = frame_target.msaa.is_some();
+            .find(|(n, _)| n == name)
+            .and_then(|(_, i)| self.context.images.get(&(Rc::as_ptr(&i.0) as usize)))
+            .map_or(&self.context.blank_child, |e| &e.1)
+    }
 
-        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-        // SAFETY: index 0 always exists.
-        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setLoadAction(MTLLoadAction::Clear);
-        color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-        let depth = pass.depthAttachment();
-        depth.setLoadAction(MTLLoadAction::Clear);
-        depth.setClearDepth(1.0);
-        depth.setStoreAction(MTLStoreAction::DontCare);
-        match &frame_target.msaa {
-            Some((ms_color, ms_depth)) => {
-                color.setTexture(Some(ms_color));
-                color.setResolveTexture(Some(&frame_target.color));
-                color.setStoreAction(MTLStoreAction::MultisampleResolve);
-                depth.setTexture(Some(ms_depth));
-            }
-            None => {
-                color.setTexture(Some(&frame_target.color));
-                color.setStoreAction(MTLStoreAction::Store);
-                depth.setTexture(Some(&frame_target.depth));
-            }
-        }
-        let commands = context.queue.commandBuffer()?;
-        let encoder = commands.renderCommandEncoderWithDescriptor(&pass)?;
+    /// Draws every surface through `encoder`. `pick` 0 = the frame; 1 and 2 = the passes a pick
+    /// reads (see `fs`), through `vp`, with the surfaces numbered into `ids` in pass 1.
+    fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>) {
+        let context = self.context;
+        let style = self.style;
+        let msaa = self.msaa && pick == 0;
+        frame.view_proj = vp.to_cols_array();
+        frame.pick = pick;
         encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
-
-        let light = Vec3::new(0.4, 0.8, 0.6).normalize();
-        let mut frame = Frame {
-            view_proj: view_proj.to_cols_array(),
-            eye: super::eye(view_proj).to_array(),
-            light: light.extend(0.0).to_array(),
-            outline_color: style.outline_color,
-            viewport: [size.width as f32, size.height as f32],
-            shader_size: style.shaders.size,
-            outline: 0.0,
-            look: style.look as i32,
-            outline_pass: 0,
-            pick: 0,
-        };
         let identity = Mat4::IDENTITY.to_cols_array();
         let mut joints = vec![identity; MAX_JOINTS];
         // SAFETY: the bound objects outlive the encoder; indices match the shaders.
@@ -1061,48 +1040,24 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             // Bound for every draw: Metal checks each binding the shaders name.
             encoder.setVertexBytes_length_atIndex(NonNull::from(&identity).cast(), std::mem::size_of_val(&identity), 8);
         }
-        // The program of a surface: the control's slots, with a material's own over them; none =
-        // the plain program. A program that did not compile draws plain, and `slots_state` says why.
-        let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
-        let base = slotted(&slots);
-        // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
-        let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
-        let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
-            true => items
-                .iter()
-                .map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&slots.with(&m.shaders)) }).collect())
-                .collect(),
-            false => Vec::new(),
-        };
-        // The uniform buffer of each program, written once for the frame (the values that change
-        // per surface are in `Object`).
-        let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
-        let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> = base
-            .into_iter()
-            .chain(programs.iter().flatten().flatten().copied())
-            .map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size)))
-            .collect();
-        let uniforms_of = |p: &SlotProgram| uniform_bytes.iter().find(|(at, _)| *at == p as *const SlotProgram).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-        // The children of a program: the images the app gave, transparent where it gave none, and
-        // `iMaterialImage` last (bound per surface).
-        let child_texture = |name: &str| -> &Texture {
-            style.shaders.images.iter().find(|(n, _)| n == name).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(&context.blank_child, |e| &e.1)
-        };
         // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
-        let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
+        // A pick draws neither the outline nor anything blended apart.
+        let passes: &[(bool, bool)] = if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
         for &(outline_pass, pass_blend) in passes {
-            if context.program.pipelines[pipeline_index(pass_blend, msaa)].is_none() {
+            // A pick writes one float pixel, with depth, through the pipeline of its own format.
+            let index = if pick > 0 { PICK_PIPELINE } else { pipeline_index(pass_blend, msaa) };
+            if context.program.pipelines[index].is_none() {
                 continue;
             }
-            encoder.setDepthStencilState(Some(&context.depth[pass_blend as usize]));
+            encoder.setDepthStencilState(Some(&context.depth[if pick > 0 { 0 } else { pass_blend as usize }]));
             frame.outline = if outline_pass { style.outline } else { 0.0 };
             frame.outline_pass = outline_pass as i32;
-            set_bytes(&encoder, &frame, 6, false);
-            set_bytes(&encoder, &frame, 0, true);
+            set_bytes(encoder, frame, 6, false);
+            set_bytes(encoder, frame, 0, true);
             // The first surface of the pass puts its program in use.
             let mut current: Option<*const SlotProgram> = None;
             let mut started = false;
-            for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
+            for (n, (item, gpu_model)) in self.items.iter().zip(self.models).enumerate() {
                 let scene = item.scene;
                 for (i, node) in scene.nodes.iter().enumerate() {
                     let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
@@ -1125,7 +1080,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = p.material.and_then(|i| scene.materials.get(i));
                         let changed = p.material.and_then(|i| item.materials.get(i));
-                        let program = p.material.and_then(|at| programs.get(n).and_then(|v| v.get(at).copied())).unwrap_or(base);
+                        let program = p.material.and_then(|at| self.programs.get(n).and_then(|v| v.get(at).copied())).unwrap_or(self.base);
                         // An alpha slot makes the surface see-through: it draws with the blended ones.
                         let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
@@ -1135,59 +1090,59 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
                             None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)),
                         };
-                        // The program in use, and what it reads for the whole pass: its pipeline,
-                        // its uniforms and its children. Only when it changes.
+                        // The program in use, and what it reads for the surfaces that follow: only
+                        // when it changes.
                         let at = program.map(|p| p as *const SlotProgram);
                         if !started || current != at {
                             started = true;
                             current = at;
                             let set = program.map_or(&context.program.pipelines, |p| &p.pipelines);
-                            let Some(pipeline) = set[pipeline_index(pass_blend, msaa)].as_ref() else { continue };
+                            let Some(pipeline) = set[index].as_ref() else { continue };
                             encoder.setRenderPipelineState(pipeline);
                             if let Some(program) = program {
-                                bind_slots(&encoder, context, program, uniforms_of(program), &child_texture, false);
+                                bind_slots(encoder, context, program, self.uniforms_of(program), &|name| self.child(name));
                             }
                         }
-                        let own_image = || -> (&Texture, [f32; 2]) {
-                            match changed.and_then(|c| c.image.as_ref()) {
+                        let color = color_of(changed, material);
+                        // `iMaterialImage`: the surface's own texture, else a 1 x 1 of its colour.
+                        let reads_own = program.is_some_and(|p| p.layout.children.last().is_some_and(|c| c == "iMaterialImage"));
+                        let (own, own_size) = match reads_own {
+                            false => (&context.blank_child, [1.0, 1.0]),
+                            true => match changed.and_then(|c| c.image.as_ref()) {
                                 Some(image) => (texture.unwrap_or(&context.blank_child), [image.0.1 as f32, image.0.2 as f32]),
                                 None => {
                                     let size = material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or([1.0, 1.0], |i| [i.1 as f32, i.2 as f32]);
                                     match texture {
                                         Some(t) => (t, size),
-                                        // No texture: a 1 x 1 of the color it draws, sRGB as images are.
-                                        None => (context.color_textures.get(&srgb8(color_of(changed, material))).unwrap_or(&context.blank_child), [1.0, 1.0]),
+                                        None => (context.color_textures.get(&srgb8(color)).unwrap_or(&context.blank_child), [1.0, 1.0]),
                                     }
                                 }
-                            }
+                            },
                         };
-                        let reads_own = program.is_some_and(|p| p.layout.children.last().is_some_and(|c| c == "iMaterialImage"));
-                        let (own, own_size) = match reads_own {
-                            true => own_image(),
-                            false => (&context.blank_child, [1.0, 1.0]),
-                        };
+                        if pick == 1 {
+                            ids.push((item.key, i, pi));
+                        }
                         let object = Object {
                             model: model.to_cols_array(),
                             field: item.field.to_cols_array(),
-                            color: color_of(changed, material),
+                            color,
                             mouse: item.mouse,
                             material_image_resolution: own_size,
                             rough: changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)),
-                            pick_id: 0.0,
+                            pick_id: ids.len() as f32,
                             skinned: (skin.is_some() && !p.joints.is_empty()) as i32,
                             textured: texture.is_some() as i32,
                             material: p.material.map_or(-1, |m| m as i32),
                             _pad: 0,
                         };
-                        let _ = pi;
                         let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => MTLCullMode::Front,
                             (false, true) => MTLCullMode::None,
                             (false, false) => MTLCullMode::Back,
                         };
                         encoder.setCullMode(cull);
-                        set_bytes(&encoder, &object, 7, false);
-                        set_bytes(&encoder, &object, 1, true);
+                        set_bytes(encoder, &object, 7, false);
+                        set_bytes(encoder, &object, 1, true);
                         // SAFETY: as above; the index buffer holds `count` u32 indices.
                         unsafe {
                             for (index, b) in gpu_p.vertices.iter().enumerate() {
@@ -1195,8 +1150,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             }
                             encoder.setFragmentTexture_atIndex(Some(texture.unwrap_or(&context.blank)), 0);
                             if reads_own {
-                                let index = program.map_or(0, |p| p.layout.children.len());
-                                encoder.setFragmentTexture_atIndex(Some(own), index);
+                                encoder.setFragmentTexture_atIndex(Some(own), program.map_or(0, |p| p.layout.children.len()));
                             }
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(MTLPrimitiveType::Triangle, gpu_p.count, MTLIndexType::UInt32, &gpu_p.indices, 0);
                         }
@@ -1204,14 +1158,197 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
         }
+    }
+}
+
+/// The render pass a frame or a pick draws into: cleared, with depth, multisampled where the
+/// frame is.
+fn render_pass(color_texture: &Texture, depth_texture: &Texture, msaa: Option<&(Texture, Texture)>) -> Retained<MTLRenderPassDescriptor> {
+    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+    // SAFETY: index 0 always exists.
+    let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+    let depth = pass.depthAttachment();
+    depth.setLoadAction(MTLLoadAction::Clear);
+    depth.setClearDepth(1.0);
+    depth.setStoreAction(MTLStoreAction::DontCare);
+    match msaa {
+        Some((ms_color, ms_depth)) => {
+            color.setTexture(Some(ms_color));
+            color.setResolveTexture(Some(color_texture));
+            color.setStoreAction(MTLStoreAction::MultisampleResolve);
+            depth.setTexture(Some(ms_depth));
+        }
+        None => {
+            color.setTexture(Some(color_texture));
+            color.setStoreAction(MTLStoreAction::Store);
+            depth.setTexture(Some(depth_texture));
+        }
+    }
+    pass
+}
+
+/// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
+pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    if size.width <= 0 || size.height <= 0 {
+        return None;
+    }
+    let epoch = gpu.epoch();
+    CONTEXT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            *slot = Context::new(gpu, epoch);
+        }
+        let context = slot.as_mut()?;
+        for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
+            context.image(image);
+        }
+        // The programs of the control's slots, and of each material's over them.
+        let slots = style.shaders.slots.clone();
+        context.slot_program(&slots);
+        let combined: Vec<Slots> = items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())).map(|m| slots.with(&m.shaders)).collect();
+        for one in &combined {
+            context.slot_program(one);
+        }
+        for (_, image) in style.shaders.images {
+            context.image(image);
+        }
+        // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the colour they draw.
+        let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+        if reads_image(&slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+            for item in items {
+                let colors: Vec<[f32; 4]> = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color)).collect();
+                for color in colors.into_iter().chain([[0.8, 0.8, 0.8, 1.0]]) {
+                    context.color_texture(color);
+                }
+            }
+        }
+        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
+        let context = &*context;
+        context.target(target, size, style.antialias)?;
+        // The frame's textures, kept while the target itself is written to again below.
+        let (color_texture, depth_texture, msaa_pair) = {
+            let t = target.as_ref()?;
+            (t.color.clone(), t.depth.clone(), t.msaa.clone())
+        };
+        let msaa = msaa_pair.is_some();
+
+        let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
+        let base = slotted(&slots);
+        // Empty unless some material sets slots of its own: nothing is made per frame for plain models.
+        let own = items.iter().any(|item| item.materials.iter().any(|m| !m.shaders.is_empty()));
+        let programs: Vec<Vec<Option<&SlotProgram>>> = match own {
+            true => items.iter().map(|item| item.materials.iter().map(|m| if m.shaders.is_empty() { base } else { slotted(&slots.with(&m.shaders)) }).collect()).collect(),
+            false => Vec::new(),
+        };
+        // Each program's uniforms, written once for the frame (what changes per surface is in `Object`).
+        let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
+        let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
+            base.into_iter().chain(programs.iter().flatten().flatten().copied()).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
+        let pass = Pass { context, items, models: &models, base, programs, uniform_bytes, style, msaa };
+
+        let light = Vec3::new(0.4, 0.8, 0.6).normalize();
+        let mut frame = Frame {
+            view_proj: view_proj.to_cols_array(),
+            eye: super::eye(view_proj).to_array(),
+            light: light.extend(0.0).to_array(),
+            outline_color: style.outline_color,
+            viewport: [size.width as f32, size.height as f32],
+            shader_size: style.shaders.size,
+            outline: 0.0,
+            look: style.look as i32,
+            outline_pass: 0,
+            pick: 0,
+        };
+        let commands = context.queue.commandBuffer()?;
+        let descriptor = render_pass(&color_texture, &depth_texture, msaa_pair.as_ref());
+        let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
+        pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new());
         encoder.endEncoding();
         commands.commit();
-        let color = Retained::as_ptr(&frame_target.color) as *const c_void;
+
+        let target = target.as_mut().expect("made above");
+        // A pick read earlier: answered once the GPU has written its pixels, never waited for.
+        if target.pending.as_ref().is_some_and(|p| p.commands.status() == MTLCommandBufferStatus::Completed || p.commands.status() == MTLCommandBufferStatus::Error) {
+            let done = target.pending.take().expect("checked");
+            let read = match (done.commands.status(), &target.pick) {
+                (MTLCommandBufferStatus::Completed, Some((_, _, buffer))) => {
+                    let mut read = [[0f32; 4]; 2];
+                    // SAFETY: a shared buffer of 32 bytes the GPU has finished writing.
+                    unsafe { std::ptr::copy_nonoverlapping(buffer.contents().as_ptr().cast::<u8>(), read.as_mut_ptr().cast::<u8>(), 32) };
+                    Some(read)
+                }
+                _ => None,
+            };
+            let outcome = match read {
+                Some(read) => super::PickOutcome::Found(super::picked(&done.surfaces, read)),
+                None => super::PickOutcome::Cpu,
+            };
+            super::PICKS.with_borrow_mut(|r| r.answered.push((done.request, outcome)));
+        }
+        if let Some(request) = style.pick {
+            // Busy with an earlier pick: the control asks again next frame.
+            let taken = target.pending.is_none();
+            super::PICKS.with_borrow_mut(|r| r.taken = Some(taken));
+            if taken {
+                if target.pick.is_none() {
+                    target.pick = pick_target(context.device());
+                }
+                match &target.pick {
+                    // No float target here: the CPU ray answers this one.
+                    None => super::PICKS.with_borrow_mut(|r| r.answered.push((request, super::PickOutcome::Cpu))),
+                    Some((color, depth, buffer)) => {
+                        // The picked pixel made the whole 1 x 1 target.
+                        let (w, h) = (size.width as f32, size.height as f32);
+                        let (nx, ny) = ((request.x + 0.5) / w * 2.0 - 1.0, 1.0 - (request.y + 0.5) / h * 2.0);
+                        let vp = Mat4::from_scale(Vec3::new(w, h, 1.0)) * Mat4::from_translation(Vec3::new(-nx, -ny, 0.0)) * view_proj;
+                        let commands = context.queue.commandBuffer();
+                        let mut surfaces = Vec::new();
+                        if let Some(commands) = &commands {
+                            for mode in 0..2 {
+                                let descriptor = render_pass(color, depth, None);
+                                let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
+                                pass.run(&encoder, &mut frame, vp, mode + 1, &mut surfaces);
+                                encoder.endEncoding();
+                                if let Some(blit) = commands.blitCommandEncoder() {
+                                    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
+                                    // SAFETY: one float pixel into 16 bytes of a 32-byte buffer.
+                                    unsafe {
+                                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                                            color,
+                                            0,
+                                            0,
+                                            region.origin,
+                                            region.size,
+                                            buffer,
+                                            mode as usize * 16,
+                                            16,
+                                            16,
+                                        );
+                                    }
+                                    blit.endEncoding();
+                                }
+                            }
+                            commands.commit();
+                        }
+                        match commands {
+                            Some(commands) => target.pending = Some(Picking { request, surfaces, commands }),
+                            None => super::PICKS.with_borrow_mut(|r| r.answered.push((request, super::PickOutcome::Cpu))),
+                        }
+                    }
+                }
+            }
+        }
+        let color = Retained::as_ptr(&color_texture) as *const c_void;
         // SAFETY: the texture is an `id<MTLTexture>` of Skia's device, of `size`; the control's
         // target keeps it, and Skia keeps what it draws from until its frame ends.
         unsafe { gpu.import_metal_texture(color, size, SurfaceOrigin::TopLeft, ColorType::RGBA8888) }
     })
 }
+
 
 #[cfg(test)]
 mod tests {
