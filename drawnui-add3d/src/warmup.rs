@@ -1,0 +1,114 @@
+//! Building the 3D programs an app will use ahead, while its loading screen shows
+//! (`prepare_shaders`), as games compile their shaders while loading: a model or a mob that shows
+//! up later finds its program built and draws in its first frame.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use drawnui::{Cx, Gpu};
+
+use super::render;
+use super::shaders::{Slot, Slots};
+
+/// One program to build ahead: the SkSL texts of the slots a surface will draw with, as the app
+/// gives them to `glow_shader`, `color_shader`, `normal_shader`, `movement_shader` and
+/// `alpha_shader` (a material's slots over its control's: name the combination), and whether the
+/// app's lights shine on it (`set_lights`). Each different set is a program of its own.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderSet(Slots);
+
+impl ShaderSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(mut self, slot: Slot, sksl: &str) -> Self {
+        self.0.0[slot as usize] = Some(Rc::from(sksl));
+        self
+    }
+
+    pub fn glow(self, sksl: &str) -> Self {
+        self.slot(Slot::Glow, sksl)
+    }
+
+    pub fn color(self, sksl: &str) -> Self {
+        self.slot(Slot::Color, sksl)
+    }
+
+    pub fn normal(self, sksl: &str) -> Self {
+        self.slot(Slot::Normal, sksl)
+    }
+
+    pub fn movement(self, sksl: &str) -> Self {
+        self.slot(Slot::Movement, sksl)
+    }
+
+    pub fn alpha(self, sksl: &str) -> Self {
+        self.slot(Slot::Alpha, sksl)
+    }
+
+    /// Lit by the app's lights (`set_lights` with any light).
+    pub fn lit(mut self, on: bool) -> Self {
+        self.0.1 = on;
+        self
+    }
+}
+
+/// How far `prepare_shaders` got: a loading screen shows `built` of `total` and goes on once
+/// `is_done`.
+#[derive(Clone)]
+pub struct ShaderWarmup(Rc<Vec<Slots>>);
+
+impl ShaderWarmup {
+    /// The programs asked for.
+    pub fn total(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The programs built so far (failed ones included: see `errors`).
+    pub fn built(&self) -> usize {
+        self.0.iter().filter(|s| render::slots_state(s).is_some()).count()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.built() == self.total()
+    }
+
+    /// Why programs did not compile, one line each.
+    pub fn errors(&self) -> Vec<String> {
+        self.0.iter().filter_map(|s| render::slots_state(s)?.err()).map(|log| log.trim().to_string()).collect()
+    }
+}
+
+thread_local! {
+    /// Programs asked for and not built yet.
+    static PENDING: RefCell<Vec<Slots>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Builds the programs of `sets` after the next frames, off the UI thread where the GPU allows it
+/// (see the 3D skill). Opt-in: call it while the loading screen shows, then wait for
+/// `is_done` (or go on: a surface whose program is not built yet shows once it is).
+pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
+    let _ = cx;
+    let slots: Vec<Slots> = sets.iter().map(|s| s.0.clone()).filter(|s| !s.is_empty()).collect();
+    PENDING.with_borrow_mut(|pending| {
+        for s in &slots {
+            if !pending.contains(s) {
+                pending.push(s.clone());
+            }
+        }
+    });
+    render::start_program();
+    ShaderWarmup(Rc::new(slots))
+}
+
+/// After a frame, with the GPU: asks for every pending program; true while some are not built.
+pub(super) fn drain(gpu: &mut Gpu) -> bool {
+    PENDING.with_borrow_mut(|pending| {
+        for s in pending.iter() {
+            render::prepare_slots(gpu, s);
+        }
+        pending.retain(|s| render::slots_state(s).is_none());
+        !pending.is_empty()
+    })
+}

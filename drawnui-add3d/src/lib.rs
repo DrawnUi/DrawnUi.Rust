@@ -20,16 +20,18 @@ mod scene;
 mod lights;
 mod shaders;
 mod shapes;
+mod warmup;
 
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
 pub use scene::Texture3D;
 
 pub use shapes::{Mesh3D, Model3D};
+pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use crate::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, SkiaModel3D, SkiaScene3D, Texture3D};
+    pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -762,6 +764,10 @@ impl Control for SkiaModel3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // Programs the app asked for ahead (`prepare_shaders`) come first.
+        if crate::warmup::drain(cx.gpu) {
+            return IdleGpu::Later;
+        }
         // The slots' programs are built after the first frames, wherever the model is, as games
         // build their shaders while loading: not in the frame that first shows the model (a cold
         // compile takes 70-230 ms on desktop GL, which compiles in the call).

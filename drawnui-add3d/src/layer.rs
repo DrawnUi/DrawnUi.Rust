@@ -333,6 +333,10 @@ impl Control for SkiaScene3D {
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // Programs the app asked for ahead (`prepare_shaders`) come first.
+        if super::warmup::drain(cx.gpu) {
+            return IdleGpu::Later;
+        }
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
