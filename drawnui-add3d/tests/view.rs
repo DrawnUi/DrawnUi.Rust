@@ -574,3 +574,31 @@ fn a_double_tap_counts_by_when_the_taps_happened() {
     }
     assert!((model(&host).view().0 - yaw).abs() < 0.5, "two slow taps do not reset: {yaw} -> {}", model(&host).view().0);
 }
+
+#[test]
+fn an_app_camera_replaces_the_framed_view_and_a_follow_catches_up() {
+    // From the right of the ball, looking at its middle: its right side faces the viewer.
+    let camera = Camera3D::new([6.0, 0.0, 0.0], [0.0, 0.0, 0.0], 40.0, 0.1, 100.0);
+    let mut host = single(SkiaModel3D::from_model(&ball()).camera(camera));
+    let middle = model(&host).screen_position([0.0, 0.0, 0.0]).unwrap();
+    assert!((middle.x - 100.0).abs() < 0.5 && (middle.y - 100.0).abs() < 0.5, "{middle:?}");
+    assert!(!model(&host).screen_position([1.0, 0.0, 0.0]).unwrap().occluded, "the side toward the camera shows");
+    assert!(model(&host).screen_position([-1.0, 0.0, 0.0]).unwrap().occluded, "the far side is hidden");
+    assert_eq!(model(&host).node_position("ball"), Some([0.0, 0.0, 0.0]));
+
+    // A follow glides there in about a second, whatever the frame rate.
+    let target = [3.0, 0.0, 0.0];
+    let (mut a, mut b) = (camera, camera);
+    for _ in 0..60 { a = a.follow(target, [0.0, 2.0, 6.0], 1.0 / 60.0, 5.0); }
+    for _ in 0..30 { b = b.follow(target, [0.0, 2.0, 6.0], 1.0 / 30.0, 5.0); }
+    for k in 0..3 {
+        assert!((a.position[k] - b.position[k]).abs() < 1e-3 && (a.look_at[k] - b.look_at[k]).abs() < 1e-3, "{a:?} {b:?}");
+    }
+    assert!((a.look_at[0] - 3.0).abs() < 0.05, "{a:?}");
+
+    // Back to the framed view: the front of the ball faces the viewer again.
+    let handle = host.ui.state.model;
+    host.ui.tree.get_mut(handle).unwrap().set_camera(None);
+    host.settle();
+    assert!(!model(&host).screen_position([0.0, 0.0, 1.0]).unwrap().occluded);
+}

@@ -32,7 +32,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -211,6 +211,48 @@ const GLIDE_S: f32 = 0.3;
 const FLING_DECELERATION: f32 = 0.998;
 
 /// An outline color for the shader: sRGB, as given.
+/// A camera the app places (`camera`, `set_camera` on `SkiaModel3D`), in the scene's own units
+/// (as `ModelHit::point`, y up as in glTF): where it is, the point it looks at, its vertical field
+/// of view in degrees, and how near and far it sees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera3D {
+    pub position: [f32; 3],
+    pub look_at: [f32; 3],
+    pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Camera3D {
+    pub fn new(position: [f32; 3], look_at: [f32; 3], fov_deg: f32, near: f32, far: f32) -> Camera3D {
+        Camera3D { position, look_at, fov_deg, near, far }
+    }
+
+    /// One frame of a camera trailing `target`: it glides toward `target + offset` and turns toward
+    /// `target`, `stiffness` per second (about 5: catches up in under a second; large = locked on),
+    /// the same on any frame rate. Call it each frame with the frame's seconds, then `set_camera`.
+    pub fn follow(self, target: [f32; 3], offset: [f32; 3], seconds: f32, stiffness: f32) -> Camera3D {
+        let k = 1.0 - (-stiffness.max(0.0) * seconds.max(0.0)).exp();
+        let target = Vec3::from(target);
+        Camera3D {
+            position: Vec3::from(self.position).lerp(target + Vec3::from(offset), k).to_array(),
+            look_at: Vec3::from(self.look_at).lerp(target, k).to_array(),
+            ..self
+        }
+    }
+
+    /// The scene seen through it at this width / height.
+    fn view_proj(&self, aspect: f32) -> Mat4 {
+        let (eye, at) = (Vec3::from(self.position), Vec3::from(self.look_at));
+        let toward = (at - eye).normalize_or(Vec3::NEG_Z);
+        // Looking straight up or down: z is up on screen instead of y.
+        let up = if toward.cross(Vec3::Y).length_squared() < 1e-6 { Vec3::NEG_Z * toward.y.signum() } else { Vec3::Y };
+        let near = self.near.max(1e-4);
+        let proj = Mat4::perspective_rh_gl(self.fov_deg.clamp(1.0, 179.0).to_radians(), aspect, near, self.far.max(near * 1.001));
+        proj * Mat4::look_at_rh(eye, eye + toward, up)
+    }
+}
+
 /// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShadowSettings {
@@ -312,6 +354,8 @@ pub struct SkiaModel3D {
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
     antialias: Option<bool>,
     shadows: ShadowSettings,
+    /// The app's own camera (`camera`): in place of the framed view, drags and zoom.
+    app_camera: Option<Camera3D>,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
     /// to it; drags and pinches never change it.
     home: View,
@@ -421,6 +465,7 @@ impl SkiaModel3D {
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
+            app_camera: None,
             home: (20.0, 10.0, 1.0),
             glide: None,
             pinch_zoom: false,
@@ -494,6 +539,15 @@ impl SkiaModel3D {
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
         let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
         Some(PointOnScreen { x: fx * width / scale, y: fy * height / scale, occluded })
+    }
+
+    /// Where a node is now, posed by its animations and the app's changes, in the scene's units (as
+    /// `Camera3D` and `ModelHit::point`): what a following camera aims at. `None` before the model
+    /// is there or for a name it does not have.
+    pub fn node_position(&self, name: &str) -> Option<[f32; 3]> {
+        let scene = self.scene.as_ref()?;
+        let i = self.node_named(name)?;
+        Some(scene.world(&self.locals(scene)).get(i)?.w_axis.truncate().to_array())
     }
 
     /// The names of the scene's materials (its parts by look), in file order.
@@ -724,6 +778,9 @@ impl SkiaModel3D {
             *framing = Some(Framing::new(scene, self.frame_animations.as_deref()));
         }
         let f = framing.as_mut().expect("just made");
+        if let Some(camera) = &self.app_camera {
+            return camera.view_proj(aspect);
+        }
         if !self.orbit && self.tilt_to_pointer == 0.0 && self.auto_rotate == 0.0 {
             return Scene::camera_as_seen(f.min, f.max, self.yaw, self.pitch, self.zoom, aspect, margin);
         }
@@ -1164,6 +1221,11 @@ pub trait Model3DBuild: Sized {
     /// time stays the same.
     fn antialias(self, on: bool) -> Self;
 
+    /// The app's own camera in place of the framed view (see `Camera3D`): for a level or a room the
+    /// app moves through. Drags, zoom and auto-rotate no longer move the view; set `orbit(false)` so
+    /// a drag inside a scroll scrolls.
+    fn camera(self, camera: Camera3D) -> Self;
+
     /// Shadows (off by default): the model shadows itself and, with `ground_shadow`, a floor under
     /// it, from the look's own light or, lit by the app (`lights`, `app_lights`), from the first
     /// directional light and the first spot. Costs a depth pass per casting light each frame.
@@ -1369,6 +1431,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn camera(mut self, camera: Camera3D) -> Self {
+        self.control_mut().app_camera = Some(camera);
+        self
+    }
+
     fn shadows(mut self, on: bool) -> Self {
         self.control_mut().shadows.on = on;
         self
@@ -1509,6 +1576,9 @@ pub trait Model3DSet {
 
     /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
+
+    /// The app's camera from now on (see `Model3DBuild::camera`); `None` goes back to the framed view.
+    fn set_camera(&mut self, camera: Option<Camera3D>);
 
     /// Loops the animation with this name, blending into it; false when the scene has none such.
     fn play(&mut self, name: &str) -> bool;
@@ -1666,6 +1736,13 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
         self.mark(Dirty::DRAW);
+    }
+
+    fn set_camera(&mut self, camera: Option<Camera3D>) {
+        if self.control_mut().app_camera != camera {
+            self.control_mut().app_camera = camera;
+            self.mark(Dirty::DRAW);
+        }
     }
 
     fn play(&mut self, name: &str) -> bool {
