@@ -1,0 +1,376 @@
+//! The GL ES 3.0 programs of `mod gl` (with their slots and lights) as Vulkan SPIR-V, so every
+//! backend but Metal draws from one shader text. A text pass makes the GLSL Vulkan's, then naga
+//! compiles it while the app runs (slots are app SkSL: there is no fixed set to compile ahead):
+//! - `#ifdef` resolved, object macros expanded (SkSL's type names), precision qualifiers dropped;
+//! - loose uniforms into one std140 block per stage (`bool` as `int`), the joints into their own;
+//! - `sampler2D` / `sampler2DShadow` split into a texture and a sampler (naga reads no combined
+//!   samplers, nor a sampler as a function argument: `dui_eval` takes both parts);
+//! - varyings located by name, the color output at location 0;
+//! - GL's depth (-1..1) moved into Vulkan's (0..1) at the end of the vertex shader; clip space
+//!   stays GL's otherwise (the image comes out bottom-up, as on GL).
+//!
+//! Set 0: the vertex block (`VS_BLOCK`), the fragment block (`FS_BLOCK`) and the joints (`JOINTS`),
+//! dynamic uniform buffers. Set 1: the program's textures, each a texture at an even binding and its
+//! sampler at the next.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(super) const VS_BLOCK: usize = 0;
+pub(super) const FS_BLOCK: usize = 1;
+pub(super) const JOINTS: usize = 2;
+
+/// Where a uniform sits in its block and how its values are written: `rows` x `columns` values per
+/// element (columns 16 bytes apart), `count` elements `stride` bytes apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Member {
+    pub(super) offset: u32,
+    pub(super) int: bool,
+    pub(super) rows: u32,
+    pub(super) columns: u32,
+    pub(super) count: u32,
+    pub(super) stride: u32,
+}
+
+/// One uniform block: its size and its members by their GL names (a GL `bool` is `<name>_b`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Block {
+    pub(super) size: u32,
+    pub(super) members: HashMap<String, Member>,
+}
+
+impl Block {
+    /// The member a GL uniform became.
+    pub(super) fn get(&self, name: &str) -> Option<&Member> {
+        self.members.get(name).or_else(|| self.members.get(&format!("{name}_b")))
+    }
+}
+
+/// A texture of set 1: its GL name, its binding (the sampler is at the next) and whether it is a
+/// shadow map (a comparing sampler).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Tex {
+    pub(super) name: String,
+    pub(super) binding: u32,
+    pub(super) shadow: bool,
+}
+
+/// A program for Vulkan: both stages' SPIR-V, the blocks of set 0 and the textures of set 1.
+pub(super) struct Translated {
+    pub(super) vs: Vec<u32>,
+    pub(super) fs: Vec<u32>,
+    pub(super) blocks: [Block; 3],
+    pub(super) textures: Vec<Tex>,
+}
+
+/// Writes GL-style values (as `glUniform*v`: column-major matrices, packed arrays; ints as floats)
+/// into a block's bytes.
+pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
+    let per = (m.rows * m.columns).max(1) as usize;
+    for (i, v) in values.iter().enumerate() {
+        let (e, k) = ((i / per) as u32, (i % per) as u32);
+        if e >= m.count {
+            break;
+        }
+        let at = (m.offset + e * m.stride + (k / m.rows) * 16 + (k % m.rows) * 4) as usize;
+        let bytes = if m.int { (*v as i32).to_le_bytes() } else { v.to_le_bytes() };
+        if let Some(dst) = out.get_mut(at..at + 4) {
+            dst.copy_from_slice(&bytes);
+        }
+    }
+}
+
+/// The GL program `vs` + `fs` for Vulkan; `Err` = the compiler's message.
+pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
+    let (vs, fs) = (preprocess(vs), preprocess(fs));
+    let varyings = varyings(&vs, &fs);
+    let mut textures: Vec<Tex> = Vec::new();
+    for (name, shadow) in samplers(&vs).into_iter().chain(samplers(&fs)) {
+        if !textures.iter().any(|t| t.name == name) {
+            textures.push(Tex { name, binding: 2 * textures.len() as u32, shadow });
+        }
+    }
+    let vs_text = vulkanize(&vs, true, &varyings, &textures);
+    let fs_text = vulkanize(&fs, false, &varyings, &textures);
+    let (vs_spv, vs_module) = compile(&vs_text, naga::ShaderStage::Vertex)?;
+    let (fs_spv, fs_module) = compile(&fs_text, naga::ShaderStage::Fragment)?;
+    let mut blocks: [Block; 3] = Default::default();
+    for module in [&vs_module, &fs_module] {
+        for (_, var) in module.global_variables.iter() {
+            let (naga::AddressSpace::Uniform, Some(binding)) = (var.space, var.binding.as_ref()) else { continue };
+            let naga::TypeInner::Struct { members, span } = &module.types[var.ty].inner else { continue };
+            let Some(block) = blocks.get_mut(binding.binding as usize) else { continue };
+            block.size = *span;
+            for m in members {
+                if let (Some(name), Some(member)) = (m.name.as_ref(), member(module, m.ty, m.offset)) {
+                    block.members.insert(name.clone(), member);
+                }
+            }
+        }
+    }
+    Ok(Translated { vs: vs_spv, fs: fs_spv, blocks, textures })
+}
+
+fn member(module: &naga::Module, ty: naga::Handle<naga::Type>, offset: u32) -> Option<Member> {
+    let one = |int: bool, rows: u32, columns: u32| Member { offset, int, rows, columns, count: 1, stride: 0 };
+    let int = |s: &naga::Scalar| s.kind != naga::ScalarKind::Float;
+    match &module.types[ty].inner {
+        naga::TypeInner::Scalar(s) => Some(one(int(s), 1, 1)),
+        naga::TypeInner::Vector { size, scalar } => Some(one(int(scalar), *size as u32, 1)),
+        naga::TypeInner::Matrix { columns, rows, scalar } => Some(one(int(scalar), *rows as u32, *columns as u32)),
+        naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } => {
+            let element = member(module, *base, offset)?;
+            Some(Member { count: n.get(), stride: *stride, ..element })
+        }
+        _ => None,
+    }
+}
+
+fn compile(text: &str, stage: naga::ShaderStage) -> Result<(Vec<u32>, naga::Module), String> {
+    let kind = if stage == naga::ShaderStage::Vertex { "vertex" } else { "fragment" };
+    let module = naga::front::glsl::Frontend::default()
+        .parse(&naga::front::glsl::Options::from(stage), text)
+        .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
+    // No coordinate adjustment: the text already says what Vulkan should do.
+    let options = naga::back::spv::Options { lang_version: (1, 0), flags: naga::back::spv::WriterFlags::empty(), ..Default::default() };
+    let words = naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| format!("{kind} shader: {e}"))?;
+    Ok((words, module))
+}
+
+/// `#ifdef` / `#ifndef` / `#else` / `#endif` of names defined without a value resolved; `#version`
+/// and `precision` lines dropped. Other lines (valued macros included) stay.
+fn preprocess(src: &str) -> String {
+    let mut defined: HashSet<&str> = HashSet::new();
+    // Per open block: (the block around it is on, this branch is on).
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut out = String::new();
+    for line in src.lines() {
+        let t = line.trim();
+        let on = stack.last().is_none_or(|s| s.0 && s.1);
+        if let Some(n) = t.strip_prefix("#ifdef ") {
+            stack.push((on, defined.contains(n.trim())));
+            continue;
+        }
+        if let Some(n) = t.strip_prefix("#ifndef ") {
+            stack.push((on, !defined.contains(n.trim())));
+            continue;
+        }
+        if t == "#else" {
+            if let Some(s) = stack.last_mut() {
+                s.1 = !s.1;
+            }
+            continue;
+        }
+        if t == "#endif" {
+            stack.pop();
+            continue;
+        }
+        if !on || t.starts_with("#version") || t.starts_with("precision ") {
+            continue;
+        }
+        if let Some(d) = t.strip_prefix("#define ") {
+            let mut parts = d.split_whitespace();
+            if let (Some(name), None) = (parts.next(), parts.next())
+                && !name.contains('(')
+            {
+                defined.insert(name);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A declaration line `<qualifier> <type> <name>[n];`: its type and name (without the array).
+fn declaration<'a>(t: &'a str, qualifier: &str) -> Option<(&'a str, &'a str)> {
+    let rest = t.strip_prefix(qualifier)?.strip_suffix(';')?;
+    if rest.contains(['(', '{', ',', '=']) {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().filter(|w| !matches!(*w, "highp" | "mediump" | "lowp")).collect();
+    let [ty, name] = words[..] else { return None };
+    Some((ty, name.split('[').next().unwrap_or(name)))
+}
+
+/// The sampler uniforms of a stage, in order: name, shadow sampler.
+fn samplers(src: &str) -> Vec<(String, bool)> {
+    src.lines()
+        .filter_map(|l| declaration(l.trim(), "uniform "))
+        .filter(|(ty, _)| matches!(*ty, "sampler2D" | "sampler2DShadow"))
+        .map(|(ty, name)| (name.to_string(), ty == "sampler2DShadow"))
+        .collect()
+}
+
+/// Locations of the varyings: the vertex outputs and fragment inputs, by sorted name.
+fn varyings(vs: &str, fs: &str) -> BTreeMap<String, u32> {
+    let names = |src: &str, q: &str| -> Vec<String> { src.lines().filter_map(|l| declaration(l.trim(), q)).map(|(_, n)| n.to_string()).collect() };
+    let mut all = names(vs, "out ");
+    all.extend(names(fs, "in "));
+    all.sort();
+    all.dedup();
+    all.into_iter().enumerate().map(|(i, n)| (n, i as u32)).collect()
+}
+
+/// `line` with whole words replaced by `map`.
+fn words(line: &str, map: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if !word.is_empty() {
+            out.push_str(map.get(word.as_str()).map_or(word.as_str(), String::as_str));
+            word.clear();
+        }
+    };
+    for c in line.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// One stage's text for Vulkan (see the module).
+fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures: &[Tex]) -> String {
+    let mut macros: HashMap<String, String> = ["highp", "mediump", "lowp"].iter().map(|w| (w.to_string(), String::new())).collect();
+    let (mut block, mut joints, mut body) = (String::new(), String::new(), String::new());
+    let mut eval_body = false;
+    let mut wrapped = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(d) = t.strip_prefix("#define ") {
+            let (name, value) = d.split_once(char::is_whitespace).unwrap_or((d, ""));
+            if !name.contains('(') && !value.trim().is_empty() {
+                let value = words(value.trim(), &macros);
+                macros.insert(name.to_string(), value);
+                continue;
+            }
+        }
+        if let Some(n) = t.strip_prefix("#undef ")
+            && macros.remove(n.trim()).is_some()
+        {
+            continue;
+        }
+        let t = words(t, &macros);
+        if let Some((ty, name)) = declaration(&t, "uniform ") {
+            let decl = t.trim_start_matches("uniform ").split_whitespace().collect::<Vec<_>>().join(" ");
+            match ty {
+                "sampler2D" | "sampler2DShadow" => {
+                    let b = textures.iter().find(|x| x.name == name).map_or(0, |x| x.binding);
+                    let sampler = if ty == "sampler2D" { "sampler" } else { "samplerShadow" };
+                    body.push_str(&format!("layout(set = 1, binding = {b}) uniform texture2D {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
+                    macros.insert(name.to_string(), format!("{ty}({name}_t, {name}_s)"));
+                }
+                "bool" => {
+                    block.push_str(&format!("    int {name}_b;\n"));
+                    macros.insert(name.to_string(), format!("({name}_b != 0)"));
+                }
+                _ if name == "u_joints" => joints.push_str(&format!("    {decl}\n")),
+                _ => block.push_str(&format!("    {decl}\n")),
+            }
+            continue;
+        }
+        // SkSL's `child.eval(p)`: the texture and the sampler go in separately.
+        if t.starts_with("vec4 dui_eval(sampler2D s, vec2 p)") {
+            body.push_str("vec4 dui_eval(texture2D s_t, sampler s_s, vec2 p) {\n");
+            eval_body = true;
+            continue;
+        }
+        if eval_body {
+            let mut local = HashMap::new();
+            local.insert("s".to_string(), "sampler2D(s_t, s_s)".to_string());
+            body.push_str(&words(line, &local));
+            body.push('\n');
+            eval_body = t != "}";
+            continue;
+        }
+        let mut line = words(line, &macros);
+        // dui_eval(X, p) -> dui_eval(X_t, X_s, p), X a sampler expanded above.
+        let mut from = 0;
+        while let Some(at) = line[from..].find("dui_eval(sampler2D(").map(|i| i + from) {
+            let open = at + "dui_eval(".len();
+            let Some(close) = line[open..].find(')').map(|i| i + open) else { break };
+            let parts = line[open + "sampler2D(".len()..close].to_string();
+            line.replace_range(open..=close, &parts);
+            from = open;
+        }
+        let t = line.trim();
+        let located = |q: &str| -> Option<String> {
+            let (_, name) = declaration(t, q)?;
+            Some(format!("layout(location = {}) {t}\n", varyings.get(name)?))
+        };
+        if let Some(l) = located(if vertex { "out " } else { "in " }) {
+            body.push_str(&l);
+            continue;
+        }
+        if !vertex && t.starts_with("out vec4 ") && !t.contains("layout") {
+            body.push_str(&format!("layout(location = 0) {t}\n"));
+            continue;
+        }
+        if vertex && t == "void main() {" {
+            body.push_str("void dui_vk_main() {\n");
+            wrapped = true;
+            continue;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    let mut out = String::from("#version 450\n");
+    let (name, binding) = if vertex { ("DuiVs", VS_BLOCK) } else { ("DuiFs", FS_BLOCK) };
+    if !block.is_empty() {
+        out.push_str(&format!("layout(std140, set = 0, binding = {binding}) uniform {name} {{\n{block}}};\n"));
+    }
+    if !joints.is_empty() {
+        out.push_str(&format!("layout(std140, set = 0, binding = {JOINTS}) uniform DuiJoints {{\n{joints}}};\n"));
+    }
+    out.push_str(&body);
+    if wrapped {
+        out.push_str("void main() {\n    dui_vk_main();\n    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n}\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_land_where_std140_puts_them() {
+        // vec3 array: 16 bytes per element; mat3: three 16-byte columns; ints written as ints.
+        let arr = Member { offset: 32, int: false, rows: 3, columns: 1, count: 2, stride: 16 };
+        let mat = Member { offset: 0, int: false, rows: 3, columns: 3, count: 1, stride: 0 };
+        let int = Member { offset: 64, int: true, rows: 1, columns: 1, count: 1, stride: 0 };
+        let mut out = vec![0u8; 80];
+        write(&mut out, &arr, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        write(&mut out, &int, &[3.0]);
+        let f = |at: usize| f32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!([f(32), f(36), f(40), f(48), f(52), f(56)], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(i32::from_le_bytes(out[64..68].try_into().unwrap()), 3);
+        let mut m = vec![0u8; 48];
+        write(&mut m, &mat, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let g = |at: usize| f32::from_le_bytes(m[at..at + 4].try_into().unwrap());
+        assert_eq!([g(0), g(8), g(16), g(24), g(32), g(40)], [1.0, 3.0, 4.0, 6.0, 7.0, 9.0]);
+    }
+
+    #[test]
+    fn a_program_shares_its_varyings_and_textures_between_stages() {
+        let vs = "#version 300 es\nlayout(location=0) in vec3 a_pos;\nuniform mat4 u_m;\nuniform bool u_on;\nout vec2 v_b;\nout vec3 v_a;\nvoid main() {\n    v_a = a_pos; v_b = a_pos.xy;\n    gl_Position = u_on ? u_m * vec4(a_pos, 1.0) : vec4(0.0);\n}";
+        let fs = "#version 300 es\nprecision mediump float;\nin vec3 v_a;\nin vec2 v_b;\nuniform highp sampler2D u_tex;\nuniform vec4 u_color[2];\nout vec4 o_color;\nvoid main() { o_color = texture(u_tex, v_b) * u_color[1] + vec4(v_a, 0.0); }";
+        let t = translate(vs, fs).expect("compiles");
+        assert!(t.vs.len() > 10 && t.fs.len() > 10);
+        assert_eq!(t.textures, vec![Tex { name: "u_tex".into(), binding: 0, shadow: false }]);
+        assert_eq!(t.blocks[VS_BLOCK].get("u_m").map(|m| (m.offset, m.columns)), Some((0, 4)));
+        assert!(t.blocks[VS_BLOCK].get("u_on").is_some_and(|m| m.int && m.offset == 64));
+        assert_eq!(t.blocks[FS_BLOCK].get("u_color").map(|m| (m.count, m.stride)), Some((2, 16)));
+        let text = vulkanize(&preprocess(vs), true, &varyings(&preprocess(vs), &preprocess(fs)), &t.textures);
+        assert!(text.contains("layout(location = 0) out vec3 v_a;") && text.contains("layout(location = 1) out vec2 v_b;"));
+        assert!(text.contains("gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w)"));
+    }
+}

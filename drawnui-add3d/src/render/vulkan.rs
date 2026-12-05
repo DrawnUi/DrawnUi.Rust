@@ -1,9 +1,14 @@
-//! Vulkan (Android): the same drawing as the WebGL2 and Metal paths, on the device and queue Skia
-//! draws with. The shaders are the GLSL of `vulkan/*.vert|frag` compiled to SPIR-V
-//! (`dev/add3d-shaders.ps1`). Clip space stays GL's, so the image comes out bottom-up as on GL and
-//! GL's counter-clockwise front faces read as clockwise here. Each draw records one command buffer,
-//! submitted at once on Skia's queue: Skia's work of the frame comes after it in the queue, and the
-//! render pass waits for the previous frame's reads of the image before it draws again.
+//! Vulkan (Android): the same drawing as the GL path, from the same shader text: every program
+//! (the plain one, each set of SkSL slots, the shadow floor) is the GL ES program made Vulkan's and
+//! compiled to SPIR-V while the app runs (`vk_glsl`). The plain program and the floor are built with
+//! their pipelines on a thread of their own as soon as a 3D control exists; slot programs on a thread
+//! each when asked for (`prepare_slots`), their objects left out until ready, as on GL.
+//!
+//! Clip space stays GL's, so the image comes out bottom-up as on GL and GL's counter-clockwise front
+//! faces read as clockwise here. Each draw records one command buffer, submitted at once on Skia's
+//! queue: the shadow maps first (each a depth-only pass), then the control's frame. Skia's work of
+//! the frame comes after it in the queue, and each pass waits for the previous frame's reads of its
+//! image before it draws again.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,47 +21,36 @@ use drawnui::skia::{ColorType, ISize, Image, gpu::SurfaceOrigin};
 use glam::{Mat4, Vec3};
 
 use super::super::scene::{Scene, Texture3D};
-use super::{Item, Style};
+use super::super::shaders::{Slot, Slots};
+use super::vk_glsl::{self, FS_BLOCK, JOINTS, VS_BLOCK};
+use super::{Item, MAX_CASTERS, Shadows, Style};
 
 /// Joint matrices a skinned mesh may use, as in the other paths.
 const MAX_JOINTS: usize = 64;
-const VS: &[u8] = include_bytes!("vulkan/model.vert.spv");
-const FS: &[u8] = include_bytes!("vulkan/model.frag.spv");
 const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// What the control's image is used for: drawn into, sampled by Skia, and copied from or into
 /// (Skia borrows an image only with the transfer usages: it may copy it).
 const COLOR_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
 );
-const FRAME_BYTES: u64 = std::mem::size_of::<Frame>() as u64;
 const JOINT_BYTES: u64 = (MAX_JOINTS * 64) as u64;
-
-/// `Frame` of the shaders (std140): what every object of a pass shares.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Frame {
-    view_proj: [f32; 16],
-    eye: [f32; 4],
-    light: [f32; 4],
-    outline_color: [f32; 4],
-    viewport: [f32; 2],
-    outline: f32,
-    look: i32,
-    outline_pass: i32,
-    _pad: [i32; 3],
-}
-
-/// `Object` of the shaders (push constants): one primitive's place and material.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Object {
-    model: [f32; 16],
-    color: [f32; 4],
-    rough: f32,
-    skinned: i32,
-    textured: i32,
-    _pad: i32,
-}
+/// The range each stage's uniform block is bound with (Vulkan guarantees 16 KB).
+const BLOCK_RANGE: u64 = 16 * 1024;
+/// The vertex streams: positions, normals, texture coordinates, joints, weights, outline normals,
+/// tangents; their strides and formats.
+const STREAMS: usize = 7;
+const STRIDES: [u32; STREAMS] = [12, 12, 8, 16, 16, 12, 16];
+const FORMATS: [vk::Format; STREAMS] = [
+    vk::Format::R32G32B32_SFLOAT,
+    vk::Format::R32G32B32_SFLOAT,
+    vk::Format::R32G32_SFLOAT,
+    vk::Format::R32G32B32A32_SFLOAT,
+    vk::Format::R32G32B32A32_SFLOAT,
+    vk::Format::R32G32B32_SFLOAT,
+    vk::Format::R32G32B32A32_SFLOAT,
+];
+/// SkSL inputs the draw sets itself: an app uniform of the same name is not written over them.
+const STANDARD: [&str; 10] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterialIndex", "iMaterialImageResolution"];
 
 fn bytes<T>(v: &[T]) -> &[u8] {
     // SAFETY: plain f32 / u32 arrays and repr(C) structs of them.
@@ -82,16 +76,9 @@ struct Img {
     view: vk::ImageView,
 }
 
-/// A sampled image: one of a model's, or one put on a material from code.
-struct Texture {
-    img: Img,
-    set: vk::DescriptorSet,
-}
-
-/// One primitive on the GPU: its vertex buffers (positions, normals, texture coordinates, joints,
-/// weights, outline normals), its indices and their count.
+/// One primitive on the GPU: its vertex streams (`STREAMS`), its indices and their count.
 struct Primitive {
-    vertices: [Buffer; 6],
+    vertices: [Buffer; STREAMS],
     indices: Buffer,
     count: u32,
 }
@@ -99,71 +86,280 @@ struct Primitive {
 /// One model on the GPU: per mesh its primitives; its textures (index = the scene's image).
 struct Model {
     meshes: Vec<Vec<Option<Primitive>>>,
-    textures: Vec<Option<Texture>>,
+    textures: Vec<Option<Img>>,
 }
 
-/// One command buffer and what it uses until its fence signals: the uniform buffer for the frames
-/// and joints of its draw, and the descriptor set pointing at it.
-struct Slot {
+/// What a pipeline draws into: the control's frame (its sample count), a shadow map, or the shadow
+/// floor in the control's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Pass {
+    Main(u32),
+    Shadow,
+    Ground(u32),
+}
+
+/// A program on the device: its two shaders, its uniform blocks and textures (`vk_glsl`), the layout
+/// of its textures (set 1), and its pipelines as they are asked for.
+struct Program {
+    blocks: [vk_glsl::Block; 3],
+    textures: Vec<vk_glsl::Tex>,
+    modules: [vk::ShaderModule; 2],
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipelines: RefCell<HashMap<(Pass, bool, i32), vk::Pipeline>>,
+    /// An alpha slot: drawn with the blended surfaces.
+    blend: bool,
+}
+
+// SAFETY: Vulkan handles, built on a worker and used by one thread at a time.
+unsafe impl Send for Program {}
+
+/// The device-level objects a program needs to build its pipelines: cheap to copy to a worker.
+#[derive(Clone)]
+struct Dev {
+    device: ash::Device,
+    cache: vk::PipelineCache,
+    /// The frame's render passes: single sampled, 2 and 4 samples (null where the device has none).
+    passes: [vk::RenderPass; 3],
+    shadow_pass: vk::RenderPass,
+    uniforms_layout: vk::DescriptorSetLayout,
+    /// The sample count of the app's antialias level on this device.
+    level: vk::SampleCountFlags,
+}
+
+/// The slot of a sample count in `Dev::passes`.
+fn pass_index(samples: vk::SampleCountFlags) -> usize {
+    match samples {
+        vk::SampleCountFlags::TYPE_2 => 1,
+        vk::SampleCountFlags::TYPE_4 => 2,
+        _ => 0,
+    }
+}
+
+const CULLS: [vk::CullModeFlags; 3] = [vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT, vk::CullModeFlags::NONE];
+
+impl Program {
+    /// The GL program `vs` + `fs` on the device, with the pipelines a draw asks for at the app's
+    /// antialias level made now (`ground`: the shadow floor's).
+    fn build(dev: &Dev, vs: &str, fs: &str, blend: bool, ground: bool) -> Result<Program, String> {
+        let t = vk_glsl::translate(vs, fs)?;
+        if t.blocks[VS_BLOCK].size as u64 > BLOCK_RANGE || t.blocks[FS_BLOCK].size as u64 > BLOCK_RANGE {
+            return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
+        }
+        let device = &dev.device;
+        // SAFETY: valid descriptions on the live device; what is made here is destroyed by `free`.
+        let program = unsafe {
+            let module = |words: &[u32]| device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None);
+            let modules = [module(&t.vs).map_err(|e| e.to_string())?, module(&t.fs).map_err(|e| e.to_string())?];
+            let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+            let bindings: Vec<_> = t
+                .textures
+                .iter()
+                .flat_map(|x| {
+                    [
+                        vk::DescriptorSetLayoutBinding::default().binding(x.binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(stages),
+                        vk::DescriptorSetLayoutBinding::default().binding(x.binding + 1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(stages),
+                    ]
+                })
+                .collect();
+            let set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| e.to_string())?;
+            let layouts = [dev.uniforms_layout, set_layout];
+            let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(|e| e.to_string())?;
+            Program { blocks: t.blocks, textures: t.textures, modules, set_layout, layout, pipelines: RefCell::new(HashMap::new()), blend }
+        };
+        let counts: &[vk::SampleCountFlags] = if dev.level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, dev.level] } else { &[vk::SampleCountFlags::TYPE_1] };
+        for &samples in counts {
+            if ground {
+                program.pipeline(dev, Pass::Ground(samples.as_raw()), true, vk::CullModeFlags::NONE);
+                continue;
+            }
+            for blend in [false, true] {
+                for cull in CULLS {
+                    program.pipeline(dev, Pass::Main(samples.as_raw()), blend, cull);
+                }
+            }
+        }
+        if !ground {
+            for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
+                program.pipeline(dev, Pass::Shadow, false, cull);
+            }
+        }
+        Ok(program)
+    }
+
+    /// The pipeline of this program for a pass, blended or not, with a cull mode.
+    fn pipeline(&self, dev: &Dev, pass: Pass, blend: bool, cull: vk::CullModeFlags) -> Option<vk::Pipeline> {
+        let key = (pass, blend, cull.as_raw() as i32);
+        if let Some(p) = self.pipelines.borrow().get(&key) {
+            return Some(*p);
+        }
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.modules[0]).name(entry),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(self.modules[1]).name(entry),
+        ];
+        let ground = matches!(pass, Pass::Ground(_));
+        let streams = if ground { 1 } else { STREAMS as u32 };
+        let bindings: Vec<_> = (0..streams).map(|i| vk::VertexInputBindingDescription { binding: i, stride: STRIDES[i as usize], input_rate: vk::VertexInputRate::VERTEX }).collect();
+        let attributes: Vec<_> = (0..streams).map(|i| vk::VertexInputAttributeDescription { location: i, binding: i, format: FORMATS[i as usize], offset: 0 }).collect();
+        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+        let topology = if ground { vk::PrimitiveTopology::TRIANGLE_STRIP } else { vk::PrimitiveTopology::TRIANGLE_LIST };
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let shadow = pass == Pass::Shadow;
+        // A shadow map keeps the surfaces' depth a little behind (GL's glPolygonOffset(1.5, 4)).
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(cull)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .depth_bias_enable(shadow)
+            .depth_bias_constant_factor(4.0)
+            .depth_bias_slope_factor(1.5)
+            .line_width(1.0);
+        let samples = match pass {
+            Pass::Main(s) | Pass::Ground(s) => vk::SampleCountFlags::from_raw(s),
+            Pass::Shadow => vk::SampleCountFlags::TYPE_1,
+        };
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(!blend).depth_compare_op(vk::CompareOp::LESS);
+        let attachment = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(blend)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(if shadow { &[] } else { &attachment });
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let render_pass = if shadow { dev.shadow_pass } else { dev.passes[pass_index(samples)] };
+        if render_pass == vk::RenderPass::null() {
+            return None;
+        }
+        let info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth)
+            .color_blend_state(&blending)
+            .dynamic_state(&dynamic)
+            .layout(self.layout)
+            .render_pass(render_pass)];
+        // SAFETY: valid descriptions on the live device; the pipeline cache is internally synchronized.
+        let pipeline = unsafe { dev.device.create_graphics_pipelines(dev.cache, &info, None) }
+            .map_err(|(_, e)| eprintln!("SkiaModel3D pipeline: {e}"))
+            .ok()?[0];
+        self.pipelines.borrow_mut().insert(key, pipeline);
+        Some(pipeline)
+    }
+
+    fn free(&self, device: &ash::Device) {
+        // SAFETY: the device is idle; nothing uses the program any more.
+        unsafe {
+            for p in self.pipelines.borrow().values() {
+                device.destroy_pipeline(*p, None);
+            }
+            for m in self.modules {
+                device.destroy_shader_module(m, None);
+            }
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// One command buffer and what it uses until its fence signals: the buffer of its draw's uniforms,
+/// joints and floor corners, the descriptor set of the uniforms (set 0), and the pools of its
+/// draws' texture sets (set 1), emptied when the slot is used again.
+struct Submit {
     commands: vk::CommandBuffer,
     fence: vk::Fence,
     uniforms: Buffer,
     set: vk::DescriptorSet,
+    pools: Vec<vk::DescriptorPool>,
     busy: bool,
 }
 
-/// What a control's frame holds on the GPU, freed once the GPU is done with it.
-struct Parts {
-    color: Img,
-    depth: Img,
-    msaa: Option<(Img, Img)>,
-    /// Samples a pixel of `msaa` (TYPE_1 without).
-    samples: vk::SampleCountFlags,
-    framebuffer: vk::Framebuffer,
-}
+/// What goes once the GPU finished the frames that used it.
+type Retired = Rc<RefCell<Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>)>>>;
 
-/// Frames that were replaced or whose control went, with the frame serial of their last use.
-type Retired = Rc<RefCell<Vec<(u64, Parts)>>>;
-
-/// A control's frame: the image it draws into (handed to Skia), its depth buffer, and with
-/// `antialias` the multisampled color and depth drawn into and resolved into `color`.
+/// A control's frame: the image it draws into (handed to Skia), its depth buffer, with `antialias`
+/// the multisampled color and depth drawn into and resolved into `color`; and with shadows, per
+/// casting light a depth map and its frame.
 pub(in super::super) struct Target {
     epoch: u32,
     size: ISize,
-    parts: Option<Parts>,
+    samples: vk::SampleCountFlags,
+    images: Vec<Img>,
+    color: vk::Image,
+    framebuffer: vk::Framebuffer,
+    shadow_maps: Vec<(Img, vk::Framebuffer)>,
+    shadow_size: i32,
+    /// What the depth maps show (`gl::shadow_key`); `None` = to draw.
+    shadow_key: Option<u64>,
     /// The frame serial of the last draw into it.
     serial: u64,
     retired: Retired,
 }
 
-impl Drop for Target {
-    fn drop(&mut self) {
-        if let Some(parts) = self.parts.take() {
-            self.retired.borrow_mut().push((self.serial, parts));
+impl Target {
+    fn retire_shadows(&mut self) {
+        let (images, frames): (Vec<_>, Vec<_>) = self.shadow_maps.drain(..).unzip();
+        if !images.is_empty() {
+            self.retired.borrow_mut().push((self.serial, images, frames));
         }
+        self.shadow_key = None;
     }
 }
 
-/// The Vulkan objects of one context: the device, the queue, the shaders, pipelines and states,
-/// the command buffers and the models uploaded to it.
+impl Drop for Target {
+    fn drop(&mut self) {
+        self.retire_shadows();
+        let images = std::mem::take(&mut self.images);
+        self.retired.borrow_mut().push((self.serial, images, vec![self.framebuffer]));
+    }
+}
+
+/// The Vulkan objects of one context: the device, the queue, the programs, samplers and render
+/// passes, the command buffers and the models uploaded to it.
 struct Context {
     epoch: u32,
-    /// The device, its shaders, layouts, render passes, sampler and pipelines.
     prep: Prepared,
     pool: vk::CommandPool,
-    slots: Vec<Slot>,
+    slots: Vec<Submit>,
     next: usize,
-    descriptor_pools: Vec<vk::DescriptorPool>,
-    blank: Texture,
+    /// White 1 x 1 for textures a program declares but the surface has none of; a 1 x 1 depth
+    /// for shadow maps not drawn.
+    blank: Img,
+    blank_depth: Img,
+    /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
+    programs: HashMap<Slots, Result<Rc<Program>, String>>,
+    /// The plain program and the shadow floor's.
+    plain: Rc<Program>,
+    ground: Rc<Program>,
+    /// The pools of the slots' uniforms sets.
+    uniform_pools: Vec<vk::DescriptorPool>,
+    building: HashMap<Slots, std::thread::JoinHandle<Result<Program, String>>>,
     // ponytail: a model whose scene is gone keeps its buffers until the context goes, as on the
     // other paths.
     models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
-    images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Texture)>,
+    images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Img)>,
+    /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
+    color_textures: HashMap<[u8; 4], Img>,
     retired: Retired,
+    /// The bytes of a draw's uniforms before they go to its slot (kept: no allocation per frame).
+    staging: Vec<u8>,
 }
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// See `super::waiting`.
+    static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Context {
@@ -171,26 +367,41 @@ impl Context {
     /// on; every object made here is destroyed in `Drop` after the device is idle.
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let handles = gpu.vulkan_handles()?;
-        let prep = prepared(handles)?;
+        let mut prep = prepared(handles)?;
+        let (plain, ground) = prep.programs.take()?;
         let pool = unsafe {
-            prep.device
+            prep.dev
+                .device
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(handles.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .ok()?
         };
+        let null = || Img { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() };
         let mut context = Self {
             epoch,
             prep,
             pool,
             slots: Vec::new(),
             next: 0,
-            descriptor_pools: Vec::new(),
-            blank: Texture { img: Img { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() }, set: vk::DescriptorSet::null() },
+            blank: null(),
+            blank_depth: null(),
+            programs: HashMap::new(),
+            plain: Rc::new(plain),
+            ground: Rc::new(ground),
+            uniform_pools: Vec::new(),
+            building: HashMap::new(),
             models: HashMap::new(),
             images: HashMap::new(),
+            color_textures: HashMap::new(),
             retired: Rc::new(RefCell::new(Vec::new())),
+            staging: Vec::new(),
         };
         context.blank = context.texture(&(vec![255; 4], 1, 1))?;
+        context.blank_depth = context.depth_map(1)?;
         Some(context)
+    }
+
+    fn device(&self) -> &ash::Device {
+        &self.prep.dev.device
     }
 
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -198,13 +409,14 @@ impl Context {
     }
 
     fn buffer(&self, usage: vk::BufferUsageFlags, size: u64) -> Option<Buffer> {
+        let device = self.device();
         unsafe {
-            let buffer = self.prep.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).ok()?;
-            let needs = self.prep.device.get_buffer_memory_requirements(buffer);
+            let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).ok()?;
+            let needs = device.get_buffer_memory_requirements(buffer);
             let kind = self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
-            let memory = self.prep.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
-            self.prep.device.bind_buffer_memory(buffer, memory, 0).ok()?;
-            let mapped = self.prep.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).ok()?.cast::<u8>();
+            let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
+            device.bind_buffer_memory(buffer, memory, 0).ok()?;
+            let mapped = device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).ok()?.cast::<u8>();
             Some(Buffer { buffer, memory, mapped, size: size.max(4) })
         }
     }
@@ -218,14 +430,14 @@ impl Context {
 
     fn free_buffer(&self, b: &Buffer) {
         unsafe {
-            self.prep.device.destroy_buffer(b.buffer, None);
-            self.prep.device.free_memory(b.memory, None);
+            self.device().destroy_buffer(b.buffer, None);
+            self.device().free_memory(b.memory, None);
         }
     }
 
     /// An image in GPU memory (lazily allocated where it never leaves the GPU, if the device has it).
-    #[allow(clippy::too_many_arguments)]
     fn image(&self, format: vk::Format, size: ISize, levels: u32, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, aspect: vk::ImageAspectFlags) -> Option<Img> {
+        let device = self.device();
         unsafe {
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
@@ -237,85 +449,49 @@ impl Context {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
-            let image = self.prep.device.create_image(&info, None).ok()?;
-            let needs = self.prep.device.get_image_memory_requirements(image);
+            let image = device.create_image(&info, None).ok()?;
+            let needs = device.get_image_memory_requirements(image);
             let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
             let kind = transient
                 .then(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED))
                 .flatten()
                 .or_else(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
-            let memory = self.prep.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
-            self.prep.device.bind_image_memory(image, memory, 0).ok()?;
+            let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
+            device.bind_image_memory(image, memory, 0).ok()?;
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(1);
-            let view = self
-                .prep
-                .device
-                .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)
-                .ok()?;
+            let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None).ok()?;
             Some(Img { image, memory, view })
         }
     }
 
     fn free_image(&self, img: &Img) {
         unsafe {
-            self.prep.device.destroy_image_view(img.view, None);
-            self.prep.device.destroy_image(img.image, None);
-            self.prep.device.free_memory(img.memory, None);
-        }
-    }
-
-    fn free_parts(&self, parts: &Parts) {
-        unsafe { self.prep.device.destroy_framebuffer(parts.framebuffer, None) };
-        self.free_image(&parts.color);
-        self.free_image(&parts.depth);
-        if let Some((c, d)) = &parts.msaa {
-            self.free_image(c);
-            self.free_image(d);
-        }
-    }
-
-    /// A descriptor set of `layout`, from a pool with room (a new pool when they are full).
-    fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Option<vk::DescriptorSet> {
-        let layouts = [layout];
-        unsafe {
-            if let Some(pool) = self.descriptor_pools.last()
-                && let Ok(sets) = self.prep.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pool).set_layouts(&layouts))
-            {
-                return sets.first().copied();
-            }
-            let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 256 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 128 },
-            ];
-            let pool = self.prep.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(256).pool_sizes(&sizes), None).ok()?;
-            self.descriptor_pools.push(pool);
-            self.prep.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).ok()?.first().copied()
+            self.device().destroy_image_view(img.view, None);
+            self.device().destroy_image(img.image, None);
+            self.device().free_memory(img.memory, None);
         }
     }
 
     /// Records `record` into a new command buffer, submits it and waits for it (uploads only).
     fn once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Option<()> {
+        let device = self.device();
         unsafe {
-            let commands = self
-                .prep
-                .device
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
-                .ok()?[0];
-            self.prep.device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
+            let commands = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).ok()?[0];
+            device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
             record(commands);
-            self.prep.device.end_command_buffer(commands).ok()?;
-            let fence = self.prep.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
+            device.end_command_buffer(commands).ok()?;
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
             let list = [commands];
             let submit = [vk::SubmitInfo::default().command_buffers(&list)];
-            let done = self.prep.device.queue_submit(self.prep.queue, &submit, fence).is_ok() && self.prep.device.wait_for_fences(&[fence], true, u64::MAX).is_ok();
-            self.prep.device.destroy_fence(fence, None);
-            self.prep.device.free_command_buffers(self.pool, &list);
+            let done = device.queue_submit(self.prep.queue, &submit, fence).is_ok() && device.wait_for_fences(&[fence], true, u64::MAX).is_ok();
+            device.destroy_fence(fence, None);
+            device.free_command_buffers(self.pool, &list);
             done.then_some(())
         }
     }
 
-    /// One RGBA image as a mipmapped texture with its descriptor set.
-    fn texture(&mut self, (rgba, w, h): &(Vec<u8>, u32, u32)) -> Option<Texture> {
+    /// One RGBA image as a mipmapped texture.
+    fn texture(&self, (rgba, w, h): &(Vec<u8>, u32, u32)) -> Option<Img> {
         let (w, h) = ((*w).max(1), (*h).max(1));
         if rgba.len() < (w * h * 4) as usize {
             return None;
@@ -325,7 +501,7 @@ impl Context {
         let img = self.image(COLOR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
         let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &rgba[..(w * h * 4) as usize])?;
         let image = img.image;
-        let device = &self.prep.device;
+        let device = self.device();
         let barrier = |commands, level: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags, src_stage, dst_stage| {
             let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(count).layer_count(1);
             let b = [vk::ImageMemoryBarrier::default()
@@ -340,6 +516,7 @@ impl Context {
             // SAFETY: recording into `commands`.
             unsafe { device.cmd_pipeline_barrier(commands, src_stage, dst_stage, vk::DependencyFlags::empty(), &[], &[], &b) };
         };
+        let read = vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
         let uploaded = self.once(|commands| {
             let transfer = vk::PipelineStageFlags::TRANSFER;
             barrier(commands, 0, levels, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
@@ -356,20 +533,47 @@ impl Context {
                 let blit = [vk::ImageBlit::default().src_subresource(layer(level - 1)).src_offsets(size(level - 1)).dst_subresource(layer(level)).dst_offsets(size(level))];
                 // SAFETY: recording into `commands`.
                 unsafe { device.cmd_blit_image(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR) };
-                barrier(commands, level - 1, 1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::FRAGMENT_SHADER);
+                barrier(commands, level - 1, 1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::SHADER_READ, transfer, read);
             }
-            barrier(commands, levels - 1, 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::FRAGMENT_SHADER);
+            barrier(commands, levels - 1, 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, read);
         });
         self.free_buffer(&staging);
         if uploaded.is_none() {
             self.free_image(&img);
             return None;
         }
-        let set = self.descriptor_set(self.prep.texture_layout)?;
-        let info = [vk::DescriptorImageInfo::default().sampler(self.prep.sampler).image_view(img.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
-        unsafe { self.prep.device.update_descriptor_sets(&write, &[]) };
-        Some(Texture { img, set })
+        Some(img)
+    }
+
+    /// A `size` square shadow map (cleared to far, ready to be read: what a map not drawn shows).
+    fn depth_map(&self, size: i32) -> Option<Img> {
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let img = self.image(self.prep.shadow_format, ISize::new(size, size), 1, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::DEPTH)?;
+        let device = self.device();
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1);
+        let barrier = |from, to, src, dst| {
+            [vk::ImageMemoryBarrier::default()
+                .image(img.image)
+                .old_layout(from)
+                .new_layout(to)
+                .src_access_mask(src)
+                .dst_access_mask(dst)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(range)]
+        };
+        let done = self.once(|commands| unsafe {
+            let to_clear = barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_clear);
+            device.cmd_clear_depth_stencil_image(commands, img.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &[range]);
+            let to_read = barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &to_read);
+        });
+        if done.is_none() {
+            self.free_image(&img);
+            return None;
+        }
+        Some(img)
     }
 
     /// The scene's model on this context, uploaded the first time any control draws it.
@@ -393,13 +597,14 @@ impl Context {
                         if n == 0 || p.indices.is_empty() {
                             return None;
                         }
-                        // Missing attributes get the WebGL2 defaults: no normal, texture point 0,
-                        // no joints, all weight on the first.
+                        // Missing attributes get GL's defaults: no normal, texture point 0, no
+                        // joints, all weight on the first, no tangent.
                         let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
                         let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
                         let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
                         let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
                         let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
+                        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
                         let outline = super::outline_normals(p);
                         let vertices = [
                             self.buffer_with(vertex, bytes(&p.positions))?,
@@ -408,6 +613,7 @@ impl Context {
                             self.buffer_with(vertex, &joints)?,
                             self.buffer_with(vertex, &weights)?,
                             self.buffer_with(vertex, bytes(&outline))?,
+                            self.buffer_with(vertex, &tangents)?,
                         ];
                         Some(Primitive { vertices, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32 })
                     })
@@ -420,8 +626,8 @@ impl Context {
         Some(model)
     }
 
-    /// The texture of an image put on a material, uploaded the first time it is drawn.
-    fn material_image(&mut self, image: &Texture3D) {
+    /// The texture of an image put on a material or given to a slot, uploaded the first time it is drawn.
+    fn image_texture(&mut self, image: &Texture3D) {
         let key = Rc::as_ptr(&image.0) as usize;
         if let Some((weak, _)) = self.images.get(&key)
             && weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))
@@ -429,20 +635,36 @@ impl Context {
             return;
         }
         let Some(t) = self.texture(&image.0) else { return };
-        self.images.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let gone: Vec<usize> = self.images.iter().filter(|(_, (weak, _))| weak.strong_count() == 0).map(|(k, _)| *k).collect();
+        for k in gone {
+            // ponytail: freed at once; an image dropped this frame was not drawn by a frame in flight
+            // after its control dropped it, as on the GL path.
+            if let Some((_, img)) = self.images.remove(&k) {
+                self.retired.borrow_mut().push((u64::MAX, vec![img], Vec::new()));
+            }
+        }
         self.images.insert(key, (Rc::downgrade(&image.0), t));
     }
 
     /// Frees what the GPU finished with: replaced or dropped frames up to `completed`.
     fn free_retired(&mut self, completed: u64) {
-        let done: Vec<Parts> = {
+        let done: Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>)> = {
             let mut list = self.retired.borrow_mut();
-            let (done, keep): (Vec<_>, Vec<_>) = list.drain(..).partition(|(serial, _)| *serial <= completed);
+            // Images retired without a serial (`u64::MAX`) wait for the frame after the next one.
+            for entry in list.iter_mut().filter(|e| e.0 == u64::MAX) {
+                entry.0 = completed + 2;
+            }
+            let (done, keep): (Vec<_>, Vec<_>) = list.drain(..).partition(|(serial, _, _)| *serial <= completed);
             *list = keep;
-            done.into_iter().map(|(_, parts)| parts).collect()
+            done
         };
-        for parts in &done {
-            self.free_parts(parts);
+        for (_, images, frames) in &done {
+            for f in frames {
+                unsafe { self.device().destroy_framebuffer(*f, None) };
+            }
+            for i in images {
+                self.free_image(i);
+            }
         }
     }
 
@@ -451,8 +673,7 @@ impl Context {
     fn target(&self, slot: &mut Option<Target>, size: ISize, samples: u32, serial: u64) -> Option<()> {
         let samples = self.prep.sample_count(samples);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
-        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.parts.as_ref().is_some_and(|p| p.samples == samples);
-        if slot.as_ref().is_some_and(fits) {
+        if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples) {
             return Some(());
         }
         // The old one is freed once the GPU finished the frames that drew it (its Drop).
@@ -460,87 +681,179 @@ impl Context {
             old.serial = old.serial.max(serial.saturating_sub(1));
         }
         *slot = None;
-        let color_usage = COLOR_USAGE;
         let depth_usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         let depth_aspect = vk::ImageAspectFlags::DEPTH;
-        let color = self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, color_usage, vk::ImageAspectFlags::COLOR)?;
-        let depth = self.image(self.prep.depth_format, size, 1, vk::SampleCountFlags::TYPE_1, depth_usage, depth_aspect)?;
-        let ms = match msaa {
-            true => Some((
-                self.image(COLOR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?,
-                self.image(self.prep.depth_format, size, 1, samples, depth_usage, depth_aspect)?,
-            )),
-            false => None,
-        };
-        let views: Vec<vk::ImageView> = match &ms {
-            Some((c, d)) => vec![c.view, d.view, color.view],
-            None => vec![color.view, depth.view],
-        };
-        let pass = self.prep.passes[pass_index(samples)];
+        // The image Skia shows, then what is drawn into: multisampled color and depth resolved
+        // into it, or its own depth.
+        let mut images = vec![self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, COLOR_USAGE, vk::ImageAspectFlags::COLOR)?];
+        if msaa {
+            images.push(self.image(COLOR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?);
+        }
+        images.push(self.image(self.prep.depth_format, size, 1, samples, depth_usage, depth_aspect)?);
+        let views: Vec<vk::ImageView> = if msaa { vec![images[1].view, images[2].view, images[0].view] } else { vec![images[0].view, images[1].view] };
+        let pass = self.prep.dev.passes[pass_index(samples)];
         let framebuffer = unsafe {
-            self.prep.device
-                .create_framebuffer(
-                    &vk::FramebufferCreateInfo::default().render_pass(pass).attachments(&views).width(size.width as u32).height(size.height as u32).layers(1),
-                    None,
-                )
+            self.device()
+                .create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass).attachments(&views).width(size.width as u32).height(size.height as u32).layers(1), None)
                 .ok()?
         };
-        *slot = Some(Target { epoch: self.epoch, size, parts: Some(Parts { color, depth, msaa: ms, samples, framebuffer }), serial, retired: self.retired.clone() });
+        let color = images[0].image;
+        *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone() });
         Some(())
     }
 
-    /// A free command buffer slot whose uniform buffer holds `bytes`: the oldest one when the GPU
-    /// finished it, else a new one (no waiting for the GPU).
+    /// The target's shadow maps: `count` of `size`, made again when the size changed.
+    fn shadow_maps(&self, t: &mut Target, count: usize, size: i32) -> Option<()> {
+        if t.shadow_size != size {
+            t.retire_shadows();
+            t.shadow_size = size;
+        }
+        while t.shadow_maps.len() < count {
+            let img = self.depth_map(size)?;
+            let views = [img.view];
+            let frame = unsafe {
+                self.device()
+                    .create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.prep.dev.shadow_pass).attachments(&views).width(size as u32).height(size as u32).layers(1), None)
+                    .ok()?
+            };
+            t.shadow_maps.push((img, frame));
+            t.shadow_key = None;
+        }
+        Some(())
+    }
+
+    /// A free command buffer slot whose buffer holds `bytes`: the oldest one when the GPU finished
+    /// it, else a new one (no waiting for the GPU). Its texture sets' pools are emptied.
     fn slot(&mut self, bytes: u64) -> Option<usize> {
         let free = (0..self.slots.len()).map(|i| (self.next + i) % self.slots.len().max(1)).find(|i| {
             let s = &self.slots[*i];
             // SAFETY: the slot's fence.
-            !s.busy || unsafe { self.prep.device.get_fence_status(s.fence) }.unwrap_or(false)
+            !s.busy || unsafe { self.device().get_fence_status(s.fence) }.unwrap_or(false)
         });
+        let usage = vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER;
         let index = match free {
             Some(i) => i,
             None => {
-                let commands = unsafe {
-                    self.prep.device
-                        .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
-                        .ok()?[0]
-                };
-                let fence = unsafe { self.prep.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()? };
-                let uniforms = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER, bytes.max(64 * 1024))?;
-                let set = self.descriptor_set(self.prep.frame_layout)?;
-                self.slots.push(Slot { commands, fence, uniforms, set, busy: false });
-                self.write_frame_set(self.slots.len() - 1);
+                let device = self.device();
+                let commands = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).ok()?[0] };
+                let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None).ok()? };
+                let uniforms = self.buffer(usage, bytes.max(64 * 1024))?;
+                let set = self.uniforms_set()?;
+                self.slots.push(Submit { commands, fence, uniforms, set, pools: Vec::new(), busy: false });
+                self.write_uniforms_set(self.slots.len() - 1);
                 self.slots.len() - 1
             }
         };
+        let device = self.device().clone();
         let slot = &mut self.slots[index];
         if slot.busy {
             // SAFETY: signaled, nothing waits on it.
-            unsafe { self.prep.device.reset_fences(&[slot.fence]).ok()? };
+            unsafe { device.reset_fences(&[slot.fence]).ok()? };
             slot.busy = false;
         }
+        for pool in &slot.pools {
+            // SAFETY: the GPU finished the slot's last draw; its sets are not used any more.
+            unsafe { device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()).ok()? };
+        }
         if slot.uniforms.size < bytes {
-            let bigger = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER, bytes.next_power_of_two())?;
+            let bigger = self.buffer(usage, bytes.next_power_of_two())?;
             let old = std::mem::replace(&mut self.slots[index].uniforms, bigger);
             self.free_buffer(&old);
-            self.write_frame_set(index);
+            self.write_uniforms_set(index);
         }
         self.next = (index + 1) % self.slots.len();
         Some(index)
     }
 
-    /// Points the slot's descriptor set at its uniform buffer (the frame and the joints).
-    fn write_frame_set(&self, index: usize) {
-        let s = &self.slots[index];
-        let frame = [vk::DescriptorBufferInfo { buffer: s.uniforms.buffer, offset: 0, range: FRAME_BYTES }];
-        let joints = [vk::DescriptorBufferInfo { buffer: s.uniforms.buffer, offset: 0, range: JOINT_BYTES }];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_set(s.set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&frame),
-            vk::WriteDescriptorSet::default().dst_set(s.set).dst_binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&joints),
-        ];
-        // SAFETY: the set is not in use (a new or finished slot).
-        unsafe { self.prep.device.update_descriptor_sets(&writes, &[]) };
+    /// A set of the uniforms' layout (set 0), from a pool of its own.
+    fn uniforms_set(&mut self) -> Option<vk::DescriptorSet> {
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 3 }];
+        let layouts = [self.prep.dev.uniforms_layout];
+        unsafe {
+            let pool = self.device().create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
+            self.uniform_pools.push(pool);
+            self.device().allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).ok()?.first().copied()
+        }
     }
+
+    /// Points the slot's uniforms set at its buffer: each stage's block and the joints.
+    fn write_uniforms_set(&self, index: usize) {
+        let s = &self.slots[index];
+        let info = |range| [vk::DescriptorBufferInfo { buffer: s.uniforms.buffer, offset: 0, range }];
+        let (vs, fs, joints) = (info(BLOCK_RANGE), info(BLOCK_RANGE), info(JOINT_BYTES));
+        let write = |binding: usize, info| vk::WriteDescriptorSet::default().dst_set(s.set).dst_binding(binding as u32).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(info);
+        let writes = [write(VS_BLOCK, &vs), write(FS_BLOCK, &fs), write(JOINTS, &joints)];
+        // SAFETY: the set is not in use (a new or finished slot).
+        unsafe { self.device().update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// A texture set of `layout` for slot `index`, from its pools (a new pool when they are full).
+    fn texture_set(&mut self, index: usize, layout: vk::DescriptorSetLayout) -> Option<vk::DescriptorSet> {
+        let layouts = [layout];
+        let device = self.prep.dev.device.clone();
+        let slot = &mut self.slots[index];
+        unsafe {
+            if let Some(pool) = slot.pools.last()
+                && let Ok(sets) = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pool).set_layouts(&layouts))
+            {
+                return sets.first().copied();
+            }
+            let sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 2048 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 2048 },
+            ];
+            let pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(256).pool_sizes(&sizes), None).ok()?;
+            slot.pools.push(pool);
+            device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).ok()?.first().copied()
+        }
+    }
+
+    /// The program of these slots asked for: built on a thread of its own.
+    fn request(&mut self, slots: &Slots) {
+        if slots.is_empty() || self.programs.contains_key(slots) || self.building.contains_key(slots) {
+            return;
+        }
+        let (vs, fs, _) = super::gl::slot_texts(slots);
+        let dev = self.prep.dev.clone();
+        let blend = slots.get(Slot::Alpha).is_some();
+        self.building.insert(slots.clone(), std::thread::spawn(move || Program::build(&dev, &vs, &fs, blend, false)));
+    }
+
+    /// Takes the programs the threads finished.
+    fn poll(&mut self) {
+        let finished: Vec<Slots> = self.building.iter().filter(|(_, job)| job.is_finished()).map(|(s, _)| s.clone()).collect();
+        for slots in finished {
+            let Some(job) = self.building.remove(&slots) else { continue };
+            let program = job.join().unwrap_or_else(|_| Err("the shader build failed".to_string()));
+            if let Err(log) = &program {
+                eprintln!("SkiaModel3D SkSL: {log}");
+            }
+            self.programs.insert(slots, program.map(Rc::new));
+        }
+    }
+}
+
+/// What a context needs that depends only on the device: render passes, samplers, the plain
+/// program and the shadow floor's with their pipelines. Made on a thread of its own as soon as a 3D
+/// control exists (`start_program`), so the first frame finds them; made in the first draw when no
+/// Vulkan context existed yet.
+struct Prepared {
+    device_handle: u64,
+    dev: Dev,
+    queue: vk::Queue,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    uniform_align: u64,
+    /// What the device has (color and depth), single sampled included.
+    samples: vk::SampleCountFlags,
+    depth_format: vk::Format,
+    shadow_format: vk::Format,
+    /// Materials' textures (repeat, mipmaps, anisotropic), slots' children (as 2D effects: linear,
+    /// clamped, no mipmaps), shadow maps (compared).
+    sampler: vk::Sampler,
+    child_sampler: vk::Sampler,
+    shadow_sampler: vk::Sampler,
+    /// The plain program and the shadow floor's, taken by the context.
+    programs: Option<(Program, Program)>,
 }
 
 /// A render pass that clears color and depth and leaves the color ready to sample; multisampled,
@@ -603,37 +916,41 @@ fn render_pass(device: &ash::Device, samples: vk::SampleCountFlags, depth_format
     unsafe { device.create_render_pass(&info, None) }.ok()
 }
 
-/// What a context needs that depends only on the device: shaders, layouts, render passes, the
-/// sampler and every pipeline. Made on a thread of its own as soon as a 3D control exists
-/// (`start_program`), so the first frame finds them; made in the first draw when no Vulkan context
-/// existed yet.
-struct Prepared {
-    device_handle: u64,
-    device: ash::Device,
-    queue: vk::Queue,
-    memory: vk::PhysicalDeviceMemoryProperties,
-    uniform_align: u64,
-    texture_layout: vk::DescriptorSetLayout,
-    frame_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    shaders: [vk::ShaderModule; 2],
-    cache: vk::PipelineCache,
-    /// Single sampled, 2 and 4 samples (null where the device has none).
-    passes: [vk::RenderPass; 3],
-    /// What the device has (color and depth), single sampled included.
-    samples: vk::SampleCountFlags,
-    depth_format: vk::Format,
-    sampler: vk::Sampler,
-    pipelines: HashMap<(u32, bool, i32), vk::Pipeline>,
-}
-
-/// The slot of a sample count in `Prepared::passes`.
-fn pass_index(samples: vk::SampleCountFlags) -> usize {
-    match samples {
-        vk::SampleCountFlags::TYPE_2 => 1,
-        vk::SampleCountFlags::TYPE_4 => 2,
-        _ => 0,
-    }
+/// A depth-only pass into a shadow map, left ready for the frame's fragment shaders to read.
+fn shadow_pass(device: &ash::Device, format: vk::Format) -> Option<vk::RenderPass> {
+    let depth = [vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let depth_ref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let subpass = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).depth_stencil_attachment(&depth_ref)];
+    let tests = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+    let dependencies = [
+        // The previous frame's reads of the map end before it is drawn again.
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(tests)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        // The map is written before the frame reads it.
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(tests)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default().attachments(&depth).subpasses(&subpass).dependencies(&dependencies);
+    // SAFETY: a valid description on the live device.
+    unsafe { device.create_render_pass(&info, None) }.ok()
 }
 
 /// SAFETY (whole impl): Vulkan calls on the device Skia draws with; the objects made here are
@@ -648,164 +965,108 @@ impl Prepared {
             let memory = instance.get_physical_device_memory_properties(physical);
             let limits = instance.get_physical_device_properties(physical).limits;
             let samples = (limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts & (vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4)) | vk::SampleCountFlags::TYPE_1;
+            let features = |f: vk::Format| instance.get_physical_device_format_properties(physical, f).optimal_tiling_features;
             let depth_format = [vk::Format::D32_SFLOAT, vk::Format::X8_D24_UNORM_PACK32, vk::Format::D24_UNORM_S8_UINT, vk::Format::D16_UNORM]
                 .into_iter()
-                .find(|f| instance.get_physical_device_format_properties(physical, *f).optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT))?;
-            let texture_binding = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-            let texture_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&texture_binding), None).ok()?;
-            let frame_bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
-            ];
-            let frame_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&frame_bindings), None).ok()?;
-            let push = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(std::mem::size_of::<Object>() as u32)];
-            let layouts = [texture_layout, frame_layout];
-            let pipeline_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).ok()?;
-            let module = |code: &[u8]| {
-                let words = ash::util::read_spv(&mut std::io::Cursor::new(code)).ok()?;
-                device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).ok()
-            };
-            let shaders = [module(VS)?, module(FS)?];
+                .find(|f| features(*f).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT))?;
+            // A shadow map is drawn into and read, a 2 x 2 comparison per read where the device filters it.
+            let map_features = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            let shadow_formats = [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::X8_D24_UNORM_PACK32];
+            let shadow_format = shadow_formats
+                .into_iter()
+                .find(|f| features(*f).contains(map_features | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+                .or_else(|| shadow_formats.into_iter().find(|f| features(*f).contains(map_features)))?;
+            let filter = if features(shadow_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+            let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+            let uniform = |b: usize| vk::DescriptorSetLayoutBinding::default().binding(b as u32).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(stages);
+            let bindings = [uniform(VS_BLOCK), uniform(FS_BLOCK), uniform(JOINTS)];
+            let uniforms_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
             let cache = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).ok()?;
             let single = render_pass(&device, vk::SampleCountFlags::TYPE_1, depth_format)?;
             let multi = |count: vk::SampleCountFlags| if samples.contains(count) { render_pass(&device, count, depth_format) } else { Some(vk::RenderPass::null()) };
             let (two, four) = (multi(vk::SampleCountFlags::TYPE_2)?, multi(vk::SampleCountFlags::TYPE_4)?);
-            let sampler = device
-                .create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(vk::Filter::LINEAR)
-                        .min_filter(vk::Filter::LINEAR)
-                        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                        .address_mode_u(vk::SamplerAddressMode::REPEAT)
-                        .address_mode_v(vk::SamplerAddressMode::REPEAT)
-                        .address_mode_w(vk::SamplerAddressMode::REPEAT)
-                        .max_lod(vk::LOD_CLAMP_NONE)
-                        // Text and fine lines on a surface at an angle (a tilted card) stay sharp.
-                        .anisotropy_enable(handles.sampler_anisotropy)
-                        .max_anisotropy(if handles.sampler_anisotropy { limits.max_sampler_anisotropy.min(8.0) } else { 1.0 }),
-                    None,
-                )
-                .ok()?;
-            let mut prepared = Self {
+            let sampler = |info: vk::SamplerCreateInfo| device.create_sampler(&info, None).ok();
+            let anisotropy = handles.sampler_anisotropy;
+            let material_sampler = sampler(
+                vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                    .max_lod(vk::LOD_CLAMP_NONE)
+                    // Text and fine lines on a surface at an angle (a tilted card) stay sharp.
+                    .anisotropy_enable(anisotropy)
+                    .max_anisotropy(if anisotropy { limits.max_sampler_anisotropy.min(8.0) } else { 1.0 }),
+            )?;
+            let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            let child_sampler = sampler(
+                vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(clamp)
+                    .address_mode_v(clamp)
+                    .address_mode_w(clamp)
+                    .max_lod(0.0),
+            )?;
+            let shadow_sampler = sampler(
+                vk::SamplerCreateInfo::default()
+                    .mag_filter(filter)
+                    .min_filter(filter)
+                    .address_mode_u(clamp)
+                    .address_mode_v(clamp)
+                    .address_mode_w(clamp)
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL)
+                    .max_lod(0.0),
+            )?;
+            let mut dev = Dev {
+                device: device.clone(),
+                cache,
+                passes: [single, two, four],
+                shadow_pass: shadow_pass(&device, shadow_format)?,
+                uniforms_layout,
+                level: vk::SampleCountFlags::TYPE_1,
+            };
+            let sample_count = |asked: u32| sample_count(samples, asked);
+            dev.level = sample_count(crate::antialias_level().samples());
+            let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
+            let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| eprintln!("SkiaModel3D shaders: {e}")).ok();
+            let plain = built(&vs, &fs, false)?;
+            let ground = built(super::gl::GROUND_VS, super::gl::GROUND_FS, true)?;
+            Some(Self {
                 device_handle: handles.device,
-                device,
+                dev,
                 queue: vk::Queue::from_raw(handles.queue),
                 memory,
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
-                texture_layout,
-                frame_layout,
-                pipeline_layout,
-                shaders,
-                cache,
-                passes: [single, two, four],
                 samples,
                 depth_format,
-                sampler,
-                pipelines: HashMap::new(),
-            };
-            // Every pipeline a draw can ask for at the app's level: single sampled and
-            // multisampled, opaque and blended, each cull mode (other levels: made when asked).
-            let level = prepared.sample_count(crate::antialias_level().samples());
-            let counts: &[vk::SampleCountFlags] = if level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, level] } else { &[vk::SampleCountFlags::TYPE_1] };
-            for &msaa in counts {
-                for blend in [false, true] {
-                    for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT, vk::CullModeFlags::NONE] {
-                        prepared.pipeline(msaa, blend, cull)?;
-                    }
-                }
-            }
-            Some(prepared)
+                shadow_format,
+                sampler: material_sampler,
+                child_sampler,
+                shadow_sampler,
+                programs: Some((plain, ground)),
+            })
         }
     }
 
-    /// The sample count the device has for `samples` asked (0 = none): itself, else the other
-    /// multisampled one it has, else single sampled.
     fn sample_count(&self, samples: u32) -> vk::SampleCountFlags {
-        let (asked, other) = match samples {
-            0 | 1 => return vk::SampleCountFlags::TYPE_1,
-            2 => (vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4),
-            _ => (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2),
-        };
-        [asked, other].into_iter().find(|s| self.samples.contains(*s)).unwrap_or(vk::SampleCountFlags::TYPE_1)
+        sample_count(self.samples, samples)
     }
+}
 
-    /// The pipeline for a pass: its sample count, blended or not, its cull mode.
-    fn pipeline(&mut self, msaa: vk::SampleCountFlags, blend: bool, cull: vk::CullModeFlags) -> Option<vk::Pipeline> {
-        let key = (msaa.as_raw(), blend, cull.as_raw() as i32);
-        if let Some(p) = self.pipelines.get(&key) {
-            return Some(*p);
-        }
-        let entry = c"main";
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.shaders[0]).name(entry),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(self.shaders[1]).name(entry),
-        ];
-        let strides = [12u32, 12, 8, 16, 16, 12];
-        let formats = [
-            vk::Format::R32G32B32_SFLOAT,
-            vk::Format::R32G32B32_SFLOAT,
-            vk::Format::R32G32_SFLOAT,
-            vk::Format::R32G32B32A32_SFLOAT,
-            vk::Format::R32G32B32A32_SFLOAT,
-            vk::Format::R32G32B32_SFLOAT,
-        ];
-        let bindings: Vec<_> = (0..6).map(|i| vk::VertexInputBindingDescription { binding: i, stride: strides[i as usize], input_rate: vk::VertexInputRate::VERTEX }).collect();
-        let attributes: Vec<_> = (0..6).map(|i| vk::VertexInputAttributeDescription { location: i, binding: i, format: formats[i as usize], offset: 0 }).collect();
-        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(cull)
-            .front_face(vk::FrontFace::CLOCKWISE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(!blend).depth_compare_op(vk::CompareOp::LESS);
-        let attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(blend)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&input)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth)
-            .color_blend_state(&blending)
-            .dynamic_state(&dynamic)
-            .layout(self.pipeline_layout)
-            .render_pass(self.passes[pass_index(msaa)])];
-        // SAFETY: valid descriptions on the live device; the cache is used by this owner only.
-        let pipeline = unsafe { self.device.create_graphics_pipelines(self.cache, &info, None) }
-            .map_err(|(_, e)| eprintln!("SkiaModel3D pipeline: {e}"))
-            .ok()?[0];
-        self.pipelines.insert(key, pipeline);
-        Some(pipeline)
-    }
+/// The sample count the device has (`have`) for `asked` (0 = none): itself, else the other
+/// multisampled one it has, else single sampled.
+fn sample_count(have: vk::SampleCountFlags, asked: u32) -> vk::SampleCountFlags {
+    let (asked, other) = match asked {
+        0 | 1 => return vk::SampleCountFlags::TYPE_1,
+        2 => (vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4),
+        _ => (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2),
+    };
+    [asked, other].into_iter().find(|s| have.contains(*s)).unwrap_or(vk::SampleCountFlags::TYPE_1)
 }
 
 static START: std::sync::Once = std::sync::Once::new();
@@ -814,9 +1075,9 @@ static STARTED: std::sync::Mutex<Option<std::thread::JoinHandle<Option<Prepared>
 // SAFETY: plain Vulkan handles and the device's function table, used by one thread at a time.
 unsafe impl Send for Prepared {}
 
-/// Builds the shaders, render passes and every pipeline on a thread of its own as soon as a 3D
-/// control exists and the host made its Vulkan context, before anything is drawn (as games compile
-/// their shaders while loading). Once per process.
+/// Builds the render passes, the programs and their pipelines on a thread of its own as soon as a
+/// 3D control exists and the host made its Vulkan context, before anything is drawn (as games
+/// compile their shaders while loading). Once per process.
 pub(in super::super) fn start_program() {
     let Some(handles) = Gpu::last_vulkan_handles() else { return };
     START.call_once(|| {
@@ -841,10 +1102,16 @@ impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: nothing of this context is used after it goes; the device finishes first.
         unsafe {
-            let _ = self.prep.device.device_wait_idle();
+            let device = self.prep.dev.device.clone();
+            let _ = device.device_wait_idle();
             let retired: Vec<_> = self.retired.borrow_mut().drain(..).collect();
-            for (_, parts) in &retired {
-                self.free_parts(parts);
+            for (_, images, frames) in &retired {
+                for f in frames {
+                    device.destroy_framebuffer(*f, None);
+                }
+                for i in images {
+                    self.free_image(i);
+                }
             }
             let models: Vec<_> = self.models.drain().map(|(_, (_, model))| model).collect();
             for model in models {
@@ -855,43 +1122,227 @@ impl Drop for Context {
                     self.free_buffer(&p.indices);
                 }
                 for t in model.textures.iter().flatten() {
-                    self.free_image(&t.img);
+                    self.free_image(t);
                 }
             }
-            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).collect();
+            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).chain(self.color_textures.drain().map(|(_, t)| t)).collect();
             for t in images {
-                self.free_image(&t.img);
+                self.free_image(&t);
             }
-            self.free_image(&self.blank.img);
+            self.free_image(&self.blank);
+            self.free_image(&self.blank_depth);
             for s in &self.slots {
-                self.prep.device.destroy_fence(s.fence, None);
+                device.destroy_fence(s.fence, None);
                 self.free_buffer(&s.uniforms);
-            }
-            self.prep.device.destroy_command_pool(self.pool, None);
-            for p in self.prep.pipelines.values() {
-                self.prep.device.destroy_pipeline(*p, None);
-            }
-            for pass in self.prep.passes {
-                if pass != vk::RenderPass::null() {
-                    self.prep.device.destroy_render_pass(pass, None);
+                for pool in &s.pools {
+                    device.destroy_descriptor_pool(*pool, None);
                 }
             }
-            for pool in &self.descriptor_pools {
-                self.prep.device.destroy_descriptor_pool(*pool, None);
+            for pool in &self.uniform_pools {
+                device.destroy_descriptor_pool(*pool, None);
             }
-            self.prep.device.destroy_sampler(self.prep.sampler, None);
-            self.prep.device.destroy_pipeline_cache(self.prep.cache, None);
-            for m in self.prep.shaders {
-                self.prep.device.destroy_shader_module(m, None);
+            device.destroy_command_pool(self.pool, None);
+            // ponytail: a program still building when its context goes is left to its thread.
+            for p in self.programs.values().flatten().chain([&self.plain, &self.ground]) {
+                p.free(&device);
             }
-            self.prep.device.destroy_pipeline_layout(self.prep.pipeline_layout, None);
-            self.prep.device.destroy_descriptor_set_layout(self.prep.texture_layout, None);
-            self.prep.device.destroy_descriptor_set_layout(self.prep.frame_layout, None);
+            for pass in self.prep.dev.passes.into_iter().chain([self.prep.dev.shadow_pass]) {
+                if pass != vk::RenderPass::null() {
+                    device.destroy_render_pass(pass, None);
+                }
+            }
+            for s in [self.prep.sampler, self.prep.child_sampler, self.prep.shadow_sampler] {
+                device.destroy_sampler(s, None);
+            }
+            device.destroy_pipeline_cache(self.prep.dev.cache, None);
+            device.destroy_descriptor_set_layout(self.prep.dev.uniforms_layout, None);
         }
     }
 }
 
-/// Draws the objects into the control's image in one pass and hands it to Skia.
+/// The program of these slots compiled ahead of the frame that first draws it (`super::prepare_slots`).
+pub(in super::super) fn prepare_slots(gpu: &Gpu, slots: &Slots) {
+    let epoch = gpu.epoch();
+    CONTEXT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            *slot = Context::new(gpu, epoch);
+        }
+        if let Some(context) = slot.as_mut() {
+            context.poll();
+            context.request(slots);
+        }
+    });
+}
+
+/// Whether this thread draws 3D with Vulkan (a context exists).
+pub(in super::super) fn active() -> bool {
+    CONTEXT.with_borrow(|c| c.is_some())
+}
+
+/// The program of these slots (`super::slots_state`).
+pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
+    CONTEXT.with_borrow(|c| match c {
+        None => Some(Ok(())),
+        Some(_) if slots.is_empty() => Some(Ok(())),
+        Some(c) => c.programs.get(slots).map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
+    })
+}
+
+/// See `super::waiting`.
+pub(in super::super) fn waiting() -> bool {
+    WAITING.get()
+}
+
+/// Writes a GL uniform into a program's blocks (each stage that declares it).
+fn put(p: &Program, vs: &mut [u8], fs: &mut [u8], name: &str, values: &[f32]) {
+    if let Some(m) = p.blocks[VS_BLOCK].get(name) {
+        vk_glsl::write(vs, m, values);
+    }
+    if let Some(m) = p.blocks[FS_BLOCK].get(name) {
+        vk_glsl::write(fs, m, values);
+    }
+}
+
+/// Appends `data` to the staging bytes at the next offset a uniform buffer may be bound at.
+fn push(staging: &mut Vec<u8>, data: &[u8], align_to: u64) -> u32 {
+    let at = align(staging.len() as u64, align_to) as usize;
+    staging.resize(at, 0);
+    staging.extend_from_slice(data);
+    at as u32
+}
+
+/// One pass of a draw: into the frame (`map` = None) or into the shadow map of caster `map`.
+struct Render {
+    view_proj: Mat4,
+    /// GL's `u_pick`: 0 the frame, 3 a shadow map.
+    pick: i32,
+    outline: bool,
+    blend: bool,
+    map: Option<usize>,
+}
+
+/// One surface drawn: its program, pipeline state, uniform offsets, textures and buffers.
+struct Draw<'a> {
+    program: Rc<Program>,
+    /// The shadow map it draws into (`None` = the frame).
+    map: Option<usize>,
+    pass: Pass,
+    blend: bool,
+    cull: vk::CullModeFlags,
+    offsets: [u32; 3],
+    /// Its textures: `(view, layout, sampler)` per texture of the program, in its order.
+    textures: std::ops::Range<usize>,
+    mesh: Option<&'a Primitive>,
+    /// The floor's corners: their offset in the slot's buffer.
+    corners: u32,
+}
+
+/// Records the frame into a free slot and submits it: the shadow maps to draw (`maps`), then the
+/// control's frame; `staging` = the draws' uniforms, `bytes` = the room they need.
+#[allow(clippy::too_many_arguments)]
+fn record(context: &mut Context, t: &Target, draws: &[Draw], images: &[vk::DescriptorImageInfo], staging: &[u8], bytes: u64, maps: usize, samples: vk::SampleCountFlags) -> Option<()> {
+    let index = context.slot(bytes)?;
+    // SAFETY: the slot's buffer holds at least `bytes` >= `staging.len()`; the GPU finished with it.
+    unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), context.slots[index].uniforms.mapped, staging.len()) };
+    // Each draw's textures (set 1); a draw with the same program and textures as the one before
+    // keeps its set.
+    let same = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| {
+        a.len() == b.len() && images[a.clone()].iter().zip(&images[b.clone()]).all(|(x, y)| x.image_view == y.image_view && x.sampler == y.sampler && x.image_layout == y.image_layout)
+    };
+    let mut sets: Vec<vk::DescriptorSet> = Vec::with_capacity(draws.len());
+    for (k, d) in draws.iter().enumerate() {
+        if d.program.textures.is_empty() {
+            sets.push(vk::DescriptorSet::null());
+            continue;
+        }
+        if k > 0 && Rc::ptr_eq(&draws[k - 1].program, &d.program) && same(&draws[k - 1].textures, &d.textures) {
+            sets.push(sets[k - 1]);
+            continue;
+        }
+        let set = context.texture_set(index, d.program.set_layout)?;
+        let writes: Vec<vk::WriteDescriptorSet> = d
+            .program
+            .textures
+            .iter()
+            .enumerate()
+            .flat_map(|(i, x)| {
+                let at = d.textures.start + 2 * i;
+                [
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(x.binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&images[at])),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(x.binding + 1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(std::slice::from_ref(&images[at + 1])),
+                ]
+            })
+            .collect();
+        // SAFETY: a new set of the slot's pools, not in use.
+        unsafe { context.device().update_descriptor_sets(&writes, &[]) };
+        sets.push(set);
+    }
+    let c = &*context;
+    let device = c.device();
+    let slot = &c.slots[index];
+    let commands = slot.commands;
+    // SAFETY: recording into a finished, reset slot; every object used lives in the context or the
+    // target until the slot's fence signals.
+    unsafe {
+        device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).ok()?;
+        device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
+        let draw_all = |map: Option<usize>| {
+            let mut bound = vk::Pipeline::null();
+            for (d, set) in draws.iter().zip(&sets).filter(|(d, _)| d.map == map) {
+                let Some(pipeline) = d.program.pipeline(&c.prep.dev, d.pass, d.blend, d.cull) else { continue };
+                if pipeline != bound {
+                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    bound = pipeline;
+                }
+                device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, d.program.layout, 0, &[slot.set], &d.offsets);
+                if *set != vk::DescriptorSet::null() {
+                    device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, d.program.layout, 1, &[*set], &[]);
+                }
+                match d.mesh {
+                    Some(p) => {
+                        let buffers: Vec<vk::Buffer> = p.vertices.iter().map(|b| b.buffer).collect();
+                        device.cmd_bind_vertex_buffers(commands, 0, &buffers, &[0; STREAMS]);
+                        device.cmd_bind_index_buffer(commands, p.indices.buffer, 0, vk::IndexType::UINT32);
+                        device.cmd_draw_indexed(commands, p.count, 1, 0, 0, 0);
+                    }
+                    None => {
+                        device.cmd_bind_vertex_buffers(commands, 0, &[slot.uniforms.buffer], &[d.corners as u64]);
+                        device.cmd_draw(commands, 4, 1, 0, 0);
+                    }
+                }
+            }
+        };
+        let begin = |pass: vk::RenderPass, frame: vk::Framebuffer, size: ISize, clear: &[vk::ClearValue]| {
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: size.width as u32, height: size.height as u32 } };
+            let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(frame).render_area(area).clear_values(clear);
+            device.cmd_begin_render_pass(commands, &info, vk::SubpassContents::INLINE);
+            device.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: size.width as f32, height: size.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            device.cmd_set_scissor(commands, 0, &[area]);
+        };
+        let depth = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
+        let color = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } };
+        for (k, (_, frame)) in t.shadow_maps.iter().enumerate().take(maps) {
+            begin(c.prep.dev.shadow_pass, *frame, ISize::new(t.shadow_size, t.shadow_size), &[depth]);
+            draw_all(Some(k));
+            device.cmd_end_render_pass(commands);
+        }
+        let msaa = samples != vk::SampleCountFlags::TYPE_1;
+        begin(c.prep.dev.passes[pass_index(samples)], t.framebuffer, t.size, &[color, depth, color][..if msaa { 3 } else { 2 }]);
+        draw_all(None);
+        device.cmd_end_render_pass(commands);
+        device.end_command_buffer(commands).ok()?;
+        let list = [commands];
+        let submit = [vk::SubmitInfo::default().command_buffers(&list)];
+        device.queue_submit(c.prep.queue, &submit, slot.fence).ok()?;
+    }
+    context.slots[index].busy = true;
+    Some(())
+}
+
+/// Draws the objects into the control's image (after their shadow maps) and hands it to Skia.
 pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
     if size.width <= 0 || size.height <= 0 {
         return None;
@@ -909,153 +1360,266 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         let context = slot.as_mut()?;
         context.free_retired(completed);
-        for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
-            context.material_image(image);
+        context.poll();
+        let shaders = &style.shaders;
+        context.request(shaders.slots);
+        for m in items.iter().flat_map(|item| item.materials.iter().filter(|m| !m.shaders.is_empty())) {
+            context.request(&shaders.slots.with(&m.shaders));
         }
-        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
-        context.target(target, size, style.samples, serial)?;
-        let frame_target = target.as_mut()?;
-        frame_target.serial = serial;
-        let parts = frame_target.parts.as_ref()?;
-        let msaa = parts.msaa.is_some();
-        let samples = parts.samples;
-
-        // The uniforms of this draw: the frame of each pass, then the joints of each skinned node.
-        let passes: &[(bool, bool)] = if style.outline > 0.0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
-        let frame_step = align(FRAME_BYTES, context.prep.uniform_align);
-        let joint_step = align(JOINT_BYTES, context.prep.uniform_align);
-        let skinned: Vec<(usize, usize)> = items
-            .iter()
-            .enumerate()
-            .flat_map(|(o, item)| item.scene.nodes.iter().enumerate().filter(|(_, n)| n.mesh.is_some() && n.skin.is_some()).map(move |(i, _)| (o, i)))
-            .collect();
-        let bytes_needed = frame_step * passes.len() as u64 + joint_step * (skinned.len() as u64 + 1);
-        let index = context.slot(bytes_needed)?;
-        let (commands, uniforms, set, fence) = {
-            let s = &context.slots[index];
-            (s.commands, s.uniforms.mapped, s.set, s.fence)
-        };
-        let light = Vec3::new(0.4, 0.8, 0.6).normalize();
-        let mut frame = Frame {
-            view_proj: view_proj.to_cols_array(),
-            eye: super::eye(view_proj).to_array(),
-            light: light.extend(0.0).to_array(),
-            outline_color: style.outline_color,
-            viewport: [size.width as f32, size.height as f32],
-            outline: 0.0,
-            look: style.look as i32,
-            outline_pass: 0,
-            _pad: [0; 3],
-        };
-        // SAFETY (writes below): inside the slot's mapping, which holds `bytes_needed`.
-        let write = |offset: u64, data: &[u8]| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), uniforms.add(offset as usize), data.len()) };
-        for (p, &(outline_pass, _)) in passes.iter().enumerate() {
-            frame.outline = if outline_pass { style.outline } else { 0.0 };
-            frame.outline_pass = outline_pass as i32;
-            write(frame_step * p as u64, bytes(std::slice::from_ref(&frame)));
+        for image in shaders.images.iter().map(|(_, i)| i).chain(items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref()))) {
+            context.image_texture(image);
         }
-        let joints_base = frame_step * passes.len() as u64;
-        // The joints of the first offset: identity, for the draws that are not skinned.
-        let identity = vec![Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
-        write(joints_base, bytes(&identity));
-        let mut joint_offsets: HashMap<(usize, usize), u64> = HashMap::new();
-        for (k, &(o, i)) in skinned.iter().enumerate() {
-            let item = &items[o];
-            let Some(skin) = item.scene.nodes[i].skin.and_then(|s| item.scene.skins.get(s)) else { continue };
-            let mut matrices = identity.clone();
-            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                matrices[j] = (item.pose[*joint] * *ibm).to_cols_array();
-            }
-            let offset = joints_base + joint_step * (k as u64 + 1);
-            write(offset, bytes(&matrices));
-            joint_offsets.insert((o, i), offset);
-        }
-
-        let device = context.prep.device.clone();
-        // SAFETY: recording into a finished, reset slot; every object used lives in the context or
-        // the target until the slot's fence signals.
-        unsafe {
-            device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).ok()?;
-            device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
-            let clear = [
-                vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } },
-                vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } },
-                vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } },
-            ];
-            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: size.width as u32, height: size.height as u32 } };
-            let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(context.prep.passes[pass_index(samples)])
-                .framebuffer(parts.framebuffer)
-                .render_area(area)
-                .clear_values(&clear[..if msaa { 3 } else { 2 }]);
-            device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
-            device.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: size.width as f32, height: size.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
-            device.cmd_set_scissor(commands, 0, &[area]);
-            let layout = context.prep.pipeline_layout;
-            for (p, &(outline_pass, pass_blend)) in passes.iter().enumerate() {
-                let mut bound: Option<vk::Pipeline> = None;
-                for (o, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
-                    let scene = item.scene;
-                    for (i, node) in scene.nodes.iter().enumerate() {
-                        let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
-                        if item.hidden.get(i).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        let skin = node.skin.and_then(|s| scene.skins.get(s));
-                        // A skinned mesh is placed by its joints only (glTF ignores its node's
-                        // transform); the object's place is in the joints' world matrices.
-                        let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
-                        let joints = joint_offsets.get(&(o, i)).copied().unwrap_or(joints_base);
-                        let offsets = [(frame_step * p as u64) as u32, joints as u32];
-                        device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, layout, 1, &[set], &offsets);
-                        for (prim, gpu_p) in scene.meshes[m].iter().zip(primitives) {
-                            let Some(gpu_p) = gpu_p else { continue };
-                            let material = prim.material.and_then(|i| scene.materials.get(i));
-                            let changed = prim.material.and_then(|i| item.materials.get(i));
-                            if changed.is_some_and(|c| c.hidden) || material.is_some_and(|m| m.blend) != pass_blend {
-                                continue;
-                            }
-                            let texture: Option<vk::DescriptorSet> = match changed.and_then(|c| c.image.as_ref()) {
-                                Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| e.1.set),
-                                None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)).and_then(Option::as_ref).map(|t| t.set),
-                            };
-                            let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
-                                (true, _) => vk::CullModeFlags::FRONT,
-                                (false, true) => vk::CullModeFlags::NONE,
-                                (false, false) => vk::CullModeFlags::BACK,
-                            };
-                            let Some(pipeline) = context.prep.pipeline(samples, pass_blend, cull) else { continue };
-                            if bound != Some(pipeline) {
-                                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                                bound = Some(pipeline);
-                            }
-                            let object = Object {
-                                model: model.to_cols_array(),
-                                color: changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color)),
-                                rough: changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)),
-                                skinned: (skin.is_some() && !prim.joints.is_empty()) as i32,
-                                textured: texture.is_some() as i32,
-                                _pad: 0,
-                            };
-                            device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes(std::slice::from_ref(&object)));
-                            let texture_set = texture.unwrap_or(context.blank.set);
-                            device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[texture_set], &[]);
-                            let buffers: Vec<vk::Buffer> = gpu_p.vertices.iter().map(|b| b.buffer).collect();
-                            device.cmd_bind_vertex_buffers(commands, 0, &buffers, &[0; 6]);
-                            device.cmd_bind_index_buffer(commands, gpu_p.indices.buffer, 0, vk::IndexType::UINT32);
-                            device.cmd_draw_indexed(commands, gpu_p.count, 1, 0, 0, 0);
-                        }
+        // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
+        let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+        if reads_image(shaders.slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+            for item in items {
+                let colors = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color));
+                for color in colors.chain([[0.8, 0.8, 0.8, 1.0]]) {
+                    let key = super::gl::srgb8(color);
+                    if !context.color_textures.contains_key(&key)
+                        && let Some(t) = context.texture(&(key.to_vec(), 1, 1))
+                    {
+                        context.color_textures.insert(key, t);
                     }
                 }
             }
-            device.cmd_end_render_pass(commands);
-            device.end_command_buffer(commands).ok()?;
-            let list = [commands];
-            let submit = [vk::SubmitInfo::default().command_buffers(&list)];
-            device.queue_submit(context.prep.queue, &submit, fence).ok()?;
         }
-        context.slots[index].busy = true;
-        Some(parts.color.image)
+        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
+        context.target(target, size, style.samples, serial)?;
+        let t = target.as_mut()?;
+        t.serial = serial;
+        let samples = t.samples;
+
+        // Objects whose programs are still being built are left out until they are.
+        let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
+        let all_wait = building(shaders.slots);
+        let waiting: Vec<bool> = items.iter().map(|item| all_wait || item.materials.iter().any(|m| !m.shaders.is_empty() && building(&shaders.slots.with(&m.shaders)))).collect();
+        WAITING.set(waiting.contains(&true));
+        let program_of = |s: &Slots| -> Option<Rc<Program>> {
+            match s.is_empty() {
+                true => Some(context.plain.clone()),
+                false => context.programs.get(s).and_then(|p| p.as_ref().ok()).cloned(),
+            }
+        };
+
+        // Shadows: per casting light a depth map, drawn again only when what it shows changed.
+        let shadows: Option<&Shadows> = style.shadows.as_ref().filter(|s| !s.casters.is_empty());
+        let casters = shadows.map_or(&[][..], |s| &s.casters[..]);
+        let mut draw_maps = false;
+        if let Some(s) = shadows {
+            context.shadow_maps(t, casters.len().min(MAX_CASTERS), s.map)?;
+            let moving = |s: &Slots| s.get(Slot::Movement).is_some() || s.get(Slot::Alpha).is_some();
+            let still = !moving(shaders.slots) && items.iter().all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
+            let key = still.then(|| super::gl::shadow_key(casters, items, &waiting));
+            draw_maps = key.is_none() || key != t.shadow_key;
+            t.shadow_key = key;
+        }
+        let mut renders: Vec<Render> = Vec::new();
+        if draw_maps {
+            for (k, c) in casters.iter().enumerate().take(MAX_CASTERS) {
+                renders.push(Render { view_proj: c.view_proj, pick: 3, outline: false, blend: false, map: Some(k) });
+            }
+        }
+        if style.outline > 0.0 {
+            renders.push(Render { view_proj, pick: 0, outline: true, blend: false, map: None });
+        }
+        renders.push(Render { view_proj, pick: 0, outline: false, blend: false, map: None });
+        renders.push(Render { view_proj, pick: 0, outline: false, blend: true, map: None });
+
+        // The uniforms of every surface, written into `staging`; the joints of each skinned node once.
+        let align_to = context.prep.uniform_align;
+        let mut staging = std::mem::take(&mut context.staging);
+        staging.clear();
+        let identity = vec![Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
+        let no_joints = push(&mut staging, bytes(&identity), align_to);
+        let mut joint_offsets: HashMap<(usize, usize), u32> = HashMap::new();
+        for (o, item) in items.iter().enumerate() {
+            for (i, node) in item.scene.nodes.iter().enumerate() {
+                let Some(skin) = node.skin.and_then(|s| item.scene.skins.get(s)).filter(|_| node.mesh.is_some()) else { continue };
+                let mut matrices = identity.clone();
+                for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
+                    matrices[j] = (item.pose[*joint] * *ibm).to_cols_array();
+                }
+                joint_offsets.insert((o, i), push(&mut staging, bytes(&matrices), align_to));
+            }
+        }
+        let light = Vec3::from(super::OWN_LIGHT).normalize().to_array();
+        let eye = super::eye(view_proj).to_array();
+        let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
+        let (fog, fog_color, fog_range) = match style.fog {
+            crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
+            crate::Fog::Linear { color, near, far } => (1, lin(color), [near, far]),
+            crate::Fog::Exp2 { color, density } => (2, lin(color), [density, 0.0]),
+        };
+        let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
+        let shadow_values = |p: &Program, vs: &mut [u8], fs: &mut [u8], on: bool| {
+            put(p, vs, fs, "u_shadow_count", &[if on { casters.len().min(MAX_CASTERS) as f32 } else { 0.0 }]);
+            if let (true, Some(s)) = (on, shadows) {
+                let vp: Vec<f32> = casters.iter().flat_map(|c| c.view_proj.to_cols_array()).collect();
+                put(p, vs, fs, "u_shadow_vp", &vp);
+                put(p, vs, fs, "u_shadow_light", &casters.iter().map(|c| c.light as f32).collect::<Vec<_>>());
+                put(p, vs, fs, "u_shadow_bias", &casters.iter().map(|c| c.bias).collect::<Vec<_>>());
+                put(p, vs, fs, "u_shadow_soft", &[s.soft]);
+            }
+        };
+        // What a program reads for one pass (GL's `use_program`), made once per program and pass.
+        let template = |p: &Program, r: &Render| -> (Vec<u8>, Vec<u8>) {
+            let mut vs = vec![0u8; p.blocks[VS_BLOCK].size as usize];
+            let mut fs = vec![0u8; p.blocks[FS_BLOCK].size as usize];
+            let mut set = |name: &str, v: &[f32]| put(p, &mut vs, &mut fs, name, v);
+            set("u_pick", &[r.pick as f32]);
+            set("u_outline_pass", &[r.outline as i32 as f32]);
+            set("u_outline", &[if r.outline { style.outline } else { 0.0 }]);
+            set("u_view_proj", &r.view_proj.to_cols_array());
+            set("u_light", &light);
+            set("u_eye", &eye);
+            set("u_look", &[style.look as i32 as f32]);
+            set("u_tone", &[(style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32]);
+            set("u_exposure", &[style.tone.1]);
+            set("u_fog", &[fog as f32]);
+            set("u_fog_color", &fog_color);
+            set("u_fog_range", &fog_range);
+            set("u_viewport", &[size.width as f32, size.height as f32]);
+            set("u_outline_color", &style.outline_color);
+            set("u_shader_size", &shaders.size);
+            set("iTime", &[shaders.time]);
+            set("iResolution", &shaders.size);
+            set("iImageResolution", &image_size);
+            set("iOffset", &[0.0, 0.0]);
+            for (name, v) in shaders.uniforms.iter().filter(|(n, _)| !STANDARD.contains(&n.as_str())) {
+                set(name, v);
+            }
+            shadow_values(p, &mut vs, &mut fs, r.pick == 0);
+            (vs, fs)
+        };
+        let mut templates: HashMap<(usize, usize), (Vec<u8>, Vec<u8>)> = HashMap::new();
+        let mut images: Vec<vk::DescriptorImageInfo> = Vec::new();
+        let mut draws: Vec<Draw> = Vec::new();
+        let blank = (context.blank.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let read_only_depth = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        let shadow_view = |k: usize| t.shadow_maps.get(k).filter(|_| k < casters.len()).map_or(context.blank_depth.view, |m| m.0.view);
+        let view_of = |image: &Texture3D| context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| e.1.view);
+        for (r, render) in renders.iter().enumerate() {
+            for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
+                if waiting[n] {
+                    continue;
+                }
+                let scene = item.scene;
+                for (i, node) in scene.nodes.iter().enumerate() {
+                    let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
+                    if item.hidden.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let skin = node.skin.and_then(|s| scene.skins.get(s));
+                    // A skinned mesh is placed by its joints only (glTF ignores its node's
+                    // transform); the object's place is in the joints' world matrices.
+                    let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
+                    let joints = joint_offsets.get(&(n, i)).copied().unwrap_or(no_joints);
+                    for (prim, gpu_p) in scene.meshes[m].iter().zip(primitives) {
+                        let Some(gpu_p) = gpu_p else { continue };
+                        let material = prim.material.and_then(|i| scene.materials.get(i));
+                        let changed = prim.material.and_then(|i| item.materials.get(i));
+                        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| shaders.slots.with(&c.shaders));
+                        let Some(program) = program_of(own.as_ref().unwrap_or(shaders.slots)) else { continue };
+                        let blend = material.is_some_and(|m| m.blend) || program.blend;
+                        if changed.is_some_and(|c| c.hidden) || blend != render.blend {
+                            continue;
+                        }
+                        let cull = match (render.outline, material.is_some_and(|m| m.double_sided)) {
+                            (true, _) => vk::CullModeFlags::FRONT,
+                            (false, true) => vk::CullModeFlags::NONE,
+                            (false, false) => vk::CullModeFlags::BACK,
+                        };
+                        let key = (Rc::as_ptr(&program) as usize, r);
+                        let (mut vs, mut fs) = templates.entry(key).or_insert_with(|| template(&program, render)).clone();
+                        let mut set = |name: &str, v: &[f32]| put(&program, &mut vs, &mut fs, name, v);
+                        let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
+                        let texture = match changed.and_then(|c| c.image.as_ref()) {
+                            Some(image) => view_of(image),
+                            None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)).and_then(Option::as_ref).map(|t| t.view),
+                        };
+                        let maps = material.map_or_else(Default::default, |m| m.maps);
+                        let map_view = |image: Option<usize>| image.and_then(|i| gpu_model.textures.get(i)).and_then(Option::as_ref).map(|t| t.view);
+                        let map_views = [map_view(maps.normal.map(|n| n.0)), map_view(maps.metal_rough), map_view(maps.emissive_map), map_view(maps.occlusion.map(|o| o.0))];
+                        let on = if render.pick == 0 { map_views.iter().enumerate().fold(0, |bits, (k, v)| bits | ((v.is_some() as i32) << k)) } else { 0 };
+                        set("u_model", &model.to_cols_array());
+                        set("u_color", &color);
+                        set("u_rough", &[changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness))]);
+                        set("u_maps", &[on as f32]);
+                        set("u_normal_scale", &[maps.normal.map_or(1.0, |n| n.1)]);
+                        set("u_metal", &[maps.metallic]);
+                        set("u_emissive", &maps.emissive);
+                        set("u_occlusion_strength", &[maps.occlusion.map_or(1.0, |o| o.1)]);
+                        set("u_textured", &[texture.is_some() as i32 as f32]);
+                        set("u_skinned", &[(skin.is_some() && !prim.joints.is_empty()) as i32 as f32]);
+                        set("iMouse", &item.mouse);
+                        set("u_field", &item.field.to_cols_array());
+                        set("iMaterialIndex", &[prim.material.map_or(-1.0, |m| m as f32)]);
+                        let material_image_size = match changed.and_then(|c| c.image.as_ref()) {
+                            Some(image) => (image.0.1, image.0.2),
+                            None => material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
+                        };
+                        set("iMaterialImageResolution", &[material_image_size.0 as f32, material_image_size.1 as f32]);
+                        let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), joints];
+                        // The textures the program declares, from what this surface has.
+                        let start = images.len();
+                        for x in &program.textures {
+                            let (view, layout, sampler) = match x.name.as_str() {
+                                "u_texture" => (texture.unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_normal_map" => (map_views[0].unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_occlusion_map" => (map_views[3].unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_shadow0" => (if render.map.is_none() { shadow_view(0) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
+                                "u_shadow1" => (if render.map.is_none() { shadow_view(1) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
+                                "iMaterialImage" => {
+                                    let own = texture.or_else(|| context.color_textures.get(&super::gl::srgb8(color)).map(|t| t.view));
+                                    (own.unwrap_or(blank.0), blank.1, context.prep.child_sampler)
+                                }
+                                name => {
+                                    let child = shaders.images.iter().find(|(n, _)| n == name).and_then(|(_, i)| view_of(i));
+                                    (child.unwrap_or(blank.0), blank.1, context.prep.child_sampler)
+                                }
+                            };
+                            images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(layout));
+                            images.push(vk::DescriptorImageInfo::default().sampler(sampler));
+                        }
+                        let pass = if render.map.is_some() { Pass::Shadow } else { Pass::Main(samples.as_raw()) };
+                        draws.push(Draw { program, map: render.map, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0 });
+                    }
+                }
+            }
+        }
+        // The floor showing the shadows, over what is drawn, under nothing that stands on it.
+        if let Some(s) = shadows.filter(|s| s.ground > 0.0) {
+            let g = context.ground.clone();
+            let mut vs = vec![0u8; g.blocks[VS_BLOCK].size as usize];
+            let mut fs = vec![0u8; g.blocks[FS_BLOCK].size as usize];
+            put(&g, &mut vs, &mut fs, "u_view_proj", &view_proj.to_cols_array());
+            put(&g, &mut vs, &mut fs, "u_ground_to_world", &s.ground_to_world.to_cols_array());
+            put(&g, &mut vs, &mut fs, "u_ground", &[s.ground]);
+            shadow_values(&g, &mut vs, &mut fs, true);
+            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            // GL's fan 0 1 2 3 as a strip.
+            let q = &s.ground_quad;
+            let corners: Vec<f32> = [q[0], q[1], q[3], q[2]].iter().flat_map(|v| v.to_array()).collect();
+            let corners = push(&mut staging, bytes(&corners), 16);
+            let start = images.len();
+            for x in &g.textures {
+                let k = if x.name == "u_shadow1" { 1 } else { 0 };
+                images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
+                images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
+            }
+            draws.push(Draw { program: g, map: None, pass: Pass::Ground(samples.as_raw()), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+        }
+        // Room for the last block's whole bound range.
+        let bytes_needed = staging.len() as u64 + BLOCK_RANGE.max(JOINT_BYTES);
+
+        let maps = if draw_maps { t.shadow_maps.len().min(casters.len()) } else { 0 };
+        let recorded = record(context, t, &draws, &images, &staging, bytes_needed, maps, samples);
+        context.staging = staging;
+        recorded?;
+        Some(t.color)
     })?;
     // SAFETY: the image is the control's, of Skia's device, in SHADER_READ_ONLY_OPTIMAL after the
     // render pass submitted above on Skia's queue; it lives until the GPU finished this frame.

@@ -219,7 +219,7 @@ pub(super) struct Shaders<'a> {
 pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     #[cfg(target_os = "android")]
     if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
-        return;
+        return vulkan::prepare_slots(gpu, slots);
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     gl::prepare_slots(gpu, slots);
@@ -230,6 +230,10 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
 /// The program of these slots on this GPU context: `None` = not built yet, `Some(Err)` = why it
 /// did not compile. Backends without slots have nothing to build: `Some(Ok)`.
 pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
+    #[cfg(target_os = "android")]
+    if vulkan::active() {
+        return vulkan::slots_state(slots);
+    }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     return gl::slots_state(slots);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -238,6 +242,10 @@ pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
 
 /// The last `draw` left objects out: their programs are still being built on the GL worker.
 pub(super) fn waiting() -> bool {
+    #[cfg(target_os = "android")]
+    if vulkan::active() {
+        return vulkan::waiting();
+    }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     return gl::WAITING.get();
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -277,6 +285,9 @@ pub(super) use android::{Target, draw, start_program};
 
 #[cfg(target_os = "android")]
 mod vulkan;
+
+#[cfg(any(target_os = "android", test))]
+mod vk_glsl;
 
 /// Android draws with whichever API the host made its context with: Vulkan, or GL ES.
 #[cfg(target_os = "android")]
@@ -462,7 +473,7 @@ float dui_light_shadow(int light, highp vec3 fp, vec3 fn) {
 
     /// The floor under a control's objects that shows only their shadows (`Shadows::ground`):
     /// field-space corners in, black out as dark as the shadow there.
-    const GROUND_VS: &str = "#version 300 es
+    pub(super) const GROUND_VS: &str = "#version 300 es
 layout(location=0) in vec3 a_pos;
 uniform mat4 u_view_proj;
 uniform mat4 u_ground_to_world;
@@ -472,7 +483,7 @@ void main() {
     gl_Position = u_view_proj * (u_ground_to_world * vec4(a_pos, 1.0));
 }";
 
-    const GROUND_FS: &str = concat!("#version 300 es
+    pub(super) const GROUND_FS: &str = concat!("#version 300 es
 precision highp float;
 in vec3 v_field;
 uniform float u_ground;
@@ -894,7 +905,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The pick's two pixels (see the FS) as what it found.
     /// A linear color as 8-bit sRGB (how images are stored), alpha as it is.
-    fn srgb8(c: [f32; 4]) -> [u8; 4] {
+    pub(super) fn srgb8(c: [f32; 4]) -> [u8; 4] {
         let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
         [e(c[0]), e(c[1]), e(c[2]), (c[3].clamp(0.0, 1.0) * 255.0).round() as u8]
     }
@@ -1514,11 +1525,18 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// The vertex and fragment sources of these slots, in the context's language, and the uniforms
     /// they declare.
     fn slot_sources(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
+        let (vs, fs, decls) = slot_texts(slots);
+        (source(&vs).into_owned(), source(&fs).into_owned(), decls)
+    }
+
+    /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
+    /// uniforms the slots declare. The Vulkan path draws from the same texts.
+    pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
         let mut decls = Vec::new();
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, &mut decls);
-        (source(&vs).into_owned(), source(&fs).into_owned(), decls)
+        (vs, fs, decls)
     }
 
     /// The program of these slots, built on the frame's context now.
@@ -1729,11 +1747,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
     }
 
-    /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
-    /// comparison per read), and the frame drawing into it.
     /// What the depth maps of `casters` show: the lights' matrices, and per object its scene, the
     /// places of its nodes, what is hidden and whether it waits for its programs.
-    fn shadow_key(casters: &[super::Caster], items: &[Item], waiting: &[bool]) -> u64 {
+    pub(super) fn shadow_key(casters: &[super::Caster], items: &[Item], waiting: &[bool]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h));
@@ -1748,6 +1764,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         h.finish()
     }
 
+    /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
+    /// comparison per read), and the frame drawing into it.
     fn shadow_map(size: i32) -> (u32, u32) {
         let depth = depth_texture(size);
         let mut frame = 0;
@@ -2542,5 +2560,52 @@ mod shadow_tests {
         assert_eq!(s.map, 2048);
         // The floor sits under the lowest point.
         assert!(s.ground_quad.iter().all(|v| v.z == 0.0));
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+mod vk_tests {
+    use super::super::shaders::{Slot, Slots};
+    use super::vk_glsl::{FS_BLOCK, JOINTS, VS_BLOCK, translate};
+
+    fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {
+        let mut s = Slots::default();
+        for (slot, text) in list {
+            s.0[*slot as usize] = Some((*text).into());
+        }
+        s.1 = lights;
+        s
+    }
+
+    #[test]
+    fn every_gl_program_translates_for_vulkan() {
+        let glow = "uniform float iTime;\nuniform float2 iResolution;\nuniform shader iImage1;\nhalf4 main(float2 p) { return iImage1.eval(p) * sin(iTime + p.x / iResolution.x); }";
+        let color = "uniform float3 uTint[2];\nuniform int uMode;\nuniform float3x3 uMat;\nhalf4 main(float2 p) { return half4(uMode == 1 ? uTint[1] : uMat * uTint[0], 1.0); }";
+        let image = "uniform shader iMaterialImage;\nuniform float2 iMaterialImageResolution;\nuniform float iMaterialIndex;\nhalf4 main(float2 p) { return iMaterialImage.eval(p) + iMaterialIndex / iMaterialImageResolution.x; }";
+        let normal = "uniform float3 iNormal;\nhalf4 main(float2 p) { return half4(normalize(iNormal + float3(sin(p.x), 0.0, 0.0)) * 0.5 + 0.5, 1.0); }";
+        let movement = "uniform float iTime;\nuniform float4 iMouse;\nuniform float3 iPosition;\nhalf4 main(float2 p) { return half4(0.0, 0.05 * sin(p.x * 20.0 + iTime) + iMouse.x + iPosition.y, 0.0, 1.0); }";
+        let alpha = "half4 main(float2 uv) { return half4(step(0.5, fract(uv.y * 6.0))); }";
+        let sets = [
+            slots(&[], false),
+            slots(&[], true),
+            slots(&[(Slot::Glow, glow)], false),
+            slots(&[(Slot::Glow, glow)], true),
+            slots(&[(Slot::Color, color), (Slot::Alpha, alpha)], true),
+            slots(&[(Slot::Color, image)], false),
+            slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true),
+        ];
+        for s in &sets {
+            let (vs, fs, _) = super::gl::slot_texts(s);
+            let t = translate(&vs, &fs).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            assert!(t.blocks[JOINTS].get("u_joints").is_some_and(|m| m.count == 64), "{s:?}");
+            assert!(t.blocks[VS_BLOCK].get("u_skinned").is_some_and(|m| m.int));
+            assert!(t.blocks[FS_BLOCK].get("u_color").is_some());
+            assert!(t.textures.iter().any(|x| x.name == "u_shadow1" && x.shadow));
+            if s.1 {
+                assert!(t.blocks[FS_BLOCK].members.keys().any(|k| k.starts_with("iLight")), "lights read their uniforms");
+            }
+        }
+        let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
+        assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
     }
 }
