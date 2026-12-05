@@ -522,6 +522,23 @@ pub trait App {
     }
 }
 
+static IMAGE_UPLOAD_BUDGET_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2000);
+
+/// GPU upload time a frame spends on pictures that just arrived, milliseconds (DrawnUI
+/// `Super.ImageUploadBudgetMs`); default 2, 0 = no budget. Pictures loaded together (a list slowing
+/// down after a fling) are handed to their controls over the next frames, nearest to the screen
+/// first, at least one per frame, so their first draw (a copy to the GPU) never makes a frame late.
+/// A picture already loaded (shown before, cached) is never delayed. Estimated from the pictures'
+/// decoded bytes.
+pub fn set_image_upload_budget_ms(ms: f32) {
+    IMAGE_UPLOAD_BUDGET_US.store((ms.max(0.0) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The budget set with [`set_image_upload_budget_ms`].
+pub fn image_upload_budget_ms() -> f32 {
+    IMAGE_UPLOAD_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
+}
+
 static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// Pixels of the screen the app shows on, as the host last saw it; 0 = not known yet.
 static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

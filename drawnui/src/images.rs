@@ -102,6 +102,20 @@ struct Entry {
     loading: Option<Loading>,
 }
 
+/// A picture decoded for a control that waited for it, handed to the control at a coming frame
+/// under the upload budget (`crate::image_upload_budget_ms`).
+struct Handover {
+    control: ControlId,
+    source: String,
+    image: Image,
+    source_size: ISize,
+}
+
+/// Decoded bytes a frame copies to the GPU per millisecond of its upload budget: measured on a
+/// Mali-G57 phone (BV8800), where five 400 x 400 photos (3.2 MB) arriving in one frame took about
+/// 9.5 ms of GPU and 2.7 ms of CPU more than a frame without them. Faster GPUs are well inside it.
+const UPLOAD_BYTES_PER_MS: f32 = 400.0 * 1024.0;
+
 /// `handler(app state, cx)` of a preload that is over.
 type Done = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
 
@@ -135,6 +149,8 @@ pub struct Images {
     max_age: Duration,
     /// The frame clock of the frame being drawn, milliseconds.
     pub(crate) now_ms: f64,
+    /// Pictures waiting to be handed to their controls (`hand_over`).
+    handover: Vec<Handover>,
 }
 
 impl Default for Images {
@@ -157,6 +173,7 @@ impl Default for Images {
             tick: 0,
             max_age: Self::DEFAULT_MAX_AGE,
             now_ms: 0.0,
+            handover: Vec::new(),
         }
     }
 }
@@ -626,22 +643,17 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
         // A control removed meanwhile left a stale id behind.
         let waiting = tree.find_mut::<SkiaImage>(control).filter(|me| me.resolved == source);
         let Some(mut me) = waiting else { continue };
-        let auto = auto_sized(&me.base().p);
         let it = me.control_mut();
         let first = it.image.is_none();
         match &decoded {
             Some(Decoded { image, source_size, .. }) => {
-                (it.image, it.source_size, it.loading, it.error) = (Some(image.clone()), *source_size, false, false);
-                let handled = first && it.on_success.is_some();
-                // A bigger bitmap of the same picture changes no size.
-                let measure = first && (auto || it.remeasure_on_arrival);
-                me.mark(if measure { Dirty::MEASURE } else { Dirty::DRAW });
-                if handled {
-                    events.push((control, source.clone(), true));
-                }
                 if !within(want, loading.want) {
                     again.push((control, want));
                 }
+                // Handed over at the next frames, under the upload budget (`hand_over`).
+                let images = &mut tree.images;
+                images.handover.retain(|h| h.control != control);
+                images.handover.push(Handover { control, source: source.clone(), image: image.clone(), source_size: *source_size });
             }
             None if first => {
                 (it.loading, it.error) = (false, true);
@@ -675,9 +687,70 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
         images.normal += 1;
     }
     images.trim();
-    // A frame hands the next requests to the host and runs the handlers.
-    if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() {
+    // A frame hands the next requests to the host and the pictures to their controls, and runs
+    // the handlers.
+    if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() || !images.handover.is_empty() {
         tree.needs_frame = true;
+    }
+}
+
+/// At the start of a frame, before its layout: hands pictures that arrived to the controls waiting
+/// for them, nearest to the screen first, while their decoded bytes fit the frame's upload budget
+/// (`crate::image_upload_budget_ms`), at least one per frame; the rest wait for the next frames.
+/// Their first draw copies them to the GPU, so a frame takes on only what fits. Budget 0: all now.
+pub(crate) fn hand_over(tree: &mut Tree, scale: f32) {
+    if tree.images.handover.is_empty() {
+        return;
+    }
+    let mut waiting = std::mem::take(&mut tree.images.handover);
+    // The control showed another source meanwhile, or is gone: nothing to hand over.
+    waiting.retain(|h| tree.find::<SkiaImage>(h.control).is_some_and(|me| me.resolved == h.source));
+    let budget_ms = crate::image_upload_budget_ms();
+    if budget_ms > 0.0 && waiting.len() > 1 {
+        let screen = skia_safe::Rect::from_wh(tree.canvas_size.width * scale, tree.canvas_size.height * scale);
+        let distance = |id: ControlId| {
+            if tree.hidden(id) {
+                return f32::INFINITY;
+            }
+            let r = tree.screen_rect(id);
+            (screen.top - r.bottom).max(r.top - screen.bottom).max(screen.left - r.right).max(r.left - screen.right).max(0.0)
+        };
+        let mut keyed: Vec<(f32, Handover)> = waiting.into_iter().map(|h| (distance(h.control), h)).collect();
+        keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        waiting = keyed.into_iter().map(|(_, h)| h).collect();
+    }
+    let budget = budget_ms * UPLOAD_BYTES_PER_MS;
+    let (mut spent, mut given) = (0.0, 0);
+    let mut rest = Vec::new();
+    for h in waiting {
+        let bytes = h.image.width() as f32 * h.image.height() as f32 * 4.0;
+        if budget_ms > 0.0 && given > 0 && spent + bytes > budget {
+            rest.push(h);
+            continue;
+        }
+        spent += bytes;
+        given += 1;
+        give(tree, h);
+    }
+    tree.images.handover = rest;
+    if !tree.images.handover.is_empty() {
+        tree.needs_frame = true;
+    }
+}
+
+/// A picture to the control that waited for it: shown from this frame on, its success handler due.
+fn give(tree: &mut Tree, h: Handover) {
+    let Some(mut me) = tree.find_mut::<SkiaImage>(h.control).filter(|me| me.resolved == h.source) else { return };
+    let auto = auto_sized(&me.base().p);
+    let it = me.control_mut();
+    let first = it.image.is_none();
+    (it.image, it.source_size, it.loading, it.error) = (Some(h.image), h.source_size, false, false);
+    let handled = first && it.on_success.is_some();
+    // A bigger bitmap of the same picture changes no size.
+    let measure = first && (auto || it.remeasure_on_arrival);
+    me.mark(if measure { Dirty::MEASURE } else { Dirty::DRAW });
+    if handled {
+        tree.images.events.push((h.control, h.source, true));
     }
 }
 

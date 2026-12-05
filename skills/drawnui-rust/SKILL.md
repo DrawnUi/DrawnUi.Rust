@@ -555,6 +555,12 @@ recently used deleted first, nothing expires. Settings: `Images::set_use_disk_ca
 off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before the first picture
 loads), `Images::clear_disk_cache()` (all on `drawnui::Images`).
 
+Pictures that arrive together (a list slowing down after a fling) are handed to their controls over
+the next frames, nearest to the screen first, at least one a frame, while their decoded bytes fit the
+frame's GPU upload budget: their first draw copies them to the GPU, and a burst of them in one frame
+would make it late. A picture already loaded shows at once. `drawnui::set_image_upload_budget_ms(ms)`
+sets the budget (default 2 ms; 0: every picture at once).
+
 GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
 6 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
 window is on, the browser's screen, a phone's screen without its system bars): 54 MB on a

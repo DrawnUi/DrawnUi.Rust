@@ -2634,6 +2634,9 @@ impl<S: 'static> Ui<S> {
                 self.tree.close_popup(id);
             }
         }
+        // Pictures that arrived go to their controls under the frame's upload budget; what they
+        // mark is laid out and drawn in this frame.
+        images::hand_over(&mut self.tree, scale);
         layout::commit(&mut self.tree);
         if self.hover_popup.is_some_and(|id| !self.tree.popups.iter().any(|p| p.id == id)) {
             self.hover_popup = None;
