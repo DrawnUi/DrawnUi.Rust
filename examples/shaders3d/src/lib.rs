@@ -127,16 +127,27 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
     ))
 }
 
+impl App {
+    /// The screen the example opens on, and the City's weather, from the environment: S3D_TAB
+    /// (0 Slots, 1 Lights, 2 City) and S3D_WEATHER (0 clear, 1 snow, 2 rain). Unset, both are 0,
+    /// which is what a hand starts the example with; a test script sets them to reach a screen
+    /// on a phone, where there is no way to tap.
+    fn start_state() -> Self {
+        let n = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        Self { tab: n("S3D_TAB"), city_weather: n("S3D_WEATHER"), ..Self::default() }
+    }
+}
+
 pub fn run() {
     drawnui::run_sized("DrawnUI 3D Shaders", 1100.0, 860.0, || {
         let mut built = None;
-        let mut ui = Ui::new(App::default(), |app| {
+        let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);
             built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city));
             root
         });
         let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, ..App::default() };
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);

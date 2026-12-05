@@ -89,6 +89,12 @@ fn weather_button(caption: &str, index: usize) -> Build<SkiaButton> {
 /// Moves the camera every frame.
 pub(crate) fn start(cx: &mut Cx, app: &App) {
     let city = app.city;
+    // The weather the example opened with (S3D_WEATHER): the buttons set it from here on.
+    if app.city_weather > 0 {
+        if let Some(mut model) = cx.get_mut(city) {
+            model.set_particles(weather(app.city_weather));
+        }
+    }
     let _ = cx.action_on_tick(city, move |time_ms, cx| {
         if let Some(mut model) = cx.get_mut(city) {
             model.set_camera(Some(camera(time_ms)));
