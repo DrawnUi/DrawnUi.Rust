@@ -98,6 +98,7 @@ pub struct SkiaScene3D {
     /// Models asked for by url and not requested yet: name, url.
     urls: Vec<(String, String)>,
     look: super::Look,
+    tone: (super::ToneMapping, f32),
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
@@ -142,6 +143,7 @@ impl SkiaScene3D {
             errors: Vec::new(),
             urls: Vec::new(),
             look: super::Look::Lit,
+            tone: (super::ToneMapping::None, 1.0),
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: super::ShadowSettings::default(),
@@ -540,7 +542,7 @@ impl SkiaScene3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let style = render::Style { look: self.look, tone: self.tone, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         self.picks.after_draw(
@@ -597,6 +599,12 @@ pub trait Scene3DBuild: Sized {
 
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
+
+    /// How lit colors become screen colors (see `Model3DBuild::tone_mapping`).
+    fn tone_mapping(self, mapping: super::ToneMapping) -> Self;
+
+    /// How bright the lit image is before tone mapping, 1 by default.
+    fn exposure(self, exposure: f32) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
@@ -672,6 +680,16 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn shadow_softness(mut self, softness: f32) -> Self {
         self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn tone_mapping(mut self, mapping: super::ToneMapping) -> Self {
+        self.control_mut().tone.0 = mapping;
+        self
+    }
+
+    fn exposure(mut self, exposure: f32) -> Self {
+        self.control_mut().tone.1 = exposure.max(0.0);
         self
     }
 

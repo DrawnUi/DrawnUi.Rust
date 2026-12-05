@@ -33,6 +33,8 @@ pub(super) struct Item<'a> {
 /// How a control draws its objects: the look, and an outline around every shape.
 pub(super) struct Style<'a> {
     pub(super) look: super::Look,
+    /// Tone mapping and exposure.
+    pub(super) tone: (super::ToneMapping, f32),
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
@@ -505,6 +507,8 @@ uniform bool u_textured;
 uniform sampler2D u_texture;
 uniform vec3 u_light;
 uniform int u_look;
+uniform int u_tone;
+uniform float u_exposure;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
 uniform highp mat4 u_field;
@@ -543,6 +547,15 @@ vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough)
     vec3 f0 = mix(vec3(0.04), albedo, metal);
     vec3 f = f0 + (1.0 - f0) * pow(1.0 - clamp(n_dot_v, 0.0, 1.0), 5.0);
     return env * f * gloss * gloss;
+}
+// Lit color to screen color (linear in, linear out): exposure, then the ACES filmic curve
+// (u_tone 1), as three.js ACESFilmicToneMapping.
+vec3 dui_tone(vec3 c) {
+    c *= u_exposure;
+    if (u_tone != 1) return c;
+    c = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * (c / 0.6);
+    c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081);
+    return clamp(mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602) * c, 0.0, 1.0);
 }
 //DUI_SLOTS
 void main() {
@@ -626,7 +639,7 @@ void main() {
         lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
     }
 #endif
-    lit += glow;
+    lit = dui_tone(lit + glow);
 #ifdef DUI_GLOW
     vec4 dui_g = dui_glow(v_uv * u_shader_size);
     o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
@@ -1211,6 +1224,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         rough: i32,
         eye: i32,
         look: i32,
+        tone: i32,
+        exposure: i32,
         outline: i32,
         viewport: i32,
         outline_pass: i32,
@@ -1442,6 +1457,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 rough: loc("u_rough"),
                 eye: loc("u_eye"),
                 look: loc("u_look"),
+                tone: loc("u_tone"),
+                exposure: loc("u_exposure"),
                 outline: loc("u_outline"),
                 viewport: loc("u_viewport"),
                 outline_pass: loc("u_outline_pass"),
@@ -2145,6 +2162,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(u.emissive_map, MAP_UNIT as i32 + 2);
                     glUniform1i(u.occlusion_map, MAP_UNIT as i32 + 3);
                     glUniform1i(u.look, style.look as i32);
+                    glUniform1i(u.tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
+                    glUniform1f(u.exposure, style.tone.1);
                     glUniform2f(u.viewport, size.width as f32, size.height as f32);
                     glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
                     shadow_uniforms(u, style.shadows.as_ref().filter(|_| pick == 0));

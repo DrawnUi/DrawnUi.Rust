@@ -32,7 +32,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, prepare_shaders};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, prepare_shaders};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -45,6 +45,17 @@ pub enum Look {
     Toon,
     /// Each color as it is, no shading: an illustration (with `outline`).
     Flat,
+}
+
+/// How lit colors become screen colors (three.js `toneMapping`), after `exposure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapping {
+    /// As they are, clipped at white (the default).
+    #[default]
+    None,
+    /// The ACES filmic curve (three.js `ACESFilmicToneMapping`): a bright sun and deep shadows in
+    /// one image, highlights rolling off instead of clipping.
+    AcesFilmic,
 }
 
 /// How smooth the edges of 3D controls are (multisampling): the app's level for every 3D control
@@ -349,6 +360,8 @@ pub struct SkiaModel3D {
     /// What the view fits, worked out once per scene and framing (`camera`).
     framing: RefCell<Option<Framing>>,
     look: Look,
+    /// Tone mapping and exposure (`tone_mapping`, `exposure`).
+    tone: (ToneMapping, f32),
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
@@ -462,6 +475,7 @@ impl SkiaModel3D {
             frame_animations: None,
             framing: RefCell::new(None),
             look: Look::Lit,
+            tone: (ToneMapping::None, 1.0),
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
@@ -953,7 +967,7 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let style = render::Style { look: self.look, tone: self.tone, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -1245,6 +1259,13 @@ pub trait Model3DBuild: Sized {
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
 
+    /// How lit colors become screen colors (`ToneMapping::None` by default).
+    fn tone_mapping(self, mapping: ToneMapping) -> Self;
+
+    /// How bright the lit image is before tone mapping, 1 by default (three.js
+    /// `toneMappingExposure`).
+    fn exposure(self, exposure: f32) -> Self;
+
     /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
     /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
     ///
@@ -1455,6 +1476,16 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn shadow_softness(mut self, softness: f32) -> Self {
         self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn tone_mapping(mut self, mapping: ToneMapping) -> Self {
+        self.control_mut().tone.0 = mapping;
+        self
+    }
+
+    fn exposure(mut self, exposure: f32) -> Self {
+        self.control_mut().tone.1 = exposure.max(0.0);
         self
     }
 
