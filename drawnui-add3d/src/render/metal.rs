@@ -1522,14 +1522,9 @@ impl<'a> Pass<'a> {
                     // A skinned mesh is placed by its joints only (glTF ignores its node's
                     // transform); the object's place is in the joints' world matrices.
                     let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
-                    if let Some(skin) = skin {
-                        let used = skin.joints.len().clamp(1, MAX_JOINTS);
-                        for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                            joints[j] = (item.pose[*joint] * *ibm).to_cols_array();
-                        }
-                        // SAFETY: `joints` lives through the call, which copies it.
-                        unsafe { encoder.setVertexBytes_length_atIndex(NonNull::from(&joints[0]).cast(), used * 64, 8) };
-                    }
+                    // The joints are posed once per node, at its first surface drawn in this pass
+                    // (none in a pass that draws none of it, as the blended pass of an opaque crowd).
+                    let mut posed = false;
                     for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = p.material.and_then(|i| scene.materials.get(i));
@@ -1539,6 +1534,15 @@ impl<'a> Pass<'a> {
                         let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                             continue;
+                        }
+                        if let Some(skin) = skin.filter(|_| !posed) {
+                            posed = true;
+                            let used = skin.joints.len().clamp(1, MAX_JOINTS);
+                            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
+                                joints[j] = (item.pose[*joint] * *ibm).to_cols_array();
+                            }
+                            // SAFETY: `joints` lives through the call, which copies it.
+                            unsafe { encoder.setVertexBytes_length_atIndex(NonNull::from(&joints[0]).cast(), used * 64, 8) };
                         }
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),

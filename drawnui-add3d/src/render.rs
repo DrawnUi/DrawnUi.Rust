@@ -2328,11 +2328,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             // A skinned mesh is placed by its joints only (glTF ignores its node's
                             // transform); the object's place is in the joints' world matrices.
                             let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
-                            if let Some(skin) = skin {
-                                for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                                    joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
-                                }
-                            }
+                            // The joints are posed once per node, at its first surface drawn in this pass
+                            // (none in a pass that draws none of it, as the blended pass of an opaque crowd).
+                            let mut posed = false;
                             // The node's matrices go to the program of its first surface (again
                             // when a surface after it takes another program).
                             let mut node_set = false;
@@ -2354,6 +2352,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 if !node_set {
                                     node_set = true;
                                     if let Some(skin) = skin {
+                                        if !posed {
+                                            posed = true;
+                                            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
+                                                joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
+                                            }
+                                        }
                                         glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
                                     }
                                     glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());

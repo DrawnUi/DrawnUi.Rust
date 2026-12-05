@@ -275,7 +275,10 @@ impl SkiaScene3D {
     /// its own up as height, its forward as down the field.
     fn field_space(&self, o: &Object) -> Mat4 {
         let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-        Mat4::from_translation(Vec3::new(o.x, o.y, 0.0)) * swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians())) * Mat4::from_translation(-Vec3::new(o.x, -o.y, o.y))
+        // swap * tilt, then the two translations folded in: every object every frame, one product.
+        let mut m = swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians()));
+        m.w_axis = (m.transform_vector3(-Vec3::new(o.x, -o.y, o.y)) + Vec3::new(o.x, o.y, 0.0)).extend(1.0);
+        m
     }
 
     /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`

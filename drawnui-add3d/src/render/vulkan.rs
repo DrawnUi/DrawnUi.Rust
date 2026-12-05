@@ -1482,7 +1482,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         for (o, item) in items.iter().enumerate() {
             for (i, node) in item.scene.nodes.iter().enumerate() {
                 let Some(skin) = node.skin.and_then(|s| item.scene.skins.get(s)).filter(|_| node.mesh.is_some()) else { continue };
-                let mut matrices = identity.clone();
+                let mut matrices = [Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
                 for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
                     matrices[j] = (item.pose[*joint] * *ibm).to_cols_array();
                 }
