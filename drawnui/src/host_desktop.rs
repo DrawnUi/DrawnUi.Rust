@@ -4338,7 +4338,10 @@ mod gl {
         }
 
         pub(super) fn gpu(&self) -> Gpu {
-            Gpu::new_gl(gl_interface(&self.gl_config)).expect("no GPU context").with_gl_loader(gl_loader(&self.gl_config))
+            Gpu::new_gl(gl_interface(&self.gl_config))
+                .expect("no GPU context")
+                .with_gl_loader(gl_loader(&self.gl_config))
+                .with_gl_worker_maker(worker_maker(&self.gl_config, &self.gl_context))
         }
 
         /// A new GL context and Skia context on the same window after the GPU lost the old ones.
@@ -4346,7 +4349,10 @@ mod gl {
             let raw_handle = window.window_handle().expect("no window handle").as_raw();
             let surface = self.gl_surface.as_ref().expect("a window surface");
             self.gl_context = gl_context_for(&self.gl_config, raw_handle).make_current(surface).expect("GL context not current");
-            Gpu::new_gl_after(gl_interface(&self.gl_config), lost).expect("no GPU context").with_gl_loader(gl_loader(&self.gl_config))
+            Gpu::new_gl_after(gl_interface(&self.gl_config), lost)
+                .expect("no GPU context")
+                .with_gl_loader(gl_loader(&self.gl_config))
+                .with_gl_worker_maker(worker_maker(&self.gl_config, &self.gl_context))
         }
 
         /// The window's surface: the default framebuffer, wrapped once per size.
@@ -4470,6 +4476,112 @@ mod gl {
                 .or_else(|_| display.create_context(gl_config, &plain))
                 .or_else(|_| display.create_context(gl_config, &gles))
                 .expect("no GL context")
+        }
+    }
+
+    /// The raw handle of the frame's context, to share objects with (`with_sharing`).
+    struct Shared(glutin::context::RawContext);
+
+    impl glutin::context::AsRawContext for Shared {
+        fn raw_context(&self) -> glutin::context::RawContext {
+            self.0
+        }
+    }
+
+    /// The worker's context (never current yet) and pbuffer, moved to its thread, the only one
+    /// using them from then on.
+    struct SendWorker(NotCurrentContext, Option<GlSurfaceHandle<glutin::surface::PbufferSurface>>);
+    // SAFETY: made on the UI thread but never made current there; the worker alone uses them.
+    unsafe impl Send for SendWorker {}
+
+    /// The display, moved to the worker for `get_proc_address`, which EGL, WGL and GLX answer
+    /// from any thread.
+    struct SendDisplay(glutin::display::Display);
+    // SAFETY: only `get_proc_address` is called on it from the worker.
+    unsafe impl Send for SendDisplay {}
+
+    /// Makes the GL worker of a context (`Gpu::gl_worker`) when it is first asked for: a context in
+    /// its share group (with the same API and robustness, tried in the same order) made current
+    /// on a thread of its own (`worker_context`). `None` when the driver refuses a shared context;
+    /// when the worker cannot make it current, its jobs report lost.
+    fn worker_maker(gl_config: &GlConfigHandle, main: &PossiblyCurrentContext) -> Box<dyn Fn(u32) -> Option<crate::gpu::GlWorker>> {
+        use glutin::context::AsRawContext;
+        let (gl_config, shared) = (gl_config.clone(), main.raw_context());
+        Box::new(move |epoch| {
+            // Made here, on the UI thread (about 15 ms, once): WGL refuses to share with a context
+            // current on another thread (ERROR_BUSY).
+            let (context, pbuffer) = match worker_context(&gl_config, &Shared(shared)) {
+                Ok(made) => made,
+                Err(e) => {
+                    warn!("no GL worker: {e}");
+                    return None;
+                }
+            };
+            let (jobs, queue) = std::sync::mpsc::channel();
+            let (moved, display) = (SendWorker(context, pbuffer), SendDisplay(gl_config.display()));
+            // The worker makes its context current on its own thread; the UI thread does not wait.
+            let spawned = std::thread::Builder::new().name("drawnui-gl-worker".into()).spawn(move || {
+                let (SendWorker(context, pbuffer), display) = (moved, display);
+                let current = match pbuffer {
+                    Some(surface) => context.make_current(&surface).map(|c| Box::new((c, surface)) as Box<dyn std::any::Any>).map_err(|e| e.to_string()),
+                    None => surfaceless(context),
+                };
+                match current {
+                    Ok(current) => {
+                        let load = |name: &str| CString::new(name).map_or(std::ptr::null(), |name| display.0.get_proc_address(name.as_c_str()));
+                        crate::gpu::run_gl_jobs(queue, &load);
+                        drop(current);
+                    }
+                    // Never started: every job submitted reports lost.
+                    Err(e) => {
+                        warn!("no GL worker: its context cannot be made current ({e})");
+                        crate::gpu::lose_gl_jobs(queue);
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                warn!("no GL worker: {e}");
+                return None;
+            }
+            Some(crate::gpu::GlWorker::new(jobs, epoch))
+        })
+    }
+
+    /// A context in the share group of the frame's context, with the same API and robustness (tried
+    /// in the same order), and a 1 x 1 pbuffer to make it current on where the driver refuses a
+    /// context without a surface (WGL on many drivers); `None`: try without one.
+    fn worker_context(
+        gl_config: &GlConfigHandle,
+        share: &Shared,
+    ) -> Result<(NotCurrentContext, Option<GlSurfaceHandle<glutin::surface::PbufferSurface>>), String> {
+        let display = gl_config.display();
+        let robust = ContextAttributesBuilder::new().with_sharing(share).with_robustness(Robustness::RobustLoseContextOnReset).build(None);
+        let plain = ContextAttributesBuilder::new().with_sharing(share).build(None);
+        let gles = ContextAttributesBuilder::new().with_sharing(share).with_context_api(ContextApi::Gles(None)).build(None);
+        // SAFETY: no window behind the context; it lives on the worker's thread.
+        let context = unsafe {
+            display
+                .create_context(gl_config, &robust)
+                .or_else(|_| display.create_context(gl_config, &plain))
+                .or_else(|_| display.create_context(gl_config, &gles))
+        }
+        .map_err(|e| format!("no shared context ({e})"))?;
+        let attributes = SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new().build(NonZeroU32::MIN, NonZeroU32::MIN);
+        // SAFETY: a pbuffer owns its drawable.
+        let pbuffer = unsafe { display.create_pbuffer_surface(gl_config, &attributes) }.ok();
+        Ok((context, pbuffer))
+    }
+
+    /// A context current on this thread without a surface, kept alive by the box.
+    fn surfaceless(context: NotCurrentContext) -> Result<Box<dyn std::any::Any>, String> {
+        #[allow(unreachable_patterns)]
+        match context {
+            NotCurrentContext::Egl(c) => c.make_current_surfaceless().map(|c| Box::new(c) as Box<dyn std::any::Any>).map_err(|e| e.to_string()),
+            #[cfg(windows)]
+            NotCurrentContext::Wgl(c) => c.make_current_surfaceless().map(|c| Box::new(c) as Box<dyn std::any::Any>).map_err(|e| e.to_string()),
+            #[cfg(all(unix, not(target_os = "android")))]
+            NotCurrentContext::Glx(c) => c.make_current_surfaceless().map(|c| Box::new(c) as Box<dyn std::any::Any>).map_err(|e| e.to_string()),
+            _ => Err("no surfaceless context on this platform".into()),
         }
     }
 

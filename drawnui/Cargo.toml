@@ -105,3 +105,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std",
 # Device rotation: the accelerometer.
 objc2-core-motion = { version = "0.3.2", default-features = false, features = ["std", "CMMotionManager", "CMAccelerometer", "CMLogItem"] }
 # The display link that paces iOS frames (C# Super.iOS).
+
+[[example]]
+name = "gl_worker"
+required-features = ["designer"]

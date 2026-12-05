@@ -666,6 +666,19 @@ again before returning; drop that context's Skia objects while it is current. To
 with WebCodecs, make the frame from the canvas itself (`new VideoFrame(offscreenCanvas, { timestamp })`):
 Chrome refuses one made from `transferToImageBitmap()` when the WebGL context has `alpha: false`.
 
+## GL work off the UI thread (shader programs)
+
+Compiling and linking a GL shader program can hold a frame for 70 to 300 ms. `Gpu::gl_worker()` (from
+`PaintCx::gpu()`) gives a thread with its own GL context in the share group of the frame's context,
+on Windows and Linux OpenGL and Android GL; `None` elsewhere (Metal, Vulkan, the CPU, the web: there
+use `KHR_parallel_shader_compile`). `worker.submit(|load| ...)` runs the job there, `load(name)`
+giving its GL functions; the returned `GlTicket` turns `is_done()` once the GPU finished it, and the
+program, buffer or texture it made is then used on the frame's context. Poll the ticket after frames
+and draw the object once it is ready. `is_lost()`: the job never ran (the driver refused the
+worker's context), do the work in the frame instead; `ticket.epoch() != gpu.epoch()`: the objects
+died with a lost context, make them again. The first `gl_worker()` call makes the context (about
+15 ms, once): ask for it while the app loads. Jobs run one at a time, in order, and never use Skia.
+
 ## A subtree at its own scale (recording overlays)
 
 A control can lay one child out at another size and scale than the screen's, e.g. an overlay
