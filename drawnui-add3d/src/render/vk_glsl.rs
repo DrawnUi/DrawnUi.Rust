@@ -64,6 +64,7 @@ pub(super) struct Tex {
 }
 
 /// A program for Vulkan: both stages' SPIR-V, the blocks of set 0 and the textures of set 1.
+#[cfg(any(test, target_os = "android"))]
 pub(super) struct Translated {
     pub(super) vs: Vec<u32>,
     pub(super) fs: Vec<u32>,
@@ -101,6 +102,7 @@ pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
 }
 
 /// The GL program `vs` + `fs` for Vulkan; `Err` = the compiler's message.
+#[cfg(any(test, target_os = "android"))]
 pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
     let (vs, fs, textures) = texts(vs, fs, false);
     let (vs, fs) = (parse(&vs, naga::ShaderStage::Vertex)?, parse(&fs, naga::ShaderStage::Fragment)?);
@@ -201,6 +203,7 @@ fn parse(text: &str, stage: naga::ShaderStage) -> Result<(naga::Module, naga::va
     Ok((module, info))
 }
 
+#[cfg(any(test, target_os = "android"))]
 fn spv((module, info): &(naga::Module, naga::valid::ModuleInfo), kind: &str) -> Result<Vec<u32>, String> {
     // No coordinate adjustment: the text already says what Vulkan should do.
     let options = naga::back::spv::Options { lang_version: (1, 0), flags: naga::back::spv::WriterFlags::empty(), ..Default::default() };
@@ -410,6 +413,7 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
 /// `translate`, kept in `dir` by a hash of the texts and of this translator: a second launch reads
 /// the program instead of compiling it. `None` = no cache. A file that does not read back is
 /// compiled again and written over.
+#[cfg(any(test, target_os = "android"))]
 pub(super) fn translate_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<Translated, String> {
     let Some(dir) = dir else { return translate(vs, fs) };
     let path = dir.join(format!("{}.spv", cache_name(vs, fs)));
@@ -440,6 +444,7 @@ pub(super) fn write_file(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+#[cfg(any(test, target_os = "android"))]
 impl Translated {
     const MAGIC: u32 = 0x5649_5544; // "DUIV"
 

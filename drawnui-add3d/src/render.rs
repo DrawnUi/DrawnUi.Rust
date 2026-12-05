@@ -351,7 +351,7 @@ pub(super) use android::{Target, draw, start_program};
 #[cfg(target_os = "android")]
 mod vulkan;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
 mod vk_glsl;
 
 /// Android draws with whichever API the host made its context with: Vulkan, or GL ES.
@@ -393,52 +393,13 @@ mod android {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) use metal::{Target, draw, start_program};
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-mod gl {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Weak;
+/// The 3D programs as GL ES text: the plain one, the shadow floor, and a set of SkSL slots put
+/// into it. Every backend draws from these texts — GL as they are, Vulkan through `vk_glsl` as
+/// SPIR-V, Metal through the same translator as MSL — so one change reaches all of them.
+pub(super) mod programs {
+    use super::super::shaders::{self, Slot, Slots};
 
-    use glam::Vec3;
-    use drawnui::skia::{ColorType, gpu::SurfaceOrigin};
-
-    use super::*;
-    use super::super::shaders::{self, Slot};
-    use drawnui::GlTarget;
-
-    /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
-    const MAX_JOINTS: usize = 64;
-
-    /// A control's frame: the texture it draws into, with its depth buffer.
-    pub(in super::super) struct Target {
-        /// A pick read back without waiting: its request, fence and surfaces (`Picking`), and the
-        /// buffer its pixels go to.
-        pending: Option<Picking>,
-        pick_buffer: u32,
-        epoch: u32,
-        frame: u32,
-        color: u32,
-        depth: u32,
-        size: ISize,
-        /// With `antialias`: the multisampled frame drawn into, its color and depth buffers, its
-        /// samples and size; resolved into `color` after each draw.
-        msaa: Option<Msaa>,
-        /// With shadows: per casting light, a frame and its depth texture, and their side.
-        shadow_maps: Vec<(u32, u32)>,
-        shadow_map_size: i32,
-        /// What the depth maps show (`shadow_key`); `None` = to draw.
-        shadow_key: Option<u64>,
-    }
-
-    struct Msaa {
-        frame: u32,
-        color: u32,
-        depth: u32,
-        size: ISize,
-        samples: i32,
-    }
-
-    const VS: &str = "#version 300 es
+    pub(super) const VS: &str = "#version 300 es
 layout(location=0) in vec3 a_pos;
 layout(location=1) in vec3 a_nrm;
 layout(location=2) in vec2 a_uv;
@@ -563,7 +524,7 @@ void main() {
     o_color = vec4(0.0, 0.0, 0.0, (1.0 - k) * u_ground);
 }");
 
-    const FS: &str = concat!("#version 300 es
+    pub(super) const FS: &str = concat!("#version 300 es
 precision mediump float;
 in vec3 v_nrm;
 in vec3 v_pos;
@@ -744,7 +705,7 @@ void main() {
     /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
     /// are renamed around it (`shaders::slot_code`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
     /// `dui_`. `half` is full float: SkSL only promises "at least mediump".
-    const SKSL_PRELUDE: &str = "
+    pub(super) const SKSL_PRELUDE: &str = "
 #define half float
 #define half2 vec2
 #define half3 vec3
@@ -783,10 +744,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 }
 ";
 
-
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
-    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, decls: &mut Vec<shaders::Decl>) -> String {
+    pub(super) fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, decls: &mut Vec<shaders::Decl>) -> String {
         if slots.is_empty() && !lights && !cut {
             return base.to_string();
         }
@@ -816,6 +776,70 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
         base.replacen("precision mediump float;", "precision highp float;", 1).replacen("//DUI_SLOTS\n", &insert, 1)
     }
+
+    /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
+    /// uniforms the slots declare. The Vulkan path draws from the same texts.
+    pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
+        let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
+        let mut decls = Vec::new();
+        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, &mut decls);
+        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, &mut decls);
+        (vs, fs, decls)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod gl {
+    use super::programs::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Weak;
+
+    use glam::Vec3;
+    use drawnui::skia::{ColorType, gpu::SurfaceOrigin};
+
+    use super::*;
+    use super::super::shaders::{self, Slot};
+    use drawnui::GlTarget;
+
+    /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
+    const MAX_JOINTS: usize = 64;
+
+    /// A control's frame: the texture it draws into, with its depth buffer.
+    pub(in super::super) struct Target {
+        /// A pick read back without waiting: its request, fence and surfaces (`Picking`), and the
+        /// buffer its pixels go to.
+        pending: Option<Picking>,
+        pick_buffer: u32,
+        epoch: u32,
+        frame: u32,
+        color: u32,
+        depth: u32,
+        size: ISize,
+        /// With `antialias`: the multisampled frame drawn into, its color and depth buffers, its
+        /// samples and size; resolved into `color` after each draw.
+        msaa: Option<Msaa>,
+        /// With shadows: per casting light, a frame and its depth texture, and their side.
+        shadow_maps: Vec<(u32, u32)>,
+        shadow_map_size: i32,
+        /// What the depth maps show (`shadow_key`); `None` = to draw.
+        shadow_key: Option<u64>,
+    }
+
+    struct Msaa {
+        frame: u32,
+        color: u32,
+        depth: u32,
+        size: ISize,
+        samples: i32,
+    }
+
+
+
+
+
+
+
 
     /// The GL functions: linked in on the web, loaded from the context elsewhere
     /// (`Gpu::gl_proc_address`) into a table the same names call through.
@@ -1602,15 +1626,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         (source(&vs).into_owned(), source(&fs).into_owned(), decls)
     }
 
-    /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
-    /// uniforms the slots declare. The Vulkan path draws from the same texts.
-    pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
-        let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
-        let mut decls = Vec::new();
-        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, &mut decls);
-        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, &mut decls);
-        (vs, fs, decls)
-    }
 
     /// The program of these slots, built on the frame's context now.
     fn slot_program(slots: &Slots) -> Result<SlotProgram, String> {
