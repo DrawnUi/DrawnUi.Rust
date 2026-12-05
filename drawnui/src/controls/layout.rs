@@ -361,10 +361,12 @@ impl SkiaLayout {
         let (scale, kind, (auto_w, auto_h)) = (cx.scale, self.p.layout_type, auto);
         let gap = snap(self.p.spacing * scale);
         let stack = matches!(kind, LayoutType::Column | LayoutType::Row);
-        // Main-axis Fill children share only on a main axis of a set size. Never in a templated
-        // Row: its cells keep their content size (C# Templated_Row_FillXCells_FiniteWidth_AreContentSized).
-        let main_auto = if kind == LayoutType::Row { auto_w } else { auto_h };
-        let shares = !main_auto && kids.is_none();
+        // Main-axis Fill children share what is left of the room the stack measures in, also when
+        // the stack takes the size of its content there (C# CalculateFillSpace: a Fill child of a
+        // centered row takes the rest of the row's room). On an unbounded axis the share is endless
+        // and they measure to their content. Never in a templated Row: its cells keep their content
+        // size (C# Templated_Row_FillXCells_FiniteWidth_AreContentSized).
+        let shares = kids.is_none();
         // Per side: the largest child that does not fill it, and the largest that does.
         let (mut own, mut filling) = (Size::default(), Size::default());
         // Main axis of a stack: the sizes added up, what the children that do not fill it take
