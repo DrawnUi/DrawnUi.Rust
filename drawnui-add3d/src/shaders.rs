@@ -408,95 +408,9 @@ pub(super) fn glsl_declarations(decls: &[Decl]) -> String {
         .collect()
 }
 
-/// Names a slot may declare that change per surface: they live in the Metal path's `Object`, not in
-/// its uniform buffer, so a surface changes them without writing the buffer again.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-pub(super) const PER_SURFACE: [(&str, &str); 3] = [("iMouse", "mouse"), ("iMaterialIndex", "material"), ("iMaterialImageResolution", "material_image_resolution")];
-
-/// Where one hoisted uniform sits in the Metal path's uniform buffer, and how its values are
-/// written there (`components` and `ints` as `kind`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-pub(super) struct Binding {
-    pub(super) name: String,
-    pub(super) offset: usize,
-    pub(super) components: i32,
-    pub(super) ints: bool,
-    /// Elements: 1 when it is not an array.
-    pub(super) len: usize,
-    /// Bytes from one element to the next.
-    pub(super) stride: usize,
-    /// Bytes from one column to the next, for a matrix (0 otherwise).
-    pub(super) column: usize,
-}
-
-/// The MSL of the hoisted uniforms: the fields of the uniform struct, the `#define`s that make a
-/// slot's text read them (`iTime` -> `u.iTime`, a per-surface name -> `o.mouse`), the `#undef`s
-/// that close them again, and where each one is written.
-#[derive(Default, Debug)]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-pub(super) struct MslUniforms {
-    pub(super) fields: String,
-    pub(super) defines: String,
-    pub(super) undefs: String,
-    pub(super) bindings: Vec<Binding>,
-    /// The whole struct's size in bytes.
-    pub(super) size: usize,
-}
-
-/// The MSL type of a uniform with `components` floats per element (`-n` for an n x n matrix), its
-/// alignment, the bytes one element takes and the bytes one matrix column takes.
-///
-/// A three-component uniform inside an array is `packed_float3`, 12 bytes with no padding, so the
-/// app's values go in exactly as GL takes them (`glUniform3fv`: 3 floats per element). A single
-/// one is a plain `float3`, which MSL pads to 16: there is only one element, so nothing shifts.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-fn msl_type(components: i32, ints: bool, array: bool) -> (String, usize, usize, usize) {
-    let scalar = if ints { "int" } else { "float" };
-    match components {
-        1 => (scalar.to_string(), 4, 4, 0),
-        2 => (format!("{scalar}2"), 8, 8, 0),
-        3 if array => (format!("packed_{scalar}3"), 4, 12, 0),
-        3 => (format!("{scalar}3"), 16, 16, 0),
-        4 => (format!("{scalar}4"), 16, 16, 0),
-        -2 => ("float2x2".to_string(), 8, 16, 8),
-        -3 => ("float3x3".to_string(), 16, 48, 16),
-        _ => ("float4x4".to_string(), 16, 64, 16),
-    }
-}
-
-/// The uniform struct and its `#define`s for these declarations. The 3D inputs and the
-/// `uniform shader` children are left out: they are members of `DuiCtx` under their own names.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-pub(super) fn msl_uniforms(decls: &[Decl]) -> MslUniforms {
-    let mut out = MslUniforms::default();
-    let mut align = 4;
-    for d in decls {
-        if INPUTS.contains(&d.name.as_str()) || d.ty == "shader" {
-            continue;
-        }
-        if let Some((_, field)) = PER_SURFACE.iter().find(|(n, _)| *n == d.name) {
-            out.defines.push_str(&format!("#define {} o.{field}\n", d.name));
-            out.undefs.push_str(&format!("#undef {}\n", d.name));
-            continue;
-        }
-        let Some((components, ints)) = kind(&d.ty) else { continue };
-        let len: usize = d.array.trim_matches(['[', ']']).parse().unwrap_or(1);
-        let (ty, field_align, stride, column) = msl_type(components, ints, !d.array.is_empty());
-        out.size = out.size.next_multiple_of(field_align);
-        align = align.max(field_align);
-        out.fields.push_str(&format!("    {ty} {}{};\n", d.name, d.array));
-        out.defines.push_str(&format!("#define {} u.{}\n", d.name, d.name));
-        out.undefs.push_str(&format!("#undef {}\n", d.name));
-        out.bindings.push(Binding { name: d.name.clone(), offset: out.size, components, ints, len, stride, column });
-        out.size += stride * len.max(1);
-    }
-    out.size = out.size.next_multiple_of(align).max(4);
-    out
-}
-
 /// How the values of a hoisted uniform are written: float components per element (`-n` for an
 /// n x n matrix), ints when `true`; `None` = not written from the app (a child, a struct).
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))] // only the GL path reads it
 pub(super) fn kind(ty: &str) -> Option<(i32, bool)> {
     Some(match ty {
         "float" | "half" => (1, false),
@@ -540,42 +454,5 @@ mod tests {
         assert_eq!(again, decls, "a uniform two slots declare is declared once");
         assert_eq!(kind("float4x4"), Some((-4, false)));
         assert_eq!(kind("shader"), None);
-    }
-
-    #[test]
-    fn msl_uniform_struct_and_layout() {
-        let sksl = "uniform float iTime;\nuniform float2 iResolution;\nuniform float3 uTint;\n\
-                    uniform float3 iLightColor[8];\nuniform float3x3 uRot;\nuniform int iMaterialIndex;\n\
-                    uniform float4 iMouse;\nuniform shader iImage1;\nuniform float3 iNormal;\n\
-                    half4 main(float2 p) { return half4(iTime); }";
-        let mut decls = Vec::new();
-        slot_code(Slot::Glow, sksl, &mut decls);
-        let u = msl_uniforms(&decls);
-        let at = |name: &str| u.bindings.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("{name} in {:?}", u.bindings));
-        // Each one aligned as MSL wants it, in the order written.
-        assert_eq!(at("iTime").offset, 0);
-        assert_eq!(at("iResolution").offset, 8);
-        // A single float3 is a padded float3: 16-byte aligned, 16 wide.
-        assert_eq!((at("uTint").offset, at("uTint").stride), (16, 16));
-        // An array of them is packed_float3: 12 bytes each, exactly as glUniform3fv sends them.
-        assert_eq!((at("iLightColor").offset, at("iLightColor").stride, at("iLightColor").len), (32, 12, 8));
-        assert!(u.fields.contains("packed_float3 iLightColor[8];"), "{}", u.fields);
-        assert!(u.fields.contains("float3 uTint;") && !u.fields.contains("packed_float3 uTint"), "{}", u.fields);
-        // A 3 x 3 matrix: three 16-byte columns.
-        assert_eq!((at("uRot").stride, at("uRot").column), (48, 16));
-        // The slot reads its uniforms off the struct, the per-surface ones off the object.
-        assert!(u.defines.contains("#define iTime u.iTime\n"));
-        assert!(u.defines.contains("#define iMouse o.mouse\n"), "{}", u.defines);
-        assert!(u.defines.contains("#define iMaterialIndex o.material\n"));
-        for name in ["iTime", "iMouse", "iMaterialIndex"] {
-            assert!(u.undefs.contains(&format!("#undef {name}\n")), "{name} in {}", u.undefs);
-        }
-        // Per-surface names, the 3D inputs and the children are not in the buffer.
-        for name in ["iMouse", "iMaterialIndex", "iNormal", "iImage1"] {
-            assert!(!u.bindings.iter().any(|b| b.name == name), "{name} in {:?}", u.bindings);
-            assert!(!u.fields.contains(&format!(" {name};")), "{name} in {}", u.fields);
-        }
-        // Rounded up to the widest member's alignment.
-        assert_eq!(u.size % 16, 0);
     }
 }

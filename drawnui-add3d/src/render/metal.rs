@@ -211,15 +211,15 @@ fn open_archive(device: &Device) -> Option<Archive> {
     let path = archive_path()?;
     let descriptor = MTLBinaryArchiveDescriptor::new();
     if path.is_file() {
-        let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())) };
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         // SAFETY: a file URL of an archive this device may or may not accept.
-        unsafe { descriptor.setUrl(Some(&url)) };
+        descriptor.setUrl(Some(&url));
         if let Ok(kept) = device.newBinaryArchiveWithDescriptor_error(&descriptor) {
             return Some(kept);
         }
         let _ = std::fs::remove_file(&path);
         // SAFETY: starting again, with no file behind it.
-        unsafe { descriptor.setUrl(None) };
+        descriptor.setUrl(None);
     }
     device.newBinaryArchiveWithDescriptor_error(&descriptor).ok()
 }
@@ -227,9 +227,9 @@ fn open_archive(device: &Device) -> Option<Archive> {
 /// Writes the archive with the pipelines added since the last write.
 fn save_archive(archive: Option<&Archive>) {
     let (Some(archive), Some(path)) = (archive, archive_path()) else { return };
-    let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())) };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     // SAFETY: a file URL in a folder the app may write.
-    if let Err(e) = unsafe { archive.serializeToURL_error(&url) } {
+    if let Err(e) = archive.serializeToURL_error(&url) {
         eprintln!("SkiaModel3D Metal pipeline cache not saved: {}", e.localizedDescription());
     }
 }
@@ -325,7 +325,7 @@ impl Program {
         d.setRasterSampleCount(if kind == Kind::Shadow || kind == Kind::Pick { 1 } else { samples });
         if let Some(archive) = &dev.archive {
             // SAFETY: an array of one live archive, read during the call.
-            unsafe { d.setBinaryArchives(Some(&objc2_foundation::NSArray::from_slice(&[&**archive]))) };
+            d.setBinaryArchives(Some(&objc2_foundation::NSArray::from_slice(&[&**archive])));
         }
         let made = dev
             .device
@@ -336,7 +336,7 @@ impl Program {
             && let Some(archive) = &dev.archive
         {
             // SAFETY: the descriptor the pipeline was made from, on the live archive.
-            let _ = unsafe { archive.addRenderPipelineFunctionsWithDescriptor_error(&d) };
+            let _ = archive.addRenderPipelineFunctionsWithDescriptor_error(&d);
         }
         self.pipelines.borrow_mut().insert(key, made.clone());
         made
@@ -973,10 +973,6 @@ impl Staging {
     fn push_blocks(&mut self, template: &Template) -> (usize, usize) {
         (self.push_bytes(&template.vs), self.push_bytes(&template.fs))
     }
-
-    fn block(&mut self, at: usize, len: usize) -> &mut [u8] {
-        &mut self.bytes[at..at + len]
-    }
 }
 
 /// The shadow values a program reads in a view (none in a shadow map or a pick, as on GL).
@@ -1249,7 +1245,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     // The joints are posed once per node, at its first surface drawn in this view.
                     let mut joints_at: Option<usize> = None;
                     for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(gpu_primitives).enumerate() {
-                        let Some(gpu_p) = gpu_p else { continue };
+                        if gpu_p.is_none() {
+                            continue;
+                        }
                         let material = p.material.and_then(|i| scene.materials.get(i));
                         let changed = p.material.and_then(|i| item.materials.get(i));
                         let (program, cut) = p.material.and_then(|at| starts.get(n).and_then(|s| programs.get(s + at)).copied()).unwrap_or((base, 0.0));

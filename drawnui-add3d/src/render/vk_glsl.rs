@@ -548,6 +548,7 @@ impl Reader<'_> {
     fn u(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
+    #[cfg(any(test, target_os = "android"))] // only the SPIR-V side reads the modules back
     fn words(&mut self) -> Option<Vec<u32>> {
         let n = self.u()? as usize;
         (n <= self.0.len() / 4).then_some(())?;
@@ -575,14 +576,13 @@ impl Reader<'_> {
     }
 }
 
-// The GL text it translates comes from `mod gl`, which macOS and iOS do not build.
-#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_cached_program_reads_back_as_compiled() {
-        let (vs, fs, _) = super::super::gl::slot_texts(&Default::default());
+        let (vs, fs, _) = super::super::programs::slot_texts(&Default::default());
         let dir = std::env::temp_dir().join(format!("add3d-vk-test-{}", std::process::id()));
         let first = translate_cached(&vs, &fs, Some(&dir)).expect("compiles");
         let files: Vec<_> = std::fs::read_dir(&dir).expect("written").collect();
