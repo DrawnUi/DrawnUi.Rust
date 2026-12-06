@@ -294,6 +294,18 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     metal::prepare_slots(gpu, slots);
 }
 
+/// Builds the bloom passes' programs on this GPU context now (OpenGL and WebGL; elsewhere nothing yet).
+pub(super) fn prepare_bloom(gpu: &mut Gpu) {
+    #[cfg(target_os = "android")]
+    if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
+        return;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    gl::prepare_bloom(gpu);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let _ = gpu;
+}
+
 /// The program of these slots on this GPU context: `None` = not built yet, `Some(Err)` = why it
 /// did not compile. Backends without slots have nothing to build: `Some(Ok)`.
 pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
@@ -438,6 +450,9 @@ mod gl {
         shadow_key: Option<u64>,
         /// With bloom: the half-float frame the scene is drawn into and the bloom chain.
         post: Option<Post>,
+        /// The size `depth` has, attached to `frame`; `None` = detached, its storage given back
+        /// (with bloom only the last pass draws into `frame`: `ensure_depth`).
+        depth_for: Option<ISize>,
     }
 
     struct Msaa {
@@ -1632,6 +1647,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         if API.get().is_none() {
             return;
         }
+        // The browser: no WebGL context before the first frame (an app's `prepare_shaders` in `run`).
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn emscripten_webgl_get_current_context() -> isize;
+            }
+            // SAFETY: asks which context is current; changes nothing.
+            if unsafe { emscripten_webgl_get_current_context() } == 0 {
+                return;
+            }
+        }
         if CONTEXT.with_borrow(|c| c.is_some()) || STARTED.get().is_some() {
             return;
         }
@@ -2229,6 +2255,16 @@ void main() {
         });
     }
 
+    pub(in super::super) fn prepare_bloom(gpu: &Gpu) {
+        if !load_api(gpu) {
+            return;
+        }
+        let epoch = gpu.epoch();
+        CONTEXT.with_borrow_mut(|slot| {
+            context(slot, epoch).post.get_or_init(post_programs);
+        });
+    }
+
     /// The program of these slots on the current context (`super::slots_state`); no GL context
     /// at all (Android on Vulkan) has nothing to build.
     pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
@@ -2354,7 +2390,7 @@ void main() {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None, post: None }
+            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None, post: None, depth_for: None }
         });
         if target.size != size {
             // SAFETY: as `shader`.
@@ -2363,15 +2399,31 @@ void main() {
                 glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, size.width, size.height, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
                 glTexParameteri(TEXTURE_2D, 0x2801, 0x2601);
                 glTexParameteri(TEXTURE_2D, 0x2800, 0x2601);
-                glBindRenderbuffer(RENDERBUFFER, target.depth);
-                glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, size.width, size.height);
                 glBindFramebuffer(FRAMEBUFFER, target.frame);
                 glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, target.color, 0);
-                glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, target.depth);
             }
             target.size = size;
         }
         (target.frame, target.color)
+    }
+
+    /// The control's frame with its depth buffer (`on`), or without one, its storage given back
+    /// (with bloom the scene's depth is in the half-float frame).
+    fn ensure_depth(target: &mut Option<Target>, on: bool) {
+        let Some(target) = target.as_mut() else { return };
+        let want = on.then_some(target.size);
+        if target.depth_for == want {
+            return;
+        }
+        let (w, h) = want.map_or((1, 1), |s| (s.width, s.height));
+        // SAFETY: as `shader`; the frame is left bound, the caller binds its own next.
+        unsafe {
+            glBindRenderbuffer(RENDERBUFFER, target.depth);
+            glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, w, h);
+            glBindFramebuffer(FRAMEBUFFER, target.frame);
+            glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, if on { target.depth } else { 0 });
+        }
+        target.depth_for = want;
     }
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
@@ -2510,6 +2562,7 @@ void main() {
         let (output, color) = ensure_target(target, epoch, size);
         // With bloom the scene goes into the half-float frame, the last pass into `output`.
         let post = ensure_post(target, style.bloom.is_some(), size).map(|p| p.frame);
+        ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
         let msaa = ensure_msaa(target, style.samples, size, if post.is_some() { RGBA16F } else { RGBA8 });
         let frame = msaa.unwrap_or(resolved);

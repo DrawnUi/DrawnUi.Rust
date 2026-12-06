@@ -15,7 +15,7 @@ use super::shaders::{Slot, Slots};
 /// `alpha_shader` (a material's slots over its control's: name the combination), and whether the
 /// app's lights shine on it (`set_lights`). Each different set is a program of its own.
 #[derive(Clone, Debug, Default)]
-pub struct ShaderSet(Slots);
+pub struct ShaderSet(Slots, bool);
 
 impl ShaderSet {
     pub fn new() -> Self {
@@ -52,6 +52,12 @@ impl ShaderSet {
         self.0.1 = on;
         self
     }
+
+    /// Also the bloom passes (`bloom`): the first control with bloom then starts without building them.
+    pub fn bloom(mut self, on: bool) -> Self {
+        self.1 = on;
+        self
+    }
 }
 
 /// How far `prepare_shaders` got: a loading screen shows `built` of `total` and goes on once
@@ -83,6 +89,8 @@ impl ShaderWarmup {
 thread_local! {
     /// Programs asked for and not built yet.
     static PENDING: RefCell<Vec<Slots>> = const { RefCell::new(Vec::new()) };
+    /// The bloom passes are asked for and not built yet.
+    static BLOOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Builds the programs of `sets` after the next frames, off the UI thread where the GPU allows it
@@ -90,14 +98,16 @@ thread_local! {
 /// `is_done` (or go on: a surface whose program is not built yet shows once it is).
 pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
     let slots: Vec<Slots> = sets.iter().map(|s| s.0.clone()).filter(|s| !s.is_empty()).collect();
+    let bloom = sets.iter().any(|s| s.1);
     let idle = PENDING.with_borrow_mut(|pending| {
-        let idle = pending.is_empty();
+        let idle = pending.is_empty() && !BLOOM.get();
+        BLOOM.set(BLOOM.get() || bloom);
         for s in &slots {
             if !pending.contains(s) {
                 pending.push(s.clone());
             }
         }
-        idle && !pending.is_empty()
+        idle && (!pending.is_empty() || bloom)
     });
     // One task drains the queue (no 3D control needs to exist yet); it ends once all are built.
     if idle {
@@ -109,6 +119,10 @@ pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
 
 /// After a frame, with the GPU: asks for every pending program; true while some are not built.
 fn drain(gpu: &mut Gpu) -> bool {
+    if BLOOM.get() {
+        render::prepare_bloom(gpu);
+        BLOOM.set(false);
+    }
     PENDING.with_borrow_mut(|pending| {
         for s in pending.iter() {
             render::prepare_slots(gpu, s);

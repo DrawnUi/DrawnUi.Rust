@@ -1,11 +1,12 @@
 //! DrawnUI shaders on 3D: one SkSL text runs as a 2D effect and as a slot of a 3D surface (Slots),
 //! one set of lights shades 3D models and 2D sprites alike (Lights), and a daylight city shows
-//! shadows, tone mapping and haze on one glTF (City). A header with the screens' tabs; hidden
+//! shadows, tone mapping and haze on one glTF (City), and bloom on a night square (Glow). A header with the screens' tabs; hidden
 //! screens ask for no frames.
 
 use drawnui::prelude::*;
 
 mod city;
+mod glow;
 mod lights;
 mod slots;
 
@@ -39,6 +40,10 @@ pub(crate) struct App {
     city: Handle<SkiaModel3D>,
     /// The City's weather: 0 clear, 1 snow, 2 rain.
     city_weather: usize,
+    // Glow
+    glow_square: Handle<SkiaModel3D>,
+    /// The Glow screen's bloom: 0 none, 1 tight, 2 wide.
+    glow_bloom: usize,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -113,9 +118,9 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                     .vertical_options(LayoutOptions::Center)
                     .accessibility_role(Aria::TAB_LIST)
                     .accessibility_label("Screens")
-                    .children((tab("Slots", 0), tab("Lights", 1), tab("City", 2))),
+                    .children((tab("Slots", 0), tab("Lights", 1), tab("City", 2), tab("Glow", 3))),
             )),
-            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(city::page(app), 2))),
+            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(city::page(app), 2), screen(glow::page(app), 3))),
         )),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
@@ -129,12 +134,12 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 
 impl App {
     /// The screen the example opens on, and the City's weather, from the environment: S3D_TAB
-    /// (0 Slots, 1 Lights, 2 City) and S3D_WEATHER (0 clear, 1 snow, 2 rain). Unset, both are 0,
-    /// which is what a hand starts the example with; a test script sets them to reach a screen
-    /// on a phone, where there is no way to tap.
+    /// (0 Slots, 1 Lights, 2 City, 3 Glow), S3D_WEATHER (0 clear, 1 snow, 2 rain) and S3D_BLOOM
+    /// (0 none, 1 tight, 2 wide). Unset: the first screen, clear, a tight glow, as a hand starts the
+    /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
-        let n = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        Self { tab: n("S3D_TAB"), city_weather: n("S3D_WEATHER"), ..Self::default() }
+        let n = |key: &str, unset: usize| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
+        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), ..Self::default() }
     }
 }
 
@@ -143,15 +148,18 @@ pub fn run() {
         let mut built = None;
         let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);
-            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city));
+            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.glow_square));
             root
         });
-        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, ..App::start_state() };
+        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square) = built.expect("built");
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);
         city::start(cx, &handles);
+        glow::start(cx, &handles);
+        // The bloom passes built after the first frames, before the Glow screen asks for them.
+        drawnui_add3d::prepare_shaders(cx, &[drawnui_add3d::ShaderSet::new().bloom(true)]);
         Box::new(
             ui.font("Default", "assets/OpenSans-Regular.ttf")
                 .font("Semibold", "assets/OpenSans-Semibold.ttf")
