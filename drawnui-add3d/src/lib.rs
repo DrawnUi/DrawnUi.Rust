@@ -148,14 +148,48 @@ thread_local! {
     static SMOOTHED: RefCell<Vec<(ControlId, drawnui::Waker)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The smooth-edges level of every 3D control that does not set its own (`Antialias3D::X4` until
-/// the app sets another).
-pub fn antialias_level() -> Antialias3D {
-    match ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed) {
+fn level_of(stored: u8) -> Antialias3D {
+    match stored {
         0 => Antialias3D::Off,
         1 => Antialias3D::X2,
         _ => Antialias3D::X4,
     }
+}
+
+/// The smooth-edges level of every 3D control that does not set its own (`Antialias3D::X4` until
+/// the app sets another).
+pub fn antialias_level() -> Antialias3D {
+    level_of(ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The most samples a 3D control draws with while it is in HDR (bloom or motion blur on): 2 on
+/// phones (Android, iOS), 4 elsewhere. Phone GPUs keep a pixel's samples on chip while they fit:
+/// 4 half-float samples do not, and cost a mid phone about 2 ms a frame more than 2 do, with no
+/// visible difference at phone pixel densities.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const HDR_ANTIALIAS_DEFAULT: Antialias3D = Antialias3D::X2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const HDR_ANTIALIAS_DEFAULT: Antialias3D = Antialias3D::X4;
+
+static HDR_ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(HDR_ANTIALIAS_DEFAULT as u8);
+
+/// The most smoothing a 3D control gets while it draws in HDR (bloom or motion blur): `X2` on
+/// phones, `X4` on desktops and in browsers, until the app sets another.
+pub fn hdr_antialias_level() -> Antialias3D {
+    level_of(HDR_ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets the most smoothing 3D controls get while they draw in HDR (`X4` = as without HDR); they
+/// all redraw at the new level.
+pub fn set_hdr_antialias(level: Antialias3D) {
+    if HDR_ANTIALIAS.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
 }
 
 /// Sets the smooth-edges level of every 3D control that does not set its own; they all redraw at
@@ -181,13 +215,15 @@ fn unfollow_antialias(id: ControlId) {
     let _ = SMOOTHED.try_with(|controls| controls.borrow_mut().retain(|(c, _)| *c != id));
 }
 
-/// Samples a pixel for a control: its own choice (`antialias`: on = 4) or the app's level.
-fn antialias_samples(own: Option<bool>) -> u32 {
-    match own {
+/// Samples a pixel for a control: its own choice (`antialias`: on = 4) or the app's level, at
+/// most the HDR level while it draws in HDR (`hdr`).
+fn antialias_samples(own: Option<bool>, hdr: bool) -> u32 {
+    let samples = match own {
         Some(true) => 4,
         Some(false) => 0,
         None => antialias_level().samples(),
-    }
+    };
+    if hdr { samples.min(hdr_antialias_level().samples()) } else { samples }
 }
 
 use std::any::Any;
@@ -609,7 +645,7 @@ impl SkiaModel3D {
 
     /// Smooth edges on: its own choice (`antialias`), else the app's level (`set_antialias`).
     pub fn antialias(&self) -> bool {
-        antialias_samples(self.antialias) > 0
+        antialias_samples(self.antialias, false) > 0
     }
 
     /// Where loading from a url stands (`Ready` for a model given as bytes or made in code).
@@ -1108,7 +1144,7 @@ impl SkiaModel3D {
         if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
             self.last.stale();
         }
-        self.last.get(gpu, size, scale, antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
+        self.last.get(gpu, size, scale, antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), |gpu| self.render(gpu, size, scale))
     }
 
     /// The scene at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -1131,7 +1167,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -2376,14 +2412,20 @@ mod tests {
     #[test]
     fn the_app_level_smooths_every_control_that_does_not_choose_its_own() {
         assert_eq!(antialias_level(), Antialias3D::X4, "4x by default");
-        assert_eq!(antialias_samples(None), 4);
+        assert_eq!(antialias_samples(None, false), 4);
         set_antialias(Antialias3D::X2);
-        assert_eq!(antialias_samples(None), 2);
+        assert_eq!(antialias_samples(None, false), 2);
         set_antialias(Antialias3D::Off);
-        assert_eq!(antialias_samples(None), 0);
-        assert_eq!(antialias_samples(Some(true)), 4, "a control's own choice wins");
+        assert_eq!(antialias_samples(None, false), 0);
+        assert_eq!(antialias_samples(Some(true), false), 4, "a control's own choice wins");
         set_antialias(Antialias3D::X4);
-        assert_eq!(antialias_samples(Some(false)), 0);
+        assert_eq!(antialias_samples(Some(false), false), 0);
+        // In HDR at most the HDR level (4 on desktops by default, 2 on phones).
+        assert_eq!(antialias_samples(None, true), HDR_ANTIALIAS_DEFAULT.samples());
+        set_hdr_antialias(Antialias3D::X2);
+        assert_eq!(antialias_samples(Some(true), true), 2);
+        assert_eq!(antialias_samples(Some(true), false), 4, "only in HDR");
+        set_hdr_antialias(HDR_ANTIALIAS_DEFAULT);
     }
 
     #[test]

@@ -36,6 +36,8 @@ const MAX_JOINTS: usize = 64;
 const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Bloom's frames: the scene and the chain's levels in half float, light brighter than white kept.
 const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Motion blur's velocity: two half floats a pixel.
+const VELOCITY_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
 const HDR_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw());
 /// A pick's target: the point and the normal as they are, not as 8-bit color.
 const PICK_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -934,10 +936,10 @@ impl Context {
         // Motion blur: the velocity image (and its multisampled one) after the color's.
         let mut velocity = None;
         if motion {
-            let v = self.image(HDR_FORMAT, size, 1, single, HDR_USAGE, color)?;
+            let v = self.image(VELOCITY_FORMAT, size, 1, single, HDR_USAGE, color)?;
             velocity = Some(v.view);
             if msaa {
-                let ms = self.image(HDR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, color)?;
+                let ms = self.image(VELOCITY_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, color)?;
                 views.extend([ms.view, v.view]);
                 images.push(ms);
             } else {
@@ -953,7 +955,8 @@ impl Context {
             Some(Level { img, frame, size: s })
         };
         let mut down = Vec::new();
-        let mut s = size;
+        // The chain starts at a quarter of the size: the bright pass's 4 reads cover 4 x 4.
+        let mut s = ISize::new(size.width / 2, size.height / 2);
         while down.len() < super::gl::BLOOM_LEVELS && s.width >= 4 && s.height >= 4 {
             s = ISize::new(s.width / 2, s.height / 2);
             down.push(level(s)?);
@@ -1264,12 +1267,12 @@ fn render_pass_with(device: &ash::Device, samples: vk::SampleCountFlags, depth_f
     let depth_ref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
     let mut resolve_ref = vec![at(2)];
     if velocity {
-        let v = vk::AttachmentDescription { format: HDR_FORMAT, ..color };
+        let v = vk::AttachmentDescription { format: VELOCITY_FORMAT, ..color };
         color_ref.push(at(attachments.len() as u32));
         attachments.push(v);
         if multi {
             resolve_ref.push(at(attachments.len() as u32));
-            attachments.push(vk::AttachmentDescription { format: HDR_FORMAT, ..resolve });
+            attachments.push(vk::AttachmentDescription { format: VELOCITY_FORMAT, ..resolve });
         }
     }
     let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref).depth_stencil_attachment(&depth_ref);
@@ -2087,7 +2090,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         };
 
         // Shadows: per casting light a depth map, drawn again only when what it shows changed.
-        let shadows: Option<&Shadows> = style.shadows.as_ref().filter(|s| !s.casters.is_empty());
+        let shadows: Option<&Shadows> = style.shadows.as_ref().filter(|s| !s.casters.is_empty() && !super::debug_flag("noshadow"));
         let casters = shadows.map_or(&[][..], |s| &s.casters[..]);
         let mut draw_maps = false;
         if let Some(s) = shadows {

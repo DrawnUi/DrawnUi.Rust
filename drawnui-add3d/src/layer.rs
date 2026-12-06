@@ -597,7 +597,7 @@ impl SkiaScene3D {
         if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
             self.last.stale();
         }
-        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
+        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), |gpu| self.render(gpu, size, scale))
     }
 
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -626,7 +626,7 @@ impl SkiaScene3D {
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {

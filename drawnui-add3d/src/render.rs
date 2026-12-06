@@ -501,7 +501,8 @@ pub(super) fn gpu_times_on() -> bool {
 
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
-/// multisampling. Only to find what a pass costs by leaving it out.
+/// multisampling, `noshadow` = no shadows, `notiles` / `nogather` = motion blur without that
+/// pass (Vulkan). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -700,19 +701,25 @@ mod gl {
         size: ISize,
     }
 
-    /// Levels of the bloom chain at most, and how much each adds (three.js UnrealBloomPass): with
-    /// `radius` 0 the large levels count most (a tight glow), with 1 the small ones (a wide haze).
-    pub(super) const BLOOM_LEVELS: usize = 5;
-    pub(super) const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4, 0.2];
+    /// Levels of the bloom chain at most (from a quarter of the size), and how much each adds
+    /// (three.js UnrealBloomPass): with `radius` 0 the large levels count most (a tight glow), with
+    /// 1 the small ones (a wide haze).
+    pub(super) const BLOOM_LEVELS: usize = 4;
+    pub(super) const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4];
 
     /// A half-float texture of `size`, filtered linearly, clamped, and a frame drawing into it.
     fn half_float_level(size: ISize) -> Level {
+        float_level(size, RGBA16F, RGBA)
+    }
+
+    /// The same with only two channels (motion blur's velocity): half the bytes.
+    fn float_level(size: ISize, internal: u32, format: u32) -> Level {
         let (mut frame, mut texture) = (0, 0);
         // SAFETY: as `shader`; the frame is left bound, the caller binds its own next.
         unsafe {
             glGenTextures(1, &mut texture);
             glBindTexture(TEXTURE_2D, texture);
-            glTexImage2D(TEXTURE_2D, 0, RGBA16F as i32, size.width, size.height, 0, RGBA, HALF_FLOAT, std::ptr::null());
+            glTexImage2D(TEXTURE_2D, 0, internal as i32, size.width, size.height, 0, format, HALF_FLOAT, std::ptr::null());
             for (name, value) in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)] {
                 glTexParameteri(TEXTURE_2D, name, value);
             }
@@ -797,7 +804,8 @@ mod gl {
                 glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5
             };
             let mut down = Vec::new();
-            let mut s = size;
+            // The chain starts at a quarter of the size: the bright pass's 4 reads cover 4 x 4.
+            let mut s = ISize::new(size.width / 2, size.height / 2);
             while down.len() < BLOOM_LEVELS && s.width >= 4 && s.height >= 4 {
                 s = ISize::new(s.width / 2, s.height / 2);
                 down.push(half_float_level(s));
@@ -805,7 +813,7 @@ mod gl {
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
             let motion = motion.then(|| {
                 let blurred = half_float_level(ISize::new((size.width / 2).max(1), (size.height / 2).max(1)));
-                let velocity = half_float_level(size);
+                let velocity = float_level(size, RG16F, RG);
                 // SAFETY: as `shader`; the velocity texture goes on the scene frame as its second
                 // target, its own frame is not needed.
                 unsafe {
@@ -1787,6 +1795,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const RGBA: u32 = 0x1908;
     const RGBA8: u32 = 0x8058;
     const RGBA16F: u32 = 0x881A;
+    const RG16F: u32 = 0x822F;
+    const RG: u32 = 0x8227;
     const HALF_FLOAT: u32 = 0x140B;
     const FRAMEBUFFER: u32 = 0x8D40;
     const RENDERBUFFER: u32 = 0x8D41;
@@ -3143,7 +3153,7 @@ void main() {
                 }
                 if motion {
                     glBindRenderbuffer(RENDERBUFFER, msaa.velocity);
-                    glRenderbufferStorageMultisample(RENDERBUFFER, samples, RGBA16F, size.width, size.height);
+                    glRenderbufferStorageMultisample(RENDERBUFFER, samples, RG16F, size.width, size.height);
                     glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, RENDERBUFFER, msaa.velocity);
                     glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
                 } else {
