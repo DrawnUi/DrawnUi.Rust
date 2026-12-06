@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use drawnui::Gpu;
 
-use drawnui::lights::Light;
 use super::render;
 use super::scene::{MaterialOverride, Texture3D};
+use drawnui::lights::Light;
 
 /// A slot, in the order of `Slots`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,11 @@ impl Slot {
 /// The SkSL text of each slot (`None` = the plain surface for that slot), and whether the
 /// surfaces are lit by the app's lights (`set_lights`).
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool);
+pub(super) struct Slots(
+    pub(super) [Option<Rc<str>>; 5],
+    pub(super) bool,
+    pub(super) bool,
+);
 
 impl Slots {
     pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
@@ -54,7 +58,11 @@ impl Slots {
         if over.is_empty() {
             return self.clone();
         }
-        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2)
+        Slots(
+            std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())),
+            self.1,
+            self.2,
+        )
     }
 
     /// A slot reads `iTime`: the surface moves with time.
@@ -149,7 +157,10 @@ impl ShaderState {
 
     /// The slots of every surface drawn: the model's, and each material's over them, with who
     /// asked for them first (`None` = the control).
-    fn programs<'a>(&self, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) -> Vec<(Slots, Option<String>)> {
+    fn programs<'a>(
+        &self,
+        materials: impl Iterator<Item = (String, &'a MaterialOverride)>,
+    ) -> Vec<(Slots, Option<String>)> {
         let mut all: Vec<(Slots, Option<String>)> = Vec::new();
         if !self.slots.is_empty() {
             all.push((self.slots.clone(), None));
@@ -163,12 +174,18 @@ impl ShaderState {
         all
     }
 
-    pub(super) fn animates<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+    pub(super) fn animates<'a>(
+        &self,
+        mut materials: impl Iterator<Item = &'a MaterialOverride>,
+    ) -> bool {
         self.slots.animates() || materials.any(|m| m.shaders.animates())
     }
 
     /// A slot reads `iMouse`: the press, drag and release are hit-tested for it.
-    pub(super) fn reads_mouse<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+    pub(super) fn reads_mouse<'a>(
+        &self,
+        mut materials: impl Iterator<Item = &'a MaterialOverride>,
+    ) -> bool {
         self.slots.reads("iMouse") || materials.any(|m| m.shaders.reads("iMouse"))
     }
 
@@ -178,17 +195,28 @@ impl ShaderState {
     }
 
     /// A movement slot moves the surfaces (the control's or a material's): taps are picked on the GPU.
-    pub(super) fn moves<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
-        self.slots.get(Slot::Movement).is_some() || materials.any(|m| m.shaders.get(Slot::Movement).is_some())
+    pub(super) fn moves<'a>(
+        &self,
+        mut materials: impl Iterator<Item = &'a MaterialOverride>,
+    ) -> bool {
+        self.slots.get(Slot::Movement).is_some()
+            || materials.any(|m| m.shaders.get(Slot::Movement).is_some())
     }
 
     /// Slots or lights on the control or a material: its programs are watched for after frames.
-    pub(super) fn in_use<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
+    pub(super) fn in_use<'a>(
+        &self,
+        mut materials: impl Iterator<Item = &'a MaterialOverride>,
+    ) -> bool {
         !self.slots.is_empty() || materials.any(|m| !m.shaders.is_empty())
     }
 
     /// Every program not built yet is built now; true when one was.
-    pub(super) fn prepare<'a>(&self, gpu: &mut Gpu, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) -> bool {
+    pub(super) fn prepare<'a>(
+        &self,
+        gpu: &mut Gpu,
+        materials: impl Iterator<Item = (String, &'a MaterialOverride)>,
+    ) -> bool {
         if self.ready.get() {
             return false;
         }
@@ -202,7 +230,10 @@ impl ShaderState {
 
     /// After a draw: the programs it built exist on the GPU now; the compile errors are kept for
     /// `error`. Programs of surfaces not drawn (hidden objects) are left to `prepare`.
-    pub(super) fn drawn<'a>(&self, materials: impl Iterator<Item = (String, &'a MaterialOverride)>) {
+    pub(super) fn drawn<'a>(
+        &self,
+        materials: impl Iterator<Item = (String, &'a MaterialOverride)>,
+    ) {
         if !self.ready.get() {
             self.checked(&self.programs(materials));
         }
@@ -210,7 +241,10 @@ impl ShaderState {
 
     /// Ready once every program is built; then the errors of all that failed, each named.
     fn checked(&self, programs: &[(Slots, Option<String>)]) {
-        let states: Vec<_> = programs.iter().map(|(slots, _)| render::slots_state(slots)).collect();
+        let states: Vec<_> = programs
+            .iter()
+            .map(|(slots, _)| render::slots_state(slots))
+            .collect();
         if !states.iter().all(Option::is_some) {
             return;
         }
@@ -219,13 +253,18 @@ impl ShaderState {
             .iter()
             .zip(&states)
             .filter_map(|((_, label), state)| match state {
-                Some(Err(log)) => Some(label.as_ref().map_or_else(|| log.trim().to_string(), |l| format!("{l}: {}", log.trim()))),
+                Some(Err(log)) => Some(label.as_ref().map_or_else(
+                    || log.trim().to_string(),
+                    |l| format!("{l}: {}", log.trim()),
+                )),
                 _ => None,
             })
             .collect();
         if !why.is_empty() {
-            let _ = self.error.set(why.join("
-"));
+            let _ = self.error.set(why.join(
+                "
+",
+            ));
         }
     }
 
@@ -235,7 +274,13 @@ impl ShaderState {
     }
 
     pub(super) fn inputs(&self) -> render::Shaders<'_> {
-        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images }
+        render::Shaders {
+            slots: &self.slots,
+            size: [self.size.0, self.size.1],
+            time: self.time,
+            uniforms: &self.uniforms,
+            images: &self.images,
+        }
     }
 }
 
@@ -302,13 +347,29 @@ fn glsl(slot: Option<Slot>, sksl: &str, decls: &mut Vec<Decl>) -> String {
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    item(&clean, start, i + 1, &mut out, &mut names, &mut children, decls);
+                    item(
+                        &clean,
+                        start,
+                        i + 1,
+                        &mut out,
+                        &mut names,
+                        &mut children,
+                        decls,
+                    );
                     clean.clear();
                     start = i + 1;
                 }
             }
             b';' if depth == 0 => {
-                item(&clean, start, i + 1, &mut out, &mut names, &mut children, decls);
+                item(
+                    &clean,
+                    start,
+                    i + 1,
+                    &mut out,
+                    &mut names,
+                    &mut children,
+                    decls,
+                );
                 clean.clear();
                 start = i + 1;
             }
@@ -321,14 +382,20 @@ fn glsl(slot: Option<Slot>, sksl: &str, decls: &mut Vec<Decl>) -> String {
         body = body.replace(&format!("{child}.eval("), &format!("dui_eval({child}, "));
     }
     let Some(slot) = slot else {
-        return format!("#line 1 9
+        return format!(
+            "#line 1 9
 {body}
-");
+"
+        );
     };
     let prefix = format!("dui_{}", slot.name());
     let mut code = String::new();
     for name in &names {
-        let to = if name == "main" { prefix.clone() } else { format!("{prefix}_{name}") };
+        let to = if name == "main" {
+            prefix.clone()
+        } else {
+            format!("{prefix}_{name}")
+        };
         code.push_str(&format!("#define {name} {to}\n"));
     }
     code.push_str(&format!("#line 1 {}\n{body}\n", slot as usize + 1));
@@ -340,9 +407,20 @@ fn glsl(slot: Option<Slot>, sksl: &str, decls: &mut Vec<Decl>) -> String {
 
 /// One top-level item (`clean`: its text at depth 0 without comments, `start..end` in the source):
 /// a uniform is taken out, a function, constant or struct gives its name.
-fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<String>, children: &mut Vec<String>, decls: &mut Vec<Decl>) {
+fn item(
+    clean: &str,
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    names: &mut Vec<String>,
+    children: &mut Vec<String>,
+    decls: &mut Vec<Decl>,
+) {
     let text = clean.trim();
-    let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
     let mut add = |name: &str| {
         if !name.is_empty() && !names.iter().any(|n| n == name) {
             names.push(name.to_string());
@@ -366,7 +444,11 @@ fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<S
                     children.push(name.clone());
                 }
                 if !decls.iter().any(|d| d.name == name) {
-                    decls.push(Decl { ty: ty.to_string(), name, array });
+                    decls.push(Decl {
+                        ty: ty.to_string(),
+                        name,
+                        array,
+                    });
                 }
             }
             // Blanked, lines kept: errors still point at the line written.
@@ -389,7 +471,10 @@ fn item(clean: &str, start: usize, end: usize, out: &mut [u8], names: &mut Vec<S
                 (None, None) => text.len(),
             };
             let head = text[..cut].trim_end();
-            let name = head.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            let name = head
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
             add(name);
         }
     }
@@ -404,14 +489,29 @@ pub(super) fn glsl_declarations(decls: &[Decl]) -> String {
     decls
         .iter()
         .filter(|d| !INPUTS.contains(&d.name.as_str()))
-        .map(|d| format!("uniform {} {}{};\n", if d.ty == "shader" { "sampler2D" } else { d.ty.as_str() }, d.name, d.array))
+        .map(|d| {
+            format!(
+                "uniform {} {}{};\n",
+                if d.ty == "shader" {
+                    "sampler2D"
+                } else {
+                    d.ty.as_str()
+                },
+                d.name,
+                d.array
+            )
+        })
         .collect()
 }
 
 /// Names a slot may declare that change per surface: they live in the Metal path's `Object`, not in
 /// its uniform buffer, so a surface changes them without writing the buffer again.
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))] // the Metal path reads it
-pub(super) const PER_SURFACE: [(&str, &str); 3] = [("iMouse", "mouse"), ("iMaterialIndex", "material"), ("iMaterialImageResolution", "material_image_resolution")];
+pub(super) const PER_SURFACE: [(&str, &str); 3] = [
+    ("iMouse", "mouse"),
+    ("iMaterialIndex", "material"),
+    ("iMaterialImageResolution", "material_image_resolution"),
+];
 
 /// Where one hoisted uniform sits in the Metal path's uniform buffer, and how its values are
 /// written there (`components` and `ints` as `kind`).
@@ -476,19 +576,32 @@ pub(super) fn msl_uniforms(decls: &[Decl]) -> MslUniforms {
             continue;
         }
         if let Some((_, field)) = PER_SURFACE.iter().find(|(n, _)| *n == d.name) {
-            out.defines.push_str(&format!("#define {} o.{field}\n", d.name));
+            out.defines
+                .push_str(&format!("#define {} o.{field}\n", d.name));
             out.undefs.push_str(&format!("#undef {}\n", d.name));
             continue;
         }
-        let Some((components, ints)) = kind(&d.ty) else { continue };
+        let Some((components, ints)) = kind(&d.ty) else {
+            continue;
+        };
         let len: usize = d.array.trim_matches(['[', ']']).parse().unwrap_or(1);
         let (ty, field_align, stride, column) = msl_type(components, ints, !d.array.is_empty());
         out.size = out.size.next_multiple_of(field_align);
         align = align.max(field_align);
-        out.fields.push_str(&format!("    {ty} {}{};\n", d.name, d.array));
-        out.defines.push_str(&format!("#define {} u.{}\n", d.name, d.name));
+        out.fields
+            .push_str(&format!("    {ty} {}{};\n", d.name, d.array));
+        out.defines
+            .push_str(&format!("#define {} u.{}\n", d.name, d.name));
         out.undefs.push_str(&format!("#undef {}\n", d.name));
-        out.bindings.push(Binding { name: d.name.clone(), offset: out.size, components, ints, len, stride, column });
+        out.bindings.push(Binding {
+            name: d.name.clone(),
+            offset: out.size,
+            components,
+            ints,
+            len,
+            stride,
+            column,
+        });
         out.size += stride * len.max(1);
     }
     out.size = out.size.next_multiple_of(align).max(4);
@@ -525,18 +638,44 @@ mod tests {
                     half4 main(float2 fragCoord) { return iImage1.eval(fragCoord) * hash(fragCoord) * iTime; }";
         let mut decls = Vec::new();
         let code = slot_code(Slot::Glow, sksl, &mut decls);
-        let names: Vec<_> = decls.iter().map(|d| (d.ty.as_str(), d.name.as_str(), d.array.as_str())).collect();
-        assert_eq!(names, [("float", "iTime", ""), ("float2", "iResolution", ""), ("float2", "a", "[3]"), ("shader", "iImage1", "")]);
+        let names: Vec<_> = decls
+            .iter()
+            .map(|d| (d.ty.as_str(), d.name.as_str(), d.array.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("float", "iTime", ""),
+                ("float2", "iResolution", ""),
+                ("float2", "a", "[3]"),
+                ("shader", "iImage1", "")
+            ]
+        );
         assert!(!code.contains("uniform"));
-        for (from, to) in [("K", "dui_glow_K"), ("S", "dui_glow_S"), ("hash", "dui_glow_hash"), ("main", "dui_glow")] {
-            assert!(code.contains(&format!("#define {from} {to}\n")), "{from} in {code}");
+        for (from, to) in [
+            ("K", "dui_glow_K"),
+            ("S", "dui_glow_S"),
+            ("hash", "dui_glow_hash"),
+            ("main", "dui_glow"),
+        ] {
+            assert!(
+                code.contains(&format!("#define {from} {to}\n")),
+                "{from} in {code}"
+            );
             assert!(code.contains(&format!("#undef {from}\n")));
         }
         assert!(code.contains("dui_eval(iImage1, fragCoord)"));
         // Lines kept for error messages.
-        assert_eq!(code.matches('\n').count(), sksl.matches('\n').count() + 2 + 2 * 4);
+        assert_eq!(
+            code.matches('\n').count(),
+            sksl.matches('\n').count() + 2 + 2 * 4
+        );
         let mut again = decls.clone();
-        slot_code(Slot::Color, "uniform float iTime;\nhalf4 main(float2 p) { return half4(iTime); }", &mut again);
+        slot_code(
+            Slot::Color,
+            "uniform float iTime;\nhalf4 main(float2 p) { return half4(iTime); }",
+            &mut again,
+        );
         assert_eq!(again, decls, "a uniform two slots declare is declared once");
         assert_eq!(kind("float4x4"), Some((-4, false)));
         assert_eq!(kind("shader"), None);
@@ -551,29 +690,65 @@ mod tests {
         let mut decls = Vec::new();
         slot_code(Slot::Glow, sksl, &mut decls);
         let u = msl_uniforms(&decls);
-        let at = |name: &str| u.bindings.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("{name} in {:?}", u.bindings));
+        let at = |name: &str| {
+            u.bindings
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("{name} in {:?}", u.bindings))
+        };
         // Each one aligned as MSL wants it, in the order written.
         assert_eq!(at("iTime").offset, 0);
         assert_eq!(at("iResolution").offset, 8);
         // A single float3 is a padded float3: 16-byte aligned, 16 wide.
         assert_eq!((at("uTint").offset, at("uTint").stride), (16, 16));
         // An array of them is packed_float3: 12 bytes each, exactly as glUniform3fv sends them.
-        assert_eq!((at("iLightColor").offset, at("iLightColor").stride, at("iLightColor").len), (32, 12, 8));
-        assert!(u.fields.contains("packed_float3 iLightColor[8];"), "{}", u.fields);
-        assert!(u.fields.contains("float3 uTint;") && !u.fields.contains("packed_float3 uTint"), "{}", u.fields);
+        assert_eq!(
+            (
+                at("iLightColor").offset,
+                at("iLightColor").stride,
+                at("iLightColor").len
+            ),
+            (32, 12, 8)
+        );
+        assert!(
+            u.fields.contains("packed_float3 iLightColor[8];"),
+            "{}",
+            u.fields
+        );
+        assert!(
+            u.fields.contains("float3 uTint;") && !u.fields.contains("packed_float3 uTint"),
+            "{}",
+            u.fields
+        );
         // A 3 x 3 matrix: three 16-byte columns.
         assert_eq!((at("uRot").stride, at("uRot").column), (48, 16));
         // The slot reads its uniforms off the struct, the per-surface ones off the object.
         assert!(u.defines.contains("#define iTime u.iTime\n"));
-        assert!(u.defines.contains("#define iMouse o.mouse\n"), "{}", u.defines);
+        assert!(
+            u.defines.contains("#define iMouse o.mouse\n"),
+            "{}",
+            u.defines
+        );
         assert!(u.defines.contains("#define iMaterialIndex o.material\n"));
         for name in ["iTime", "iMouse", "iMaterialIndex"] {
-            assert!(u.undefs.contains(&format!("#undef {name}\n")), "{name} in {}", u.undefs);
+            assert!(
+                u.undefs.contains(&format!("#undef {name}\n")),
+                "{name} in {}",
+                u.undefs
+            );
         }
         // Per-surface names, the 3D inputs and the children are not in the buffer.
         for name in ["iMouse", "iMaterialIndex", "iNormal", "iImage1"] {
-            assert!(!u.bindings.iter().any(|b| b.name == name), "{name} in {:?}", u.bindings);
-            assert!(!u.fields.contains(&format!(" {name};")), "{name} in {}", u.fields);
+            assert!(
+                !u.bindings.iter().any(|b| b.name == name),
+                "{name} in {:?}",
+                u.bindings
+            );
+            assert!(
+                !u.fields.contains(&format!(" {name};")),
+                "{name} in {}",
+                u.fields
+            );
         }
         // Rounded up to the widest member's alignment.
         assert_eq!(u.size % 16, 0);

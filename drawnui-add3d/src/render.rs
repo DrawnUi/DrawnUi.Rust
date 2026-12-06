@@ -5,9 +5,9 @@
 
 use std::rc::Rc;
 
-use glam::Mat4;
 #[allow(unused_imports)]
 use drawnui::skia::{ISize, Image};
+use glam::Mat4;
 
 use super::scene::{MaterialOverride, Scene, Texture3D};
 use super::shaders::Slots;
@@ -19,36 +19,58 @@ use drawnui::Gpu;
 /// through programs without `discard`, which keep the GPU's early depth test: on tiled mobile GPUs
 /// (Mali, Adreno, Apple) a `discard` anywhere in a program turns it off for all its pixels. Errs
 /// toward cutting: a surface whose fragments might cut keeps the program that does.
-pub(super) fn cut_of(material: Option<&super::scene::Material>, changed: Option<&MaterialOverride>, slots: &Slots) -> f32 {
+pub(super) fn cut_of(
+    material: Option<&super::scene::Material>,
+    changed: Option<&MaterialOverride>,
+    slots: &Slots,
+) -> f32 {
     const LOW: f32 = 0.02;
     if let Some(cutoff) = material.and_then(|m| m.mask) {
         return cutoff;
     }
-    if material.is_some_and(|m| m.blend) || slots.get(super::shaders::Slot::Color).is_some() || slots.get(super::shaders::Slot::Alpha).is_some() {
+    if material.is_some_and(|m| m.blend)
+        || slots.get(super::shaders::Slot::Color).is_some()
+        || slots.get(super::shaders::Slot::Alpha).is_some()
+    {
         return LOW;
     }
-    let alpha = changed.and_then(|c| c.color).or(material.map(|m| m.color)).map_or(1.0, |c| c[3]);
+    let alpha = changed
+        .and_then(|c| c.color)
+        .or(material.map(|m| m.color))
+        .map_or(1.0, |c| c[3]);
     let texel = match changed.and_then(|c| c.image.as_ref()) {
         Some(image) => image.1,
         None => material.map_or(255, |m| m.texture_alpha),
     };
-    if alpha * texel as f32 / 255.0 < LOW { LOW } else { 0.0 }
+    if alpha * texel as f32 / 255.0 < LOW {
+        LOW
+    } else {
+        0.0
+    }
 }
 
 /// Per object, per material of its scene: the slots of its program (a material's over the
 /// control's, marked when it cuts) and its cut (`cut_of`), flat, with each object's first index.
 /// `None` when every surface draws through the control's own program (plain models, no
 /// material slots, nothing cut): nothing is made per frame then.
-pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(Slots, f32)>, Vec<usize>)> {
+pub(super) fn material_programs(
+    items: &[Item],
+    slots: &Slots,
+) -> Option<(Vec<(Slots, f32)>, Vec<usize>)> {
     let key = |item: &Item, i: usize, m: &super::scene::Material| {
         let changed = item.materials.get(i);
-        let own = changed.filter(|c| !c.shaders.is_empty()).map(|c| c.slots_over(slots));
+        let own = changed
+            .filter(|c| !c.shaders.is_empty())
+            .map(|c| c.slots_over(slots));
         let s = own.unwrap_or_else(|| slots.clone());
         let cut = cut_of(Some(m), changed, &s);
         (if cut > 0.0 { s.cut(true) } else { s }, cut)
     };
     let any = items.iter().any(|item| {
-        item.scene.materials.iter().enumerate().any(|(i, m)| item.materials.get(i).is_some_and(|c| !c.shaders.is_empty()) || cut_of(Some(m), item.materials.get(i), slots) > 0.0)
+        item.scene.materials.iter().enumerate().any(|(i, m)| {
+            item.materials.get(i).is_some_and(|c| !c.shaders.is_empty())
+                || cut_of(Some(m), item.materials.get(i), slots) > 0.0
+        })
     });
     if !any {
         return None;
@@ -57,7 +79,13 @@ pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(S
     let mut starts = Vec::with_capacity(items.len());
     for item in items {
         starts.push(keys.len());
-        keys.extend(item.scene.materials.iter().enumerate().map(|(i, m)| key(item, i, m)));
+        keys.extend(
+            item.scene
+                .materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| key(item, i, m)),
+        );
     }
     Some((keys, starts))
 }
@@ -125,7 +153,9 @@ pub(super) struct Shadows {
 pub(super) fn shadow_key(casters: &[Caster], items: &[Item], waiting: &[bool]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h));
+    let matrix = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat4| {
+        m.to_cols_array().iter().for_each(|v| v.to_bits().hash(h))
+    };
     for c in casters {
         matrix(&mut h, &c.view_proj);
     }
@@ -153,29 +183,57 @@ pub(super) struct Caster {
 /// The shadows of objects within `bounds` (field space) lit by `lights` (field space; empty = the
 /// look's own key light, `own_light` toward it): a shadow map for the first directional light and
 /// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none.
-pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, ground: f32, ground_to_world: Mat4, size: ISize) -> Shadows {
+pub(super) fn shadows(
+    lights: &[drawnui::lights::Light],
+    own_light: glam::Vec3,
+    bounds: (glam::Vec3, glam::Vec3),
+    soft: f32,
+    ground: f32,
+    ground_to_world: Mat4,
+    size: ISize,
+) -> Shadows {
     use drawnui::lights::Light;
     use glam::Vec3;
     let (lo, hi) = bounds;
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-4);
-    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, 2048);
+    let map =
+        ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, 2048);
     let bias = |extent: f32| extent / map as f32 * 1.5;
     let up = |d: Vec3| if d.z.abs() < 0.95 { Vec3::Z } else { Vec3::Y };
     let sun = |to_light: Vec3, light: i32| {
         let l = to_light.normalize_or(Vec3::Z);
         let view = Mat4::look_at_rh(center + l * radius * 3.0, center, up(l));
         // Deep enough to reach the floor where long shadows fall.
-        Caster { light, view_proj: Mat4::orthographic_rh_gl(-radius, radius, -radius, radius, radius * 0.5, radius * 14.0) * view, bias: bias(2.0 * radius) }
+        Caster {
+            light,
+            view_proj: Mat4::orthographic_rh_gl(
+                -radius,
+                radius,
+                -radius,
+                radius,
+                radius * 0.5,
+                radius * 14.0,
+            ) * view,
+            bias: bias(2.0 * radius),
+        }
     };
     let spot = |position: Vec3, direction: Vec3, range: f32, outer: f32, light: i32| {
         let d = direction.normalize_or(-Vec3::Z);
         let distance = (center - position).length();
-        let far = if range > 0.0 { range } else { distance + radius * 8.0 };
+        let far = if range > 0.0 {
+            range
+        } else {
+            distance + radius * 8.0
+        };
         let near = (far * 0.002).max(radius * 0.01);
         let fov = (outer * 2.0 + 4.0).clamp(10.0, 160.0).to_radians();
         let view = Mat4::look_at_rh(position, position + d, up(d));
-        Caster { light, view_proj: Mat4::perspective_rh_gl(fov, 1.0, near, far) * view, bias: bias(2.0 * distance.max(radius) * (fov * 0.5).tan()) }
+        Caster {
+            light,
+            view_proj: Mat4::perspective_rh_gl(fov, 1.0, near, far) * view,
+            bias: bias(2.0 * distance.max(radius) * (fov * 0.5).tan()),
+        }
     };
     let mut casters = Vec::new();
     let (mut have_sun, mut have_spot, mut index) = (false, false, 0);
@@ -189,9 +247,21 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
                 have_sun = true;
                 casters.push(sun(-Vec3::from(direction), index));
             }
-            Light::Spot { position, direction, range, outer, .. } if !have_spot => {
+            Light::Spot {
+                position,
+                direction,
+                range,
+                outer,
+                ..
+            } if !have_spot => {
                 have_spot = true;
-                casters.push(spot(Vec3::from(position), Vec3::from(direction), range, outer, index));
+                casters.push(spot(
+                    Vec3::from(position),
+                    Vec3::from(direction),
+                    range,
+                    outer,
+                    index,
+                ));
             }
             _ => {}
         }
@@ -207,7 +277,12 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
         // Reads up to 3 texels apart stay smooth (each is itself a 2 x 2 comparison); farther, steps show.
         soft: 0.5 + 2.5 * soft.clamp(0.0, 1.0),
         ground,
-        ground_quad: [Vec3::new(x - r, y - r, z), Vec3::new(x + r, y - r, z), Vec3::new(x + r, y + r, z), Vec3::new(x - r, y + r, z)],
+        ground_quad: [
+            Vec3::new(x - r, y - r, z),
+            Vec3::new(x + r, y - r, z),
+            Vec3::new(x + r, y + r, z),
+            Vec3::new(x - r, y + r, z),
+        ],
         ground_to_world,
     }
 }
@@ -257,7 +332,16 @@ pub(super) struct Picked {
 pub(super) fn picked(surfaces: &[(u32, usize, usize)], read: [[f32; 4]; 2]) -> Option<Picked> {
     let [[id, u, v, nx], [x, y, z, ny]] = read;
     let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt() * id.signum();
-    surfaces.get((id.abs().round() as usize).wrapping_sub(1)).map(|&(item, node, primitive)| Picked { item, node, primitive, point: [x, y, z], normal: [nx, ny, nz], uv: [u, v] })
+    surfaces
+        .get((id.abs().round() as usize).wrapping_sub(1))
+        .map(|&(item, node, primitive)| Picked {
+            item,
+            node,
+            primitive,
+            point: [x, y, z],
+            normal: [nx, ny, nz],
+            uv: [u, v],
+        })
 }
 
 thread_local! {
@@ -319,7 +403,11 @@ pub(super) fn waiting() -> bool {
 
 /// Samples for smooth edges at `asked` (0, 2, 4), at most what the device has; 0 = none.
 pub(super) fn msaa_level(asked: u32, max: i32) -> i32 {
-    if asked < 2 || max < 2 { 0 } else { (asked as i32).min(max) }
+    if asked < 2 || max < 2 {
+        0
+    } else {
+        (asked as i32).min(max)
+    }
 }
 
 /// One normal per position, the average of the normals there: an outline pushed along them
@@ -329,17 +417,25 @@ fn outline_normals(p: &super::scene::Primitive) -> Vec<[f32; 3]> {
         return p.outline_normals.clone();
     }
     let key = |v: &[f32; 3]| v.map(|c| (c * 10_000.0).round() as i32);
-    let mut sums: std::collections::HashMap<[i32; 3], glam::Vec3> = std::collections::HashMap::new();
+    let mut sums: std::collections::HashMap<[i32; 3], glam::Vec3> =
+        std::collections::HashMap::new();
     for (v, n) in p.positions.iter().zip(&p.normals) {
         *sums.entry(key(v)).or_insert(glam::Vec3::ZERO) += glam::Vec3::from(*n);
     }
-    p.positions.iter().map(|v| sums[&key(v)].normalize_or_zero().to_array()).collect()
+    p.positions
+        .iter()
+        .map(|v| sums[&key(v)].normalize_or_zero().to_array())
+        .collect()
 }
 
 /// Where the camera is (w 1), or the way it looks for a camera without a place (w 0).
 fn eye(view_proj: Mat4) -> glam::Vec4 {
     let toward = view_proj.inverse() * glam::Vec4::new(0.0, 0.0, 1.0, 0.0);
-    if toward.w.abs() > 1e-6 { (toward.truncate() / toward.w).extend(1.0) } else { (-toward.truncate()).normalize_or_zero().extend(0.0) }
+    if toward.w.abs() > 1e-6 {
+        (toward.truncate() / toward.w).extend(1.0)
+    } else {
+        (-toward.truncate()).normalize_or_zero().extend(0.0)
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
@@ -364,7 +460,14 @@ mod android {
         Vulkan(super::vulkan::Target),
     }
 
-    pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    pub(in super::super) fn draw(
+        target: &mut Option<Target>,
+        gpu: &mut Gpu,
+        items: &[Item],
+        style: &Style,
+        view_proj: Mat4,
+        size: ISize,
+    ) -> Option<Image> {
         if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
             let mut own = match target.take() {
                 Some(Target::Vulkan(t)) => Some(t),
@@ -399,11 +502,11 @@ mod gl {
     use std::collections::HashMap;
     use std::rc::Weak;
 
-    use glam::Vec3;
     use drawnui::skia::{ColorType, gpu::SurfaceOrigin};
+    use glam::Vec3;
 
-    use super::*;
     use super::super::shaders::{self, Slot};
+    use super::*;
     use drawnui::GlTarget;
 
     /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
@@ -548,12 +651,15 @@ void main() {
     gl_Position = u_view_proj * (u_ground_to_world * vec4(a_pos, 1.0));
 }";
 
-    pub(super) const GROUND_FS: &str = concat!("#version 300 es
+    pub(super) const GROUND_FS: &str = concat!(
+        "#version 300 es
 precision highp float;
 in vec3 v_field;
 uniform float u_ground;
 out vec4 o_color;
-", shadow_glsl!(), "
+",
+        shadow_glsl!(),
+        "
 void main() {
     float k = 1.0;
     for (int s = 0; s < 2; s++) {
@@ -561,7 +667,8 @@ void main() {
         k = min(k, dui_shadow_map(s, v_field, vec3(0.0, 0.0, 1.0)));
     }
     o_color = vec4(0.0, 0.0, 0.0, (1.0 - k) * u_ground);
-}");
+}"
+    );
 
     const FS: &str = concat!("#version 300 es
 precision mediump float;
@@ -783,21 +890,32 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 }
 ";
 
-
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
-    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, decls: &mut Vec<shaders::Decl>) -> String {
+    fn with_slots(
+        base: &str,
+        slots: &[(Slot, &str)],
+        lights: bool,
+        cut: bool,
+        decls: &mut Vec<shaders::Decl>,
+    ) -> String {
         if slots.is_empty() && !lights && !cut {
             return base.to_string();
         }
         let mut own = Vec::new();
-        let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own)).collect();
+        let mut code: String = slots
+            .iter()
+            .map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own))
+            .collect();
         if lights {
             // The library's shadow hook (1 in 2D) reads this surface's shadow maps.
             let lib = drawnui::lights::LIGHTS_SKSL.replacen(drawnui::lights::LIGHT_SHADOW_SKSL, "float lightShadow(int i, float3 position) { return dui_light_shadow(i, position, normalize(mat3(u_field) * v_nrm)); }", 1);
             code.push_str(&shaders::library_code(&lib, &mut own));
         }
-        let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
+        let mut insert: String = slots
+            .iter()
+            .map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase()))
+            .collect();
         if lights {
             insert.push_str("#define DUI_LIGHTS\n");
         }
@@ -814,7 +932,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 decls.push(d);
             }
         }
-        base.replacen("precision mediump float;", "precision highp float;", 1).replacen("//DUI_SLOTS\n", &insert, 1)
+        base.replacen("precision mediump float;", "precision highp float;", 1)
+            .replacen("//DUI_SLOTS\n", &insert, 1)
     }
 
     /// The GL functions: linked in on the web, loaded from the context elsewhere
@@ -865,7 +984,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// glGenSamplers and glSamplerParameteri.
     #[cfg(not(target_os = "emscripten"))]
-    type MakeSampler = (unsafe extern "system" fn(i32, *mut u32), unsafe extern "system" fn(u32, u32, i32));
+    type MakeSampler = (
+        unsafe extern "system" fn(i32, *mut u32),
+        unsafe extern "system" fn(u32, u32, i32),
+    );
 
     #[cfg(not(target_os = "emscripten"))]
     thread_local! {
@@ -891,13 +1013,24 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         load_async_read(gpu);
         let at = gpu.gl_proc_address("glBindSampler");
         // SAFETY: the context's glBindSampler(unit, sampler), when it has one.
-        BIND_SAMPLER.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at) }));
-        let (make, set) = (gpu.gl_proc_address("glGenSamplers"), gpu.gl_proc_address("glSamplerParameteri"));
+        BIND_SAMPLER.set((!at.is_null()).then(|| unsafe {
+            std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at)
+        }));
+        let (make, set) = (
+            gpu.gl_proc_address("glGenSamplers"),
+            gpu.gl_proc_address("glSamplerParameteri"),
+        );
         // SAFETY: the context's glGenSamplers(n, out) and glSamplerParameteri(sampler, name, value).
         MAKE_SAMPLER.set((!make.is_null() && !set.is_null()).then(|| unsafe {
             (
-                std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(i32, *mut u32)>(make),
-                std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32, i32)>(set),
+                std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(i32, *mut u32),
+                >(make),
+                std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(u32, u32, i32),
+                >(set),
             )
         }));
         API.get().is_some()
@@ -912,7 +1045,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// sample (a texture shared with a material keeps its own mipmaps and repeat). 0 when the
     /// context has no sampler objects. Makes no binding.
     fn child_sampler() -> u32 {
-        const PARAMS: [(u32, i32); 4] = [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)];
+        const PARAMS: [(u32, i32); 4] = [
+            (0x2801, 0x2601),
+            (0x2800, 0x2601),
+            (0x2802, 0x812F),
+            (0x2803, 0x812F),
+        ];
         let mut sampler = 0;
         #[cfg(target_os = "emscripten")]
         {
@@ -978,7 +1116,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// A linear color as 8-bit sRGB (how images are stored), alpha as it is.
     pub(super) fn srgb8(c: [f32; 4]) -> [u8; 4] {
         let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
-        [e(c[0]), e(c[1]), e(c[2]), (c[3].clamp(0.0, 1.0) * 255.0).round() as u8]
+        [
+            e(c[0]),
+            e(c[1]),
+            e(c[2]),
+            (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
     }
 
     const PIXEL_PACK_BUFFER: u32 = 0x88EB;
@@ -1012,17 +1155,40 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     #[cfg(not(target_os = "emscripten"))]
     fn load_async_read(gpu: &Gpu) {
         let at = |name: &str| gpu.gl_proc_address(name);
-        let (fence, wait, delete, map, unmap) = (at("glFenceSync"), at("glClientWaitSync"), at("glDeleteSync"), at("glMapBufferRange"), at("glUnmapBuffer"));
-        let all = [fence, wait, delete, map, unmap].iter().all(|p| !p.is_null());
+        let (fence, wait, delete, map, unmap) = (
+            at("glFenceSync"),
+            at("glClientWaitSync"),
+            at("glDeleteSync"),
+            at("glMapBufferRange"),
+            at("glUnmapBuffer"),
+        );
+        let all = [fence, wait, delete, map, unmap]
+            .iter()
+            .all(|p| !p.is_null());
         // SAFETY: the context's own functions of those names, with the GL signatures.
         // ponytail: one table leaked per GL context made, as `Api`.
         ASYNC_READ.set(all.then(|| unsafe {
             &*Box::leak(Box::new(AsyncRead {
-                fence: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32) -> *const std::ffi::c_void>(fence),
-                wait: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(*const std::ffi::c_void, u32, u64) -> u32>(wait),
-                delete: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(*const std::ffi::c_void)>(delete),
-                map: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, isize, isize, u32) -> *const u8>(map),
-                unmap: std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(unmap),
+                fence: std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(u32, u32) -> *const std::ffi::c_void,
+                >(fence),
+                wait: std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(*const std::ffi::c_void, u32, u64) -> u32,
+                >(wait),
+                delete: std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(*const std::ffi::c_void),
+                >(delete),
+                map: std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(u32, isize, isize, u32) -> *const u8,
+                >(map),
+                unmap: std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    unsafe extern "system" fn(u32) -> u8,
+                >(unmap),
             }))
         }));
     }
@@ -1042,7 +1208,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         #[cfg(target_os = "emscripten")]
         return unsafe { glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0) };
         #[cfg(not(target_os = "emscripten"))]
-        ASYNC_READ.get().map_or(std::ptr::null(), |f| unsafe { (f.fence)(SYNC_GPU_COMMANDS_COMPLETE, 0) })
+        ASYNC_READ.get().map_or(std::ptr::null(), |f| unsafe {
+            (f.fence)(SYNC_GPU_COMMANDS_COMPLETE, 0)
+        })
     }
 
     /// The pick's pixels once `fence` has passed (asked with no timeout: never waits), the fence then deleted.
@@ -1089,7 +1257,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         if let Some(fbo) = context.pick_target.get() {
             return (fbo != 0).then_some(fbo);
         }
-        let floats = cfg!(not(any(target_os = "emscripten", target_os = "android"))) || has_extension("color_buffer_float");
+        let floats = cfg!(not(any(target_os = "emscripten", target_os = "android")))
+            || has_extension("color_buffer_float");
         let mut fbo = 0;
         if floats {
             // SAFETY: as `shader`; the frame's draw rebinds its own framebuffer after.
@@ -1235,7 +1404,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // SAFETY: GL_VERSION is a NUL-terminated string the GL keeps.
         let es = unsafe {
             let version = glGetString(0x1F02);
-            version.is_null() || std::ffi::CStr::from_ptr(version.cast()).to_string_lossy().starts_with("OpenGL ES")
+            version.is_null()
+                || std::ffi::CStr::from_ptr(version.cast())
+                    .to_string_lossy()
+                    .starts_with("OpenGL ES")
         };
         match es {
             true => source.into(),
@@ -1426,7 +1598,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     enum Job {
         /// Compiled and linked by the GL worker (`drawnui::GlWorker`), desktop GL.
-        Worker { ticket: drawnui::GlTicket, result: std::sync::Arc<std::sync::Mutex<Option<Result<u32, String>>>> },
+        Worker {
+            ticket: drawnui::GlTicket,
+            result: std::sync::Arc<std::sync::Mutex<Option<Result<u32, String>>>>,
+        },
         /// Handed to the browser, which compiles it in its GPU process; asked whether it is done
         /// with KHR_parallel_shader_compile, which never waits.
         Parallel { program: u32, vs: u32, fs: u32 },
@@ -1467,7 +1642,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     (0..n.max(0) as u32)
                         .filter_map(|i| {
                             let name = glGetStringi(0x1F03, i);
-                            (!name.is_null()).then(|| std::ffi::CStr::from_ptr(name.cast()).to_string_lossy().into_owned())
+                            (!name.is_null()).then(|| {
+                                std::ffi::CStr::from_ptr(name.cast())
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
                         })
                         .collect()
                 }
@@ -1605,10 +1784,20 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
     /// uniforms the slots declare. The Vulkan path draws from the same texts.
     pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
-        let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
+        let stage = |list: &[Slot]| {
+            list.iter()
+                .filter_map(|&s| Some((s, &**slots.get(s)?)))
+                .collect::<Vec<_>>()
+        };
         let mut decls = Vec::new();
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, &mut decls);
-        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, &mut decls);
+        let fs = with_slots(
+            FS,
+            &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]),
+            slots.1,
+            slots.2,
+            &mut decls,
+        );
         (vs, fs, decls)
     }
 
@@ -1624,7 +1813,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glLinkProgram(program);
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
-            if let Some(log) = failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+            if let Some(log) = failed(vs)
+                .or_else(|| failed(fs))
+                .or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string()))
+            {
                 eprintln!("SkiaModel3D SkSL: {log}");
                 return Err(log);
             }
@@ -1637,13 +1829,35 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn slot_finish(program: u32, decls: &[shaders::Decl], slots: &Slots) -> SlotProgram {
         {
             let loc = |name: &str| location(program, name);
-            const STANDARD: [&str; 10] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterialIndex", "iMaterialImageResolution"];
+            const STANDARD: [&str; 10] = [
+                "iTime",
+                "iResolution",
+                "iImageResolution",
+                "iOffset",
+                "iMouse",
+                "iPosition",
+                "iNormal",
+                "iViewDirection",
+                "iMaterialIndex",
+                "iMaterialImageResolution",
+            ];
             let values = decls
                 .iter()
                 .filter(|d| !STANDARD.contains(&d.name.as_str()))
-                .filter_map(|d| Some((d.name.clone(), loc(&d.name), shaders::kind(&d.ty)?, d.array.trim_matches(['[', ']']).parse().unwrap_or(1))))
+                .filter_map(|d| {
+                    Some((
+                        d.name.clone(),
+                        loc(&d.name),
+                        shaders::kind(&d.ty)?,
+                        d.array.trim_matches(['[', ']']).parse().unwrap_or(1),
+                    ))
+                })
                 .collect();
-            let children = decls.iter().filter(|d| d.ty == "shader").map(|d| (d.name.clone(), loc(&d.name))).collect();
+            let children = decls
+                .iter()
+                .filter(|d| d.ty == "shader")
+                .map(|d| (d.name.clone(), loc(&d.name)))
+                .collect();
             SlotProgram {
                 uniforms: uniforms(program),
                 size: loc("u_shader_size"),
@@ -1672,13 +1886,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glLinkProgram(program);
                 Job::Parallel { program, vs, fs }
             };
-            context.building.insert(slots.clone(), Building { job, decls });
+            context
+                .building
+                .insert(slots.clone(), Building { job, decls });
             return true;
         }
         if context.worker_lost {
             return false;
         }
-        let Some(worker) = gpu.gl_worker() else { return false };
+        let Some(worker) = gpu.gl_worker() else {
+            return false;
+        };
         if worker.epoch() != gpu.epoch() {
             return false;
         }
@@ -1689,7 +1907,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let built = build_on_worker(load, &vs, &fs);
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
         });
-        context.building.insert(slots.clone(), Building { job: Job::Worker { ticket, result }, decls });
+        context.building.insert(
+            slots.clone(),
+            Building {
+                job: Job::Worker { ticket, result },
+                decls,
+            },
+        );
         true
     }
 
@@ -1709,7 +1933,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let shader_source = gl!("glShaderSource": unsafe extern "system" fn(u32, i32, *const *const u8, *const i32));
         let compile_shader = gl!("glCompileShader": unsafe extern "system" fn(u32));
         let shader_iv = gl!("glGetShaderiv": unsafe extern "system" fn(u32, u32, *mut i32));
-        let shader_log = gl!("glGetShaderInfoLog": unsafe extern "system" fn(u32, i32, *mut i32, *mut u8));
+        let shader_log =
+            gl!("glGetShaderInfoLog": unsafe extern "system" fn(u32, i32, *mut i32, *mut u8));
         let create_program = gl!("glCreateProgram": unsafe extern "system" fn() -> u32);
         let attach = gl!("glAttachShader": unsafe extern "system" fn(u32, u32));
         let link = gl!("glLinkProgram": unsafe extern "system" fn(u32));
@@ -1740,7 +1965,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             link(program);
             let mut ok = 0;
             program_iv(program, 0x8B82, &mut ok);
-            match failed(v).or_else(|| failed(f)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+            match failed(v)
+                .or_else(|| failed(f))
+                .or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string()))
+            {
                 Some(log) => Err(log),
                 None => Ok(program),
             }
@@ -1750,21 +1978,34 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// Programs the worker finished become the context's; a lost worker hands its programs back
     /// to the frame.
     fn poll_building(context: &mut Context, epoch: u32) {
-        let finished: Vec<Slots> = context.building.iter().filter(|(_, b)| b.job.finished()).map(|(s, _)| s.clone()).collect();
+        let finished: Vec<Slots> = context
+            .building
+            .iter()
+            .filter(|(_, b)| b.job.finished())
+            .map(|(s, _)| s.clone())
+            .collect();
         for slots in finished {
-            let Some(b) = context.building.remove(&slots) else { continue };
+            let Some(b) = context.building.remove(&slots) else {
+                continue;
+            };
             let built = match b.job {
                 Job::Worker { ticket, .. } if ticket.is_lost() => {
                     context.worker_lost = true;
                     continue;
                 }
                 Job::Worker { ticket, .. } if ticket.epoch() != epoch => continue,
-                Job::Worker { result, .. } => result.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(|| Err("the GL worker built nothing".to_string())),
+                Job::Worker { result, .. } => result
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_else(|| Err("the GL worker built nothing".to_string())),
                 Job::Parallel { program, vs, fs } => {
                     let mut ok = 0;
                     // SAFETY: as `compile`; the browser finished compiling and linking.
                     unsafe { glGetProgramiv(program, 0x8B82, &mut ok) };
-                    match failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
+                    match failed(vs).or_else(|| failed(fs)).or_else(|| {
+                        (ok == 0).then(|| "the slots' program did not link".to_string())
+                    }) {
                         Some(log) => Err(log),
                         None => Ok(program),
                     }
@@ -1780,7 +2021,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The program of these slots asked for: on the GL worker when there is one, else built now.
     fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) {
-        if slots.is_empty() || context.slotted.contains_key(slots) || context.building.contains_key(slots) {
+        if slots.is_empty()
+            || context.slotted.contains_key(slots)
+            || context.building.contains_key(slots)
+        {
             return;
         }
         if !submit(gpu, context, slots) {
@@ -1802,7 +2046,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn ground_program() -> Ground {
         // SAFETY: as `compile`; the vertex array is unbound again before returning.
         unsafe {
-            let (vs, fs) = (check(compile(0x8B31, GROUND_VS)), check(compile(0x8B30, GROUND_FS)));
+            let (vs, fs) = (
+                check(compile(0x8B31, GROUND_VS)),
+                check(compile(0x8B30, GROUND_FS)),
+            );
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);
@@ -1816,10 +2063,16 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glVertexAttribPointer(0, 3, FLOAT, 0, 12, 0);
             glBindVertexArray(0);
             glBindBuffer(ARRAY_BUFFER, 0);
-            Ground { program, uniforms: uniforms(program), to_world: location(program, "u_ground_to_world"), darkness: location(program, "u_ground"), vao, vbo }
+            Ground {
+                program,
+                uniforms: uniforms(program),
+                to_world: location(program, "u_ground_to_world"),
+                darkness: location(program, "u_ground"),
+                vao,
+                vbo,
+            }
         }
     }
-
 
     /// A `size` square depth texture that `texture()` compares (`sampler2DShadow`, linear: a 2 x 2
     /// comparison per read), and the frame drawing into it.
@@ -1844,7 +2097,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         unsafe {
             glGenTextures(1, &mut depth);
             glBindTexture(TEXTURE_2D, depth);
-            glTexImage2D(TEXTURE_2D, 0, DEPTH_COMPONENT24 as i32, size, size, 0, 0x1902, UNSIGNED_INT, std::ptr::null());
+            glTexImage2D(
+                TEXTURE_2D,
+                0,
+                DEPTH_COMPONENT24 as i32,
+                size,
+                size,
+                0,
+                0x1902,
+                UNSIGNED_INT,
+                std::ptr::null(),
+            );
             glTexParameteri(TEXTURE_2D, 0x2801, 0x2601); // MIN_FILTER LINEAR
             glTexParameteri(TEXTURE_2D, 0x2800, 0x2601); // MAG_FILTER LINEAR
             glTexParameteri(TEXTURE_2D, 0x2802, 0x812F); // WRAP_S CLAMP_TO_EDGE
@@ -1866,7 +2129,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glUniform1i(u.shadow1, SHADOW_UNIT as i32 + 1);
             if let Some(s) = shadows.filter(|_| !casters.is_empty()) {
                 let n = casters.len() as i32;
-                let vp: Vec<f32> = casters.iter().flat_map(|c| c.view_proj.to_cols_array()).collect();
+                let vp: Vec<f32> = casters
+                    .iter()
+                    .flat_map(|c| c.view_proj.to_cols_array())
+                    .collect();
                 let light: Vec<i32> = casters.iter().map(|c| c.light).collect();
                 let bias: Vec<f32> = casters.iter().map(|c| c.bias).collect();
                 glUniformMatrix4fv(u.shadow_vp, n, 0, vp.as_ptr());
@@ -1888,7 +2154,21 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false }
+            Context {
+                epoch,
+                program,
+                uniforms,
+                ground: None,
+                no_shadow: depth_texture(1),
+                slotted: HashMap::new(),
+                models: HashMap::new(),
+                images: HashMap::new(),
+                child_sampler,
+                pick_target: std::cell::Cell::new(None),
+                color_textures: HashMap::new(),
+                building: HashMap::new(),
+                worker_lost: false,
+            }
         })
     }
 
@@ -1919,7 +2199,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         CONTEXT.with_borrow(|c| match c {
             None => Some(Ok(())),
             Some(c) if c.building.contains_key(slots) => None,
-            Some(c) => c.slotted.get(slots).map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
+            Some(c) => c
+                .slotted
+                .get(slots)
+                .map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
         })
     }
 
@@ -1949,7 +2232,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let mut t = 0;
             glGenTextures(1, &mut t);
             glBindTexture(TEXTURE_2D, t);
-            glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, *w as i32, *h as i32, 0, RGBA, UNSIGNED_BYTE, rgba.as_ptr());
+            glTexImage2D(
+                TEXTURE_2D,
+                0,
+                RGBA8 as i32,
+                *w as i32,
+                *h as i32,
+                0,
+                RGBA,
+                UNSIGNED_BYTE,
+                rgba.as_ptr(),
+            );
             glGenerateMipmap(TEXTURE_2D);
             glTexParameteri(TEXTURE_2D, 0x2801, 0x2703); // MIN_FILTER LINEAR_MIPMAP_LINEAR
             glTexParameteri(TEXTURE_2D, 0x2800, 0x2601); // MAG_FILTER LINEAR
@@ -1972,7 +2265,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             return *t;
         }
         let t = texture(&image.0);
-        context.images.retain(|_, (weak, _)| weak.strong_count() > 0);
+        context
+            .images
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
         context.images.insert(key, (Rc::downgrade(&image.0), t));
         t
     }
@@ -2018,8 +2313,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             return model.clone();
         }
         let model = Rc::new(upload(scene));
-        context.models.retain(|_, (weak, _)| weak.strong_count() > 0);
-        context.models.insert(key, (Rc::downgrade(scene), model.clone()));
+        context
+            .models
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
+        context
+            .models
+            .insert(key, (Rc::downgrade(scene), model.clone()));
         model
     }
 
@@ -2038,20 +2337,47 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None }
+            Target {
+                epoch,
+                frame,
+                color,
+                depth,
+                size: ISize::new(0, 0),
+                msaa: None,
+                pick_buffer: 0,
+                pending: None,
+                shadow_maps: Vec::new(),
+                shadow_map_size: 0,
+                shadow_key: None,
+            }
         });
         if target.size != size {
             // SAFETY: as `shader`.
             unsafe {
                 glBindTexture(TEXTURE_2D, target.color);
-                glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, size.width, size.height, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
+                glTexImage2D(
+                    TEXTURE_2D,
+                    0,
+                    RGBA8 as i32,
+                    size.width,
+                    size.height,
+                    0,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
                 glTexParameteri(TEXTURE_2D, 0x2801, 0x2601);
                 glTexParameteri(TEXTURE_2D, 0x2800, 0x2601);
                 glBindRenderbuffer(RENDERBUFFER, target.depth);
                 glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, size.width, size.height);
                 glBindFramebuffer(FRAMEBUFFER, target.frame);
                 glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, target.color, 0);
-                glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, target.depth);
+                glFramebufferRenderbuffer(
+                    FRAMEBUFFER,
+                    DEPTH_ATTACHMENT,
+                    RENDERBUFFER,
+                    target.depth,
+                );
             }
             target.size = size;
         }
@@ -2087,15 +2413,33 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenFramebuffers(1, &mut frame);
                 glGenRenderbuffers(2, buffers.as_mut_ptr());
             }
-            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0), samples: 0 }
+            Msaa {
+                frame,
+                color: buffers[0],
+                depth: buffers[1],
+                size: ISize::new(0, 0),
+                samples: 0,
+            }
         });
         if msaa.size != size || msaa.samples != samples {
             // SAFETY: as `shader`.
             unsafe {
                 glBindRenderbuffer(RENDERBUFFER, msaa.color);
-                glRenderbufferStorageMultisample(RENDERBUFFER, samples, RGBA8, size.width, size.height);
+                glRenderbufferStorageMultisample(
+                    RENDERBUFFER,
+                    samples,
+                    RGBA8,
+                    size.width,
+                    size.height,
+                );
                 glBindRenderbuffer(RENDERBUFFER, msaa.depth);
-                glRenderbufferStorageMultisample(RENDERBUFFER, samples, DEPTH_COMPONENT24, size.width, size.height);
+                glRenderbufferStorageMultisample(
+                    RENDERBUFFER,
+                    samples,
+                    DEPTH_COMPONENT24,
+                    size.width,
+                    size.height,
+                );
                 glBindFramebuffer(FRAMEBUFFER, msaa.frame);
                 glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, msaa.color);
                 glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, msaa.depth);
@@ -2118,7 +2462,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glUniform2f(p.image_resolution, image_size[0], image_size[1]);
             glUniform2f(p.offset, 0.0, 0.0);
             for (name, at, (n, ints), len) in &p.values {
-                let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else { continue };
+                let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else {
+                    continue;
+                };
                 let per = if *n < 0 { n * n } else { *n } as usize;
                 let count = (v.len() / per).min(*len as usize) as i32;
                 if count == 0 {
@@ -2146,14 +2492,29 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             }
             for (name, at) in &p.children {
                 // `iMaterialImage`: the surface's own texture, bound per surface on the unit after the empty one.
-                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32) };
+                let unit = if name == "iMaterialImage" {
+                    units + 1
+                } else {
+                    shaders
+                        .images
+                        .iter()
+                        .position(|(n, _)| n == name)
+                        .map_or(units, |k| k as u32)
+                };
                 glUniform1i(*at, 1 + unit as i32);
             }
         }
     }
 
     /// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
-    pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    pub(in super::super) fn draw(
+        target: &mut Option<Target>,
+        gpu: &mut Gpu,
+        items: &[Item],
+        style: &Style,
+        view_proj: Mat4,
+        size: ISize,
+    ) -> Option<Image> {
         if !load_api(gpu) {
             return None;
         }
@@ -2171,24 +2532,43 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             for (_, image) in style.shaders.images {
                 image_texture(context, image);
             }
-            for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
+            for image in items
+                .iter()
+                .flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref()))
+            {
                 image_texture(context, image);
             }
             // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
-            let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
-            if reads_image(slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+            let reads_image =
+                |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+            if reads_image(slots)
+                || items
+                    .iter()
+                    .any(|i| i.materials.iter().any(|m| reads_image(&m.shaders)))
+            {
                 for item in items {
-                    let colors = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color));
+                    let colors = item.scene.materials.iter().enumerate().map(|(i, m)| {
+                        item.materials
+                            .get(i)
+                            .and_then(|c| c.color)
+                            .unwrap_or(m.color)
+                    });
                     for color in colors.chain([[0.8, 0.8, 0.8, 1.0]]) {
                         let key = srgb8(color);
-                        context.color_textures.entry(key).or_insert_with(|| texture(&(key.to_vec(), 1, 1)));
+                        context
+                            .color_textures
+                            .entry(key)
+                            .or_insert_with(|| texture(&(key.to_vec(), 1, 1)));
                     }
                 }
             }
             if style.shadows.as_ref().is_some_and(|s| s.ground > 0.0) && context.ground.is_none() {
                 context.ground = Some(ground_program());
             }
-            items.iter().map(|item| model(context, item.scene)).collect()
+            items
+                .iter()
+                .map(|item| model(context, item.scene))
+                .collect()
         });
         let (resolved, color) = ensure_target(target, epoch, size);
         let msaa = ensure_msaa(target, style.samples, size);
@@ -2200,27 +2580,51 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
             let base = slotted(shaders.slots);
             // Objects whose programs the worker is still building are left out until they are.
-            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
+            let building = |slots: &Slots| {
+                !context.building.is_empty() && context.building.contains_key(slots)
+            };
             let all_wait = building(shaders.slots);
             let waiting: Vec<bool> = items
                 .iter()
                 .enumerate()
                 .map(|(n, item)| {
                     all_wait
-                        || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k)))
+                        || own.as_ref().is_some_and(|(keys, starts)| {
+                            keys[starts[n]..starts[n] + item.scene.materials.len()]
+                                .iter()
+                                .any(|(k, _)| !k.is_empty() && building(k))
+                        })
                 })
                 .collect();
             WAITING.set(waiting.contains(&true));
             // Per object, per material: the program of its slots (a material's over the control's)
             // and its cut. Empty when every surface takes the control's program.
-            let programs: Vec<(Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
-                keys.iter().map(|(k, cut)| (if k.is_empty() { None } else if k == shaders.slots { base } else { slotted(k) }, *cut)).collect()
-            });
+            let programs: Vec<(Option<&SlotProgram>, f32)> =
+                own.as_ref().map_or_else(Vec::new, |(keys, _)| {
+                    keys.iter()
+                        .map(|(k, cut)| {
+                            (
+                                if k.is_empty() {
+                                    None
+                                } else if k == shaders.slots {
+                                    base
+                                } else {
+                                    slotted(k)
+                                },
+                                *cut,
+                            )
+                        })
+                        .collect()
+                });
             let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
             let slotted_draw = base.is_some() || programs.iter().any(|p| p.0.is_some());
             // The children's images on units 1..; a child without one reads the unit after them (empty).
-            let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
+            let image_size = shaders
+                .images
+                .iter()
+                .find(|(n, _)| n == "iImage1")
+                .map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
             // SAFETY: as `shader`. Skia's GL state is reset below.
             unsafe {
                 glBindFramebuffer(FRAMEBUFFER, frame);
@@ -2241,7 +2645,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 for k in (0..=units).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     bind_sampler(1 + k, context.child_sampler);
-                    let texture = shaders.images.get(k as usize).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
+                    let texture = shaders
+                        .images
+                        .get(k as usize)
+                        .and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize)))
+                        .map_or(0, |e| e.1);
                     glBindTexture(TEXTURE_2D, texture);
                 }
                 for k in 0..MAX_CASTERS as u32 {
@@ -2259,192 +2667,291 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // One draw of every item: `pick` 0 = the frame; 1-2 = a pick pass (see the FS)
                 // through `vp`, ids appended to `ids` in pass 1.
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>| {
-                let mut primed: Vec<u32> = Vec::new();
-                let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
-                    let id = p.map_or(context.program, |p| p.program);
-                    glUseProgram(id);
-                    glUniform1i(u.pick, pick);
-                    glUniform1i(u.outline_pass, outline_pass as i32);
-                    glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
-                    if primed.contains(&id) {
-                        return;
-                    }
-                    primed.push(id);
-                    glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
-                    glUniform3fv(u.light, 1, light.to_array().as_ptr());
-                    glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
-                    glUniform1i(u.texture, 0);
-                    glUniform1i(u.normal_map, MAP_UNIT as i32);
-                    glUniform1i(u.mr_map, MAP_UNIT as i32 + 1);
-                    glUniform1i(u.emissive_map, MAP_UNIT as i32 + 2);
-                    glUniform1i(u.occlusion_map, MAP_UNIT as i32 + 3);
-                    glUniform1i(u.look, style.look as i32);
-                    glUniform1i(u.tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
-                    glUniform1f(u.exposure, style.tone.1);
-                    let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
-                    let (fog, color, range) = match style.fog {
-                        crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
-                        crate::Fog::Linear { color, near, far } => (1, lin(color), [near, far]),
-                        crate::Fog::Exp2 { color, density } => (2, lin(color), [density, 0.0]),
+                    let mut primed: Vec<u32> = Vec::new();
+                    let mut use_program =
+                        |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
+                            let id = p.map_or(context.program, |p| p.program);
+                            glUseProgram(id);
+                            glUniform1i(u.pick, pick);
+                            glUniform1i(u.outline_pass, outline_pass as i32);
+                            glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
+                            if primed.contains(&id) {
+                                return;
+                            }
+                            primed.push(id);
+                            glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
+                            glUniform3fv(u.light, 1, light.to_array().as_ptr());
+                            glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
+                            glUniform1i(u.texture, 0);
+                            glUniform1i(u.normal_map, MAP_UNIT as i32);
+                            glUniform1i(u.mr_map, MAP_UNIT as i32 + 1);
+                            glUniform1i(u.emissive_map, MAP_UNIT as i32 + 2);
+                            glUniform1i(u.occlusion_map, MAP_UNIT as i32 + 3);
+                            glUniform1i(u.look, style.look as i32);
+                            glUniform1i(
+                                u.tone,
+                                (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32,
+                            );
+                            glUniform1f(u.exposure, style.tone.1);
+                            let lin = |c: drawnui::skia::Color| {
+                                [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2))
+                            };
+                            let (fog, color, range) = match style.fog {
+                                crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
+                                crate::Fog::Linear { color, near, far } => {
+                                    (1, lin(color), [near, far])
+                                }
+                                crate::Fog::Exp2 { color, density } => {
+                                    (2, lin(color), [density, 0.0])
+                                }
+                            };
+                            glUniform1i(u.fog, fog);
+                            glUniform3fv(u.fog_color, 1, color.as_ptr());
+                            glUniform2f(u.fog_range, range[0], range[1]);
+                            glUniform2f(u.viewport, size.width as f32, size.height as f32);
+                            glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
+                            shadow_uniforms(u, style.shadows.as_ref().filter(|_| pick == 0));
+                            if let Some(p) = p {
+                                slot_inputs(p, shaders, image_size, units);
+                            }
+                        };
+                    let mut joints = vec![0f32; MAX_JOINTS * 16];
+                    // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
+                    let passes: &[(bool, bool)] = if pick == 3 {
+                        // A shadow map: what blocks the light, opaque surfaces only.
+                        &[(false, false)]
+                    } else if style.outline > 0.0 && pick == 0 {
+                        &[(true, false), (false, false), (false, true)]
+                    } else {
+                        &[(false, false), (false, true)]
                     };
-                    glUniform1i(u.fog, fog);
-                    glUniform3fv(u.fog_color, 1, color.as_ptr());
-                    glUniform2f(u.fog_range, range[0], range[1]);
-                    glUniform2f(u.viewport, size.width as f32, size.height as f32);
-                    glUniform4fv(u.outline_color, 1, style.outline_color.as_ptr());
-                    shadow_uniforms(u, style.shadows.as_ref().filter(|_| pick == 0));
-                    if let Some(p) = p {
-                        slot_inputs(p, shaders, image_size, units);
-                    }
-                };
-                let mut joints = vec![0f32; MAX_JOINTS * 16];
-                // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
-                let passes: &[(bool, bool)] = if pick == 3 {
-                    // A shadow map: what blocks the light, opaque surfaces only.
-                    &[(false, false)]
-                } else if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
-                for &(outline_pass, pass_blend) in passes {
-                    // The first surface of the pass puts its program in use.
-                    let mut current = None::<u32>;
-                    let mut u = &context.uniforms;
-                    glCullFace(if outline_pass { FRONT } else { BACK });
-                    if pass_blend && pick == 0 {
-                        glEnable(BLEND);
-                        glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
-                        glDepthMask(0);
-                    }
-                    for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
-                        if waiting[n] {
-                            continue;
+                    for &(outline_pass, pass_blend) in passes {
+                        // The first surface of the pass puts its program in use.
+                        let mut current = None::<u32>;
+                        let mut u = &context.uniforms;
+                        glCullFace(if outline_pass { FRONT } else { BACK });
+                        if pass_blend && pick == 0 {
+                            glEnable(BLEND);
+                            glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+                            glDepthMask(0);
                         }
-                        // Snow and rain are never picked: a tap goes through them.
-                        if pick > 0 && item.key == crate::PARTICLES {
-                            continue;
-                        }
-                        let first = starts.map_or(0, |s| s[n]);
-                        let scene = item.scene;
-                        for (i, node) in scene.nodes.iter().enumerate() {
-                            let (Some(m), Some(vaos)) = (node.mesh, node.mesh.and_then(|m| gl.meshes.get(m))) else { continue };
-                            if item.hidden.get(i).copied().unwrap_or(false) {
+                        for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
+                            if waiting[n] {
                                 continue;
                             }
-                            let skin = node.skin.and_then(|s| scene.skins.get(s));
-                            // A skinned mesh is placed by its joints only (glTF ignores its node's
-                            // transform); the object's place is in the joints' world matrices.
-                            let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
-                            // The joints are posed once per node, at its first surface drawn in this pass
-                            // (none in a pass that draws none of it, as the blended pass of an opaque crowd).
-                            let mut posed = false;
-                            // The node's matrices go to the program of its first surface (again
-                            // when a surface after it takes another program).
-                            let mut node_set = false;
-                            for (pi, (p, (vao, count))) in scene.meshes[m].iter().zip(vaos).enumerate() {
-                                let material = p.material.and_then(|i| scene.materials.get(i));
-                                let changed = p.material.and_then(|i| item.materials.get(i));
-                                let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
-                                let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
-                                if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                            // Snow and rain are never picked: a tap goes through them.
+                            if pick > 0 && item.key == crate::PARTICLES {
+                                continue;
+                            }
+                            let first = starts.map_or(0, |s| s[n]);
+                            let scene = item.scene;
+                            for (i, node) in scene.nodes.iter().enumerate() {
+                                let (Some(m), Some(vaos)) =
+                                    (node.mesh, node.mesh.and_then(|m| gl.meshes.get(m)))
+                                else {
+                                    continue;
+                                };
+                                if item.hidden.get(i).copied().unwrap_or(false) {
                                     continue;
                                 }
-                                let id = program.map_or(context.program, |p| p.program);
-                                if current != Some(id) {
-                                    current = Some(id);
-                                    u = program.map_or(&context.uniforms, |p| &p.uniforms);
-                                    use_program(program, u, outline_pass);
-                                    node_set = false;
-                                }
-                                if !node_set {
-                                    node_set = true;
-                                    if let Some(skin) = skin {
-                                        if !posed {
-                                            posed = true;
-                                            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                                                joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
-                                            }
-                                        }
-                                        glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
-                                    }
-                                    glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
-                                    if u.mouse >= 0 {
-                                        glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
-                                    }
-                                    if u.field >= 0 {
-                                        glUniformMatrix4fv(u.field, 1, 0, item.field.to_cols_array().as_ptr());
-                                    }
-                                }
-                                let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
-                                glUniform1f(u.rough, changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)));
-                                glUniform1f(u.cut, cut);
-                                let texture = match changed.and_then(|c| c.image.as_ref()) {
-                                    Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
-                                    None => material.and_then(|m| m.texture).and_then(|t| gl.textures.get(t)),
-                                };
-                                if material.is_some_and(|m| m.double_sided) && !outline_pass { glDisable(CULL_FACE) } else { glEnable(CULL_FACE) }
-                                glUniform4fv(u.color, 1, color.as_ptr());
-                                if pick == 1 {
-                                    ids.push((item.key, i, pi));
-                                    glUniform1f(u.pick_id, ids.len() as f32);
-                                }
-                                if u.material >= 0 {
-                                    glUniform1i(u.material, p.material.map_or(-1, |m| m as i32));
-                                }
-                                if u.material_image >= 0 {
-                                    // The material's base texture, else a 1 x 1 of its color (sRGB, as images are).
-                                    let own = texture.copied().unwrap_or_else(|| context.color_textures.get(&srgb8(color)).copied().unwrap_or(0));
-                                    if u.material_image_resolution >= 0 {
-                                        let size = match changed.and_then(|c| c.image.as_ref()) {
-                                            Some(image) => (image.0.1, image.0.2),
-                                            None => material.and_then(|m| m.texture).and_then(|t| item.scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
-                                        };
-                                        glUniform2f(u.material_image_resolution, size.0 as f32, size.1 as f32);
-                                    }
-                                    glActiveTexture(TEXTURE0 + 2 + units);
-                                    bind_sampler(2 + units, context.child_sampler);
-                                    glBindTexture(TEXTURE_2D, own);
-                                    glActiveTexture(TEXTURE0);
-                                }
-                                let maps = material.map_or_else(Default::default, |m| m.maps);
-                                let map = |unit: u32, image: Option<usize>| -> i32 {
-                                    let t = image.and_then(|i| gl.textures.get(i)).copied();
-                                    if t.is_some() {
-                                        glActiveTexture(TEXTURE0 + MAP_UNIT + unit);
-                                        glBindTexture(TEXTURE_2D, t.unwrap_or(0));
-                                    }
-                                    (t.is_some() as i32) << unit
-                                };
-                                let on = if pick == 0 {
-                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0))
+                                let skin = node.skin.and_then(|s| scene.skins.get(s));
+                                // A skinned mesh is placed by its joints only (glTF ignores its node's
+                                // transform); the object's place is in the joints' world matrices.
+                                let model = if skin.is_some() {
+                                    Mat4::IDENTITY
                                 } else {
-                                    0
+                                    item.pose[i]
                                 };
-                                glActiveTexture(TEXTURE0);
-                                glUniform1i(u.maps, on);
-                                glUniform1f(u.normal_scale, maps.normal.map_or(1.0, |n| n.1));
-                                glUniform1f(u.metal, maps.metallic);
-                                glUniform3fv(u.emissive, 1, maps.emissive.as_ptr());
-                                glUniform1f(u.occlusion_strength, maps.occlusion.map_or(1.0, |o| o.1));
-                                glUniform1i(u.textured, texture.is_some() as i32);
-                                glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
-                                glUniform1i(u.skinned, (skin.is_some() && !p.joints.is_empty()) as i32);
-                                glBindVertexArray(*vao);
-                                if p.tangents.is_empty() {
-                                    glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
+                                // The joints are posed once per node, at its first surface drawn in this pass
+                                // (none in a pass that draws none of it, as the blended pass of an opaque crowd).
+                                let mut posed = false;
+                                // The node's matrices go to the program of its first surface (again
+                                // when a surface after it takes another program).
+                                let mut node_set = false;
+                                for (pi, (p, (vao, count))) in
+                                    scene.meshes[m].iter().zip(vaos).enumerate()
+                                {
+                                    let material = p.material.and_then(|i| scene.materials.get(i));
+                                    let changed = p.material.and_then(|i| item.materials.get(i));
+                                    let (program, cut) = p
+                                        .material
+                                        .and_then(|m| programs.get(first + m))
+                                        .copied()
+                                        .unwrap_or((base, 0.0));
+                                    let blend = material.is_some_and(|m| m.blend)
+                                        || program.is_some_and(|p| p.blend);
+                                    if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                                        continue;
+                                    }
+                                    let id = program.map_or(context.program, |p| p.program);
+                                    if current != Some(id) {
+                                        current = Some(id);
+                                        u = program.map_or(&context.uniforms, |p| &p.uniforms);
+                                        use_program(program, u, outline_pass);
+                                        node_set = false;
+                                    }
+                                    if !node_set {
+                                        node_set = true;
+                                        if let Some(skin) = skin {
+                                            if !posed {
+                                                posed = true;
+                                                for (j, (joint, ibm)) in skin
+                                                    .joints
+                                                    .iter()
+                                                    .zip(&skin.inverse_bind)
+                                                    .take(MAX_JOINTS)
+                                                    .enumerate()
+                                                {
+                                                    joints[j * 16..j * 16 + 16].copy_from_slice(
+                                                        &(item.pose[*joint] * *ibm).to_cols_array(),
+                                                    );
+                                                }
+                                            }
+                                            glUniformMatrix4fv(
+                                                u.joints,
+                                                skin.joints.len().min(MAX_JOINTS) as i32,
+                                                0,
+                                                joints.as_ptr(),
+                                            );
+                                        }
+                                        glUniformMatrix4fv(
+                                            u.model,
+                                            1,
+                                            0,
+                                            model.to_cols_array().as_ptr(),
+                                        );
+                                        if u.mouse >= 0 {
+                                            glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
+                                        }
+                                        if u.field >= 0 {
+                                            glUniformMatrix4fv(
+                                                u.field,
+                                                1,
+                                                0,
+                                                item.field.to_cols_array().as_ptr(),
+                                            );
+                                        }
+                                    }
+                                    let color = changed.and_then(|c| c.color).unwrap_or(
+                                        material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color),
+                                    );
+                                    glUniform1f(
+                                        u.rough,
+                                        changed
+                                            .and_then(|c| c.roughness)
+                                            .unwrap_or(material.map_or(1.0, |m| m.roughness)),
+                                    );
+                                    glUniform1f(u.cut, cut);
+                                    let texture = match changed.and_then(|c| c.image.as_ref()) {
+                                        Some(image) => context
+                                            .images
+                                            .get(&(Rc::as_ptr(&image.0) as usize))
+                                            .map(|e| &e.1),
+                                        None => material
+                                            .and_then(|m| m.texture)
+                                            .and_then(|t| gl.textures.get(t)),
+                                    };
+                                    if material.is_some_and(|m| m.double_sided) && !outline_pass {
+                                        glDisable(CULL_FACE)
+                                    } else {
+                                        glEnable(CULL_FACE)
+                                    }
+                                    glUniform4fv(u.color, 1, color.as_ptr());
+                                    if pick == 1 {
+                                        ids.push((item.key, i, pi));
+                                        glUniform1f(u.pick_id, ids.len() as f32);
+                                    }
+                                    if u.material >= 0 {
+                                        glUniform1i(
+                                            u.material,
+                                            p.material.map_or(-1, |m| m as i32),
+                                        );
+                                    }
+                                    if u.material_image >= 0 {
+                                        // The material's base texture, else a 1 x 1 of its color (sRGB, as images are).
+                                        let own = texture.copied().unwrap_or_else(|| {
+                                            context
+                                                .color_textures
+                                                .get(&srgb8(color))
+                                                .copied()
+                                                .unwrap_or(0)
+                                        });
+                                        if u.material_image_resolution >= 0 {
+                                            let size = match changed.and_then(|c| c.image.as_ref())
+                                            {
+                                                Some(image) => (image.0.1, image.0.2),
+                                                None => material
+                                                    .and_then(|m| m.texture)
+                                                    .and_then(|t| item.scene.images.get(t))
+                                                    .map_or((1, 1), |i| (i.1, i.2)),
+                                            };
+                                            glUniform2f(
+                                                u.material_image_resolution,
+                                                size.0 as f32,
+                                                size.1 as f32,
+                                            );
+                                        }
+                                        glActiveTexture(TEXTURE0 + 2 + units);
+                                        bind_sampler(2 + units, context.child_sampler);
+                                        glBindTexture(TEXTURE_2D, own);
+                                        glActiveTexture(TEXTURE0);
+                                    }
+                                    let maps = material.map_or_else(Default::default, |m| m.maps);
+                                    let map = |unit: u32, image: Option<usize>| -> i32 {
+                                        let t = image.and_then(|i| gl.textures.get(i)).copied();
+                                        if t.is_some() {
+                                            glActiveTexture(TEXTURE0 + MAP_UNIT + unit);
+                                            glBindTexture(TEXTURE_2D, t.unwrap_or(0));
+                                        }
+                                        (t.is_some() as i32) << unit
+                                    };
+                                    let on = if pick == 0 {
+                                        map(0, maps.normal.map(|n| n.0))
+                                            | map(1, maps.metal_rough)
+                                            | map(2, maps.emissive_map)
+                                            | map(3, maps.occlusion.map(|o| o.0))
+                                    } else {
+                                        0
+                                    };
+                                    glActiveTexture(TEXTURE0);
+                                    glUniform1i(u.maps, on);
+                                    glUniform1f(u.normal_scale, maps.normal.map_or(1.0, |n| n.1));
+                                    glUniform1f(u.metal, maps.metallic);
+                                    glUniform3fv(u.emissive, 1, maps.emissive.as_ptr());
+                                    glUniform1f(
+                                        u.occlusion_strength,
+                                        maps.occlusion.map_or(1.0, |o| o.1),
+                                    );
+                                    glUniform1i(u.textured, texture.is_some() as i32);
+                                    glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
+                                    glUniform1i(
+                                        u.skinned,
+                                        (skin.is_some() && !p.joints.is_empty()) as i32,
+                                    );
+                                    glBindVertexArray(*vao);
+                                    if p.tangents.is_empty() {
+                                        glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
+                                    }
+                                    if p.joints.is_empty() {
+                                        glDisableVertexAttribArray(3);
+                                        glDisableVertexAttribArray(4);
+                                        glVertexAttrib4f(3, 0.0, 0.0, 0.0, 0.0);
+                                        glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
+                                    }
+                                    glDrawElements(TRIANGLES, *count, UNSIGNED_INT, 0);
                                 }
-                                if p.joints.is_empty() {
-                                    glDisableVertexAttribArray(3);
-                                    glDisableVertexAttribArray(4);
-                                    glVertexAttrib4f(3, 0.0, 0.0, 0.0, 0.0);
-                                    glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
-                                }
-                                glDrawElements(TRIANGLES, *count, UNSIGNED_INT, 0);
                             }
                         }
                     }
-                }
                 };
                 // Shadows first: each casting light's depth map, the objects seen from the light.
                 let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
-                if let Some(map) = style.shadows.as_ref().filter(|_| !casters.is_empty()).map(|s| s.map) {
+                if let Some(map) = style
+                    .shadows
+                    .as_ref()
+                    .filter(|_| !casters.is_empty())
+                    .map(|s| s.map)
+                {
                     let t = target.as_mut().expect("made above");
                     if t.shadow_map_size != map {
                         for (frame, depth) in t.shadow_maps.drain(..) {
@@ -2463,8 +2970,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     // programs that move vertices or cut surfaces away (movement, alpha slots) can
                     // change them every frame: with those, drawn every frame. Snow and rain cast no
                     // shadow: their slots never redraw the maps.
-                    let moving = |s: &Slots| s.get(crate::shaders::Slot::Movement).is_some() || s.get(crate::shaders::Slot::Alpha).is_some();
-                    let still = !moving(shaders.slots) && items.iter().filter(|i| i.key != crate::PARTICLES).all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
+                    let moving = |s: &Slots| {
+                        s.get(crate::shaders::Slot::Movement).is_some()
+                            || s.get(crate::shaders::Slot::Alpha).is_some()
+                    };
+                    let still = !moving(shaders.slots)
+                        && items
+                            .iter()
+                            .filter(|i| i.key != crate::PARTICLES)
+                            .all(|i| i.materials.iter().all(|m| !moving(&m.shaders)));
                     let key = still.then(|| super::shadow_key(casters, items, &waiting));
                     if key.is_none() || key != t.shadow_key {
                         t.shadow_key = key;
@@ -2491,16 +3005,37 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 run(view_proj, 0, &mut Vec::new());
                 // The floor showing the shadows, over what is drawn, under nothing that stands on it.
-                if let (Some(s), Some(g)) = (style.shadows.as_ref().filter(|s| s.ground > 0.0 && !s.casters.is_empty()), context.ground.as_ref()) {
+                if let (Some(s), Some(g)) = (
+                    style
+                        .shadows
+                        .as_ref()
+                        .filter(|s| s.ground > 0.0 && !s.casters.is_empty()),
+                    context.ground.as_ref(),
+                ) {
                     glUseProgram(g.program);
-                    glUniformMatrix4fv(g.uniforms.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
-                    glUniformMatrix4fv(g.to_world, 1, 0, s.ground_to_world.to_cols_array().as_ptr());
+                    glUniformMatrix4fv(
+                        g.uniforms.view_proj,
+                        1,
+                        0,
+                        view_proj.to_cols_array().as_ptr(),
+                    );
+                    glUniformMatrix4fv(
+                        g.to_world,
+                        1,
+                        0,
+                        s.ground_to_world.to_cols_array().as_ptr(),
+                    );
                     glUniform1f(g.darkness, s.ground);
                     shadow_uniforms(&g.uniforms, Some(s));
                     let quad: Vec<f32> = s.ground_quad.iter().flat_map(|v| v.to_array()).collect();
                     glBindVertexArray(g.vao);
                     glBindBuffer(ARRAY_BUFFER, g.vbo);
-                    glBufferData(ARRAY_BUFFER, (quad.len() * 4) as isize, quad.as_ptr().cast(), 0x88E8); // DYNAMIC_DRAW
+                    glBufferData(
+                        ARRAY_BUFFER,
+                        (quad.len() * 4) as isize,
+                        quad.as_ptr().cast(),
+                        0x88E8,
+                    ); // DYNAMIC_DRAW
                     glEnable(BLEND);
                     glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
                     glDepthMask(0);
@@ -2515,14 +3050,21 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     && let Some(read) = read_back(p.fence, target.pick_buffer)
                 {
                     let p = target.pending.take().expect("checked");
-                    PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Found(super::picked(&p.surfaces, read)))));
+                    PICKS.with_borrow_mut(|r| {
+                        r.answered.push((
+                            p.request,
+                            PickOutcome::Found(super::picked(&p.surfaces, read)),
+                        ))
+                    });
                 }
                 if let Some(request) = style.pick {
                     let taken = target.pending.is_none();
                     PICKS.with_borrow_mut(|r| r.taken = Some(taken));
                     match pick_target(context) {
                         _ if !taken => {}
-                        None => PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Cpu))),
+                        None => {
+                            PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Cpu)))
+                        }
                         Some(fbo) => {
                             glDisable(BLEND);
                             glDepthMask(1);
@@ -2530,8 +3072,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             glViewport(0, 0, 1, 1);
                             // The picked pixel made the whole 1 x 1 target.
                             let (w, h) = (size.width as f32, size.height as f32);
-                            let (nx, ny) = ((request.x + 0.5) / w * 2.0 - 1.0, 1.0 - (request.y + 0.5) / h * 2.0);
-                            let vp = Mat4::from_scale(glam::Vec3::new(w, h, 1.0)) * Mat4::from_translation(glam::Vec3::new(-nx, -ny, 0.0)) * view_proj;
+                            let (nx, ny) = (
+                                (request.x + 0.5) / w * 2.0 - 1.0,
+                                1.0 - (request.y + 0.5) / h * 2.0,
+                            );
+                            let vp = Mat4::from_scale(glam::Vec3::new(w, h, 1.0))
+                                * Mat4::from_translation(glam::Vec3::new(-nx, -ny, 0.0))
+                                * view_proj;
                             let mut surfaces = Vec::new();
                             let fence = read_async().then(|| {
                                 if target.pick_buffer == 0 {
@@ -2547,14 +3094,27 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 glClear(0x4000 | 0x0100);
                                 run(vp, mode as i32 + 1, &mut surfaces);
                                 // Into the buffer (offset 0, 16) without waiting, or here and now.
-                                let to = if fence.is_some() { (mode * 16) as *mut u8 } else { out.as_mut_ptr().cast() };
+                                let to = if fence.is_some() {
+                                    (mode * 16) as *mut u8
+                                } else {
+                                    out.as_mut_ptr().cast()
+                                };
                                 glReadPixels(0, 0, 1, 1, RGBA, FLOAT, to);
                             }
                             if fence.is_some() {
                                 glBindBuffer(PIXEL_PACK_BUFFER, 0);
-                                target.pending = Some(Picking { request, fence: fence_sync(), surfaces });
+                                target.pending = Some(Picking {
+                                    request,
+                                    fence: fence_sync(),
+                                    surfaces,
+                                });
                             } else {
-                                PICKS.with_borrow_mut(|r| r.answered.push((request, PickOutcome::Found(super::picked(&surfaces, read)))));
+                                PICKS.with_borrow_mut(|r| {
+                                    r.answered.push((
+                                        request,
+                                        PickOutcome::Found(super::picked(&surfaces, read)),
+                                    ))
+                                });
                             }
                             glViewport(0, 0, size.width, size.height);
                         }
@@ -2566,7 +3126,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);
                 }
-                for unit in (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32) {
+                for unit in
+                    (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32)
+                {
                     glActiveTexture(TEXTURE0 + unit);
                     glBindTexture(TEXTURE_2D, 0);
                 }
@@ -2580,7 +3142,18 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 if let Some(msaa) = msaa {
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
-                    glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                    glBlitFramebuffer(
+                        0,
+                        0,
+                        size.width,
+                        size.height,
+                        0,
+                        0,
+                        size.width,
+                        size.height,
+                        COLOR_BUFFER_BIT,
+                        NEAREST,
+                    );
                 }
                 glBindFramebuffer(FRAMEBUFFER, 0);
                 glBindBuffer(ARRAY_BUFFER, 0);
@@ -2589,7 +3162,16 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         gpu.reset_gl_state();
         // SAFETY: the texture lives with the control's target; the frame drawing it ends before the
         // next draw into it (WebGL runs one queue in order).
-        unsafe { gpu.import_gl_texture(color, GlTarget::Texture2D, RGBA8, size, SurfaceOrigin::BottomLeft, ColorType::RGBA8888) }
+        unsafe {
+            gpu.import_gl_texture(
+                color,
+                GlTarget::Texture2D,
+                RGBA8,
+                size,
+                SurfaceOrigin::BottomLeft,
+                ColorType::RGBA8888,
+            )
+        }
     }
 }
 
@@ -2602,25 +3184,63 @@ mod cut_tests {
     use crate::scene::{Maps, Material};
 
     fn material(alpha: f32, blend: bool, mask: Option<f32>, texture_alpha: u8) -> Material {
-        Material { name: String::new(), color: [1.0, 1.0, 1.0, alpha], roughness: 1.0, texture: None, double_sided: false, blend, mask, texture_alpha, maps: Maps::default() }
+        Material {
+            name: String::new(),
+            color: [1.0, 1.0, 1.0, alpha],
+            roughness: 1.0,
+            texture: None,
+            double_sided: false,
+            blend,
+            mask,
+            texture_alpha,
+            maps: Maps::default(),
+        }
     }
 
     #[test]
     fn only_surfaces_that_can_come_out_transparent_cut() {
         let plain = Slots::default();
-        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), None, &plain), 0.0);
+        assert_eq!(
+            cut_of(Some(&material(1.0, false, None, 255)), None, &plain),
+            0.0
+        );
         assert_eq!(cut_of(None, None, &plain), 0.0);
-        assert_eq!(cut_of(Some(&material(1.0, false, Some(0.5), 255)), None, &plain), 0.5);
-        assert_eq!(cut_of(Some(&material(0.5, true, None, 255)), None, &plain), 0.02);
-        assert_eq!(cut_of(Some(&material(0.01, false, None, 255)), None, &plain), 0.02);
+        assert_eq!(
+            cut_of(Some(&material(1.0, false, Some(0.5), 255)), None, &plain),
+            0.5
+        );
+        assert_eq!(
+            cut_of(Some(&material(0.5, true, None, 255)), None, &plain),
+            0.02
+        );
+        assert_eq!(
+            cut_of(Some(&material(0.01, false, None, 255)), None, &plain),
+            0.02
+        );
         // a texel at alpha 0 cuts; 0.5 color over texels at 10 / 255 or more does not
-        assert_eq!(cut_of(Some(&material(1.0, false, None, 0)), None, &plain), 0.02);
-        assert_eq!(cut_of(Some(&material(0.5, false, None, 11)), None, &plain), 0.0);
-        let over = MaterialOverride { color: Some([1.0, 1.0, 1.0, 0.0]), ..Default::default() };
-        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), Some(&over), &plain), 0.02);
+        assert_eq!(
+            cut_of(Some(&material(1.0, false, None, 0)), None, &plain),
+            0.02
+        );
+        assert_eq!(
+            cut_of(Some(&material(0.5, false, None, 11)), None, &plain),
+            0.0
+        );
+        let over = MaterialOverride {
+            color: Some([1.0, 1.0, 1.0, 0.0]),
+            ..Default::default()
+        };
+        assert_eq!(
+            cut_of(Some(&material(1.0, false, None, 255)), Some(&over), &plain),
+            0.02
+        );
         let mut alpha_slot = Slots::default();
-        alpha_slot.0[crate::shaders::Slot::Alpha as usize] = Some("half4 main(float2 p) { return half4(1); }".into());
-        assert_eq!(cut_of(Some(&material(1.0, false, None, 255)), None, &alpha_slot), 0.02);
+        alpha_slot.0[crate::shaders::Slot::Alpha as usize] =
+            Some("half4 main(float2 p) { return half4(1); }".into());
+        assert_eq!(
+            cut_of(Some(&material(1.0, false, None, 255)), None, &alpha_slot),
+            0.02
+        );
     }
 }
 
@@ -2637,12 +3257,50 @@ mod shadow_tests {
 
     #[test]
     fn the_first_sun_and_the_first_spot_cast_counted_as_the_light_library_counts() {
-        let spot = Light::Spot { position: [0.0, 0.0, 5.0], direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0, range: 0.0, inner: 20.0, outer: 30.0 };
-        let sun = Light::Directional { direction: [0.3, 0.2, -1.0], color: Color::WHITE, intensity: 1.0 };
-        let lights = [Light::Sky { top: Color::WHITE, bottom: Color::BLACK }, Light::Point { position: [0.0; 3], color: Color::WHITE, intensity: 1.0, range: 0.0 }, spot, sun, sun, spot];
-        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, 0.35, Mat4::IDENTITY, ISize::new(300, 200));
+        let spot = Light::Spot {
+            position: [0.0, 0.0, 5.0],
+            direction: [0.0, 0.0, -1.0],
+            color: Color::WHITE,
+            intensity: 1.0,
+            range: 0.0,
+            inner: 20.0,
+            outer: 30.0,
+        };
+        let sun = Light::Directional {
+            direction: [0.3, 0.2, -1.0],
+            color: Color::WHITE,
+            intensity: 1.0,
+        };
+        let lights = [
+            Light::Sky {
+                top: Color::WHITE,
+                bottom: Color::BLACK,
+            },
+            Light::Point {
+                position: [0.0; 3],
+                color: Color::WHITE,
+                intensity: 1.0,
+                range: 0.0,
+            },
+            spot,
+            sun,
+            sun,
+            spot,
+        ];
+        let s = shadows(
+            &lights,
+            Vec3::Z,
+            bounds(),
+            0.5,
+            0.35,
+            Mat4::IDENTITY,
+            ISize::new(300, 200),
+        );
         // Sky is not counted: point 0, spot 1, sun 2; the second sun and spot cast nothing.
-        assert_eq!(s.casters.iter().map(|c| c.light).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            s.casters.iter().map(|c| c.light).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(s.map, 512);
         // The objects' center lands inside each map.
         for c in &s.casters {
@@ -2654,7 +3312,15 @@ mod shadow_tests {
 
     #[test]
     fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
-        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900));
+        let s = shadows(
+            &[],
+            Vec3::new(0.4, 0.8, 0.6),
+            bounds(),
+            0.0,
+            0.0,
+            Mat4::IDENTITY,
+            ISize::new(1200, 900),
+        );
         assert_eq!(s.casters.len(), 1);
         assert_eq!(s.casters[0].light, -1);
         assert_eq!(s.map, 2048);
@@ -2697,18 +3363,40 @@ mod vk_tests {
         for s in &sets {
             let (vs, fs, _) = super::gl::slot_texts(s);
             let t = translate(&vs, &fs).unwrap_or_else(|e| panic!("{s:?}: {e}"));
-            assert!(t.blocks[JOINTS].get("u_joints").is_some_and(|m| m.count == 64), "{s:?}");
+            assert!(
+                t.blocks[JOINTS]
+                    .get("u_joints")
+                    .is_some_and(|m| m.count == 64),
+                "{s:?}"
+            );
             assert!(t.blocks[VS_BLOCK].get("u_skinned").is_some_and(|m| m.int));
             assert!(t.blocks[FS_BLOCK].get("u_color").is_some());
             assert!(t.textures.iter().any(|x| x.name == "u_shadow1" && x.shadow));
             if s.1 {
-                assert!(t.blocks[FS_BLOCK].members.keys().any(|k| k.starts_with("iLight")), "lights read their uniforms");
+                assert!(
+                    t.blocks[FS_BLOCK]
+                        .members
+                        .keys()
+                        .any(|k| k.starts_with("iLight")),
+                    "lights read their uniforms"
+                );
             }
             // Metal: the same layout, at most 16 samplers a stage.
             let m = translate_msl(&vs, &fs).unwrap_or_else(|e| panic!("metal {s:?}: {e}"));
-            assert_eq!((m.textures, m.blocks[FS_BLOCK].size), (t.textures.clone(), t.blocks[FS_BLOCK].size), "{s:?}");
-            assert!(t.textures.len() <= 16, "{s:?}: {} textures", t.textures.len());
-            assert!(m.vs.contains(&m.vs_entry) && m.fs.contains("sample_compare"), "{s:?}");
+            assert_eq!(
+                (m.textures, m.blocks[FS_BLOCK].size),
+                (t.textures.clone(), t.blocks[FS_BLOCK].size),
+                "{s:?}"
+            );
+            assert!(
+                t.textures.len() <= 16,
+                "{s:?}: {} textures",
+                t.textures.len()
+            );
+            assert!(
+                m.vs.contains(&m.vs_entry) && m.fs.contains("sample_compare"),
+                "{s:?}"
+            );
             if let Ok(dir) = std::env::var("DUI_MSL_DUMP") {
                 let n = sets.iter().position(|x| std::ptr::eq(x, s)).unwrap_or(0);
                 let _ = std::fs::write(format!("{dir}/p{n}.vs.metal"), &m.vs);
@@ -2716,7 +3404,11 @@ mod vk_tests {
             }
         }
         let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
-        assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
-        translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor on Metal");
+        assert!(
+            t.blocks[FS_BLOCK].get("u_ground").is_some()
+                && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some()
+        );
+        translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS)
+            .expect("the shadow floor on Metal");
     }
 }

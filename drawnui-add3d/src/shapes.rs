@@ -5,8 +5,8 @@
 
 use std::f32::consts::TAU;
 
-use glam::{Quat, Vec2, Vec3};
 use drawnui::skia::{Color, Path, PathVerb};
+use glam::{Quat, Vec2, Vec3};
 
 use super::scene::{Material, Node, Primitive, Scene};
 
@@ -36,7 +36,8 @@ impl Mesh3D {
             self.normals.push(normal.to_array());
         }
         self.uvs.extend(uvs);
-        self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
     /// `count` particles for `Particles3D`: one quad each, its four corners all at 0 and facing
@@ -52,7 +53,14 @@ impl Mesh3D {
             let (cx, cy) = ((i % grid) as f32, (i / grid) as f32);
             let at = |u: f32, v: f32| [(cx + u) / grid as f32, (cy + v) / grid as f32];
             // bottom left, bottom right, top right, top left (v down)
-            mesh.quad(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::Y, [at(lo, hi), at(hi, hi), at(hi, lo), at(lo, lo)]);
+            mesh.quad(
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::Y,
+                [at(lo, hi), at(hi, hi), at(hi, lo), at(lo, lo)],
+            );
         }
         mesh
     }
@@ -64,7 +72,10 @@ impl Mesh3D {
     pub fn lathe(profile: &[(f32, f32)], segments: usize) -> Mesh3D {
         let segments = segments.max(3);
         let mut mesh = Mesh3D::default();
-        let lengths: Vec<f32> = profile.windows(2).map(|p| Vec2::new(p[1].0 - p[0].0, p[1].1 - p[0].1).length()).collect();
+        let lengths: Vec<f32> = profile
+            .windows(2)
+            .map(|p| Vec2::new(p[1].0 - p[0].0, p[1].1 - p[0].1).length())
+            .collect();
         let total = lengths.iter().sum::<f32>().max(1e-6);
         let mut along = 0.0;
         for (pair, length) in profile.windows(2).zip(&lengths) {
@@ -85,7 +96,12 @@ impl Mesh3D {
                 }
             }
             for s in 0..segments as u32 {
-                let (a, b, c, d) = (base + s * 2, base + s * 2 + 1, base + s * 2 + 3, base + s * 2 + 2);
+                let (a, b, c, d) = (
+                    base + s * 2,
+                    base + s * 2 + 1,
+                    base + s * 2 + 3,
+                    base + s * 2 + 2,
+                );
                 mesh.indices.extend([a, b, c, a, c, d]);
             }
         }
@@ -101,7 +117,10 @@ impl Mesh3D {
     /// A sphere (a ball, a dot of a loader, a gem's round cousin).
     pub fn sphere(radius: f32) -> Mesh3D {
         let steps = 24;
-        let profile: Vec<(f32, f32)> = (0..=steps).map(|i| std::f32::consts::PI * (i as f32 / steps as f32 - 0.5)).map(|a| (radius * a.cos(), radius * a.sin())).collect();
+        let profile: Vec<(f32, f32)> = (0..=steps)
+            .map(|i| std::f32::consts::PI * (i as f32 / steps as f32 - 0.5))
+            .map(|a| (radius * a.cos(), radius * a.sin()))
+            .collect();
         // Shaded round, not band by band: every normal points away from the center.
         Mesh3D::lathe(&profile, 48).smooth(|p| p)
     }
@@ -109,9 +128,13 @@ impl Mesh3D {
     /// A ring (a torus): `radius` to the middle of the tube, `tube` the tube's radius.
     pub fn torus(radius: f32, tube: f32) -> Mesh3D {
         let steps = 24;
-        let profile: Vec<(f32, f32)> = (0..=steps).map(|i| i as f32 / steps as f32 * TAU).map(|a| (radius + tube * a.cos(), tube * a.sin())).collect();
+        let profile: Vec<(f32, f32)> = (0..=steps)
+            .map(|i| i as f32 / steps as f32 * TAU)
+            .map(|a| (radius + tube * a.cos(), tube * a.sin()))
+            .collect();
         // Every normal points away from the middle of the tube.
-        Mesh3D::lathe(&profile, 64).smooth(|p| p - Vec3::new(p.x, 0.0, p.z).normalize_or_zero() * radius)
+        Mesh3D::lathe(&profile, 64)
+            .smooth(|p| p - Vec3::new(p.x, 0.0, p.z).normalize_or_zero() * radius)
     }
 
     /// Normals from the surface's own shape: `away(position)` points outward from it.
@@ -127,12 +150,54 @@ impl Mesh3D {
         let (x, y, z) = (width / 2.0, height / 2.0, depth / 2.0);
         let v = |a: f32, b: f32, c: f32| Vec3::new(a * x, b * y, c * z);
         let mut mesh = Mesh3D::default();
-        mesh.quad(v(-1., -1., 1.), v(1., -1., 1.), v(1., 1., 1.), v(-1., 1., 1.), Vec3::Z, WHOLE);
-        mesh.quad(v(1., -1., -1.), v(-1., -1., -1.), v(-1., 1., -1.), v(1., 1., -1.), -Vec3::Z, WHOLE);
-        mesh.quad(v(1., -1., 1.), v(1., -1., -1.), v(1., 1., -1.), v(1., 1., 1.), Vec3::X, WHOLE);
-        mesh.quad(v(-1., -1., -1.), v(-1., -1., 1.), v(-1., 1., 1.), v(-1., 1., -1.), -Vec3::X, WHOLE);
-        mesh.quad(v(-1., 1., 1.), v(1., 1., 1.), v(1., 1., -1.), v(-1., 1., -1.), Vec3::Y, WHOLE);
-        mesh.quad(v(-1., -1., -1.), v(1., -1., -1.), v(1., -1., 1.), v(-1., -1., 1.), -Vec3::Y, WHOLE);
+        mesh.quad(
+            v(-1., -1., 1.),
+            v(1., -1., 1.),
+            v(1., 1., 1.),
+            v(-1., 1., 1.),
+            Vec3::Z,
+            WHOLE,
+        );
+        mesh.quad(
+            v(1., -1., -1.),
+            v(-1., -1., -1.),
+            v(-1., 1., -1.),
+            v(1., 1., -1.),
+            -Vec3::Z,
+            WHOLE,
+        );
+        mesh.quad(
+            v(1., -1., 1.),
+            v(1., -1., -1.),
+            v(1., 1., -1.),
+            v(1., 1., 1.),
+            Vec3::X,
+            WHOLE,
+        );
+        mesh.quad(
+            v(-1., -1., -1.),
+            v(-1., -1., 1.),
+            v(-1., 1., 1.),
+            v(-1., 1., -1.),
+            -Vec3::X,
+            WHOLE,
+        );
+        mesh.quad(
+            v(-1., 1., 1.),
+            v(1., 1., 1.),
+            v(1., 1., -1.),
+            v(-1., 1., -1.),
+            Vec3::Y,
+            WHOLE,
+        );
+        mesh.quad(
+            v(-1., -1., -1.),
+            v(1., -1., -1.),
+            v(1., -1., 1.),
+            v(-1., -1., 1.),
+            -Vec3::Y,
+            WHOLE,
+        );
         mesh
     }
 
@@ -151,14 +216,22 @@ impl Mesh3D {
         let along = |half: f32| {
             let mut c = vec![0.0f32; 2 * STEPS + 2];
             for k in 0..=STEPS {
-                let off = (half - r) + r * ((STEPS - k) as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_4).tan();
+                let off = (half - r)
+                    + r * ((STEPS - k) as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_4).tan();
                 c[k] = -off;
                 c[2 * STEPS + 1 - k] = off;
             }
             c
         };
         // Face normal, right and up as seen from outside (as `cuboid` lays its images).
-        let faces = [(Vec3::X, -Vec3::Z, Vec3::Y), (-Vec3::X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::X, -Vec3::Z), (-Vec3::Y, Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X, Vec3::Y), (-Vec3::Z, -Vec3::X, Vec3::Y)];
+        let faces = [
+            (Vec3::X, -Vec3::Z, Vec3::Y),
+            (-Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::Y, Vec3::X, -Vec3::Z),
+            (-Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (-Vec3::Z, -Vec3::X, Vec3::Y),
+        ];
         for (f, (n, u, v)) in faces.into_iter().enumerate() {
             let (en, eu, ev) = (n.dot(e).abs(), u.dot(e).abs(), v.dot(e).abs());
             let (cu, cv) = (along(eu), along(ev));
@@ -171,14 +244,22 @@ impl Mesh3D {
                     mesh.positions.push((core + dir * r).to_array());
                     mesh.normals.push(dir.to_array());
                     let uv = [(s / eu + 1.0) / 2.0, 1.0 - (t / ev + 1.0) / 2.0];
-                    mesh.uvs.push(if atlas { [((f % 3) as f32 + uv[0]) / 3.0, ((f / 3) as f32 + uv[1]) / 2.0] } else { uv });
+                    mesh.uvs.push(if atlas {
+                        [
+                            ((f % 3) as f32 + uv[0]) / 3.0,
+                            ((f / 3) as f32 + uv[1]) / 2.0,
+                        ]
+                    } else {
+                        uv
+                    });
                 }
             }
             let row = cu.len() as u32;
             for j in 0..cv.len() as u32 - 1 {
                 for i in 0..row - 1 {
                     let a = at + j * row + i;
-                    mesh.indices.extend([a, a + 1, a + 1 + row, a, a + 1 + row, a + row]);
+                    mesh.indices
+                        .extend([a, a + 1, a + 1 + row, a, a + 1 + row, a + row]);
                 }
             }
         }
@@ -211,7 +292,10 @@ impl Mesh3D {
                 let e = contour[(i + 1) % n] - contour[i];
                 Vec2::new(e.y, -e.x).normalize_or_zero()
             };
-            let corner: Vec<[f32; 3]> = (0..n).map(|i| (edge_normal((i + n - 1) % n) + edge_normal(i)).normalize_or_zero()).map(|v| [v.x, v.y, 0.0]).collect();
+            let corner: Vec<[f32; 3]> = (0..n)
+                .map(|i| (edge_normal((i + n - 1) % n) + edge_normal(i)).normalize_or_zero())
+                .map(|v| [v.x, v.y, 0.0])
+                .collect();
             let (front, back) = (depth / 2.0, -depth / 2.0);
             let size = Vec2::new(bounds.width(), bounds.height()).max(Vec2::splat(1e-6));
             for (z, normal, flip) in [(front, Vec3::Z, false), (back, -Vec3::Z, true)] {
@@ -227,7 +311,10 @@ impl Mesh3D {
                     mesh.indices.extend([base + a, base + b, base + c]);
                 }
             }
-            let perimeter = (0..n).map(|i| contour[i].distance(contour[(i + 1) % n])).sum::<f32>().max(1e-6);
+            let perimeter = (0..n)
+                .map(|i| contour[i].distance(contour[(i + 1) % n]))
+                .sum::<f32>()
+                .max(1e-6);
             let mut along = 0.0;
             for i in 0..n {
                 let (a, b) = (contour[i], contour[(i + 1) % n]);
@@ -238,7 +325,14 @@ impl Mesh3D {
                 let normal = Vec3::new(edge.y, -edge.x, 0.0).normalize();
                 let (u0, u1) = (along / perimeter, (along + edge.length()) / perimeter);
                 along += edge.length();
-                mesh.quad(Vec3::new(a.x, a.y, back), Vec3::new(b.x, b.y, back), Vec3::new(b.x, b.y, front), Vec3::new(a.x, a.y, front), normal, [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]);
+                mesh.quad(
+                    Vec3::new(a.x, a.y, back),
+                    Vec3::new(b.x, b.y, back),
+                    Vec3::new(b.x, b.y, front),
+                    Vec3::new(a.x, a.y, front),
+                    normal,
+                    [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]],
+                );
                 let (ca, cb) = (corner[i], corner[(i + 1) % n]);
                 mesh.outline.extend([ca, cb, cb, ca]);
             }
@@ -269,10 +363,19 @@ fn contours(path: &Path) -> Vec<Vec<Vec2>> {
             PathVerb::Line => current.push(last(1)),
             PathVerb::Quad | PathVerb::Conic => {
                 let (a, b, c) = (current.last().copied().unwrap_or(last(2)), last(2), last(1));
-                current.extend((1..=12).map(|i| i as f32 / 12.0).map(|t| a * (1.0 - t) * (1.0 - t) + b * 2.0 * t * (1.0 - t) + c * t * t));
+                current.extend(
+                    (1..=12)
+                        .map(|i| i as f32 / 12.0)
+                        .map(|t| a * (1.0 - t) * (1.0 - t) + b * 2.0 * t * (1.0 - t) + c * t * t),
+                );
             }
             PathVerb::Cubic => {
-                let (a, b, c, d) = (current.last().copied().unwrap_or(last(3)), last(3), last(2), last(1));
+                let (a, b, c, d) = (
+                    current.last().copied().unwrap_or(last(3)),
+                    last(3),
+                    last(2),
+                    last(1),
+                );
                 current.extend((1..=16).map(|i| i as f32 / 16.0).map(|t| {
                     let u = 1.0 - t;
                     a * u * u * u + b * 3.0 * u * u * t + c * 3.0 * u * t * t + d * t * t * t
@@ -299,14 +402,21 @@ fn contours(path: &Path) -> Vec<Vec<Vec2>> {
 }
 
 fn signed_area(polygon: &[Vec2]) -> f32 {
-    polygon.iter().zip(polygon.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>() / 2.0
+    polygon
+        .iter()
+        .zip(polygon.iter().cycle().skip(1))
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum::<f32>()
+        / 2.0
 }
 
 /// Triangles of a simple counter-clockwise polygon, by clipping ears.
 fn ear_clip(polygon: &[Vec2]) -> Vec<[u32; 3]> {
     let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
     // Strictly inside: a point on an edge (two points of the outline in a line) does not block an ear.
-    let inside = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| cross(a, b, p) > 1e-9 && cross(b, c, p) > 1e-9 && cross(c, a, p) > 1e-9;
+    let inside = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| {
+        cross(a, b, p) > 1e-9 && cross(b, c, p) > 1e-9 && cross(c, a, p) > 1e-9
+    };
     let mut left: Vec<usize> = (0..polygon.len()).collect();
     let mut out = Vec::new();
     let mut guard = 0;
@@ -314,19 +424,37 @@ fn ear_clip(polygon: &[Vec2]) -> Vec<[u32; 3]> {
         guard += 1;
         let n = left.len();
         let ear = (0..n).find(|&i| {
-            let (a, b, c) = (polygon[left[(i + n - 1) % n]], polygon[left[i]], polygon[left[(i + 1) % n]]);
-            cross(a, b, c) > 1e-9 && left.iter().all(|&j| [left[(i + n - 1) % n], left[i], left[(i + 1) % n]].contains(&j) || !inside(polygon[j], a, b, c))
+            let (a, b, c) = (
+                polygon[left[(i + n - 1) % n]],
+                polygon[left[i]],
+                polygon[left[(i + 1) % n]],
+            );
+            cross(a, b, c) > 1e-9
+                && left.iter().all(|&j| {
+                    [left[(i + n - 1) % n], left[i], left[(i + 1) % n]].contains(&j)
+                        || !inside(polygon[j], a, b, c)
+                })
         });
         // None found (a pinched outline): the most convex corner goes anyway, so no hole is left.
         let Some(i) = ear.or_else(|| {
             (0..n).max_by(|&i, &j| {
-                let c = |i: usize| cross(polygon[left[(i + n - 1) % n]], polygon[left[i]], polygon[left[(i + 1) % n]]);
+                let c = |i: usize| {
+                    cross(
+                        polygon[left[(i + n - 1) % n]],
+                        polygon[left[i]],
+                        polygon[left[(i + 1) % n]],
+                    )
+                };
                 c(i).total_cmp(&c(j))
             })
         }) else {
             break;
         };
-        out.push([left[(i + n - 1) % n] as u32, left[i] as u32, left[(i + 1) % n] as u32]);
+        out.push([
+            left[(i + n - 1) % n] as u32,
+            left[i] as u32,
+            left[(i + 1) % n] as u32,
+        ]);
         left.remove(i);
     }
     if left.len() == 3 {
@@ -360,7 +488,15 @@ impl Model3D {
 
     /// Adds a part: a mesh in one color. Its name is its node's and its material's.
     pub fn part(mut self, name: impl Into<String>, mesh: Mesh3D, color: Color) -> Model3D {
-        self.parts.push(Part { name: name.into(), mesh, color, translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, parent: None });
+        self.parts.push(Part {
+            name: name.into(),
+            mesh,
+            color,
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            parent: None,
+        });
         self
     }
 
@@ -379,7 +515,12 @@ impl Model3D {
     /// Turns the last part: degrees around x, y, z (in that order).
     pub fn turned(mut self, x: f32, y: f32, z: f32) -> Model3D {
         if let Some(p) = self.last() {
-            p.rotation = Quat::from_euler(glam::EulerRot::XYZ, x.to_radians(), y.to_radians(), z.to_radians());
+            p.rotation = Quat::from_euler(
+                glam::EulerRot::XYZ,
+                x.to_radians(),
+                y.to_radians(),
+                z.to_radians(),
+            );
         }
         self
     }
@@ -408,7 +549,11 @@ impl Model3D {
             .enumerate()
             .map(|(i, p)| Node {
                 name: p.name.clone(),
-                parent: p.parent.as_ref().and_then(|name| self.parts.iter().position(|q| &q.name == name)).filter(|j| *j != i),
+                parent: p
+                    .parent
+                    .as_ref()
+                    .and_then(|name| self.parts.iter().position(|q| &q.name == name))
+                    .filter(|j| *j != i),
                 translation: p.translation,
                 rotation: p.rotation,
                 scale: p.scale,
@@ -426,8 +571,16 @@ impl Model3D {
                     positions: p.mesh.positions.clone(),
                     normals: p.mesh.normals.clone(),
                     // Only a mesh that gave one for every vertex keeps its own outline directions.
-                    outline_normals: if p.mesh.outline.len() == n { p.mesh.outline.clone() } else { Vec::new() },
-                    uvs: if p.mesh.uvs.len() == n { p.mesh.uvs.clone() } else { vec![[0.0, 0.0]; n] },
+                    outline_normals: if p.mesh.outline.len() == n {
+                        p.mesh.outline.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    uvs: if p.mesh.uvs.len() == n {
+                        p.mesh.uvs.clone()
+                    } else {
+                        vec![[0.0, 0.0]; n]
+                    },
                     tangents: Vec::new(),
                     joints: Vec::new(),
                     weights: Vec::new(),
@@ -441,7 +594,12 @@ impl Model3D {
             .iter()
             .map(|p| Material {
                 name: p.name.clone(),
-                color: [linear(p.color.r()), linear(p.color.g()), linear(p.color.b()), p.color.a() as f32 / 255.0],
+                color: [
+                    linear(p.color.r()),
+                    linear(p.color.g()),
+                    linear(p.color.b()),
+                    p.color.a() as f32 / 255.0,
+                ],
                 roughness: 1.0,
                 texture: None,
                 double_sided: false,
@@ -462,9 +620,16 @@ mod tests {
     fn star() -> Path {
         let mut b = drawnui::skia::PathBuilder::new();
         for i in 0..10 {
-            let (r, a) = (if i % 2 == 0 { 50.0 } else { 20.0 }, i as f32 * TAU / 10.0 - TAU / 4.0);
+            let (r, a) = (
+                if i % 2 == 0 { 50.0 } else { 20.0 },
+                i as f32 * TAU / 10.0 - TAU / 4.0,
+            );
             let p = (50.0 + r * a.cos(), 50.0 + r * a.sin());
-            if i == 0 { b.move_to(p) } else { b.line_to(p) };
+            if i == 0 {
+                b.move_to(p)
+            } else {
+                b.line_to(p)
+            };
         }
         b.close();
         b.detach()
@@ -473,7 +638,10 @@ mod tests {
     /// Every triangle faces the way its vertices' normals say (outward, seen from outside).
     /// Every vertex's normal points away from the shape's middle (a convex shape, or a ring's tube).
     fn normals_point_out(mesh: &Mesh3D, middle: impl Fn(Vec3) -> Vec3) -> bool {
-        mesh.positions.iter().zip(&mesh.normals).all(|(p, n)| (Vec3::from(*p) - middle(Vec3::from(*p))).dot(Vec3::from(*n)) > 0.0)
+        mesh.positions
+            .iter()
+            .zip(&mesh.normals)
+            .all(|(p, n)| (Vec3::from(*p) - middle(Vec3::from(*p))).dot(Vec3::from(*n)) > 0.0)
     }
 
     fn faces_outward(mesh: &Mesh3D) -> bool {
@@ -486,7 +654,13 @@ mod tests {
 
     #[test]
     fn shapes_face_outward() {
-        for (name, mesh) in [("sphere", Mesh3D::sphere(1.0)), ("cylinder", Mesh3D::cylinder(1.0, 0.3)), ("torus", Mesh3D::torus(1.0, 0.2)), ("box", Mesh3D::cuboid(1.0, 2.0, 0.5)), ("star", Mesh3D::extrude(&star(), 10.0))] {
+        for (name, mesh) in [
+            ("sphere", Mesh3D::sphere(1.0)),
+            ("cylinder", Mesh3D::cylinder(1.0, 0.3)),
+            ("torus", Mesh3D::torus(1.0, 0.2)),
+            ("box", Mesh3D::cuboid(1.0, 2.0, 0.5)),
+            ("star", Mesh3D::extrude(&star(), 10.0)),
+        ] {
             assert!(!mesh.indices.is_empty(), "{name}");
             assert!(faces_outward(&mesh), "{name}");
         }
@@ -495,8 +669,13 @@ mod tests {
     #[test]
     fn round_shapes_point_their_normals_out() {
         assert!(normals_point_out(&Mesh3D::sphere(1.0), |_| Vec3::ZERO));
-        assert!(normals_point_out(&Mesh3D::cylinder(1.0, 0.3), |_| Vec3::ZERO));
-        assert!(normals_point_out(&Mesh3D::torus(1.0, 0.2), |p| Vec3::new(p.x, 0.0, p.z).normalize()));
+        assert!(normals_point_out(&Mesh3D::cylinder(1.0, 0.3), |_| {
+            Vec3::ZERO
+        }));
+        assert!(normals_point_out(&Mesh3D::torus(1.0, 0.2), |p| Vec3::new(
+            p.x, 0.0, p.z
+        )
+        .normalize()));
     }
 
     #[test]
@@ -513,24 +692,78 @@ mod tests {
         b.close();
         let outline = contours(&b.detach()).remove(0);
         let triangles = ear_clip(&outline);
-        assert_eq!(triangles.len(), outline.len() - 2, "every corner but two is cut off once");
-        let area: f32 = triangles.iter().map(|[a, b, c]| (outline[*b as usize] - outline[*a as usize]).perp_dot(outline[*c as usize] - outline[*a as usize]).abs() / 2.0).sum();
-        assert!((area - signed_area(&outline).abs()).abs() < 1.0, "the triangles cover the shape: {area}");
-        let flipped: Vec<_> = triangles.iter().filter(|[a, b, c]| (outline[*b as usize] - outline[*a as usize]).perp_dot(outline[*c as usize] - outline[*a as usize]) < 0.0).collect();
-        assert!(flipped.is_empty(), "triangles turned the wrong way: {flipped:?} of {}", outline.len());
+        assert_eq!(
+            triangles.len(),
+            outline.len() - 2,
+            "every corner but two is cut off once"
+        );
+        let area: f32 = triangles
+            .iter()
+            .map(|[a, b, c]| {
+                (outline[*b as usize] - outline[*a as usize])
+                    .perp_dot(outline[*c as usize] - outline[*a as usize])
+                    .abs()
+                    / 2.0
+            })
+            .sum();
+        assert!(
+            (area - signed_area(&outline).abs()).abs() < 1.0,
+            "the triangles cover the shape: {area}"
+        );
+        let flipped: Vec<_> = triangles
+            .iter()
+            .filter(|[a, b, c]| {
+                (outline[*b as usize] - outline[*a as usize])
+                    .perp_dot(outline[*c as usize] - outline[*a as usize])
+                    < 0.0
+            })
+            .collect();
+        assert!(
+            flipped.is_empty(),
+            "triangles turned the wrong way: {flipped:?} of {}",
+            outline.len()
+        );
     }
 
     #[test]
     fn every_shape_has_texture_coordinates_inside_the_image() {
-        for (name, mesh) in [("sphere", Mesh3D::sphere(1.0)), ("cylinder", Mesh3D::cylinder(1.0, 0.3)), ("torus", Mesh3D::torus(1.0, 0.2)), ("box", Mesh3D::cuboid(1.0, 2.0, 0.5)), ("star", Mesh3D::extrude(&star(), 10.0))] {
+        for (name, mesh) in [
+            ("sphere", Mesh3D::sphere(1.0)),
+            ("cylinder", Mesh3D::cylinder(1.0, 0.3)),
+            ("torus", Mesh3D::torus(1.0, 0.2)),
+            ("box", Mesh3D::cuboid(1.0, 2.0, 0.5)),
+            ("star", Mesh3D::extrude(&star(), 10.0)),
+        ] {
             assert_eq!(mesh.uvs.len(), mesh.positions.len(), "{name}");
-            assert!(mesh.uvs.iter().flatten().all(|c| (-1e-4..=1.0 + 1e-4).contains(c)), "{name}");
-            let (lo, hi) = mesh.uvs.iter().fold(([1f32; 2], [0f32; 2]), |(lo, hi), uv| ([lo[0].min(uv[0]), lo[1].min(uv[1])], [hi[0].max(uv[0]), hi[1].max(uv[1])]));
-            assert!(lo[0] < 0.01 && lo[1] < 0.01 && hi[0] > 0.99 && hi[1] > 0.99, "{name} uses the whole image: {lo:?} {hi:?}");
+            assert!(
+                mesh.uvs
+                    .iter()
+                    .flatten()
+                    .all(|c| (-1e-4..=1.0 + 1e-4).contains(c)),
+                "{name}"
+            );
+            let (lo, hi) = mesh
+                .uvs
+                .iter()
+                .fold(([1f32; 2], [0f32; 2]), |(lo, hi), uv| {
+                    (
+                        [lo[0].min(uv[0]), lo[1].min(uv[1])],
+                        [hi[0].max(uv[0]), hi[1].max(uv[1])],
+                    )
+                });
+            assert!(
+                lo[0] < 0.01 && lo[1] < 0.01 && hi[0] > 0.99 && hi[1] > 0.99,
+                "{name} uses the whole image: {lo:?} {hi:?}"
+            );
         }
         // A sphere: the top of the image at the top.
         let sphere = Mesh3D::sphere(1.0);
-        let top = sphere.positions.iter().zip(&sphere.uvs).max_by(|a, b| a.0[1].total_cmp(&b.0[1])).unwrap();
+        let top = sphere
+            .positions
+            .iter()
+            .zip(&sphere.uvs)
+            .max_by(|a, b| a.0[1].total_cmp(&b.0[1]))
+            .unwrap();
         assert!(top.1[1] < 0.01, "{:?}", top.1);
     }
 
@@ -544,12 +777,23 @@ mod tests {
     #[test]
     fn parts_become_named_nodes_and_materials() {
         let scene = Model3D::new()
-            .part("disc", Mesh3D::cylinder(1.0, 0.2), Color::from_rgb(245, 184, 46))
+            .part(
+                "disc",
+                Mesh3D::cylinder(1.0, 0.2),
+                Color::from_rgb(245, 184, 46),
+            )
             .turned(90.0, 0.0, 0.0)
             .part("star", Mesh3D::extrude(&star(), 10.0), Color::WHITE)
             .inside("disc")
             .to_scene();
-        assert_eq!(scene.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["disc", "star"]);
+        assert_eq!(
+            scene
+                .nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            ["disc", "star"]
+        );
         assert_eq!(scene.nodes[1].parent, Some(0));
         assert_eq!(scene.materials[1].name, "star");
         let (lo, hi) = scene.bounds;
@@ -566,9 +810,15 @@ mod rounded_cuboid_tests {
         let mesh = Mesh3D::rounded_cuboid(2.0, 1.0, 1.0, 0.2, false);
         assert!(!mesh.indices.is_empty());
         for p in &mesh.positions {
-            assert!(p[0].abs() <= 1.0001 && p[1].abs() <= 0.5001 && p[2].abs() <= 0.5001, "{p:?}");
+            assert!(
+                p[0].abs() <= 1.0001 && p[1].abs() <= 0.5001 && p[2].abs() <= 0.5001,
+                "{p:?}"
+            );
             // No point at a sharp corner: the corner is cut by the rounding.
-            assert!(!(p[0].abs() > 0.99 && p[1].abs() > 0.49 && p[2].abs() > 0.49), "{p:?}");
+            assert!(
+                !(p[0].abs() > 0.99 && p[1].abs() > 0.49 && p[2].abs() > 0.49),
+                "{p:?}"
+            );
         }
         // Every normal is a unit vector pointing out.
         for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
@@ -576,7 +826,12 @@ mod rounded_cuboid_tests {
             assert!((n.length() - 1.0).abs() < 1e-3 && p.dot(n) > 0.0);
         }
         // The top face is flat out to where its edges start to curve, and faces up.
-        let top: Vec<_> = mesh.positions.iter().zip(&mesh.normals).filter(|(p, _)| p[0].abs() <= 0.8001 && p[2].abs() <= 0.3001 && p[1] > 0.4999).collect();
+        let top: Vec<_> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.normals)
+            .filter(|(p, _)| p[0].abs() <= 0.8001 && p[2].abs() <= 0.3001 && p[1] > 0.4999)
+            .collect();
         assert!(!top.is_empty());
         assert!(top.iter().all(|(_, n)| (n[1] - 1.0).abs() < 1e-4));
     }

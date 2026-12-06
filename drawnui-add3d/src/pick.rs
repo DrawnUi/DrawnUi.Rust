@@ -23,7 +23,12 @@ pub(super) enum PickKind {
 
 impl PickKind {
     fn from_tag(tag: u32) -> PickKind {
-        [PickKind::Tap, PickKind::Press, PickKind::Move, PickKind::Release][tag.min(3) as usize]
+        [
+            PickKind::Tap,
+            PickKind::Press,
+            PickKind::Move,
+            PickKind::Release,
+        ][tag.min(3) as usize]
     }
 }
 
@@ -39,14 +44,20 @@ pub(super) struct Picker<T> {
 
 impl<T> Default for Picker<T> {
     fn default() -> Self {
-        Self { queue: RefCell::new(VecDeque::new()), in_flight: Cell::new(0), done: RefCell::new(Vec::new()) }
+        Self {
+            queue: RefCell::new(VecDeque::new()),
+            in_flight: Cell::new(0),
+            done: RefCell::new(Vec::new()),
+        }
     }
 }
 
 impl<T> Picker<T> {
     /// Something asked is not handed to the control yet: it wants frames.
     pub(super) fn busy(&self) -> bool {
-        !self.queue.borrow().is_empty() || self.in_flight.get() > 0 || !self.done.borrow().is_empty()
+        !self.queue.borrow().is_empty()
+            || self.in_flight.get() > 0
+            || !self.done.borrow().is_empty()
     }
 
     /// Asked of the GPU (after the next frame). A move replaces a move still waiting.
@@ -80,12 +91,25 @@ impl<T> Picker<T> {
             queue.pop_front();
             self.done.borrow_mut().push((PickKind::Release, None));
         }
-        queue.front().filter(|q| q.0 != PickKind::Release).map(|&(kind, fx, fy)| PickRequest { x: fx * size.0, y: fy * size.1, tag: kind as u32 })
+        queue
+            .front()
+            .filter(|q| q.0 != PickKind::Release)
+            .map(|&(kind, fx, fy)| PickRequest {
+                x: fx * size.0,
+                y: fy * size.1,
+                tag: kind as u32,
+            })
     }
 
     /// After the draw: what the GPU took (`asked`: `next` gave a pick) and what it answered;
     /// `found` makes the control's hit of a GPU pick, `cpu` answers at a share of the size.
-    pub(super) fn after_draw(&self, asked: bool, size: (f32, f32), found: impl Fn(&Picked) -> Option<T>, cpu: impl Fn(f32, f32) -> Option<T>) {
+    pub(super) fn after_draw(
+        &self,
+        asked: bool,
+        size: (f32, f32),
+        found: impl Fn(&Picked) -> Option<T>,
+        cpu: impl Fn(f32, f32) -> Option<T>,
+    ) {
         let report = render::take_picks();
         if asked {
             match report.taken {
@@ -98,7 +122,11 @@ impl<T> Picker<T> {
                 None => {
                     let waiting: Vec<_> = self.queue.borrow_mut().drain(..).collect();
                     for (kind, fx, fy) in waiting {
-                        let hit = if kind == PickKind::Release { None } else { cpu(fx, fy) };
+                        let hit = if kind == PickKind::Release {
+                            None
+                        } else {
+                            cpu(fx, fy)
+                        };
                         self.done.borrow_mut().push((kind, hit));
                     }
                 }
@@ -110,7 +138,9 @@ impl<T> Picker<T> {
                 PickOutcome::Found(picked) => picked.as_ref().and_then(&found),
                 PickOutcome::Cpu => cpu(request.x / size.0, request.y / size.1),
             };
-            self.done.borrow_mut().push((PickKind::from_tag(request.tag), hit));
+            self.done
+                .borrow_mut()
+                .push((PickKind::from_tag(request.tag), hit));
         }
     }
 
@@ -135,9 +165,21 @@ mod tests {
         let request = picks.next((100.0, 100.0)).expect("the press goes first");
         assert_eq!(request.tag, PickKind::Press as u32);
         // No draw reported a pick: this backend does not pick.
-        picks.after_draw(true, (100.0, 100.0), |_| None, |fx, _| Some((fx * 10.0) as u8));
+        picks.after_draw(
+            true,
+            (100.0, 100.0),
+            |_| None,
+            |fx, _| Some((fx * 10.0) as u8),
+        );
         let done = picks.take();
-        assert_eq!(done, vec![(PickKind::Press, Some(5)), (PickKind::Move, Some(7)), (PickKind::Release, None)]);
+        assert_eq!(
+            done,
+            vec![
+                (PickKind::Press, Some(5)),
+                (PickKind::Move, Some(7)),
+                (PickKind::Release, None)
+            ]
+        );
         assert!(!picks.busy());
     }
 
@@ -146,7 +188,13 @@ mod tests {
         let picks = Picker::<u8>::default();
         picks.ask(PickKind::Press, 0.5, 0.5);
         picks.answer(PickKind::Tap, Some(1), 0.2, 0.2);
-        assert!(picks.take().is_empty(), "the tap must not overtake the press");
-        assert_eq!(picks.next((10.0, 10.0)).map(|r| r.tag), Some(PickKind::Press as u32));
+        assert!(
+            picks.take().is_empty(),
+            "the tap must not overtake the press"
+        );
+        assert_eq!(
+            picks.next((10.0, 10.0)).map(|r| r.tag),
+            Some(PickKind::Press as u32)
+        );
     }
 }

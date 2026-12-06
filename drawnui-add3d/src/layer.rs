@@ -9,15 +9,18 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use glam::{Mat4, Quat, Vec3};
 use drawnui::skia::{Color, ISize, Paint, Rect, SamplingOptions};
+use glam::{Mat4, Quat, Vec3};
 
 use super::pick::{PickKind, Picker};
 use super::player::Player;
 use super::render;
 use super::scene::{self, MaterialOverride, Scene};
 use super::shaders::{ShaderState, Slot};
-use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled, IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, downcast_state};
+use drawnui::{
+    Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled,
+    IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, downcast_state,
+};
 
 /// What a tap on the layer hit (`SkiaScene3D::on_tapped_3d`): the object by its name, and the node
 /// and material of its model under the finger.
@@ -32,8 +35,10 @@ pub struct SceneHit {
     pub uv: [f32; 2],
 }
 
-type EndedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaScene3D>, &mut dyn Any, &mut Cx<'_>, &str, &str)>;
-type TappedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaScene3D>, &mut dyn Any, &mut Cx<'_>, &SceneHit)>;
+type EndedHandler =
+    Box<dyn FnMut(&mut Mut<'_, SkiaScene3D>, &mut dyn Any, &mut Cx<'_>, &str, &str)>;
+type TappedHandler =
+    Box<dyn FnMut(&mut Mut<'_, SkiaScene3D>, &mut dyn Any, &mut Cx<'_>, &SceneHit)>;
 
 /// A model the layer can place: its scene, the point it stands on and its height at rest.
 struct Model {
@@ -185,7 +190,14 @@ impl SkiaScene3D {
     /// The main animation of an object, by name.
     pub fn current_animation(&self, object: &str) -> Option<&str> {
         let o = self.objects.iter().find(|o| o.name == object)?;
-        Some(self.models[o.model].scene.animations.get(o.player.main?.animation)?.name.as_str())
+        Some(
+            self.models[o.model]
+                .scene
+                .animations
+                .get(o.player.main?.animation)?
+                .name
+                .as_str(),
+        )
     }
 
     /// Starts loading the models asked for by url, each shared with every control of that url.
@@ -209,7 +221,12 @@ impl SkiaScene3D {
         match read {
             Ok(scene) => {
                 let (lo, hi) = scene.bounds;
-                let model = Model { name: name.clone(), anchor: Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5), height: (hi.y - lo.y).max(1e-3), scene };
+                let model = Model {
+                    name: name.clone(),
+                    anchor: Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5),
+                    height: (hi.y - lo.y).max(1e-3),
+                    scene,
+                };
                 match self.models.iter_mut().find(|m| m.name == name) {
                     Some(old) => *old = model,
                     None => self.models.push(model),
@@ -220,19 +237,31 @@ impl SkiaScene3D {
     }
 
     fn wants_frames(&self) -> bool {
-        !self.events.is_empty() || self.picks.busy() || (!self.off_screen && ((self.playing && self.objects.iter().any(|o| o.visible && o.player.busy())) || self.shaders_animate()))
+        !self.events.is_empty()
+            || self.picks.busy()
+            || (!self.off_screen
+                && ((self.playing && self.objects.iter().any(|o| o.visible && o.player.busy()))
+                    || self.shaders_animate()))
     }
 
     /// A slot moves with time: its SkSL reads `iTime`.
     fn shaders_animate(&self) -> bool {
-        self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials).chain(&self.particle_materials))
+        self.shaders.animates(
+            self.objects
+                .iter()
+                .flat_map(|o| &o.materials)
+                .chain(&self.particle_materials),
+        )
     }
 
     fn set_particles(&mut self, particles: Option<super::Particles3D>) {
         if self.particles == particles {
             return;
         }
-        self.particle_materials = if particles.is_some() { super::particles::materials() } else { Vec::new() };
+        self.particle_materials = particles
+            .as_ref()
+            .map(|p| super::particles::materials(p.kind()))
+            .unwrap_or_default();
         if particles.is_none() {
             *self.built_particles.get_mut() = None;
         }
@@ -244,7 +273,12 @@ impl SkiaScene3D {
     /// at (x, -y, y), its up tilted with the layer.
     fn ground_to_world(&self) -> Mat4 {
         let t = self.tilt.to_radians();
-        Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(0.0, -1.0, 1.0, 0.0), glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0), glam::Vec4::W)
+        Mat4::from_cols(
+            glam::Vec4::X,
+            glam::Vec4::new(0.0, -1.0, 1.0, 0.0),
+            glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0),
+            glam::Vec4::W,
+        )
     }
 
     /// Follows `Cx::set_lights` (`app_lights`): watches them, and takes them when they changed.
@@ -276,7 +310,10 @@ impl SkiaScene3D {
         for o in &mut self.objects {
             let scene = &self.models[o.model].scene;
             if let Some(ended) = o.player.advance(scene, delta) {
-                self.events.push(Event::Ended(o.name.clone(), scene.animations[ended].name.clone()));
+                self.events.push(Event::Ended(
+                    o.name.clone(),
+                    scene.animations[ended].name.clone(),
+                ));
             }
         }
     }
@@ -286,27 +323,43 @@ impl SkiaScene3D {
         let model = &self.models[o.model];
         let scale = o.size / model.height;
         Mat4::from_translation(Vec3::new(o.x, -o.y, o.y))
-            * Mat4::from_quat(Quat::from_rotation_x(self.tilt.to_radians()) * Quat::from_rotation_y(o.facing.to_radians()))
+            * Mat4::from_quat(
+                Quat::from_rotation_x(self.tilt.to_radians())
+                    * Quat::from_rotation_y(o.facing.to_radians()),
+            )
             * Mat4::from_scale(Vec3::splat(scale))
             * Mat4::from_translation(-model.anchor)
     }
 
     /// Every object's material overrides with the object's and the material's names, for messages.
     fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
-        self.objects.iter().flat_map(|o| {
-            let names = self.models[o.model].scene.materials.iter().map(move |m| format!("object '{}', material '{}'", o.name, m.name));
-            names.zip(&o.materials)
-        })
-        .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
+        self.objects
+            .iter()
+            .flat_map(|o| {
+                let names = self.models[o.model]
+                    .scene
+                    .materials
+                    .iter()
+                    .map(move |m| format!("object '{}', material '{}'", o.name, m.name));
+                names.zip(&o.materials)
+            })
+            .chain(
+                self.particle_materials
+                    .iter()
+                    .map(|m| ("particles".to_string(), m)),
+            )
     }
 
     /// World to field space around an object (see `lights`): its tilted frame back to the ground,
     /// its own up as height, its forward as down the field.
     fn field_space(&self, o: &Object) -> Mat4 {
-        let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let swap = Mat4::from_cols_array(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
         // swap * tilt, then the two translations folded in: every object every frame, one product.
         let mut m = swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians()));
-        m.w_axis = (m.transform_vector3(-Vec3::new(o.x, -o.y, o.y)) + Vec3::new(o.x, o.y, 0.0)).extend(1.0);
+        m.w_axis = (m.transform_vector3(-Vec3::new(o.x, -o.y, o.y)) + Vec3::new(o.x, o.y, 0.0))
+            .extend(1.0);
         m
     }
 
@@ -315,23 +368,40 @@ impl SkiaScene3D {
     fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (_, o) in objects {
-            let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
+            let (a, b) = super::moved_bounds(
+                self.field_space(o) * self.placement(o),
+                self.models[o.model].scene.bounds,
+            );
             lo = lo.min(a);
             hi = hi.max(b);
         }
         let (_, o) = objects.first()?;
-        let own = self.field_space(o).transform_vector3(Vec3::from(render::OWN_LIGHT));
+        let own = self
+            .field_space(o)
+            .transform_vector3(Vec3::from(render::OWN_LIGHT));
         // A ground point (x, y) is where an object standing there has its foot: the world point
         // (x, -y, y); height goes along an object's tilted up.
         let ground_to_world = self.ground_to_world();
-        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size))
+        Some(render::shadows(
+            &self.shaders.lights,
+            own,
+            (lo, hi),
+            self.shadows.soft,
+            self.shadows.ground,
+            ground_to_world,
+            size,
+        ))
     }
 
     /// Every node's world matrix of an object, its place included.
     fn pose(&self, o: &Object) -> Vec<Mat4> {
         let scene = &self.models[o.model].scene;
         let place = self.placement(o);
-        scene.world(&o.player.locals(scene)).into_iter().map(|m| place * m).collect()
+        scene
+            .world(&o.player.locals(scene))
+            .into_iter()
+            .map(|m| place * m)
+            .collect()
     }
 
     /// A straight-on view of the layer in points (`size`), deep enough for any object.
@@ -342,7 +412,10 @@ impl SkiaScene3D {
 
     /// A movement slot moves surfaces and the layer has drawn on a GPU: picks wait for it.
     fn picks_on_gpu(&self) -> bool {
-        self.gpu_ready.get() && self.shaders.moves(self.objects.iter().flat_map(|o| &o.materials))
+        self.gpu_ready.get()
+            && self
+                .shaders
+                .moves(self.objects.iter().flat_map(|o| &o.materials))
     }
 
     /// What is under this point (points from the corner): asked of the GPU (`picks_on_gpu`) or the CPU ray now.
@@ -351,7 +424,16 @@ impl SkiaScene3D {
         if self.picks_on_gpu() {
             self.picks.ask(kind, fx, fy);
         } else {
-            self.picks.answer(kind, if kind == PickKind::Release { None } else { self.hit(x, y, size) }, fx, fy);
+            self.picks.answer(
+                kind,
+                if kind == PickKind::Release {
+                    None
+                } else {
+                    self.hit(x, y, size)
+                },
+                fx,
+                fy,
+            );
         }
     }
 
@@ -362,10 +444,24 @@ impl SkiaScene3D {
         for o in self.objects.iter().filter(|o| o.visible) {
             let scene = &self.models[o.model].scene;
             let hidden = vec![false; scene.nodes.len()];
-            let Some(h) = scene.ray_hit(&self.pose(o), &hidden, &o.materials, from, dir) else { continue };
+            let Some(h) = scene.ray_hit(&self.pose(o), &hidden, &o.materials, from, dir) else {
+                continue;
+            };
             if best.as_ref().is_none_or(|(d, _)| h.t < *d) {
-                let (node, material) = (scene.nodes[h.node].name.clone(), scene.material_of(h.node, h.primitive));
-                best = Some((h.t, SceneHit { object: o.name.clone(), node, material, normal: h.normal.to_array(), uv: h.uv }));
+                let (node, material) = (
+                    scene.nodes[h.node].name.clone(),
+                    scene.material_of(h.node, h.primitive),
+                );
+                best = Some((
+                    h.t,
+                    SceneHit {
+                        object: o.name.clone(),
+                        node,
+                        material,
+                        normal: h.normal.to_array(),
+                        uv: h.uv,
+                    },
+                ));
             }
         }
         best.map(|(_, hit)| hit)
@@ -377,7 +473,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let off_screen = cx.visible_rect(id).is_empty();
     cx.with_control::<SkiaScene3D, _>(id, state, |me, state, cx| {
         let layer = me.control_mut();
-        let delta = layer.last_ms.map_or(0.0, |last| ((time_ms - last) / 1000.0) as f32);
+        let delta = layer
+            .last_ms
+            .map_or(0.0, |last| ((time_ms - last) / 1000.0) as f32);
         layer.last_ms = Some(time_ms);
         layer.off_screen = off_screen;
         if !off_screen {
@@ -388,7 +486,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         }
         for (kind, hit) in layer.picks.take() {
             // Only the touched object's slots see the pointer.
-            let at = hit.as_ref().map(|h| (layer.shaders.mouse_at(h.uv), h.object.clone()));
+            let at = hit
+                .as_ref()
+                .map(|h| (layer.shaders.mouse_at(h.uv), h.object.clone()));
             match (kind, hit, at) {
                 (PickKind::Tap, Some(hit), _) => layer.events.push(Event::Tapped(hit)),
                 (PickKind::Press, _, Some(([x, y], name))) => {
@@ -397,7 +497,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                         layer.pressed = Some(name);
                     }
                 }
-                (PickKind::Move, _, Some(([x, y], name))) if layer.pressed.as_ref() == Some(&name) => {
+                (PickKind::Move, _, Some(([x, y], name)))
+                    if layer.pressed.as_ref() == Some(&name) =>
+                {
                     if let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) {
                         o.mouse[..2].copy_from_slice(&[x, y]);
                     }
@@ -436,7 +538,10 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         let keep = layer.wants_frames();
         layer.ticking = keep;
         me.mark(Dirty::DRAW);
-        FrameTick { keep, state_touched: touched }
+        FrameTick {
+            keep,
+            state_touched: touched,
+        }
     })
     .unwrap_or_default()
 }
@@ -467,7 +572,12 @@ impl Control for SkiaScene3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials))) {
+        if !self.prefetch_queued
+            && (!self.gpu_ready.get()
+                || self
+                    .shaders
+                    .in_use(self.objects.iter().flat_map(|o| &o.materials)))
+        {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -486,7 +596,10 @@ impl Control for SkiaScene3D {
         if self.gpu_ready.get() {
             // Slots or lights set later (an object added, a material given a slot) are built
             // after a frame too: such a control keeps being asked.
-            if self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) {
+            if self
+                .shaders
+                .in_use(self.objects.iter().flat_map(|o| &o.materials))
+            {
                 return IdleGpu::Wait;
             }
             self.prefetch_queued = false;
@@ -495,23 +608,35 @@ impl Control for SkiaScene3D {
         if self.objects.is_empty() || !super::prefetch_near(cx) {
             return IdleGpu::Wait;
         }
-        let size = ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32);
+        let size = ISize::new(
+            cx.rect.width().round() as i32,
+            cx.rect.height().round() as i32,
+        );
         if !cx.fits(super::prefetch_cost_ms(size)) {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.render(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.render(cx.gpu, size, cx.scale).is_some() {
+            IdleGpu::Worked
+        } else {
+            IdleGpu::Done
+        }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
         // Hit-tested for the app (taps) and for slots reading `iMouse` (the press, drag and release).
-        let reads_mouse = self.shaders.reads_mouse(self.objects.iter().flat_map(|o| &o.materials));
+        let reads_mouse = self
+            .shaders
+            .reads_mouse(self.objects.iter().flat_map(|o| &o.materials));
         if self.on_tapped.is_none() && !reads_mouse {
             return Handled::No;
         }
         let (rect, scale) = (cx.base().rect, cx.base().scale.max(0.1));
         let size = (rect.width() / scale, rect.height() / scale);
-        let (x, y) = ((cx.point.x - rect.left) / scale, (cx.point.y - rect.top) / scale);
+        let (x, y) = (
+            (cx.point.x - rect.left) / scale,
+            (cx.point.y - rect.top) / scale,
+        );
         let pointer = match gesture.kind {
             GestureKind::Down => Some(PickKind::Press),
             GestureKind::Panning => Some(PickKind::Move),
@@ -549,33 +674,75 @@ impl Control for SkiaScene3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.render(gpu, size, scale) else { return };
-        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
+        let Some(image) = self.render(gpu, size, scale) else {
+            return;
+        };
+        canvas.draw_image_rect_with_sampling_options(
+            &image,
+            None,
+            Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32),
+            SamplingOptions::default(),
+            &Paint::default(),
+        );
     }
 }
 
 impl SkiaScene3D {
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
     fn render(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
-        if size.width <= 0 || size.height <= 0 || (self.objects.is_empty() && self.particles.is_none()) {
+        if size.width <= 0
+            || size.height <= 0
+            || (self.objects.is_empty() && self.particles.is_none())
+        {
             return None;
         }
         let scale = scale.max(0.1);
         let view_proj = Self::camera((size.width as f32 / scale, size.height as f32 / scale));
         // With their place in `objects`: picks are answered frames later, by that key.
-        let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| o.visible).map(|(i, o)| (i as u32, o)).collect();
+        let visible: Vec<(u32, &Object)> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.visible)
+            .map(|(i, o)| (i as u32, o))
+            .collect();
         let poses: Vec<Vec<Mat4>> = visible.iter().map(|(_, o)| self.pose(o)).collect();
-        let hidden: Vec<Vec<bool>> = visible.iter().map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()]).collect();
+        let hidden: Vec<Vec<bool>> = visible
+            .iter()
+            .map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()])
+            .collect();
         let mut items: Vec<render::Item> = visible
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key })
+            .map(|((&(key, o), pose), hidden)| render::Item {
+                scene: &self.models[o.model].scene,
+                pose,
+                hidden,
+                materials: &o.materials,
+                field: self.field_space(o),
+                mouse: o.mouse,
+                key,
+            })
             .collect();
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let shadows = self
+            .shadows
+            .on
+            .then(|| self.shadows_of(&visible, size))
+            .flatten();
+        let mut style = render::Style {
+            look: self.look,
+            tone: self.tone,
+            fog: self.fog,
+            outline: self.outline.0 * scale,
+            outline_color: super::outline_color(self.outline.1),
+            samples: super::antialias_samples(self.antialias),
+            shaders: self.shaders.inputs(),
+            pick,
+            shadows,
+        };
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
@@ -585,17 +752,39 @@ impl SkiaScene3D {
             // shows, those whose fall ends past the bottom edge included.
             let ground = self.ground_to_world();
             let height = h * 0.5 / 1.25;
-            let bounds = (Vec3::ZERO, Vec3::new(w, height, h + height * 1.25 * self.tilt.to_radians().cos()));
+            let bounds = (
+                Vec3::ZERO,
+                Vec3::new(w, height, h + height * 1.25 * self.tilt.to_radians().cos()),
+            );
             let old = built.take();
             let b = built.insert(p.build(bounds, old));
             // x, height, ground y to the world; the lights' space is the ground's (x, y, height)
             let swap = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W);
             b.pose.iter_mut().for_each(|m| *m = ground * swap);
             b.face(view_proj);
-            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-            items.push(render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES });
+            style.shaders.uniforms = super::particles::merged_uniforms(
+                &mut uniforms,
+                &self.shaders.uniforms,
+                &b.uniforms,
+            );
+            items.push(render::Item {
+                scene: &b.scene,
+                pose: &b.pose,
+                hidden: &b.hidden,
+                materials: &b.materials,
+                field: ground.inverse(),
+                mouse: [0.0; 4],
+                key: super::PARTICLES,
+            });
         }
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        let image = render::draw(
+            &mut self.target.borrow_mut(),
+            gpu,
+            &items,
+            &style,
+            view_proj,
+            size,
+        );
         self.picks.after_draw(
             pick.is_some(),
             (size.width as f32, size.height as f32),
@@ -604,7 +793,13 @@ impl SkiaScene3D {
             |p| {
                 let o = self.objects.get(p.item as usize)?;
                 let scene = &self.models[o.model].scene;
-                Some(SceneHit { object: o.name.clone(), node: scene.nodes.get(p.node)?.name.clone(), material: scene.material_of(p.node, p.primitive), normal: p.normal, uv: p.uv })
+                Some(SceneHit {
+                    object: o.name.clone(),
+                    node: scene.nodes.get(p.node)?.name.clone(),
+                    material: scene.material_of(p.node, p.primitive),
+                    normal: p.normal,
+                    uv: p.uv,
+                })
             },
             // No GPU pick here: the CPU ray, where the surfaces were before moving.
             |fx, fy| self.hit(fx * w, fy * h, (w, h)),
@@ -688,16 +883,23 @@ pub trait Scene3DBuild: Sized {
 
     /// Runs when an object's animation played with `play_once` or `hold` ended: the object's name
     /// and the animation's.
-    fn on_animation_ended<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &str, &str) + 'static) -> Self;
+    fn on_animation_ended<S: Any>(
+        self,
+        f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &str, &str) + 'static,
+    ) -> Self;
 
     /// Runs when a tap lands on an object (the nearest one under the finger), with what it hit. Taps
     /// on empty field fall through to what is behind the layer.
-    fn on_tapped_3d<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &SceneHit) + 'static) -> Self;
+    fn on_tapped_3d<S: Any>(
+        self,
+        f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &SceneHit) + 'static,
+    ) -> Self;
 }
 
 impl Scene3DBuild for Build<SkiaScene3D> {
     fn model(mut self, name: impl Into<String>, glb: &[u8]) -> Self {
-        self.control_mut().add_model(name.into(), scene::shared(glb));
+        self.control_mut()
+            .add_model(name.into(), scene::shared(glb));
         self
     }
 
@@ -707,7 +909,8 @@ impl Scene3DBuild for Build<SkiaScene3D> {
     }
 
     fn model_from(mut self, name: impl Into<String>, model: &super::Model3D) -> Self {
-        self.control_mut().add_model(name.into(), Ok(Rc::new(model.to_scene())));
+        self.control_mut()
+            .add_model(name.into(), Ok(Rc::new(model.to_scene())));
         self
     }
 
@@ -811,13 +1014,23 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
-    fn on_animation_ended<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &str, &str) + 'static) -> Self {
-        self.control_mut().on_ended = Some(Box::new(move |me, state, cx, object, animation| f(me, downcast_state::<S>(state), cx, object, animation)));
+    fn on_animation_ended<S: Any>(
+        mut self,
+        mut f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &str, &str) + 'static,
+    ) -> Self {
+        self.control_mut().on_ended = Some(Box::new(move |me, state, cx, object, animation| {
+            f(me, downcast_state::<S>(state), cx, object, animation)
+        }));
         self
     }
 
-    fn on_tapped_3d<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &SceneHit) + 'static) -> Self {
-        self.control_mut().on_tapped = Some(Box::new(move |me, state, cx, hit| f(me, downcast_state::<S>(state), cx, hit)));
+    fn on_tapped_3d<S: Any>(
+        mut self,
+        mut f: impl FnMut(&mut Mut<'_, SkiaScene3D>, &mut S, &mut Cx<'_>, &SceneHit) + 'static,
+    ) -> Self {
+        self.control_mut().on_tapped = Some(Box::new(move |me, state, cx, hit| {
+            f(me, downcast_state::<S>(state), cx, hit)
+        }));
         self
     }
 }
@@ -876,7 +1089,12 @@ pub trait Scene3DSet {
 
     /// Puts an image on one material of one object (see `Model3DSet::set_material_image`); `None` =
     /// the file's again.
-    fn set_material_image(&mut self, name: &str, material: &str, image: Option<super::Texture3D>) -> bool;
+    fn set_material_image(
+        &mut self,
+        name: &str,
+        material: &str,
+        image: Option<super::Texture3D>,
+    ) -> bool;
 
     /// Stops or resumes every animation of the layer.
     fn set_playing(&mut self, on: bool);
@@ -894,10 +1112,22 @@ pub trait Scene3DSet {
     /// A slot for one material of one object, over the layer's; `None` = the layer's again. False
     /// when there is no such object or material.
     fn set_material_glow_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
-    fn set_material_color_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
-    fn set_material_normal_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
-    fn set_material_movement_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
-    fn set_material_alpha_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_color_shader(&mut self, name: &str, material: &str, sksl: Option<&str>)
+    -> bool;
+    fn set_material_normal_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool;
+    fn set_material_movement_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool;
+    fn set_material_alpha_shader(&mut self, name: &str, material: &str, sksl: Option<&str>)
+    -> bool;
 
     /// See `Model3DBuild::shader_size`, `shader_uniform`, `shader_image`.
     fn set_shader_size(&mut self, width: f32, height: f32);
@@ -932,7 +1162,9 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn add(&mut self, name: &str, model: &str, x: f32, y: f32, size: f32) -> bool {
         let layer = self.control_mut();
-        let Some(m) = layer.models.iter().position(|m| m.name == model) else { return false };
+        let Some(m) = layer.models.iter().position(|m| m.name == model) else {
+            return false;
+        };
         let scene = &layer.models[m].scene;
         let object = Object {
             name: name.to_owned(),
@@ -997,15 +1229,27 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     }
 
     fn play(&mut self, name: &str, animation: &str) -> bool {
-        with_object(self, name, Dirty::DRAW_APPLY, |o, s| s.animation_named(animation).map(|a| o.player.play(a)).is_some())
+        with_object(self, name, Dirty::DRAW_APPLY, |o, s| {
+            s.animation_named(animation)
+                .map(|a| o.player.play(a))
+                .is_some()
+        })
     }
 
     fn play_once(&mut self, name: &str, animation: &str) -> bool {
-        with_object(self, name, Dirty::DRAW_APPLY, |o, s| s.animation_named(animation).map(|a| o.player.play_once(a)).is_some())
+        with_object(self, name, Dirty::DRAW_APPLY, |o, s| {
+            s.animation_named(animation)
+                .map(|a| o.player.play_once(a))
+                .is_some()
+        })
     }
 
     fn hold(&mut self, name: &str, animation: &str) -> bool {
-        with_object(self, name, Dirty::DRAW_APPLY, |o, s| s.animation_named(animation).map(|a| o.player.hold(a)).is_some())
+        with_object(self, name, Dirty::DRAW_APPLY, |o, s| {
+            s.animation_named(animation)
+                .map(|a| o.player.hold(a))
+                .is_some()
+        })
     }
 
     fn set_speed(&mut self, name: &str, speed: f32) -> bool {
@@ -1016,22 +1260,31 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     }
 
     fn set_material_color(&mut self, name: &str, material: &str, color: Option<Color>) -> bool {
-        with_object(self, name, Dirty::DRAW, |o, s| match s.materials.iter().position(|m| m.name == material) {
-            Some(i) => {
-                o.materials[i].color = color.map(super::linear);
-                true
+        with_object(self, name, Dirty::DRAW, |o, s| {
+            match s.materials.iter().position(|m| m.name == material) {
+                Some(i) => {
+                    o.materials[i].color = color.map(super::linear);
+                    true
+                }
+                None => false,
             }
-            None => false,
         })
     }
 
-    fn set_material_image(&mut self, name: &str, material: &str, image: Option<super::Texture3D>) -> bool {
-        with_object(self, name, Dirty::DRAW, |o, s| match s.materials.iter().position(|m| m.name == material) {
-            Some(i) => {
-                o.materials[i].image = image;
-                true
+    fn set_material_image(
+        &mut self,
+        name: &str,
+        material: &str,
+        image: Option<super::Texture3D>,
+    ) -> bool {
+        with_object(self, name, Dirty::DRAW, |o, s| {
+            match s.materials.iter().position(|m| m.name == material) {
+                Some(i) => {
+                    o.materials[i].image = image;
+                    true
+                }
+                None => false,
             }
-            None => false,
         })
     }
 
@@ -1069,19 +1322,39 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         set_material_slot(self, name, material, Slot::Glow, sksl)
     }
 
-    fn set_material_color_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+    fn set_material_color_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool {
         set_material_slot(self, name, material, Slot::Color, sksl)
     }
 
-    fn set_material_normal_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+    fn set_material_normal_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool {
         set_material_slot(self, name, material, Slot::Normal, sksl)
     }
 
-    fn set_material_movement_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+    fn set_material_movement_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool {
         set_material_slot(self, name, material, Slot::Movement, sksl)
     }
 
-    fn set_material_alpha_shader(&mut self, name: &str, material: &str, sksl: Option<&str>) -> bool {
+    fn set_material_alpha_shader(
+        &mut self,
+        name: &str,
+        material: &str,
+        sksl: Option<&str>,
+    ) -> bool {
         set_material_slot(self, name, material, Slot::Alpha, sksl)
     }
 
@@ -1117,13 +1390,21 @@ fn set_slot(me: &mut Mut<'_, SkiaScene3D>, slot: Slot, sksl: Option<&str>) {
     me.mark(Dirty::DRAW_APPLY);
 }
 
-fn set_material_slot(me: &mut Mut<'_, SkiaScene3D>, name: &str, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
-    let done = with_object(me, name, Dirty::DRAW_APPLY, |o, s| match s.materials.iter().position(|m| m.name == material) {
-        Some(i) => {
-            o.materials[i].shaders.0[slot as usize] = sksl.map(std::rc::Rc::from);
-            true
+fn set_material_slot(
+    me: &mut Mut<'_, SkiaScene3D>,
+    name: &str,
+    material: &str,
+    slot: Slot,
+    sksl: Option<&str>,
+) -> bool {
+    let done = with_object(me, name, Dirty::DRAW_APPLY, |o, s| {
+        match s.materials.iter().position(|m| m.name == material) {
+            Some(i) => {
+                o.materials[i].shaders.0[slot as usize] = sksl.map(std::rc::Rc::from);
+                true
+            }
+            None => false,
         }
-        None => false,
     });
     if done {
         me.control_mut().shaders.changed();
@@ -1131,9 +1412,16 @@ fn set_material_slot(me: &mut Mut<'_, SkiaScene3D>, name: &str, material: &str, 
     done
 }
 
-fn with_object(me: &mut Mut<'_, SkiaScene3D>, name: &str, dirty: Dirty, f: impl FnOnce(&mut Object, &Scene) -> bool) -> bool {
+fn with_object(
+    me: &mut Mut<'_, SkiaScene3D>,
+    name: &str,
+    dirty: Dirty,
+    f: impl FnOnce(&mut Object, &Scene) -> bool,
+) -> bool {
     let layer = me.control_mut();
-    let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) else { return false };
+    let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) else {
+        return false;
+    };
     let done = f(o, &layer.models[o.model].scene);
     me.mark(dirty);
     done
