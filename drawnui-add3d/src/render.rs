@@ -479,6 +479,87 @@ pub(super) use android::{Target, draw, start_program};
 #[cfg(target_os = "android")]
 mod vulkan;
 
+/// GPU times per pass, logged every 120 frames: on with the environment variable
+/// `DRAWNUI_GPU_TIMES` (Android: `adb shell setprop debug.drawnui.gputimes 1` before the start).
+#[allow(dead_code)]
+pub(super) fn gpu_times_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        {
+            unsafe extern "C" {
+                fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+            }
+            let mut value = [0u8; 92];
+            // SAFETY: the value buffer is PROP_VALUE_MAX (92) bytes.
+            unsafe { __system_property_get(c"debug.drawnui.gputimes".as_ptr(), value.as_mut_ptr().cast()) > 0 && value[0] == b'1' }
+        }
+        #[cfg(not(target_os = "android"))]
+        std::env::var_os("DRAWNUI_GPU_TIMES").is_some()
+    })
+}
+
+/// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
+/// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
+/// multisampling. Only to find what a pass costs by leaving it out.
+#[allow(dead_code)]
+pub(super) fn debug_flag(name: &str) -> bool {
+    static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FLAGS
+        .get_or_init(|| {
+            #[cfg(target_os = "android")]
+            {
+                unsafe extern "C" {
+                    fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+                }
+                let mut value = [0u8; 92];
+                // SAFETY: the value buffer is PROP_VALUE_MAX (92) bytes.
+                let n = unsafe { __system_property_get(c"debug.drawnui.3d".as_ptr(), value.as_mut_ptr().cast()) };
+                String::from_utf8_lossy(&value[..n.max(0) as usize]).into_owned()
+            }
+            #[cfg(not(target_os = "android"))]
+            std::env::var("DRAWNUI_3D_DEBUG").unwrap_or_default()
+        })
+        .split(',')
+        .any(|f| f.trim() == name)
+}
+
+/// The passes' GPU times summed until they are logged: per name, total ns and count; frames.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(super) struct GpuTimes {
+    sums: Vec<(&'static str, f64, u32)>,
+    frames: u32,
+}
+
+impl GpuTimes {
+    /// Timestamps (ticks): one before the first pass and one after each.
+    #[allow(dead_code)]
+    pub(super) fn add_stamps(&mut self, names: &[&'static str], stamps: &[u64], period_ns: f32, valid_bits: u32) {
+        let mask = if valid_bits >= 64 { u64::MAX } else { (1u64 << valid_bits) - 1 };
+        let ns: Vec<f64> = (0..names.len()).map(|k| ((stamps[k + 1] & mask).wrapping_sub(stamps[k] & mask) & mask) as f64 * period_ns as f64).collect();
+        self.add(names, &ns);
+    }
+
+    /// Each pass's own time, ns.
+    pub(super) fn add(&mut self, names: &[&'static str], times_ns: &[f64]) {
+        for (name, &ns) in names.iter().zip(times_ns) {
+            match self.sums.iter_mut().find(|s| s.0 == *name) {
+                Some(s) => (s.1, s.2) = (s.1 + ns, s.2 + 1),
+                None => self.sums.push((name, ns, 1)),
+            }
+        }
+        self.frames += 1;
+        if self.frames == 120 {
+            // Per draw: a pass drawn several times (the chain's levels) sums.
+            let total: f64 = self.sums.iter().map(|s| s.1).sum::<f64>() / 120.0 / 1e6;
+            let parts: Vec<String> = self.sums.iter().map(|s| format!("{} {:.2}", s.0, s.1 / 120.0 / 1e6)).collect();
+            eprintln!("SkiaModel3D gpu ms per draw: {} | total {total:.2}", parts.join(" | "));
+            *self = Self::default();
+        }
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
 mod vk_glsl;
 
@@ -597,12 +678,20 @@ mod gl {
     struct Motion {
         velocity: u32,
         blurred: Level,
+        blocks: Level,
         tiles: Level,
         near: Level,
     }
 
     /// Tile side, pixels: the longest smear motion blur draws.
     pub(super) const BLUR_TILE: i32 = 32;
+    /// The first step of the tiles' moves: blocks of this side.
+    pub(super) const BLUR_BLOCK: i32 = 8;
+
+    /// The size of `size` cut in blocks of `side`.
+    pub(super) fn blocks(size: ISize, side: i32) -> ISize {
+        ISize::new((size.width + side - 1) / side, (size.height + side - 1) / side)
+    }
 
     #[derive(Clone, Copy)]
     struct Level {
@@ -670,7 +759,7 @@ mod gl {
             glDeleteRenderbuffers(1, &post.depth);
             if let Some(m) = post.motion {
                 glDeleteTextures(1, &m.velocity);
-                for l in [m.blurred, m.tiles, m.near] {
+                for l in [m.blurred, m.blocks, m.tiles, m.near] {
                     glDeleteFramebuffers(1, &l.frame);
                     glDeleteTextures(1, &l.texture);
                 }
@@ -715,7 +804,7 @@ mod gl {
             }
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
             let motion = motion.then(|| {
-                let blurred = half_float_level(size);
+                let blurred = half_float_level(ISize::new((size.width / 2).max(1), (size.height / 2).max(1)));
                 let velocity = half_float_level(size);
                 // SAFETY: as `shader`; the velocity texture goes on the scene frame as its second
                 // target, its own frame is not needed.
@@ -726,7 +815,7 @@ mod gl {
                     glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
                 }
                 let tiles = ISize::new((size.width + BLUR_TILE - 1) / BLUR_TILE, (size.height + BLUR_TILE - 1) / BLUR_TILE);
-                Motion { velocity: velocity.texture, blurred, tiles: half_float_level(tiles), near: half_float_level(tiles) }
+                Motion { velocity: velocity.texture, blurred, blocks: half_float_level(blocks(size, BLUR_BLOCK)), tiles: half_float_level(tiles), near: half_float_level(tiles) }
             });
             let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, motion };
             if !complete {
@@ -1291,6 +1380,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // ponytail: one table leaked per GL context made (a handful per run: GPU resets).
         API.set(Api::load(gpu).map(|api| &*Box::leak(Box::new(api))));
         load_async_read(gpu);
+        load_timer(gpu);
         let at = gpu.gl_proc_address("glBindSampler");
         // SAFETY: the context's glBindSampler(unit, sampler), when it has one.
         BIND_SAMPLER.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at) }));
@@ -1367,6 +1457,96 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// A context without sampler objects (GL before 3.3) has nothing bound.
     fn unbind_sampler(unit: u32) {
         bind_sampler(unit, 0);
+    }
+
+    /// GPU times per pass on GL (`super::gpu_times_on`): each pass between two glFinish calls,
+    /// timed on the CPU. Time-elapsed queries are no use on tiled GPUs (Mali reports a frame's
+    /// waits inside them); finishing each pass serializes the GPU, so the times hold, plus a
+    /// finish's own cost, measured and shown as "finish".
+    #[cfg(not(target_os = "emscripten"))]
+    struct Timer {
+        finish: unsafe extern "system" fn(),
+        names: Vec<&'static str>,
+        times: Vec<f64>,
+        at: Option<f64>,
+        sums: super::GpuTimes,
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    thread_local! {
+        static TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn load_timer(gpu: &Gpu) {
+        let at = gpu.gl_proc_address("glFinish");
+        let timer = (super::gpu_times_on() && !at.is_null()).then(|| {
+            eprintln!("SkiaModel3D gpu times: each pass between glFinish calls (slower frames while on)");
+            Timer {
+                // SAFETY: the context's glFinish.
+                finish: unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn()>(at) },
+                names: Vec::new(),
+                times: Vec::new(),
+                at: None,
+                sums: super::GpuTimes::default(),
+            }
+        });
+        TIMER.set(timer);
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn timer_now() -> f64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e9
+    }
+
+    /// A draw starts: the GPU emptied, a finish's own cost measured.
+    fn timer_draw() {
+        #[cfg(not(target_os = "emscripten"))]
+        TIMER.with_borrow_mut(|t| {
+            let Some(t) = t else { return };
+            // SAFETY: glFinish of the current context.
+            unsafe {
+                (t.finish)();
+                let start = timer_now();
+                (t.finish)();
+                t.names = vec!["finish"];
+                t.times = vec![timer_now() - start];
+            }
+            t.at = None;
+        });
+    }
+
+    /// The pass named `name` starts (the one before ends).
+    fn timer_pass(name: &'static str) {
+        #[cfg(not(target_os = "emscripten"))]
+        TIMER.with_borrow_mut(|t| {
+            let Some(t) = t else { return };
+            // SAFETY: glFinish of the current context.
+            unsafe { (t.finish)() };
+            let now = timer_now();
+            if let Some(at) = t.at {
+                t.times.push(now - at);
+            }
+            t.names.push(name);
+            t.at = Some(now);
+        });
+        #[cfg(target_os = "emscripten")]
+        let _ = name;
+    }
+
+    /// The draw's last pass ended.
+    fn timer_done() {
+        #[cfg(not(target_os = "emscripten"))]
+        TIMER.with_borrow_mut(|t| {
+            let Some(t) = t else { return };
+            let Some(at) = t.at.take() else { return };
+            // SAFETY: glFinish of the current context.
+            unsafe { (t.finish)() };
+            t.times.push(timer_now() - at);
+            let (names, times) = (std::mem::take(&mut t.names), std::mem::take(&mut t.times));
+            t.sums.add(&names, &times);
+        });
     }
 
     /// A pick being read back: what it asked, the fence after its reads, its surfaces by id.
@@ -2247,9 +2427,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vao: u32,
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
-        last: (u32, [i32; 5]),
+        last: (u32, [i32; 8]),
         blur: (u32, [i32; 6]),
-        tiles: (u32, [i32; 4]),
+        tiles: (u32, [i32; 6]),
         near: (u32, [i32; 1]),
         env: (u32, [i32; 6]),
     }
@@ -2310,19 +2490,24 @@ void main() {
 }";
 
     /// The scene plus its glow, tone mapped and in sRGB, premultiplied as the plain path draws:
-    /// glow over empty pixels shows as light over what is behind the control.
+    /// glow over empty pixels shows as light over what is behind the control. With motion blur
+    /// (`u_blur`), the half-size blurred scene where the tile's neighbourhood moves.
     pub(super) const POST_LAST_FS: &str = concat!("#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
+uniform int u_blur;
+uniform sampler2D u_blurred;
+uniform sampler2D u_near;
 uniform float u_strength;
 uniform int u_tone;
 uniform float u_exposure;
 out vec4 o_color;
 ", tone_glsl!(), "
 void main() {
-    vec4 s = texture(u_scene, v_uv);
+    vec2 far = u_blur != 0 ? texture(u_near, v_uv).xy : vec2(0.0);
+    vec4 s = dot(far, far) >= 0.25 ? texture(u_blurred, v_uv) : texture(u_scene, v_uv);
     vec3 b = texture(u_bloom, v_uv).rgb * u_strength;
     vec3 c = s.rgb + b;
     float a = clamp(max(s.a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
@@ -2330,29 +2515,33 @@ void main() {
     o_color = vec4(pow(dui_tone(c / a), vec3(1.0 / 2.2)) * a, a);
 }");
 
-    /// Motion blur, 1: the largest move (pixels, times the shutter, at most a tile) among the pixels
-    /// of each tile.
+    /// Motion blur, 1: the largest move (pixels, times the shutter, at most a tile) in each block
+    /// of `u_tile` x `u_tile` source pixels, read every `u_step`: first the velocity image into
+    /// blocks of 8 (every other pixel), then those into tiles of 32. Two small steps keep many
+    /// fragments at work; one step of 256 reads per tile left a phone's GPU mostly waiting.
     pub(super) const POST_TILES_FS: &str = "#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_velocity;
-uniform float u_shutter;
+uniform vec2 u_scale;
 uniform vec2 u_size;
 uniform int u_tile;
+uniform int u_step;
+uniform float u_max;
 out vec4 o_color;
 void main() {
     vec2 corner = floor(gl_FragCoord.xy) * float(u_tile);
     vec2 best = vec2(0.0);
-    for (int y = 0; y < 64; y += 2) {
-        if (y >= u_tile) break;
-        for (int x = 0; x < 64; x += 2) {
-            if (x >= u_tile) break;
-            vec2 v = texture(u_velocity, (corner + vec2(float(x), float(y)) + 0.5) / u_size).xy * u_size * u_shutter;
+    for (int y = 0; y < 8; y++) {
+        if (y * u_step >= u_tile) break;
+        for (int x = 0; x < 8; x++) {
+            if (x * u_step >= u_tile) break;
+            vec2 v = texture(u_velocity, (corner + vec2(float(x), float(y)) * float(u_step) + 0.5) / u_size).xy * u_scale;
             if (dot(v, v) > dot(best, best)) best = v;
         }
     }
     float len = length(best);
-    o_color = vec4(len > float(u_tile) ? best * float(u_tile) / len : best, 0.0, 1.0);
+    o_color = vec4(len > u_max ? best * u_max / len : best, 0.0, 1.0);
 }";
 
     /// Motion blur, 2: the largest move among a tile and its 8 neighbours.
@@ -2408,7 +2597,8 @@ void main() {
     o_color = u_hdr != 0 ? vec4(c, 1.0) : vec4(pow(dui_tone(c), vec3(1.0 / 2.2)), 1.0);
 }");
 
-    /// Motion blur, 3: the scene read at `u_samples` points along the neighbourhood's largest move,
+    /// Motion blur, 3, at half size: the scene read at `u_samples` points along the neighbourhood's
+    /// largest move,
     /// each weighted by whether its own move reaches this pixel or this pixel's move reaches it
     /// (McGuire et al., "A Reconstruction Filter for Plausible Motion Blur", 2012, without depth):
     /// a moving ball smears over the still floor next to it, the floor does not smear over the ball.
@@ -2467,9 +2657,9 @@ void main() {
             vao,
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
-            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure"]).try_into().expect("5")),
+            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near"]).try_into().expect("8")),
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
-            tiles: (tiles, locs(tiles, &["u_velocity", "u_shutter", "u_size", "u_tile"]).try_into().expect("4")),
+            tiles: (tiles, locs(tiles, &["u_velocity", "u_scale", "u_size", "u_tile", "u_step", "u_max"]).try_into().expect("6")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
             env: (env, locs(env, &["u_env", "u_env_look", "u_inverse", "u_hdr", "u_tone", "u_exposure"]).try_into().expect("6")),
         }
@@ -2495,7 +2685,7 @@ void main() {
             glDisable(CULL_FACE);
             glDisable(BLEND);
             glBindVertexArray(pp.vao);
-            for unit in 0..3 {
+            for unit in 0..4 {
                 unbind_sampler(unit);
             }
             let draw_into = |l: &Level| {
@@ -2506,28 +2696,38 @@ void main() {
                 glActiveTexture(TEXTURE0 + unit);
                 glBindTexture(TEXTURE_2D, texture);
             };
-            // The scene the glow and the last pass read: blurred along the motion, or as drawn.
-            let scene_color = match (blur, p.motion) {
+            // Motion blur: the blurred scene (half size) and the tiles' moves the last pass picks by.
+            let blurred = match (blur, p.motion) {
                 (Some(blur), Some(m)) => {
                     let shutter_scale = blur.shutter.clamp(0.0, 2.0);
                     let size = [p.size.width as f32, p.size.height as f32];
                     // The largest move in each tile, then in each tile's neighbourhood.
-                    let (prog, [vel, shutter, full, tile]) = pp.tiles;
+                    let (prog, [vel, scale, from_size, tile, step, max]) = pp.tiles;
+                    timer_pass("blur tiles");
                     glUseProgram(prog);
-                    draw_into(&m.tiles);
-                    bind(0, m.velocity);
                     glUniform1i(vel, 0);
-                    glUniform1f(shutter, shutter_scale);
-                    glUniform2f(full, size[0], size[1]);
-                    glUniform1i(tile, BLUR_TILE);
-                    glDrawArrays(TRIANGLES, 0, 3);
+                    glUniform1f(max, BLUR_TILE as f32);
+                    for (into, from, from_px, side, every, factor) in [
+                        (&m.blocks, m.velocity, p.size, BLUR_BLOCK, 2, [size[0] * shutter_scale, size[1] * shutter_scale]),
+                        (&m.tiles, m.blocks.texture, m.blocks.size, BLUR_TILE / BLUR_BLOCK, 1, [1.0, 1.0]),
+                    ] {
+                        draw_into(into);
+                        bind(0, from);
+                        glUniform2f(scale, factor[0], factor[1]);
+                        glUniform2f(from_size, from_px.width as f32, from_px.height as f32);
+                        glUniform1i(tile, side);
+                        glUniform1i(step, every);
+                        glDrawArrays(TRIANGLES, 0, 3);
+                    }
                     let (prog, [tiles]) = pp.near;
+                    timer_pass("blur near");
                     glUseProgram(prog);
                     draw_into(&m.near);
                     bind(0, m.tiles.texture);
                     glUniform1i(tiles, 0);
                     glDrawArrays(TRIANGLES, 0, 3);
                     let (prog, [scene, vel, near, shutter, samples, full]) = pp.blur;
+                    timer_pass("blur gather");
                     glUseProgram(prog);
                     draw_into(&m.blurred);
                     bind(0, p.color);
@@ -2542,16 +2742,19 @@ void main() {
                     glDrawArrays(TRIANGLES, 0, 3);
                     bind(2, 0);
                     glActiveTexture(TEXTURE0);
-                    m.blurred.texture
+                    Some((m.blurred.texture, m.near.texture))
                 }
-                _ => p.color,
+                _ => None,
             };
+            // The glow reads the scene as drawn.
+            let scene_color = p.color;
             if n >= 2 {
                 let (prog, [src, tex, threshold]) = pp.down;
                 glUseProgram(prog);
                 glUniform1i(src, 0);
                 for (i, l) in p.down.iter().enumerate() {
                     let (from, size) = if i == 0 { (scene_color, p.size) } else { (p.down[i - 1].texture, p.down[i - 1].size) };
+                    timer_pass(if i == 0 { "bloom bright" } else { "bloom down" });
                     draw_into(l);
                     bind(0, from);
                     let t = texel(size);
@@ -2566,6 +2769,7 @@ void main() {
                 for i in (0..n - 1).rev() {
                     // The smallest level's own bright parts, or the glow gathered below this level.
                     let (from, gain) = if i == n - 2 { (p.down[n - 1], factor(n - 1)) } else { (p.up[i + 1], 1.0) };
+                    timer_pass("bloom up");
                     draw_into(&p.up[i]);
                     bind(0, from.texture);
                     bind(1, p.down[i].texture);
@@ -2576,7 +2780,8 @@ void main() {
                     glDrawArrays(TRIANGLES, 0, 3);
                 }
             }
-            let (prog, [scene, glow, strength, tone_at, exposure]) = pp.last;
+            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at]) = pp.last;
+            timer_pass("last");
             glUseProgram(prog);
             glBindFramebuffer(FRAMEBUFFER, output);
             glViewport(0, 0, p.size.width, p.size.height);
@@ -2588,8 +2793,13 @@ void main() {
             glUniform1f(strength, if p.up.is_empty() || n < 2 { 0.0 } else { bloom.strength.max(0.0) });
             glUniform1i(tone_at, (tone.0 == crate::ToneMapping::AcesFilmic) as i32);
             glUniform1f(exposure, tone.1);
+            glUniform1i(blur_on, blurred.is_some() as i32);
+            bind(2, blurred.map_or(0, |b| b.0));
+            bind(3, blurred.map_or(0, |b| b.1));
+            glUniform1i(blurred_at, 2);
+            glUniform1i(near_at, 3);
             glDrawArrays(TRIANGLES, 0, 3);
-            for unit in [1, 0] {
+            for unit in [3, 2, 1, 0] {
                 bind(unit, 0);
             }
             glBindVertexArray(0);
@@ -3349,9 +3559,11 @@ void main() {
                     }
                 }
                 };
+                timer_draw();
                 // Shadows first: each casting light's depth map, the objects seen from the light.
                 let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
                 if let Some(map) = style.shadows.as_ref().filter(|_| !casters.is_empty()).map(|s| s.map) {
+                    timer_pass("shadows");
                     let t = target.as_mut().expect("made above");
                     if t.shadow_map_size != map {
                         for (frame, depth) in t.shadow_maps.drain(..) {
@@ -3396,6 +3608,7 @@ void main() {
                     }
                     glActiveTexture(TEXTURE0);
                 }
+                timer_pass("scene");
                 // The environment behind everything: no depth, the scene draws over it.
                 if let Some((e, (texture, _))) = env.filter(|e| e.0.background) {
                     let pp = context.post.get_or_init(post_programs);
@@ -3506,6 +3719,7 @@ void main() {
                 glDisable(BLEND);
                 glDepthMask(1);
                 if let Some(msaa) = msaa {
+                    timer_pass("resolve");
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
                     if motion {
@@ -3525,6 +3739,7 @@ void main() {
                 if let Some(p) = target.post.as_ref() {
                     post_passes(context, p, style.bloom, style.motion_blur, style.tone, output);
                 }
+                timer_done();
                 glBindFramebuffer(FRAMEBUFFER, 0);
                 glBindBuffer(ARRAY_BUFFER, 0);
             }

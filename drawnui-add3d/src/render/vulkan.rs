@@ -329,7 +329,13 @@ struct Submit {
     set: vk::DescriptorSet,
     pools: Vec<vk::DescriptorPool>,
     busy: bool,
+    /// With GPU times on: the timestamps of its passes and what each one ends.
+    times: Option<(vk::QueryPool, Vec<&'static str>)>,
 }
+
+/// Up to this many timestamps per frame (start, shadows, scene, each post pass).
+const TIMES: u32 = 24;
+
 
 /// What goes once the GPU finished the frames that used it.
 type Retired = Rc<RefCell<Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>, Vec<Buffer>)>>>;
@@ -343,8 +349,8 @@ struct Post {
     down: Vec<Level>,
     up: Vec<Level>,
     /// Motion blur: the velocity image (its view; the image is in `images`), then the blurred
-    /// scene, the largest move per tile and per tile's neighbourhood.
-    motion: Option<(vk::ImageView, [Level; 3])>,
+    /// scene, the largest move per block of 8, per tile and per tile's neighbourhood.
+    motion: Option<(vk::ImageView, [Level; 4])>,
 }
 
 /// A level of the bloom chain: a half-float image, its frame and its size.
@@ -460,6 +466,7 @@ struct Context {
     retired: Retired,
     /// The bytes of a draw's uniforms before they go to its slot (kept: no allocation per frame).
     staging: Vec<u8>,
+    gpu_times: super::GpuTimes,
 }
 
 thread_local! {
@@ -506,7 +513,12 @@ impl Context {
             color_textures: HashMap::new(),
             retired: Rc::new(RefCell::new(Vec::new())),
             staging: Vec::new(),
+            gpu_times: super::GpuTimes::default(),
         };
+        if super::gpu_times_on() {
+            let (period, bits) = context.prep.timestamps;
+            eprintln!("SkiaModel3D gpu times: {period} ns per tick, {bits} valid bits");
+        }
         context.blank = context.texture(&(vec![255; 4], 1, 1))?;
         context.blank_depth = context.depth_map(1)?;
         Some(context)
@@ -951,7 +963,8 @@ impl Context {
             Some(v) => {
                 let tile = super::gl::BLUR_TILE;
                 let tiles = ISize::new((size.width + tile - 1) / tile, (size.height + tile - 1) / tile);
-                Some((v, [level(size)?, level(tiles)?, level(tiles)?]))
+                let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
+                Some((v, [level(half)?, level(super::gl::blocks(size, super::gl::BLUR_BLOCK))?, level(tiles)?, level(tiles)?]))
             }
             None => None,
         };
@@ -1070,7 +1083,11 @@ impl Context {
                 let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None).ok()? };
                 let uniforms = self.buffer(usage, bytes.max(64 * 1024))?;
                 let set = self.uniforms_set()?;
-                self.slots.push(Submit { commands, fence, uniforms, set, pools: Vec::new(), busy: false });
+                let times = (super::gpu_times_on() && self.prep.timestamps.1 > 0)
+                    .then(|| unsafe { self.device().create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(TIMES), None).ok() })
+                    .flatten()
+                    .map(|pool| (pool, Vec::new()));
+                self.slots.push(Submit { commands, fence, uniforms, set, pools: Vec::new(), busy: false, times });
                 self.write_uniforms_set(self.slots.len() - 1);
                 self.slots.len() - 1
             }
@@ -1081,7 +1098,19 @@ impl Context {
             // SAFETY: signaled, nothing waits on it.
             unsafe { device.reset_fences(&[slot.fence]).ok()? };
             slot.busy = false;
+            if let Some((pool, names)) = &mut slot.times
+                && !names.is_empty()
+            {
+                let mut stamps = vec![0u64; names.len() + 1];
+                // SAFETY: the frame finished (its fence signaled): every query written is ready.
+                if unsafe { device.get_query_pool_results(*pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                    let (period, bits) = self.prep.timestamps;
+                    self.gpu_times.add_stamps(names, &stamps, period, bits);
+                }
+                names.clear();
+            }
         }
+        let slot = &mut self.slots[index];
         for pool in &slot.pools {
             // SAFETY: the GPU finished the slot's last draw; its sets are not used any more.
             unsafe { device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()).ok()? };
@@ -1181,6 +1210,8 @@ struct Prepared {
     queue: vk::Queue,
     memory: vk::PhysicalDeviceMemoryProperties,
     uniform_align: u64,
+    /// Nanoseconds per timestamp tick and the queue's valid timestamp bits (0 = no timestamps).
+    timestamps: (f32, u32),
     /// What the device has (color and depth), single sampled included.
     samples: vk::SampleCountFlags,
     depth_format: vk::Format,
@@ -1500,6 +1531,10 @@ impl Prepared {
                 queue: vk::Queue::from_raw(handles.queue),
                 memory,
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
+                timestamps: (
+                    limits.timestamp_period,
+                    instance.get_physical_device_queue_family_properties(physical).get(handles.queue_family as usize).map_or(0, |q| q.timestamp_valid_bits),
+                ),
                 samples,
                 depth_format,
                 shadow_format,
@@ -1624,6 +1659,9 @@ impl Drop for Context {
             self.free_image(&self.blank_depth);
             for s in &self.slots {
                 device.destroy_fence(s.fence, None);
+                if let Some((pool, _)) = &s.times {
+                    device.destroy_query_pool(*pool, None);
+                }
                 self.free_buffer(&s.uniforms);
                 for pool in &s.pools {
                     device.destroy_descriptor_pool(*pool, None);
@@ -1753,6 +1791,8 @@ struct Draw<'a> {
 /// One bloom pass: its program, what it draws into (a half-float level, or the control's image),
 /// its uniforms' offsets and its textures.
 struct PostDraw {
+    /// What it is, for the GPU times.
+    name: &'static str,
     program: Rc<Program>,
     level: bool,
     frame: vk::Framebuffer,
@@ -1811,11 +1851,26 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
     let device = c.device();
     let slot = &c.slots[index];
     let commands = slot.commands;
+    let mut names: Vec<&'static str> = Vec::new();
     // SAFETY: recording into a finished, reset slot; every object used lives in the context or the
     // target until the slot's fence signals.
     unsafe {
         device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).ok()?;
         device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
+        // GPU times: a stamp before the first pass and after each one, named for what it ends.
+        let times = slot.times.as_ref().map(|t| t.0);
+        if let Some(pool) = times {
+            device.cmd_reset_query_pool(commands, pool, 0, TIMES);
+            device.cmd_write_timestamp(commands, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+        }
+        let mut stamp = |name: &'static str| {
+            if let Some(pool) = times
+                && names.len() + 1 < TIMES as usize
+            {
+                names.push(name);
+                device.cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, names.len() as u32);
+            }
+        };
         let draw_all = |map: Option<usize>, pick: i32| {
             let mut bound = vk::Pipeline::null();
             for (d, set) in draws.iter().zip(&sets).filter(|(d, _)| d.map == map && d.pick == pick) {
@@ -1856,6 +1911,9 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
             draw_all(Some(k), 0);
             device.cmd_end_render_pass(commands);
         }
+        if maps > 0 {
+            stamp("shadows");
+        }
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
         // With bloom the scene goes into its half-float frame, the bloom passes into the image.
         let (main_pass, frame, velocity) = match &t.post {
@@ -1867,6 +1925,7 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
         begin(main_pass, frame, t.size, &[color, depth, color, color, color][..attachments]);
         draw_all(None, 0);
         device.cmd_end_render_pass(commands);
+        stamp(if msaa { "scene + resolve" } else { "scene" });
         for (d, set) in post.iter().zip(&post_sets) {
             let Some(pipeline) = d.program.pipeline(&c.prep.dev, Pass::Post(d.level), false, vk::CullModeFlags::NONE) else { continue };
             begin(c.prep.dev.post_passes[if d.level { 0 } else { 1 }], d.frame, d.size, &[]);
@@ -1877,6 +1936,7 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
             }
             device.cmd_draw(commands, 3, 1, 0, 0);
             device.cmd_end_render_pass(commands);
+            stamp(d.name);
         }
         if let (true, Some((pick_images, frame, buffer))) = (picking, &t.pick) {
             for pass in 1..=2 {
@@ -1903,6 +1963,9 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
         device.queue_submit(c.prep.queue, &submit, slot.fence).ok()?;
     }
     context.slots[index].busy = true;
+    if let Some(t) = &mut context.slots[index].times {
+        t.1 = names;
+    }
     Some(())
 }
 
@@ -1967,7 +2030,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom and motion blur are off");
         }
         let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
-        context.target(target, size, style.samples, serial, post_programs.is_some(), motion_programs.is_some())?;
+        let asked = if super::debug_flag("msaa1") { 1 } else { style.samples };
+        context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some())?;
         let t = target.as_mut()?;
         t.serial = serial;
         let samples = t.samples;
@@ -2317,7 +2381,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let mut post_draws: Vec<PostDraw> = Vec::new();
         if let (Some([down, up, last]), Some(p)) = (post_programs.as_ref(), t.post.as_ref()) {
             let linear = context.prep.child_sampler;
-            let mut pass = |program: &Rc<Program>, level: bool, frame: vk::Framebuffer, at: ISize, values: &[(&str, &[f32])], textures: &[(&str, vk::ImageView)]| {
+            let mut pass = |name: &'static str, program: &Rc<Program>, level: bool, frame: vk::Framebuffer, at: ISize, values: &[(&str, &[f32])], textures: &[(&str, vk::ImageView)]| {
                 let mut vs = vec![0u8; program.blocks[VS_BLOCK].size as usize];
                 let mut fs = vec![0u8; program.blocks[FS_BLOCK].size as usize];
                 for (name, v) in values {
@@ -2330,24 +2394,34 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                     images.push(vk::DescriptorImageInfo::default().sampler(linear));
                 }
-                post_draws.push(PostDraw { program: program.clone(), level, frame, size: at, offsets, textures: start..images.len() });
+                post_draws.push(PostDraw { name, program: program.clone(), level, frame, size: at, offsets, textures: start..images.len() });
             };
-            // The scene the glow and the last pass read: blurred along the motion, or as drawn.
-            let mut scene = p.scene;
-            if let (Some(blur), Some([tiles, near, gather]), Some((velocity, [blurred, tile_max, near_max]))) = (style.motion_blur, motion_programs.as_ref(), p.motion.as_ref()) {
+            // The scene the glow and the last pass read, as drawn; with motion blur, the blurred
+            // scene (half size) and the tiles' moves the last pass picks by.
+            let scene = p.scene;
+            let mut blurred_views = None;
+            if let (Some(blur), Some([tiles, near, gather]), Some((velocity, [blurred, block_max, tile_max, near_max]))) = (style.motion_blur, motion_programs.as_ref(), p.motion.as_ref()) {
                 let shutter = blur.shutter.clamp(0.0, 2.0);
                 let full = [size.width as f32, size.height as f32];
-                let tile = super::gl::BLUR_TILE as f32;
-                let values: [(&str, &[f32]); 3] = [("u_shutter", &[shutter]), ("u_size", &full), ("u_tile", &[tile])];
-                pass(tiles, true, tile_max.frame, tile_max.size, &values, &[("u_velocity", *velocity)]);
-                pass(near, true, near_max.frame, near_max.size, &[], &[("u_tiles", tile_max.img.view)]);
+                let (tile, block) = (super::gl::BLUR_TILE, super::gl::BLUR_BLOCK);
+                let max = [tile as f32];
+                let px = |s: ISize| [s.width as f32, s.height as f32];
+                let scale = [full[0] * shutter, full[1] * shutter];
+                let (blocks_px, side) = (px(block_max.size), [(tile / block) as f32]);
+                let values: [(&str, &[f32]); 5] = [("u_scale", &scale), ("u_size", &full), ("u_tile", &[block as f32]), ("u_step", &[2.0]), ("u_max", &max)];
+                pass("blur blocks", tiles, true, block_max.frame, block_max.size, &values, &[("u_velocity", *velocity)]);
+                let values: [(&str, &[f32]); 5] = [("u_scale", &[1.0, 1.0]), ("u_size", &blocks_px), ("u_tile", &side), ("u_step", &[1.0]), ("u_max", &max)];
+                pass("blur tiles", tiles, true, tile_max.frame, tile_max.size, &values, &[("u_velocity", block_max.img.view)]);
+                pass("blur near", near, true, near_max.frame, near_max.size, &[], &[("u_tiles", tile_max.img.view)]);
                 let samples = blur.samples.clamp(2, 32) as f32;
                 let values: [(&str, &[f32]); 3] = [("u_shutter", &[shutter]), ("u_samples", &[samples]), ("u_size", &full)];
-                pass(gather, true, blurred.frame, blurred.size, &values, &[("u_scene", p.scene), ("u_velocity", *velocity), ("u_near", near_max.img.view)]);
-                scene = blurred.img.view;
+                if !super::debug_flag("nogather") {
+                    pass("blur gather", gather, true, blurred.frame, blurred.size, &values, &[("u_scene", p.scene), ("u_velocity", *velocity), ("u_near", near_max.img.view)]);
+                }
+                blurred_views = Some((blurred.img.view, near_max.img.view));
             }
             // Without bloom: no chain, the last pass adds no glow.
-            let n = if style.bloom.is_some() { p.down.len() } else { 0 };
+            let n = if style.bloom.is_some() && !super::debug_flag("nochain") { p.down.len() } else { 0 };
             let bloom = style.bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
             let radius = bloom.radius.clamp(0.0, 1.0);
             let factor = |i: usize| {
@@ -2360,21 +2434,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     let (from, from_size) = if i == 0 { (scene, size) } else { (p.down[i - 1].img.view, p.down[i - 1].size) };
                     let threshold = if i == 0 { bloom.threshold.max(0.0) } else { -1.0 };
                     let values: [(&str, &[f32]); 2] = [("u_texel", &texel(from_size)), ("u_threshold", &[threshold])];
-                    pass(down, true, l.frame, l.size, &values, &[("u_src", from)]);
+                    pass(if i == 0 { "bloom bright" } else { "bloom down" }, down, true, l.frame, l.size, &values, &[("u_src", from)]);
                 }
                 for i in (0..n - 1).rev() {
                     // The smallest level's own bright parts, or the glow gathered below this level.
                     let (from, gain) = if i == n - 2 { (&p.down[n - 1], factor(n - 1)) } else { (&p.up[i + 1], 1.0) };
                     let values: [(&str, &[f32]); 3] = [("u_texel", &texel(from.size)), ("u_small_gain", &[gain]), ("u_level_gain", &[factor(i)])];
-                    pass(up, true, p.up[i].frame, p.up[i].size, &values, &[("u_small", from.img.view), ("u_level", p.down[i].img.view)]);
+                    pass("bloom up", up, true, p.up[i].frame, p.up[i].size, &values, &[("u_small", from.img.view), ("u_level", p.down[i].img.view)]);
                 }
             }
             // A control too small for the chain shows the scene alone.
             let glow = p.up.first().filter(|_| n >= 2).map_or(scene, |l| l.img.view);
             let strength = if p.up.is_empty() || n < 2 { 0.0 } else { bloom.strength.max(0.0) };
             let tone = (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32;
-            let values: [(&str, &[f32]); 3] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1])];
-            pass(last, false, t.framebuffer, size, &values, &[("u_scene", scene), ("u_bloom", glow)]);
+            let blur_on = blurred_views.is_some() as i32 as f32;
+            let values: [(&str, &[f32]); 4] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on])];
+            let (blurred_view, near_view) = blurred_views.unwrap_or((scene, scene));
+            pass("last", last, false, t.framebuffer, size, &values, &[("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view)]);
         }
         // Room for the last block's whole bound range.
         let bytes_needed = staging.len() as u64 + BLOCK_RANGE.max(JOINT_BYTES);
