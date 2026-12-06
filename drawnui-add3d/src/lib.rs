@@ -34,7 +34,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -72,6 +72,27 @@ pub enum Fog {
     Linear { color: Color, near: f32, far: f32 },
     /// Thicker with distance, never fully clear: `1 - exp(-(density * distance)^2)`.
     Exp2 { color: Color, density: f32 },
+}
+
+/// A glow around the bright parts of the image (three.js `UnrealBloomPass`): fire, lamps, lit
+/// windows, emissive materials, the sun on water. The image is drawn with light brighter than
+/// white kept (a half-float target), the parts brighter than `threshold` are blurred over a chain of
+/// smaller copies and added back, then `tone_mapping` and `exposure` make screen colors of it all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bloom {
+    /// How much glow is added (1 = as bright as the parts it comes from).
+    pub strength: f32,
+    /// How far the glow spreads, 0 (tight around the bright parts) to 1 (wide haze).
+    pub radius: f32,
+    /// Linear brightness a part needs to glow: 1 = brighter than white only (emissive materials
+    /// with a strength over 1, fire, lamps); 0 = everything glows a little.
+    pub threshold: f32,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self { strength: 1.0, radius: 0.4, threshold: 1.0 }
+    }
 }
 
 /// How smooth the edges of 3D controls are (multisampling): the app's level for every 3D control
@@ -385,6 +406,8 @@ pub struct SkiaModel3D {
     tone: (ToneMapping, f32),
     /// Distance fog (`fog`).
     fog: Fog,
+    /// Glow around the bright parts (`bloom`), `None` = none.
+    bloom: Option<Bloom>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
@@ -507,6 +530,7 @@ impl SkiaModel3D {
             look: Look::Lit,
             tone: (ToneMapping::None, 1.0),
             fog: Fog::None,
+            bloom: None,
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
@@ -1068,7 +1092,7 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let item = render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
@@ -1395,6 +1419,10 @@ pub trait Model3DBuild: Sized {
     /// and the city or landscape fades into it with distance.
     fn fog(self, fog: Fog) -> Self;
 
+    /// A glow around the bright parts of the image (`None` by default): see `Bloom`. Pair it with
+    /// `ToneMapping::AcesFilmic`, which rolls the glow off softly instead of clipping it.
+    fn bloom(self, bloom: Bloom) -> Self;
+
     /// Snow or rain over the scene: see `Particles3D`. Drawn with the scene (behind what stands in
     /// front of it, in its fog), cast no shadows and are never tapped.
     fn particles(self, particles: Particles3D) -> Self;
@@ -1627,6 +1655,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn bloom(mut self, bloom: Bloom) -> Self {
+        self.control_mut().bloom = Some(bloom);
+        self
+    }
+
     fn particles(mut self, particles: Particles3D) -> Self {
         self.control_mut().set_particles(Some(particles));
         self
@@ -1757,6 +1790,9 @@ pub trait Model3DSet {
 
     /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
+
+    /// The glow around bright parts from now on (`None` = none): see `Bloom`.
+    fn set_bloom(&mut self, bloom: Option<Bloom>);
 
     /// Snow or rain over the scene (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<Particles3D>);
@@ -1919,6 +1955,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_bloom(&mut self, bloom: Option<Bloom>) {
+        self.control_mut().bloom = bloom;
         redraw(self, Dirty::DRAW);
     }
 

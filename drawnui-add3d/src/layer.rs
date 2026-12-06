@@ -102,6 +102,7 @@ pub struct SkiaScene3D {
     look: super::Look,
     tone: (super::ToneMapping, f32),
     fog: super::Fog,
+    bloom: Option<super::Bloom>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
@@ -154,6 +155,7 @@ impl SkiaScene3D {
             look: super::Look::Lit,
             tone: (super::ToneMapping::None, 1.0),
             fog: super::Fog::None,
+            bloom: None,
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: super::ShadowSettings::default(),
@@ -599,7 +601,7 @@ impl SkiaScene3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
@@ -687,6 +689,9 @@ pub trait Scene3DBuild: Sized {
 
     /// Distance fog toward a color (see `Model3DBuild::fog`).
     fn fog(self, fog: super::Fog) -> Self;
+
+    /// A glow around the bright parts of the image (see `Model3DBuild::bloom`).
+    fn bloom(self, bloom: super::Bloom) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
@@ -785,6 +790,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
+    fn bloom(mut self, bloom: super::Bloom) -> Self {
+        self.control_mut().bloom = Some(bloom);
+        self
+    }
+
     fn tilt(mut self, degrees: f32) -> Self {
         self.control_mut().tilt = degrees;
         self
@@ -856,6 +866,9 @@ pub trait Scene3DSet {
 
     /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
+
+    /// The glow around bright parts from now on (`None` = none): see `Bloom`.
+    fn set_bloom(&mut self, bloom: Option<super::Bloom>);
 
     /// Snow or rain over the field (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<super::Particles3D>);
@@ -945,6 +958,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_bloom(&mut self, bloom: Option<super::Bloom>) {
+        self.control_mut().bloom = bloom;
         redraw(self, Dirty::DRAW);
     }
 

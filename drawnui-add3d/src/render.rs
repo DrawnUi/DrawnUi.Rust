@@ -85,6 +85,8 @@ pub(super) struct Style<'a> {
     pub(super) tone: (super::ToneMapping, f32),
     /// Distance fog.
     pub(super) fog: super::Fog,
+    /// Glow around the bright parts: drawn in a half-float target, then tone mapped in a last pass.
+    pub(super) bloom: Option<super::Bloom>,
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
@@ -366,6 +368,12 @@ mod android {
 
     pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
         if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
+            thread_local! {
+                static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            if style.bloom.is_some() && !SAID.replace(true) {
+                eprintln!("SkiaModel3D: bloom is drawn with OpenGL ES for now; on Vulkan it is off");
+            }
             let mut own = match target.take() {
                 Some(Target::Vulkan(t)) => Some(t),
                 _ => None,
@@ -428,6 +436,8 @@ mod gl {
         shadow_map_size: i32,
         /// What the depth maps show (`shadow_key`); `None` = to draw.
         shadow_key: Option<u64>,
+        /// With bloom: the half-float frame the scene is drawn into and the bloom chain.
+        post: Option<Post>,
     }
 
     struct Msaa {
@@ -436,6 +446,111 @@ mod gl {
         depth: u32,
         size: ISize,
         samples: i32,
+        /// RGBA8, or RGBA16F with bloom.
+        format: u32,
+    }
+
+    /// With bloom: the scene drawn with light brighter than white kept (half-float color, its
+    /// depth), then its bright parts at half size, a quarter, ... (`down`) and the glow gathered
+    /// back up from the smallest (`up`, one fewer; `up[0]` is the glow added in the last pass).
+    struct Post {
+        size: ISize,
+        frame: u32,
+        color: u32,
+        depth: u32,
+        down: Vec<Level>,
+        up: Vec<Level>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Level {
+        frame: u32,
+        texture: u32,
+        size: ISize,
+    }
+
+    /// Levels of the bloom chain at most, and how much each adds (three.js UnrealBloomPass): with
+    /// `radius` 0 the large levels count most (a tight glow), with 1 the small ones (a wide haze).
+    const BLOOM_LEVELS: usize = 5;
+    const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4, 0.2];
+
+    /// A half-float texture of `size`, filtered linearly, clamped, and a frame drawing into it.
+    fn half_float_level(size: ISize) -> Level {
+        let (mut frame, mut texture) = (0, 0);
+        // SAFETY: as `shader`; the frame is left bound, the caller binds its own next.
+        unsafe {
+            glGenTextures(1, &mut texture);
+            glBindTexture(TEXTURE_2D, texture);
+            glTexImage2D(TEXTURE_2D, 0, RGBA16F as i32, size.width, size.height, 0, RGBA, HALF_FLOAT, std::ptr::null());
+            for (name, value) in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)] {
+                glTexParameteri(TEXTURE_2D, name, value);
+            }
+            glGenFramebuffers(1, &mut frame);
+            glBindFramebuffer(FRAMEBUFFER, frame);
+            glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
+        }
+        Level { frame, texture, size }
+    }
+
+    fn free_post(post: Post) {
+        // SAFETY: as `shader`; these objects belong to this target only.
+        unsafe {
+            for l in post.down.iter().chain(&post.up) {
+                glDeleteFramebuffers(1, &l.frame);
+                glDeleteTextures(1, &l.texture);
+            }
+            glDeleteFramebuffers(1, &post.frame);
+            glDeleteTextures(1, &post.color);
+            glDeleteRenderbuffers(1, &post.depth);
+        }
+    }
+
+    thread_local! {
+        /// The GL cannot draw into half-float targets (WebGL2 without EXT_color_buffer_float): bloom
+        /// stays off, said once.
+        static NO_HALF_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
+    /// cannot draw half floats; frees them when bloom goes off.
+    fn ensure_post(target: &mut Option<Target>, on: bool, size: ISize) -> Option<&Post> {
+        let target = target.as_mut()?;
+        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size) {
+            if let Some(p) = target.post.take() {
+                free_post(p);
+            }
+            if !on || NO_HALF_FLOAT.get() {
+                return None;
+            }
+        }
+        if target.post.is_none() {
+            let scene = half_float_level(size);
+            let mut depth = 0;
+            // SAFETY: as `shader`; `scene.frame` is bound by `half_float_level`.
+            let complete = unsafe {
+                glGenRenderbuffers(1, &mut depth);
+                glBindRenderbuffer(RENDERBUFFER, depth);
+                glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, size.width, size.height);
+                glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, depth);
+                glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5
+            };
+            let mut down = Vec::new();
+            let mut s = size;
+            while down.len() < BLOOM_LEVELS && s.width >= 4 && s.height >= 4 {
+                s = ISize::new(s.width / 2, s.height / 2);
+                down.push(half_float_level(s));
+            }
+            let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
+            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up };
+            if !complete {
+                eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
+                NO_HALF_FLOAT.set(true);
+                free_post(post);
+                return None;
+            }
+            target.post = Some(post);
+        }
+        target.post.as_ref()
     }
 
     const VS: &str = "#version 300 es
@@ -498,6 +613,22 @@ void main() {
     /// Shadow maps read by a surface or the floor: up to `MAX_CASTERS`, each with field space to its
     /// map, the app light it belongs to (-1 = the look's own) and its bias; edges softened by reading
     /// 4 x 4 points `u_shadow_soft` texels apart, each a hardware 2 x 2 comparison.
+    /// Lit color to screen color (linear in, linear out): exposure, then the ACES filmic curve
+    /// (u_tone 1), as three.js ACESFilmicToneMapping. In the surfaces' program, and with bloom in
+    /// the last pass (`post`).
+    macro_rules! tone_glsl {
+        () => {
+            "
+vec3 dui_tone(vec3 c) {
+    c *= u_exposure;
+    if (u_tone != 1) return c;
+    c = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * (c / 0.6);
+    c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081);
+    return clamp(mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602) * c, 0.0, 1.0);
+}"
+        };
+    }
+
     macro_rules! shadow_glsl {
         () => {
             "
@@ -590,6 +721,8 @@ uniform vec3 u_light;
 uniform int u_look;
 uniform int u_tone;
 uniform float u_exposure;
+// 1 with bloom: light out as it is (linear, brighter than white kept), the last pass tone maps it.
+uniform int u_hdr;
 uniform int u_fog;
 uniform vec3 u_fog_color;
 uniform vec2 u_fog_range;
@@ -632,18 +765,10 @@ vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough)
     vec3 f = f0 + (1.0 - f0) * pow(1.0 - clamp(n_dot_v, 0.0, 1.0), 5.0);
     return env * f * gloss * gloss;
 }
-// Lit color to screen color (linear in, linear out): exposure, then the ACES filmic curve
-// (u_tone 1), as three.js ACESFilmicToneMapping.
-vec3 dui_tone(vec3 c) {
-    c *= u_exposure;
-    if (u_tone != 1) return c;
-    c = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * (c / 0.6);
-    c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081);
-    return clamp(mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602) * c, 0.0, 1.0);
-}
+", tone_glsl!(), "
 //DUI_SLOTS
 void main() {
-    if (u_outline_pass) { o_color = vec4(u_outline_color.rgb * u_outline_color.a, u_outline_color.a); return; }
+    if (u_outline_pass) { o_color = vec4((u_hdr != 0 ? pow(u_outline_color.rgb, vec3(2.2)) : u_outline_color.rgb) * u_outline_color.a, u_outline_color.a); return; }
 #ifdef DUI_INPUTS
     // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
     // normal facing the viewer and the direction toward the viewer.
@@ -725,7 +850,7 @@ void main() {
         lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
     }
 #endif
-    lit = dui_tone(lit + glow);
+    lit = u_hdr != 0 ? lit + glow : dui_tone(lit + glow);
     if (u_fog != 0 && u_eye.w > 0.5) {
         // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).
         float d = length(u_eye.xyz - v_pos);
@@ -735,9 +860,10 @@ void main() {
     }
 #ifdef DUI_GLOW
     vec4 dui_g = dui_glow(v_uv * u_shader_size);
+    if (u_hdr != 0) { o_color = vec4((lit + pow(max(dui_g.rgb, 0.0), vec3(2.2))) * c.a, c.a); return; }
     o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
 #else
-    o_color = vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
+    o_color = u_hdr != 0 ? vec4(lit * c.a, c.a) : vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
 #endif
 }");
 
@@ -1203,6 +1329,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const TEXTURE_2D: u32 = 0x0DE1;
     const RGBA: u32 = 0x1908;
     const RGBA8: u32 = 0x8058;
+    const RGBA16F: u32 = 0x881A;
+    const HALF_FLOAT: u32 = 0x140B;
     const FRAMEBUFFER: u32 = 0x8D40;
     const RENDERBUFFER: u32 = 0x8D41;
     const COLOR_ATTACHMENT0: u32 = 0x8CE0;
@@ -1323,6 +1451,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         look: i32,
         tone: i32,
         exposure: i32,
+        hdr: i32,
         fog: i32,
         fog_color: i32,
         fog_range: i32,
@@ -1415,6 +1544,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         building: HashMap<Slots, Building>,
         /// The worker could not make its context current: programs are built in the frame.
         worker_lost: bool,
+        /// The bloom passes' programs, made the first time a control draws with bloom.
+        post: std::cell::OnceCell<PostPrograms>,
     }
 
     /// A program built off the UI thread; its uniforms are looked up on the frame's context once
@@ -1560,6 +1691,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 look: loc("u_look"),
                 tone: loc("u_tone"),
                 exposure: loc("u_exposure"),
+                hdr: loc("u_hdr"),
                 fog: loc("u_fog"),
                 fog_color: loc("u_fog_color"),
                 fog_range: loc("u_fog_range"),
@@ -1799,6 +1931,190 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vbo: u32,
     }
 
+    /// The bloom passes (`bloom_passes`): a triangle over the whole frame, made from the vertex
+    /// index (no buffer), and three fragment programs with their uniforms.
+    struct PostPrograms {
+        vao: u32,
+        down: (u32, [i32; 3]),
+        up: (u32, [i32; 5]),
+        last: (u32, [i32; 5]),
+    }
+
+    const POST_VS: &str = "#version 300 es
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+    /// A level of the chain from the one twice its size: 13 reads, the bright parts only on the
+    /// first (u_threshold >= 0), as Jimenez's downsample (Call of Duty, SIGGRAPH 2014).
+    const POST_DOWN_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_src;
+uniform vec2 u_texel;
+uniform float u_threshold;
+out vec4 o_color;
+vec3 dui_read(float x, float y) {
+    vec3 c = min(texture(u_src, v_uv + vec2(x, y) * u_texel).rgb, vec3(64.0));
+    if (u_threshold >= 0.0) c *= smoothstep(u_threshold, u_threshold + 0.1, dot(c, vec3(0.2126, 0.7152, 0.0722)));
+    return c;
+}
+void main() {
+    vec3 o = dui_read(0.0, 0.0) * 0.125
+        + (dui_read(-2.0, 2.0) + dui_read(2.0, 2.0) + dui_read(-2.0, -2.0) + dui_read(2.0, -2.0)) * 0.03125
+        + (dui_read(0.0, 2.0) + dui_read(-2.0, 0.0) + dui_read(2.0, 0.0) + dui_read(0.0, -2.0)) * 0.0625
+        + (dui_read(-1.0, 1.0) + dui_read(1.0, 1.0) + dui_read(-1.0, -1.0) + dui_read(1.0, -1.0)) * 0.125;
+    o_color = vec4(o, 1.0);
+}";
+
+    /// A level's glow: its own bright parts plus the smaller level's glow spread over it (a 3 x 3
+    /// tent), each times its factor.
+    const POST_UP_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_small;
+uniform vec2 u_texel;
+uniform float u_small_gain;
+uniform sampler2D u_level;
+uniform float u_level_gain;
+out vec4 o_color;
+vec3 dui_read(float x, float y) { return texture(u_small, v_uv + vec2(x, y) * u_texel).rgb; }
+void main() {
+    vec3 up = (dui_read(-1.0, 1.0) + dui_read(1.0, 1.0) + dui_read(-1.0, -1.0) + dui_read(1.0, -1.0)
+        + 2.0 * (dui_read(0.0, 1.0) + dui_read(-1.0, 0.0) + dui_read(1.0, 0.0) + dui_read(0.0, -1.0))
+        + 4.0 * dui_read(0.0, 0.0)) / 16.0;
+    o_color = vec4(texture(u_level, v_uv).rgb * u_level_gain + up * u_small_gain, 1.0);
+}";
+
+    /// The scene plus its glow, tone mapped and in sRGB, premultiplied as the plain path draws:
+    /// glow over empty pixels shows as light over what is behind the control.
+    const POST_LAST_FS: &str = concat!("#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform float u_strength;
+uniform int u_tone;
+uniform float u_exposure;
+out vec4 o_color;
+", tone_glsl!(), "
+void main() {
+    vec4 s = texture(u_scene, v_uv);
+    vec3 b = texture(u_bloom, v_uv).rgb * u_strength;
+    vec3 c = s.rgb + b;
+    float a = clamp(max(s.a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
+    if (a <= 0.0) { o_color = vec4(0.0); return; }
+    o_color = vec4(pow(dui_tone(c / a), vec3(1.0 / 2.2)) * a, a);
+}");
+
+    fn post_programs() -> PostPrograms {
+        let link = |fs: &str| {
+            // SAFETY: as `compile`.
+            unsafe {
+                let (vs, fs) = (check(compile(0x8B31, POST_VS)), check(compile(0x8B30, fs)));
+                let program = glCreateProgram();
+                glAttachShader(program, vs);
+                glAttachShader(program, fs);
+                glLinkProgram(program);
+                program
+            }
+        };
+        let (down, up, last) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS));
+        let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
+        let mut vao = 0;
+        // SAFETY: as `shader`.
+        unsafe { glGenVertexArrays(1, &mut vao) };
+        PostPrograms {
+            vao,
+            down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
+            up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
+            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure"]).try_into().expect("5")),
+        }
+    }
+
+    /// Bloom after the scene is drawn into `p.frame` (resolved): the chain down, the glow back up,
+    /// then the scene plus its glow, tone mapped, into `output`.
+    fn bloom_passes(context: &Context, p: &Post, bloom: crate::Bloom, tone: (crate::ToneMapping, f32), output: u32) {
+        let pp = context.post.get_or_init(post_programs);
+        let n = p.down.len();
+        let radius = bloom.radius.clamp(0.0, 1.0);
+        let factor = |i: usize| {
+            let f = BLOOM_FACTORS[i];
+            f + (1.2 - 2.0 * f) * radius
+        };
+        let texel = |s: ISize| [1.0 / s.width as f32, 1.0 / s.height as f32];
+        // SAFETY: as `shader`; the frames and textures belong to this target, and units 0 and 1
+        // are left with no texture and no sampler.
+        unsafe {
+            glDisable(DEPTH_TEST);
+            glDisable(CULL_FACE);
+            glDisable(BLEND);
+            glBindVertexArray(pp.vao);
+            for unit in 0..2 {
+                unbind_sampler(unit);
+            }
+            let draw_into = |l: &Level| {
+                glBindFramebuffer(FRAMEBUFFER, l.frame);
+                glViewport(0, 0, l.size.width, l.size.height);
+            };
+            let bind = |unit: u32, texture: u32| {
+                glActiveTexture(TEXTURE0 + unit);
+                glBindTexture(TEXTURE_2D, texture);
+            };
+            if n >= 2 {
+                let (prog, [src, tex, threshold]) = pp.down;
+                glUseProgram(prog);
+                glUniform1i(src, 0);
+                for (i, l) in p.down.iter().enumerate() {
+                    let (from, size) = if i == 0 { (p.color, p.size) } else { (p.down[i - 1].texture, p.down[i - 1].size) };
+                    draw_into(l);
+                    bind(0, from);
+                    let t = texel(size);
+                    glUniform2f(tex, t[0], t[1]);
+                    glUniform1f(threshold, if i == 0 { bloom.threshold.max(0.0) } else { -1.0 });
+                    glDrawArrays(TRIANGLES, 0, 3);
+                }
+                let (prog, [small, tex, small_gain, level, level_gain]) = pp.up;
+                glUseProgram(prog);
+                glUniform1i(small, 0);
+                glUniform1i(level, 1);
+                for i in (0..n - 1).rev() {
+                    // The smallest level's own bright parts, or the glow gathered below this level.
+                    let (from, gain) = if i == n - 2 { (p.down[n - 1], factor(n - 1)) } else { (p.up[i + 1], 1.0) };
+                    draw_into(&p.up[i]);
+                    bind(0, from.texture);
+                    bind(1, p.down[i].texture);
+                    let t = texel(from.size);
+                    glUniform2f(tex, t[0], t[1]);
+                    glUniform1f(small_gain, gain);
+                    glUniform1f(level_gain, factor(i));
+                    glDrawArrays(TRIANGLES, 0, 3);
+                }
+            }
+            let (prog, [scene, glow, strength, tone_at, exposure]) = pp.last;
+            glUseProgram(prog);
+            glBindFramebuffer(FRAMEBUFFER, output);
+            glViewport(0, 0, p.size.width, p.size.height);
+            bind(0, p.color);
+            // A control too small for the chain shows the scene alone.
+            bind(1, p.up.first().map_or(p.color, |l| l.texture));
+            glUniform1i(scene, 0);
+            glUniform1i(glow, 1);
+            glUniform1f(strength, if p.up.is_empty() { 0.0 } else { bloom.strength.max(0.0) });
+            glUniform1i(tone_at, (tone.0 == crate::ToneMapping::AcesFilmic) as i32);
+            glUniform1f(exposure, tone.1);
+            glDrawArrays(TRIANGLES, 0, 3);
+            for unit in [1, 0] {
+                bind(unit, 0);
+            }
+            glBindVertexArray(0);
+            glUseProgram(0);
+        }
+    }
+
     fn ground_program() -> Ground {
         // SAFETY: as `compile`; the vertex array is unbound again before returning.
         unsafe {
@@ -1888,7 +2204,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false }
+            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new() }
         })
     }
 
@@ -2038,7 +2354,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenTextures(1, &mut color);
                 glGenRenderbuffers(1, &mut depth);
             }
-            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None }
+            Target { epoch, frame, color, depth, size: ISize::new(0, 0), msaa: None, pick_buffer: 0, pending: None, shadow_maps: Vec::new(), shadow_map_size: 0, shadow_key: None, post: None }
         });
         if target.size != size {
             // SAFETY: as `shader`.
@@ -2060,7 +2376,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
     /// another count here), `None` at 0 or when the device has no multisampling; 0 frees its buffers.
-    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize) -> Option<u32> {
+    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize, format: u32) -> Option<u32> {
         let target = target.as_mut()?;
         let samples = if asked > 0 {
             let mut max = 0;
@@ -2087,13 +2403,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenFramebuffers(1, &mut frame);
                 glGenRenderbuffers(2, buffers.as_mut_ptr());
             }
-            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0), samples: 0 }
+            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0), samples: 0, format }
         });
-        if msaa.size != size || msaa.samples != samples {
+        if msaa.size != size || msaa.samples != samples || msaa.format != format {
             // SAFETY: as `shader`.
             unsafe {
                 glBindRenderbuffer(RENDERBUFFER, msaa.color);
-                glRenderbufferStorageMultisample(RENDERBUFFER, samples, RGBA8, size.width, size.height);
+                glRenderbufferStorageMultisample(RENDERBUFFER, samples, format, size.width, size.height);
                 glBindRenderbuffer(RENDERBUFFER, msaa.depth);
                 glRenderbufferStorageMultisample(RENDERBUFFER, samples, DEPTH_COMPONENT24, size.width, size.height);
                 glBindFramebuffer(FRAMEBUFFER, msaa.frame);
@@ -2102,6 +2418,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             }
             msaa.size = size;
             msaa.samples = samples;
+            msaa.format = format;
         }
         Some(msaa.frame)
     }
@@ -2190,8 +2507,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
-        let (resolved, color) = ensure_target(target, epoch, size);
-        let msaa = ensure_msaa(target, style.samples, size);
+        let (output, color) = ensure_target(target, epoch, size);
+        // With bloom the scene goes into the half-float frame, the last pass into `output`.
+        let post = ensure_post(target, style.bloom.is_some(), size).map(|p| p.frame);
+        let resolved = post.unwrap_or(output);
+        let msaa = ensure_msaa(target, style.samples, size, if post.is_some() { RGBA16F } else { RGBA8 });
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         CONTEXT.with_borrow(|context| {
@@ -2281,6 +2601,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(u.look, style.look as i32);
                     glUniform1i(u.tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
                     glUniform1f(u.exposure, style.tone.1);
+                    glUniform1i(u.hdr, post.is_some() as i32);
                     let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
                     let (fog, color, range) = match style.fog {
                         crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
@@ -2581,6 +2902,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
                     glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                }
+                if let (Some(bloom), Some(p)) = (style.bloom, target.post.as_ref()) {
+                    bloom_passes(context, p, bloom, style.tone, output);
                 }
                 glBindFramebuffer(FRAMEBUFFER, 0);
                 glBindBuffer(ARRAY_BUFFER, 0);

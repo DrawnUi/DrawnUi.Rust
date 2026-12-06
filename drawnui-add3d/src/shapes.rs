@@ -343,6 +343,8 @@ struct Part {
     rotation: Quat,
     scale: Vec3,
     parent: Option<String>,
+    /// Light it gives off, linear (glTF `emissiveFactor` times `emissive_strength`).
+    emissive: [f32; 3],
 }
 
 /// A 3D model made in code: named, colored parts, each a mesh with its own place (`at`, `turned`,
@@ -360,7 +362,7 @@ impl Model3D {
 
     /// Adds a part: a mesh in one color. Its name is its node's and its material's.
     pub fn part(mut self, name: impl Into<String>, mesh: Mesh3D, color: Color) -> Model3D {
-        self.parts.push(Part { name: name.into(), mesh, color, translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, parent: None });
+        self.parts.push(Part { name: name.into(), mesh, color, translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, parent: None, emissive: [0.0; 3] });
         self
     }
 
@@ -393,6 +395,17 @@ impl Model3D {
     }
 
     /// Hangs the last part under another one by name: it moves, turns and hides with it.
+    /// Makes the last part give off light in `color`, `strength` times as bright (glTF
+    /// `emissiveFactor` and `KHR_materials_emissive_strength`): a lamp, a screen, embers. Over 1 it
+    /// is brighter than white, which `bloom` turns into a glow.
+    pub fn emissive(mut self, color: Color, strength: f32) -> Model3D {
+        if let Some(p) = self.last() {
+            let linear = |v: u8| (v as f32 / 255.0).powf(2.2) * strength.max(0.0);
+            p.emissive = [linear(color.r()), linear(color.g()), linear(color.b())];
+        }
+        self
+    }
+
     pub fn inside(mut self, parent: impl Into<String>) -> Model3D {
         if let Some(p) = self.last() {
             p.parent = Some(parent.into());
@@ -448,7 +461,7 @@ impl Model3D {
                 blend: p.color.a() < 255,
                 mask: None,
                 texture_alpha: 255,
-                maps: Default::default(),
+                maps: super::scene::Maps { emissive: p.emissive, ..Default::default() },
             })
             .collect();
         Scene::assemble(nodes, meshes, materials)
