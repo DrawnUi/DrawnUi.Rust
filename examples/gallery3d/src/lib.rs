@@ -488,6 +488,26 @@ struct App {
     /// The weather over the mobs: 0 clear, 1 snow, 2 rain.
     mobs_weather: usize,
     random: Random,
+    /// The gallery's scroll: `G3D_SCROLL` starts it part way down the page.
+    scroll: Handle<SkiaScroll>,
+    /// The first layout has been through: the opening offset is set once, not on every resize.
+    opened: bool,
+}
+
+impl App {
+    /// The mobs the gallery opens with, from the environment: `G3D_MOBS` (10, 40 or 100, as the
+    /// buttons offer). Unset, it is 40, which is what a hand starts the gallery with; a test
+    /// script sets it to reach a count on a phone, where there is no way to tap.
+    fn start_mobs() -> usize {
+        std::env::var("G3D_MOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(40)
+    }
+
+    /// How far down the gallery opens, in points, from `G3D_SCROLL`; 0 (unset) is the top, as a
+    /// hand sees it. Together with `G3D_MOBS` it puts the mobs' field on screen without a tap.
+    /// iOS and the desktop only: Android's `am start -e` sets no environment variable.
+    fn start_scroll() -> f32 {
+        std::env::var("G3D_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
 }
 
 fn ease_in_out(t: f32) -> f32 {
@@ -2104,7 +2124,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 
 /// The gallery screen.
 fn gallery(app: &mut App) -> Build<DrawnGame> {
-    (app.mobs, app.random) = (40, Random(7));
+    (app.mobs, app.random) = (App::start_mobs(), Random(7));
     app.fabrics = SWATCHES.iter().filter_map(|s| Texture3D::decode(s.1)).collect();
     // Page order: the card (its fonts), the shop, the chest, the form's mascot.
     app.loads = [FONTS].into_iter().chain(PRODUCTS.iter().map(|p| p.0)).chain([CHEST, AVATAR]).map(|key| (key, false)).collect();
@@ -2238,6 +2258,7 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
         }).children((
         SkiaScroll::new()
             .fill()
+            .assign(&mut app.scroll)
             // An overlay bar, as on phones and the Mac: it shows while the page moves and fades out
             // after; it can be dragged; nothing holds it on hover (the mouse is always over the page).
             .scroll_bar(SkiaScrollBar::new().is_draggable(true).thickness(6))
@@ -2327,6 +2348,27 @@ pub fn run() {
                     app.width = size.width;
                     wake(app, cx);
                     fit_boss(app, cx);
+                    // Where the page opens (G3D_SCROLL). The first layout has no content height
+                    // to scroll in yet, so it is aimed again over the first half second and then
+                    // left alone, as `scroll_to_index` aims at a row it has not measured.
+                    if !app.opened {
+                        app.opened = true;
+                        let down = App::start_scroll();
+                        if down > 0.0 {
+                            let (scroll, id) = (app.scroll, std::rc::Rc::new(std::cell::Cell::new(None)));
+                            let (mine, mut left) = (id.clone(), 30);
+                            let aiming = cx.action_on_tick(scroll, move |_, cx| {
+                                cx.set_viewport_offset_y(scroll, -down);
+                                left -= 1;
+                                if left == 0
+                                    && let Some(a) = mine.get()
+                                {
+                                    cx.stop_animation(a);
+                                }
+                            });
+                            id.set(Some(aiming));
+                        }
+                    }
                 }),
         )
     });
