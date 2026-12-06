@@ -35,6 +35,9 @@ impl<S: 'static> Headless<S> {
         let surface = surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None).expect("raster surface");
         let mut ui = ui;
         ui.tree.synthetic_clock = true;
+        // Fonts registered by path load as on the desktop, read from the working folder (a test's:
+        // its package folder); one that is not there waits for the test to hand it over.
+        ui.load_font_files(|url| std::fs::read(url).ok());
         // ImageDoubleBuffered as on the desktop: bitmaps made apart from the frame.
         ui.tree.bakes.enabled = true;
         Self { ui, surface, gpu: Gpu::raster(), width, height, scale, time_ms: 0.0, hold_bakes: false, baking: Vec::new(), touch: false }

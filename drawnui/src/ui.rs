@@ -686,6 +686,18 @@ impl<S: 'static> Ui<S> {
         self
     }
 
+    /// A host without a fetch of its own (the headless one): the fonts registered by path that
+    /// `read` finds, handed over as a host does. One it does not find stays waiting (a test hands
+    /// it over with `App::asset(index, bytes)`, the index being its registration order).
+    pub(crate) fn load_font_files(&mut self, read: impl Fn(&str) -> Option<Vec<u8>>) {
+        let urls: Vec<(usize, String)> = self.font_urls.iter().enumerate().filter(|(_, f)| !f.4).map(|(i, f)| (i, f.1.clone())).collect();
+        for (index, url) in urls {
+            if let Some(bytes) = read(&url) {
+                App::asset(self, index as u32, bytes);
+            }
+        }
+    }
+
     /// Registers a font from bytes already in memory.
     pub fn font_bytes(mut self, alias: &str, bytes: &[u8]) -> Self {
         self.fonts.add(alias, bytes);
