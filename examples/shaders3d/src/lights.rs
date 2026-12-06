@@ -43,6 +43,12 @@ half4 main(float2 fragCoord) {
     return half4(half3(fromLinear(lit)) * albedo.a, albedo.a);
 }";
 
+/// What the Lights screen draws with, for `prepare_shaders`: no slots, the app's lights on, which
+/// is a program of its own.
+pub(crate) fn warmup_sets() -> Vec<ShaderSet> {
+    vec![ShaderSet::new().lit(true)]
+}
+
 const TILE: f32 = 220.0;
 const ALBEDO: Color = Color::from_rgb(200, 120, 80);
 const PROOF_TILT: f32 = 45.0;

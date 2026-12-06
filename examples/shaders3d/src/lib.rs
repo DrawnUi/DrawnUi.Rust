@@ -4,6 +4,7 @@
 //! screens ask for no frames.
 
 use drawnui::prelude::*;
+use drawnui_add3d::prelude::*;
 
 mod city;
 mod lights;
@@ -39,6 +40,10 @@ pub(crate) struct App {
     city: Handle<SkiaModel3D>,
     /// The City's weather: 0 clear, 1 snow, 2 rain.
     city_weather: usize,
+    // The loading screen: the three screens wait behind it while their programs are built.
+    loading: Handle<SkiaLayout>,
+    loading_line: Handle<SkiaLabel>,
+    screens: Handle<SkiaLayout>,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -98,6 +103,30 @@ fn screen(content: Build<SkiaLayout>, index: usize) -> Build<SkiaScroll> {
     SkiaScroll::new().fill().content(content).is_visible(index == 0).observe(move |me, app: &App| me.set_is_visible(app.tab == index))
 }
 
+/// What shows while the screens' programs are built: the example's name and how far it has got.
+/// A game compiles its shaders on its loading screen; this is the same thing, in one panel.
+fn loading(app: &mut App) -> Build<SkiaLayout> {
+    SkiaLayout::column()
+        .fill()
+        .spacing(14)
+        .horizontal_options(LayoutOptions::Center)
+        .vertical_options(LayoutOptions::Center)
+        .assign(&mut app.loading)
+        .children((
+            SkiaLabel::new("DrawnUI 3D Shaders")
+                .font_size(24)
+                .font_family("Semibold")
+                .text_color(Color::WHITE)
+                .horizontal_options(LayoutOptions::Center)
+                .accessibility_role(Aria::HEADING),
+            SkiaLabel::new("Building the shaders\u{2026}")
+                .font_size(14)
+                .text_color(MUTED)
+                .horizontal_options(LayoutOptions::Center)
+                .assign(&mut app.loading_line),
+        ))
+}
+
 fn build(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::new().fill().background_color(PAGE).children((
         SkiaGrid::new().fill().row_spacing(0).row_definitions("Auto,*").children((
@@ -115,7 +144,16 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                     .accessibility_label("Screens")
                     .children((tab("Slots", 0), tab("Lights", 1), tab("City", 2))),
             )),
-            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(city::page(app), 2))),
+            SkiaLayout::new()
+                .fill()
+                .row(1)
+                // Hidden until the programs are built: a screen that is not drawn asks for none of
+                // them, so the compile happens behind the loading screen instead of in the first
+                // frames of the first one.
+                .is_visible(false)
+                .assign(&mut app.screens)
+                .children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(city::page(app), 2))),
+            loading(app).row(1),
         )),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
@@ -143,15 +181,44 @@ pub fn run() {
         let mut built = None;
         let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);
-            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city));
+            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.loading, app.loading_line, app.screens));
             root
         });
-        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, ..App::start_state() };
+        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, loading, loading_line, screens) = built.expect("built");
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, loading, loading_line, screens, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);
         city::start(cx, &handles);
+        // Every program the screens draw with, built on the worker while the loading screen shows,
+        // as a game compiles its shaders on its own: the screens come up once they are ready, and
+        // the first frames of the first one carry no compile.
+        let warmup = prepare_shaders(cx, &[slots::warmup_sets(), lights::warmup_sets()].concat());
+        let aiming = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (mine, mut shown) = (aiming.clone(), usize::MAX);
+        let watch = cx.action_on_tick(loading, move |_, cx| {
+            let built = warmup.built();
+            if warmup.is_done() {
+                for e in warmup.errors() {
+                    eprintln!("SkiaModel3D warmup: {e}");
+                }
+                if let Some(mut panel) = cx.get_mut(loading) {
+                    panel.set_is_visible(false);
+                }
+                if let Some(mut panel) = cx.get_mut(screens) {
+                    panel.set_is_visible(true);
+                }
+                if let Some(a) = mine.get() {
+                    cx.stop_animation(a);
+                }
+            } else if built != shown {
+                shown = built;
+                if let Some(mut line) = cx.get_mut(loading_line) {
+                    line.set_text(format!("Building the shaders\u{2026} {built} of {}", warmup.total()));
+                }
+            }
+        });
+        aiming.set(Some(watch));
         Box::new(
             ui.font("Default", "assets/OpenSans-Regular.ttf")
                 .font("Semibold", "assets/OpenSans-Semibold.ttf")
