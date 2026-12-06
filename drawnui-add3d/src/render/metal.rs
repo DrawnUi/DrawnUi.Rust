@@ -1710,7 +1710,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
-        let samples = super::msaa_level(style.samples, context.program.max as i32) as usize;
+        let samples = super::msaa_level(style.samples.0, context.program.max as i32) as usize;
         context.target(target, size, samples)?;
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {

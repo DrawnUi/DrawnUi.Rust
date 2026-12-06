@@ -868,8 +868,8 @@ impl Context {
 
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
-    fn target(&self, slot: &mut Option<Target>, size: ISize, samples: u32, serial: u64, bloom: bool, motion: bool) -> Option<()> {
-        let samples = self.prep.sample_count(samples);
+    fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool) -> Option<()> {
+        let samples = sample_count(self.prep.samples, samples, down);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
         let motion = bloom && motion;
         if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_some() == bloom && t.post.as_ref().is_some_and(|p| p.motion.is_some()) == motion) {
@@ -1522,7 +1522,7 @@ impl Prepared {
                 uniforms_layout,
                 level: vk::SampleCountFlags::TYPE_1,
             };
-            let sample_count = |asked: u32| sample_count(samples, asked);
+            let sample_count = |asked: u32| sample_count(samples, asked, false);
             dev.level = sample_count(crate::antialias_level().samples());
             let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| eprintln!("SkiaModel3D shaders: {e}")).ok();
@@ -1549,21 +1549,11 @@ impl Prepared {
             })
         }
     }
-
-    fn sample_count(&self, samples: u32) -> vk::SampleCountFlags {
-        sample_count(self.samples, samples)
-    }
 }
 
-/// The sample count the device has (`have`) for `asked` (0 = none): itself, else the other
-/// multisampled one it has, else single sampled.
-fn sample_count(have: vk::SampleCountFlags, asked: u32) -> vk::SampleCountFlags {
-    let (asked, other) = match asked {
-        0 | 1 => return vk::SampleCountFlags::TYPE_1,
-        2 => (vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4),
-        _ => (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_2),
-    };
-    [asked, other].into_iter().find(|s| have.contains(*s)).unwrap_or(vk::SampleCountFlags::TYPE_1)
+/// The sample count the device has (`have`) for `asked`: see `super::sample_choice`.
+fn sample_count(have: vk::SampleCountFlags, asked: u32, down: bool) -> vk::SampleCountFlags {
+    vk::SampleCountFlags::from_raw(super::sample_choice(|n| have.contains(vk::SampleCountFlags::from_raw(n)), asked, down))
 }
 
 /// The pipeline cache's file in `cache_dir`.
@@ -2034,7 +2024,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom and motion blur are off");
         }
         let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
-        let asked = if super::debug_flag("msaa1") { 1 } else { style.samples };
+        let asked = if super::debug_flag("msaa1") { (1, false) } else { style.samples };
         context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some())?;
         let t = target.as_mut()?;
         t.serial = serial;
@@ -2491,3 +2481,4 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
     // SAFETY: as above.
     unsafe { gpu.import_vulkan_image(&info, size, SurfaceOrigin::BottomLeft, ColorType::RGBA8888) }
 }
+

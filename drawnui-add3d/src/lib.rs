@@ -218,12 +218,19 @@ fn unfollow_antialias(id: ControlId) {
 /// Samples a pixel for a control: its own choice (`antialias`: on = 4) or the app's level, at
 /// most the HDR level while it draws in HDR (`hdr`).
 fn antialias_samples(own: Option<bool>, hdr: bool) -> u32 {
+    antialias(own, hdr).0
+}
+
+/// The same, and whether the HDR level lowered it: a GPU without that count then takes fewer
+/// samples, never more (Mali has 1 and 4, no 2: the HDR cap of 2 gives 1 there).
+fn antialias(own: Option<bool>, hdr: bool) -> (u32, bool) {
     let samples = match own {
         Some(true) => 4,
         Some(false) => 0,
         None => antialias_level().samples(),
     };
-    if hdr { samples.min(hdr_antialias_level().samples()) } else { samples }
+    let cap = hdr_antialias_level().samples();
+    if hdr && cap < samples { (cap, true) } else { (samples, false) }
 }
 
 use std::any::Any;
@@ -1167,7 +1174,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {

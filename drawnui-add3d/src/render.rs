@@ -100,8 +100,9 @@ pub(super) struct Style<'a> {
     /// Outline color, sRGB, premultiplied by the shader.
     pub(super) outline_color: [f32; 4],
     /// Samples a pixel for smooth edges (0 = none, 2, 4), as near as the device has: drawn
-    /// multisampled, then resolved into the control's texture.
-    pub(super) samples: u32,
+    /// multisampled, then resolved into the control's texture. With `true` (the HDR cap lowered
+    /// it) a device without that count takes fewer, never more.
+    pub(super) samples: (u32, bool),
     /// The SkSL slots of the surfaces and their inputs (`glow_shader`, `set_shader_uniform`, ...).
     pub(super) shaders: Shaders<'a>,
     /// A point to pick on the GPU after the frame: what a movement slot moved is where the GPU
@@ -443,6 +444,18 @@ pub(super) fn waiting() -> bool {
     return gl::WAITING.get();
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     return metal::waiting();
+}
+
+/// The sample count a device with the counts `has` (1, 2, 4) takes for `asked` (0 = none):
+/// itself, else the other multisampled one it has, else 1. `down` (the HDR cap lowered it):
+/// never more than asked (Mali has 1 and 4: 2 gives 1).
+pub(super) fn sample_choice(has: impl Fn(u32) -> bool, asked: u32, down: bool) -> u32 {
+    let (asked, other) = match asked {
+        0 | 1 => return 1,
+        2 => (2, if down { 1 } else { 4 }),
+        _ => (4, 2),
+    };
+    [asked, other].into_iter().find(|&n| has(n)).unwrap_or(1)
 }
 
 /// Samples for smooth edges at `asked` (0, 2, 4), at most what the device has; 0 = none.
@@ -1447,6 +1460,25 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     /// Binds `sampler` on texture unit `unit` (0 = none), when the context has sampler objects.
+    /// The most samples `format` takes as a renderbuffer, at most `asked`; 0 = none. A GPU may
+    /// store a count it lacks with more samples (Mali: 2 as 4), so the HDR cap asks the list.
+    fn counts_below(format: u32, asked: i32) -> i32 {
+        const SAMPLES: u32 = 0x80A9;
+        const NUM_SAMPLE_COUNTS: u32 = 0x9380;
+        let mut n = 0;
+        let mut counts = [0i32; 8];
+        // SAFETY: as `shader`; at most 8 counts written.
+        unsafe {
+            glGetInternalformativ(RENDERBUFFER, format, NUM_SAMPLE_COUNTS, 1, &mut n);
+            glGetInternalformativ(RENDERBUFFER, format, SAMPLES, n.clamp(0, 8), counts.as_mut_ptr());
+        }
+        let counts = &counts[..n.clamp(0, 8) as usize];
+        if counts.is_empty() {
+            return asked;
+        }
+        counts.iter().copied().filter(|&c| c <= asked).max().unwrap_or(0)
+    }
+
     /// Tells the GPU the bound draw framebuffer's `attachments` need not be kept: a tiling GPU
     /// then never writes them to memory.
     fn invalidate(attachments: &[u32]) {
@@ -1775,6 +1807,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         fn glDeleteFramebuffers(n: i32, frames: *const u32);
         fn glDeleteRenderbuffers(n: i32, buffers: *const u32);
         fn glGetIntegerv(name: u32, out: *mut i32);
+        fn glGetInternalformativ(target: u32, format: u32, name: u32, count: i32, out: *mut i32);
         fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: *mut u8);
         fn glCheckFramebufferStatus(target: u32) -> u32;
         fn glFramebufferRenderbuffer(target: u32, attachment: u32, rb_target: u32, buffer: u32);
@@ -3127,13 +3160,14 @@ void main() {
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
     /// another count here), `None` at 0 or when the device has no multisampling; 0 frees its buffers.
-    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize, format: u32, motion: bool) -> Option<u32> {
+    fn ensure_msaa(target: &mut Option<Target>, (asked, down): (u32, bool), size: ISize, format: u32, motion: bool) -> Option<u32> {
         let target = target.as_mut()?;
         let samples = if asked > 0 {
             let mut max = 0;
             // SAFETY: as `shader`.
             unsafe { glGetIntegerv(MAX_SAMPLES, &mut max) };
-            super::msaa_level(asked, max)
+            let samples = super::msaa_level(asked, max);
+            if down && samples > 0 { counts_below(format, samples) } else { samples }
         } else {
             0
         };
@@ -3871,6 +3905,19 @@ mod shadow_tests {
         assert_eq!(s.map, 2048);
         // The floor sits under the lowest point.
         assert!(s.ground_quad.iter().all(|v| v.z == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    #[test]
+    fn the_hdr_cap_never_rounds_up() {
+        let mali = |n: u32| n == 1 || n == 4;
+        assert_eq!(super::sample_choice(mali, 2, true), 1, "the HDR cap of 2 on a GPU with 1 and 4 only");
+        assert_eq!(super::sample_choice(mali, 2, false), 4, "an app's own 2x stays as before");
+        assert_eq!(super::sample_choice(|n| n <= 4, 2, true), 2);
+        assert_eq!(super::sample_choice(mali, 4, false), 4);
+        assert_eq!(super::sample_choice(|n| n <= 2, 4, false), 2);
     }
 }
 
