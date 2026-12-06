@@ -205,11 +205,19 @@ fn archive_path() -> Option<std::path::PathBuf> {
     Some(cache_dir()?.join("pipelines.metallib"))
 }
 
+/// Past this an archive is started again: it keeps the pipelines of shader texts the app no longer
+/// has, and nothing takes them out, so it would grow for as long as the app is developed.
+const ARCHIVE_LIMIT: u64 = 8 * 1024 * 1024;
+
 /// The pipelines compiled on an earlier launch, or a new archive; `None` where the device keeps
 /// none. An archive of another OS or GPU does not open: it is thrown away and started again.
 fn open_archive(device: &Device) -> Option<Archive> {
     let path = archive_path()?;
     let descriptor = MTLBinaryArchiveDescriptor::new();
+    let outgrown = std::fs::metadata(&path).is_ok_and(|m| m.len() > ARCHIVE_LIMIT);
+    if outgrown {
+        let _ = std::fs::remove_file(&path);
+    }
     if path.is_file() {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         // SAFETY: a file URL of an archive this device may or may not accept.

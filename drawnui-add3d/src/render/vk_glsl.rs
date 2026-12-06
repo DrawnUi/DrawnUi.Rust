@@ -139,7 +139,7 @@ pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String>
         Ok((text, entry))
     };
     let ((vs_text, vs_entry), (fs_text, fs_entry)) = (write(&vs, "vertex")?, write(&fs, "fragment")?);
-    Ok(TranslatedMsl { vs: vs_text, fs: fs_text, vs_entry, fs_entry, blocks: blocks(&vs.0, &fs.0), textures })
+    Ok(TranslatedMsl { vs: vs_text, fs: fs_text, vs_entry, fs_entry, blocks: blocks_msl(&vs.0, &fs.0), textures })
 }
 
 /// Both stages' texts for Vulkan (`metal`: for Metal) and the program's textures.
@@ -188,6 +188,95 @@ fn member(module: &naga::Module, ty: naga::Handle<naga::Type>, offset: u32) -> O
             Some(Member { count: n.get(), stride: *stride, ..element })
         }
         _ => None,
+    }
+}
+
+/// The uniform blocks as naga's Metal backend really writes them. The backend pads up to each
+/// member's offset, but an array it writes tight while still counting it as the std140 stride the
+/// GLSL front end gave it: after `float u_shadow_bias[2]` the struct on the GPU runs 48 bytes
+/// below where the module says, and everything the app wrote past that point reads as zero. So
+/// each block is walked here the way the backend writes it, and the app writes by these offsets.
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn blocks_msl(vs: &naga::Module, fs: &naga::Module) -> [Block; 3] {
+    let mut blocks: [Block; 3] = Default::default();
+    for module in [vs, fs] {
+        for (_, var) in module.global_variables.iter() {
+            let (naga::AddressSpace::Uniform, Some(binding)) = (var.space, var.binding.as_ref()) else { continue };
+            let naga::TypeInner::Struct { members, span } = &module.types[var.ty].inner else { continue };
+            let Some(block) = blocks.get_mut(binding.binding as usize) else { continue };
+            // `at` is where the member lands in the struct the backend writes; `told` is where the
+            // backend believes it ended, which is what its padding is measured from.
+            let (mut at, mut told, mut most) = (0u32, 0u32, 1u32);
+            for (i, m) in members.iter().enumerate() {
+                at += m.offset.saturating_sub(told);
+                let counted = m.offset + counted_size(module, m.ty);
+                // A vec3 is `packed_float3` (four-byte aligned, twelve long) when the member after it
+                // is tight against it, and `float3` (sixteen and sixteen) when it is not, which the
+                // backend counts as four more than it declared.
+                let next = members.get(i + 1).map_or(*span, |n| n.offset);
+                let tri = matches!(&module.types[m.ty].inner, naga::TypeInner::Vector { size: naga::VectorSize::Tri, scalar } if matches!(scalar.width, 2 | 4));
+                let loose = tri && next != counted;
+                let (align, bytes) = msl_layout(module, m.ty);
+                // Past the padding naga writes itself, the Metal compiler aligns the member: a
+                // `packed_float3` to four, everything else to what its type asks for.
+                let align = if tri && !loose { 4 } else { align };
+                at = at.div_ceil(align) * align;
+                most = most.max(align);
+                if let (Some(name), Some(member)) = (m.name.as_ref(), member_msl(module, m.ty, at)) {
+                    block.members.insert(name.clone(), member);
+                }
+                at += bytes + if loose { 4 } else { 0 };
+                told = counted + if loose { 4 } else { 0 };
+            }
+            block.size = (at + span.saturating_sub(told)).div_ceil(most) * most;
+        }
+    }
+    blocks
+}
+
+/// Where the values of a uniform sit in the struct the Metal backend writes.
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn member_msl(module: &naga::Module, ty: naga::Handle<naga::Type>, offset: u32) -> Option<Member> {
+    match &module.types[ty].inner {
+        naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), .. } => {
+            let element = member_msl(module, *base, offset)?;
+            let (align, bytes) = msl_layout(module, *base);
+            Some(Member { count: n.get(), stride: bytes.div_ceil(align) * align, ..element })
+        }
+        _ => member(module, ty, offset),
+    }
+}
+
+/// The bytes naga counts a type as taking when it measures a struct, which for an array is the
+/// std140 stride times the count — more than the backend then writes.
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn counted_size(module: &naga::Module, ty: naga::Handle<naga::Type>) -> u32 {
+    match &module.types[ty].inner {
+        naga::TypeInner::Array { size: naga::ArraySize::Constant(n), stride, .. } => stride * n.get(),
+        naga::TypeInner::Struct { span, .. } => *span,
+        _ => msl_layout(module, ty).1,
+    }
+}
+
+/// What the Metal backend gives a type: what it aligns to, and the bytes it fills. A `vec3` fills
+/// twelve, as `packed_float3`; a matrix's columns are its rows rounded up to a power of two, so
+/// sixteen bytes apart for three or four rows, which is what `write` lays its columns out at.
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn msl_layout(module: &naga::Module, ty: naga::Handle<naga::Type>) -> (u32, u32) {
+    let vector = |n: u32, width: u32| ((if n == 3 { 4 } else { n }) * width, n * width);
+    match &module.types[ty].inner {
+        naga::TypeInner::Scalar(s) => (s.width as u32, s.width as u32),
+        naga::TypeInner::Vector { size, scalar } => vector(*size as u32, scalar.width as u32),
+        naga::TypeInner::Matrix { columns, rows, scalar } => {
+            let align = vector(*rows as u32, scalar.width as u32).0;
+            (align, align * *columns as u32)
+        }
+        naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), .. } => {
+            let (align, bytes) = msl_layout(module, *base);
+            (align, bytes.div_ceil(align) * align * n.get())
+        }
+        naga::TypeInner::Struct { members, span } => (members.iter().map(|m| msl_layout(module, m.ty).0).max().unwrap_or(1), *span),
+        _ => (1, 0),
     }
 }
 
@@ -634,5 +723,34 @@ mod tests {
         let text = vulkanize(&preprocess(vs), true, &varyings(&preprocess(vs), &preprocess(fs)), &t.textures, false);
         assert!(text.contains("layout(location = 0) out vec3 v_a;") && text.contains("layout(location = 1) out vec2 v_b;"));
         assert!(text.contains("gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w)"));
+    }
+
+    #[test]
+    fn metal_uniforms_land_where_the_backend_puts_them() {
+        // naga's Metal backend pads up to the offset each member was given, then writes an array
+        // tight while still counting it at the std140 stride, and a `vec3` it counts four bytes
+        // longer than the `packed_float3` it writes. On top of that the Metal compiler aligns each
+        // member itself. Every uniform after an array or a vec3 therefore sits somewhere the module
+        // does not say, and `blocks_msl` has to arrive at the same place the GPU does.
+        let vs = "#version 300 es\nlayout(location=0) in vec3 a_pos;\nuniform mat4 u_m;\nvoid main() { gl_Position = u_m * vec4(a_pos, 1.0); }";
+        let fs = "#version 300 es\nprecision highp float;\nuniform float u_bias[2];\nuniform vec3 u_tint;\nuniform vec2 u_size;\nuniform int u_count[2];\nuniform float u_last;\nout vec4 o_color;\nvoid main() { o_color = vec4(u_tint * (u_bias[0] + u_bias[1] + u_last), u_size.x + float(u_count[0] + u_count[1])); }";
+        let t = translate_msl(vs, fs).expect("compiles for Metal");
+        // The struct the backend wrote, which the offsets below are the C layout of:
+        //   type_2 u_bias;          two floats tight, four each      0
+        //   metal::float3 u_tint;   aligned to sixteen              16
+        //   metal::float2 u_size;                                   32
+        //   char _pad3[8];
+        //   type_7 u_count;         two ints tight                  48
+        //   float u_last;                                           56
+        //   char _pad5[12];                                         size 80
+        let b = &t.blocks[FS_BLOCK];
+        let at = |name: &str| b.get(name).map(|m| (m.offset, m.stride));
+        assert!(t.fs.contains("float inner[2];") && t.fs.contains("int inner[2];"), "the backend writes both arrays tight");
+        assert_eq!(at("u_bias"), Some((0, 4)), "a float array is tight, not std140's sixteen a step");
+        assert_eq!(at("u_tint"), Some((16, 0)), "a vec3 after it, at the sixteen Metal aligns it to");
+        assert_eq!(at("u_size"), Some((32, 0)));
+        assert_eq!(at("u_count"), Some((48, 4)));
+        assert_eq!(at("u_last"), Some((56, 0)));
+        assert_eq!(b.size, 80);
     }
 }
