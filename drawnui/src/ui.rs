@@ -994,6 +994,18 @@ impl<S: 'static> Ui<S> {
             .min_by(f64::total_cmp)
     }
 
+    /// `wake_at` without the wakes that only keep controls at rest alive (a caret blink): what the
+    /// headless host's `settle` waits for.
+    pub(crate) fn busy_wake_at(&self) -> Option<f64> {
+        let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
+        let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
+        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > self.tree.time_ms)
+            .min_by(f64::total_cmp)
+    }
+
     /// What `Cx::postpone_before_draw` queued; what those queue runs at the frame after.
     fn run_postponed(&mut self) {
         if self.tree.postponed.is_empty() {

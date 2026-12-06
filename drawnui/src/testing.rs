@@ -112,18 +112,20 @@ impl<S: 'static> Headless<S> {
     }
 
     /// Renders frames, 16 ms apart, until nothing is pending: running animations play to their
-    /// end, and the clock jumps to every timer that waits. Panics when the tree never settles (a
-    /// repeat-forever animator, one longer than 9.6 s).
+    /// end, and the clock jumps to every timer that waits (a `cx.after` of 3 s has run when it
+    /// returns; to see the state before a timer, step with `frame_after`). A focused editor's
+    /// blinking caret does not keep it waiting. Panics when the tree never settles (a
+    /// repeat-forever animator, a timer that re-arms itself, an animation longer than 9.6 s).
     pub fn settle(&mut self) {
         self.frame();
         for _ in 0..600 {
-            match (self.ui.needs_frame(), self.ui.wake_at()) {
+            match (self.ui.needs_frame(), self.ui.busy_wake_at()) {
                 (true, _) => self.frame_after(16.0),
                 (false, Some(wake)) => self.frame_after(wake - self.time_ms),
                 (false, None) => return,
             }
         }
-        panic!("the tree did not settle in 600 frames");
+        panic!("the tree did not settle in 600 frames: an animator repeats forever or a timer re-arms itself");
     }
 
     /// The bitmap of a control's Image, ImageDoubleBuffered or ImageComposite cache, as drawn now.

@@ -1064,7 +1064,12 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     }
     if let Some(at) = wake_at.filter(|_| result.keep) {
         let pending = cx.tree.find::<SkiaEditor>(id).is_some_and(|e| e.pending != 0);
-        animators::sleep(cx.tree, id, if pending { 0.0 } else { at });
+        if pending {
+            animators::sleep(cx.tree, id, 0.0);
+        } else {
+            // Only the caret blinks: an editor at rest.
+            animators::sleep_idle(cx.tree, id, at);
+        }
     }
     result
 }

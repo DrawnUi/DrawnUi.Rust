@@ -910,8 +910,11 @@ app (return false) so it keeps a way out to its toolbar.
 
 Headless tests of an app with a running game loop: `settle()` and `tap()` panic (the tree never
 settles); step with `frame_after(ms)` and send `ui.pointer(Down / Up)` yourself, Down and Up with
-no frame between for a tap. A font registered with `Ui::font` arrives with `ui.asset(0, bytes)`
-(index in registration order); until then nothing is laid out and keys are dropped.
+no frame between for a tap. `settle()` moves the clock to every timer that waits, so a `cx.after`
+has run when it returns (step with `frame_after` to see the state before it); a focused editor's
+blinking caret does not keep it waiting. A font registered with `Ui::font` loads from the working
+folder (a test's: its package folder); one whose file is not there arrives with
+`ui.asset(index, bytes)` (index in registration order), and until then nothing is laid out.
 
 The Menu key and Shift+F10 (macOS: Shift+F10) open the context menu of the control the keyboard is on,
 as a right click at its center would: the first control up from it with `.on_context_menu(...)`, else
