@@ -77,7 +77,7 @@ impl Particles3D {
     /// `count` flames rising from the bottom of the box (its area), narrowing as they climb and
     /// turning to dark smoke near the top. The flames glow: they stay bright in the dark.
     pub fn fire(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Fire, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 0.9 }
+        Particles3D { kind: ParticleKind::Fire, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::BLACK, opacity: 0.9 }
     }
 
     /// `count` puffs of grey smoke rising from the bottom of the box (its area), growing and
@@ -262,25 +262,18 @@ half4 main(float2 fragCoord) {
     return half4(a);
 }";
 
-/// The slot that colors confetti (one of five bright colors per strip, darker while it turns its
-/// edge to the viewer) and fire (no light of its own while a flame, the glow slot gives it; dark
-/// smoke after).
+/// The slot that colors confetti: one of five bright colors per strip, darker while it turns its
+/// edge to the viewer.
 const COLOR: &str = "
 uniform float iTime;
 uniform float2 iResolution;
 uniform float3 iParticleBox;
 uniform float4 iParticleMotion;
 uniform float3 iParticleVary;
-uniform float2 iParticleLook;
 float hash(float2 p) { float3 q = fract(float3(p.xyx) * float3(443.897, 441.423, 437.195)); q += dot(q, q.yzx + 19.19); return fract((q.x + q.y) * q.z); }
 half4 main(float2 fragCoord) {
     float2 id = (floor(fragCoord / iResolution * iParticleVary.z) + 0.5) / iParticleVary.z;
     float h = hash(id);
-    if (iParticleLook.y > 2.5) {
-        float k = hash(id.yx + 0.31);
-        float life = fract(h + iTime * (iParticleVary.x + iParticleVary.y * k) * iParticleMotion.x / iParticleBox.y);
-        return half4(half3(0.30 + 0.08 * k) * smoothstep(0.35, 0.6, life), 1.0);
-    }
     float flip = iTime * (3.0 + 5.0 * hash(id + 0.71)) + h * 6.2832;
     float n = floor(hash(id + 0.91) * 5.0);
     half3 c = n < 1.0 ? half3(1.0, 0.39, 0.52) : n < 2.0 ? half3(1.0, 0.77, 0.24) : n < 3.0 ? half3(0.30, 0.79, 0.55)
@@ -288,8 +281,10 @@ half4 main(float2 fragCoord) {
     return half4(c * (0.55 + 0.45 * abs(cos(flip))), 1.0);
 }";
 
-/// The slot that lights a flame: white-yellow at its birth, orange, then deep red as it becomes
-/// smoke; brighter at its heart. Added after the scene's light and tone, so fire glows in the dark.
+/// The slot that draws fire on its black particles: a flame white-yellow at its birth, orange, then
+/// deep red, brighter at its heart, then thin grey smoke. Added after the scene's light and tone, so
+/// fire glows in the dark. The whole look lives in this one slot (no color slot): one life per
+/// fragment, the same on every GPU.
 const GLOW: &str = "
 uniform float iTime;
 uniform float2 iResolution;
@@ -307,7 +302,9 @@ half4 main(float2 fragCoord) {
     half3 c = mix(half3(1.0, 0.92, 0.6), half3(1.0, 0.55, 0.12), smoothstep(0.05, 0.35, life));
     c = mix(c, half3(0.7, 0.12, 0.03), smoothstep(0.2, 0.45, life));
     float heart = 1.0 - 0.35 * smoothstep(0.0, 1.0, length(p));
-    return half4(c * heart * (1.0 - smoothstep(0.35, 0.6, life)), 1.0);
+    // then thin grey smoke
+    float smoke = smoothstep(0.35, 0.6, life);
+    return half4(mix(c * heart, half3(0.30 + 0.08 * k), smoke), 1.0);
 }";
 
 /// The particles made ready for a control: their scene (rebuilt when count, look or size change),
@@ -359,7 +356,7 @@ pub(super) fn materials(kind: ParticleKind) -> Vec<MaterialOverride> {
     let mut m = MaterialOverride::default();
     m.shaders.0[Slot::Movement as usize] = Some(Rc::from(MOVE));
     m.shaders.0[Slot::Alpha as usize] = Some(Rc::from(FADE));
-    if matches!(kind, ParticleKind::Confetti | ParticleKind::Fire) {
+    if kind == ParticleKind::Confetti {
         m.shaders.0[Slot::Color as usize] = Some(Rc::from(COLOR));
     }
     if kind == ParticleKind::Fire {
@@ -485,7 +482,7 @@ mod tests {
         assert_eq!(f.uniforms[1].1[0], 20.0);
         assert_eq!(f.uniforms[4].1[1], ParticleKind::Fire as u8 as f32);
         let m = &f.materials[0].shaders.0;
-        assert!(m[Slot::Glow as usize].is_some() && m[Slot::Color as usize].is_some());
+        assert!(m[Slot::Glow as usize].is_some() && m[Slot::Color as usize].is_none());
         // smoke keeps its own color: no color slot, no glow
         let s = &materials(ParticleKind::Smoke)[0].shaders.0;
         assert!(s[Slot::Glow as usize].is_none() && s[Slot::Color as usize].is_none());
