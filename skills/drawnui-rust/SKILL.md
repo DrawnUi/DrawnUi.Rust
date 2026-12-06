@@ -524,6 +524,128 @@ time, the rows next to the screen first, so a fast scroll finds them ready; far 
 sizes when the list rests. `measure_budget` caps that work per frame (4 ms by default);
 `MeasureBudget::Items(0)` measures only what comes on screen.
 
+## Templated lists (ItemsSource and ItemTemplate)
+
+A list shows the app's own data: `.items(count, template, bind)` on a layout (DrawnUI
+`ItemsSource` + `ItemTemplate`). `count` reads how many items the app has, `template` builds one
+row and returns it with the handles of what changes in it, and `bind` shows item `index` in a row.
+With `RecyclingTemplate::Enabled` only the rows on screen (and a few ahead) exist; scrolled-off
+rows are bound to new items. The data stays in the app state; the list only reads it.
+
+```rust
+#[derive(Default)]
+struct App {
+    names: Vec<String>,
+    shown: Vec<usize>,
+    query: String,
+    list: Handle<SkiaLayout>,
+    search: Handle<SkiaEditor>,
+    submitted: Option<String>,
+}
+
+fn next_page(from: usize) -> Vec<String> {
+    (from..from + 30).map(|i| format!("Contact {i}")).collect()
+}
+
+/// What one row is made of: built once per view, reused for every item it shows.
+struct Row {
+    title: Handle<SkiaLabel>,
+    subtitle: Handle<SkiaLabel>,
+}
+
+fn row() -> (Build<SkiaLayout>, Row) {
+    let (mut title, mut subtitle) = (Handle::default(), Handle::default());
+    let view = SkiaLayout::column().fill_x().padding((16, 10)).spacing(2).background_color(Color::from_rgb(30, 32, 40)).children((
+        SkiaLabel::new("").font_size(16).text_color(Color::WHITE).assign(&mut title),
+        SkiaLabel::new("").font_size(13).text_color(Color::from_rgb(150, 156, 170)).assign(&mut subtitle),
+    ));
+    (view, Row { title, subtitle })
+}
+
+/// Shows item `index` in a view the list hands over (a new one or a recycled one).
+fn bind_row(row: &Row, app: &App, index: usize, cx: &mut Cx) {
+    let name = &app.names[app.shown[index]];
+    if let Some(mut l) = cx.get_mut(row.title) {
+        l.set_text(name.clone());
+    }
+    if let Some(mut l) = cx.get_mut(row.subtitle) {
+        l.set_text(format!("Item {}", app.shown[index] + 1));
+    }
+}
+
+/// The list: a scroll that asks for the next page near its end, around a recycled column.
+fn list_for(app: &mut App) -> Build<SkiaScroll> {
+    SkiaScroll::new()
+        .fill()
+        .load_more_offset(600)
+        .on_load_more(|_me, app: &mut App, cx| {
+            let at = app.names.len();
+            app.names.extend(next_page(at));
+            refilter(app, cx);
+        })
+        .content(
+            SkiaLayout::column()
+                .spacing(1)
+                .recycling_template(RecyclingTemplate::Enabled)
+                .assign(&mut app.list)
+                .items(|app: &App| app.shown.len(), row, bind_row),
+        )
+}
+```
+
+When the data changes, tell the list what changed (DrawnUI `ObservableCollection` events), and
+it binds and measures only that: `cx.items_inserted(list, index, count)` (a page appended),
+`cx.items_removed(list, index, count)`, `cx.items_changed(list, index)` (one item's data),
+`cx.items_moved(list, from, to)`, and `cx.items_reset(list)` when everything changed (a new
+filter or sort). Rows of one height: `.measure_items_strategy(MeasuringStrategy::MeasureFirst)`
+measures the first and uses its height for all; rows of different heights keep the default
+`MeasureVisible`. `split(n)` on a column lays the items out in `n` columns. For the next page,
+`on_load_more` on the scroll fires `load_more_offset` points from the end (see "Loading the next
+page of a list"). This example runs as `drawnui/tests/skill_list_and_editor.rs` in the repository.
+
+## Text fields (SkiaEditor)
+
+`SkiaEditor::new()` is a single-line field that fills the width, with 12 x 8 points of padding
+inside. It is styled by its own properties, so it fits a dark design:
+
+```rust
+fn search_field() -> Build<SkiaEditor> {
+    SkiaEditor::new()
+        .placeholder_text("Search contacts")
+        .placeholder_color(Color::from_rgb(120, 126, 140))
+        .text_color(Color::WHITE)
+        .font_size(16)
+        .background_color(Color::from_rgb(40, 43, 54))
+        .corner_radius(10)
+        .stroke_color(Color::from_rgb(70, 74, 90))
+        .stroke_width(1)
+        .cursor_color(Color::from_rgb(110, 160, 255))
+        .accessibility_label("Search contacts")
+        .on_text_changed(|_me, app: &mut App, cx, text| {
+            app.query = text.to_lowercase();
+            refilter(app, cx);
+        })
+        .on_text_submitted(|_me, app: &mut App, _cx, text| app.submitted = Some(text.to_owned()))
+}
+
+/// The rows to show changed as a whole (a new filter): the list starts over from the new count.
+fn refilter(app: &mut App, cx: &mut Cx) {
+    app.shown = (0..app.names.len()).filter(|&i| app.names[i].to_lowercase().contains(&app.query)).collect();
+    cx.items_reset(app.list);
+}
+```
+
+- Text: `.text(..)` sets it, `me.set_text(..)` changes it later; `on_text_changed` gets every edit,
+  `on_text_submitted` gets Enter (single line) or the keyboard's Send.
+- Focus: `.is_focused(true)` focuses the field once it shows; at run time `cx.focus(Some(id))`
+  and `editor.is_focused()`.
+- Multiline: `.max_lines(5)` is five lines high, `.max_lines(-1).auto_height(true)` grows with
+  its lines; `.return_type(ReturnType::Send)` makes Enter submit a multiline field.
+- Passwords: `.is_password(true)` shows bullets; `.max_length(n)` caps the characters.
+- Soft keyboards: `.keyboard_type(KeyboardType::Numeric)` (also Decimal, Phone, Email).
+- Inside a styled shape of your own (a search bar with an icon), give the editor `.padding(0)`
+  and let the shape pad it, and size it by its line rather than a fixed height.
+
 ## Scrolling from code
 
 `cx.scroll_to(scroll, x, y, ms)` goes to a viewport offset (animated when `ms` > 0);
