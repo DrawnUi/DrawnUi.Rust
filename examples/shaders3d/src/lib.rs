@@ -4,7 +4,6 @@
 //! screens ask for no frames.
 
 use drawnui::prelude::*;
-use drawnui_add3d::prelude::*;
 
 mod city;
 mod lights;
@@ -153,10 +152,6 @@ pub fn run() {
         slots::start(cx, &handles);
         lights::start(cx, &handles);
         city::start(cx, &handles);
-        // The screens' programs built while the first one lays out, as a game compiles its shaders
-        // on its loading screen: without this the first frames carry the whole compile, which on a
-        // phone is most of a second the first time the app runs.
-        let _ = prepare_shaders(cx, &[slots::warmup_sets(), lights::warmup_sets()].concat());
         Box::new(
             ui.font("Default", "assets/OpenSans-Regular.ttf")
                 .font("Semibold", "assets/OpenSans-Semibold.ttf")
