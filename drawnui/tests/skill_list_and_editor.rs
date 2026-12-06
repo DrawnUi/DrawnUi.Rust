@@ -2,6 +2,9 @@
 //! run headless as written there: a recycled list fed from the app's Vec with load-more and item
 //! updates, and a search field on a dark design that filters it.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use drawnui::prelude::*;
 use drawnui::testing::Headless;
 
@@ -17,25 +20,33 @@ struct App {
     list: Handle<SkiaLayout>,
     search: Handle<SkiaEditor>,
     submitted: Option<String>,
+    opened: Option<String>,
 }
 
 /// What one row is made of: built once per view, reused for every item it shows.
 struct Row {
     title: Handle<SkiaLabel>,
     subtitle: Handle<SkiaLabel>,
+    /// The item this view shows now: set in `bind`, read when the row is tapped.
+    index: Rc<Cell<usize>>,
 }
 
 fn row() -> (Build<SkiaLayout>, Row) {
     let (mut title, mut subtitle) = (Handle::default(), Handle::default());
-    let view = SkiaLayout::column().fill_x().padding((16, 10)).spacing(2).background_color(Color::from_rgb(30, 32, 40)).children((
+    let index = Rc::new(Cell::new(0));
+    let tapped = index.clone();
+    let view = SkiaLayout::column().fill_x().padding((16, 10)).spacing(2).background_color(Color::from_rgb(30, 32, 40))
+        .on_tapped(move |_me, app: &mut App, _cx| app.opened = Some(app.names[app.shown[tapped.get()]].clone()))
+        .children((
         SkiaLabel::new("").font_size(16).text_color(Color::WHITE).assign(&mut title),
         SkiaLabel::new("").font_size(13).text_color(Color::from_rgb(150, 156, 170)).assign(&mut subtitle),
     ));
-    (view, Row { title, subtitle })
+    (view, Row { title, subtitle, index })
 }
 
 /// Shows item `index` in a view the list hands over (a new one or a recycled one).
 fn bind_row(row: &Row, app: &App, index: usize, cx: &mut Cx) {
+    row.index.set(index);
     let name = &app.names[app.shown[index]];
     if let Some(mut l) = cx.get_mut(row.title) {
         l.set_text(name.clone());
@@ -124,6 +135,11 @@ fn the_skill_examples_run() {
     let (first, last) = host.ui.tree.find::<SkiaLayout>(list).and_then(|l| l.visible_items()).expect("rows show");
     assert_eq!(first, 0);
     assert!(last >= 5, "rows fill the screen: {last}");
+
+    // A tap on a row knows which item it shows.
+    host.tap(200.0, 80.0);
+    host.settle();
+    assert!(host.ui.state.opened.as_deref().is_some_and(|n| n.starts_with("Contact")), "{:?}", host.ui.state.opened);
 
     // Near the end the scroll asks for the next page.
     for _ in 0..30 {
