@@ -4,6 +4,39 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.0 (crates.io, 2026-12-08)
+
+### Added
+
+- `drawnui::set_gpu_resource_cache_bytes(bytes)`: the GPU memory Skia keeps for pictures, caches
+  and effects. By default 3 screens of pixels of the largest area the app can draw in (27 MB on a
+  1080 x 2186 phone, 42 MB on a 2560 x 1440 monitor); 0 keeps Skia's own default.
+- `drawnui::set_image_upload_budget_ms(ms)`: pictures that arrive together are handed to their
+  controls a few per frame, nearest to the screen first, so a scroll stays smooth while a page of
+  photos comes in (default 2 ms per frame).
+- `Gpu::gl_worker()`: a GL thread that shares the frame's GPU context, for GPU work that should not
+  run in a frame (shader compiles, texture preparation). `Cx::queue_gpu_task` runs GPU work after
+  frames for code that belongs to no control.
+- Light library for lit 2D effects and 3D add-ons: `drawnui::lights` (`Light`, `light_uniforms`,
+  the SkSL library with `lightSurface` and `lightToon`), the app's lights on `Cx::set_lights`, and
+  `Control::on_lights_changed` for controls that take them. `lightSurface` takes an optional
+  `metal` argument (0..1) that shades metal parts in their own color.
+
+### Changed
+
+- Recycled grids, wraps and split columns under a scroll prepare the rows a screen ahead in the
+  direction of the scroll, so their pictures are ready when the rows come into view.
+- During a fast fling, pictures already on the device (app files, the disk cache) load at once;
+  only web downloads wait until the fling slows.
+- Android: decoded pictures stay in a cache of 10 % of the app's memory class (7.5 % on low-RAM
+  devices), and the GPU keeps 3 screens of pixels: a photo grid uses about a quarter less memory
+  with the same frames.
+- A Fill child of a row or column takes what its siblings leave of the room, also when the row or
+  column is sized to its content, as in DrawnUI for .NET; a Fill column in a row centers its
+  children within its own width.
+- The headless test host loads fonts registered by path (`Ui::font`) from the working folder.
+- crates.io and the HelloRust page describe the crate for every platform it runs on.
+
 ## 1.7.1 (crates.io, 2026-12-04)
 
 ### Changed
