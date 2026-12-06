@@ -68,7 +68,6 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
 /// One choice of panorama: filled while it is on.
 fn env_button(caption: &str, choice: usize) -> Build<SkiaButton> {
     SkiaButton::new(caption)
-        .width_request(130)
         .accessibility_role(Aria::BUTTON)
         .observe(move |me, app: &App| {
             me.set_background_color(if app.studio_env == choice { ACCENT } else { QUIET });
