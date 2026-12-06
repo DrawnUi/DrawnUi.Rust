@@ -294,11 +294,12 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
     metal::prepare_slots(gpu, slots);
 }
 
-/// Builds the bloom passes' programs on this GPU context now (OpenGL and WebGL; elsewhere nothing yet).
+/// Builds the bloom passes' programs on this GPU context now (OpenGL, WebGL and Vulkan; Metal
+/// nothing yet).
 pub(super) fn prepare_bloom(gpu: &mut Gpu) {
     #[cfg(target_os = "android")]
     if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
-        return;
+        return vulkan::prepare_bloom(gpu);
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     gl::prepare_bloom(gpu);
@@ -380,12 +381,6 @@ mod android {
 
     pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
         if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
-            thread_local! {
-                static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-            }
-            if style.bloom.is_some() && !SAID.replace(true) {
-                eprintln!("SkiaModel3D: bloom is drawn with OpenGL ES for now; on Vulkan it is off");
-            }
             let mut own = match target.take() {
                 Some(Target::Vulkan(t)) => Some(t),
                 _ => None,
@@ -486,8 +481,8 @@ mod gl {
 
     /// Levels of the bloom chain at most, and how much each adds (three.js UnrealBloomPass): with
     /// `radius` 0 the large levels count most (a tight glow), with 1 the small ones (a wide haze).
-    const BLOOM_LEVELS: usize = 5;
-    const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4, 0.2];
+    pub(super) const BLOOM_LEVELS: usize = 5;
+    pub(super) const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4, 0.2];
 
     /// A half-float texture of `size`, filtered linearly, clamped, and a frame drawing into it.
     fn half_float_level(size: ISize) -> Level {
@@ -1966,7 +1961,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         last: (u32, [i32; 5]),
     }
 
-    const POST_VS: &str = "#version 300 es
+    pub(super) const POST_VS: &str = "#version 300 es
 out vec2 v_uv;
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -1976,7 +1971,7 @@ void main() {
 
     /// A level of the chain from the one twice its size: 13 reads, the bright parts only on the
     /// first (u_threshold >= 0), as Jimenez's downsample (Call of Duty, SIGGRAPH 2014).
-    const POST_DOWN_FS: &str = "#version 300 es
+    pub(super) const POST_DOWN_FS: &str = "#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_src;
@@ -1998,7 +1993,7 @@ void main() {
 
     /// A level's glow: its own bright parts plus the smaller level's glow spread over it (a 3 x 3
     /// tent), each times its factor.
-    const POST_UP_FS: &str = "#version 300 es
+    pub(super) const POST_UP_FS: &str = "#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_small;
@@ -2017,7 +2012,7 @@ void main() {
 
     /// The scene plus its glow, tone mapped and in sRGB, premultiplied as the plain path draws:
     /// glow over empty pixels shows as light over what is behind the control.
-    const POST_LAST_FS: &str = concat!("#version 300 es
+    pub(super) const POST_LAST_FS: &str = concat!("#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_scene;
@@ -3095,5 +3090,10 @@ mod vk_tests {
         let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
         assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
         translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor on Metal");
+        // The bloom passes: a triangle from the vertex index, the chain's uniforms in the FS block.
+        for fs in [super::gl::POST_DOWN_FS, super::gl::POST_UP_FS, super::gl::POST_LAST_FS] {
+            let t = translate(super::gl::POST_VS, fs).expect("a bloom pass");
+            assert!(t.blocks[FS_BLOCK].get("u_texel").is_some() || t.blocks[FS_BLOCK].get("u_strength").is_some());
+        }
     }
 }

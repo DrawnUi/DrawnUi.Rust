@@ -247,7 +247,8 @@ fn preprocess(src: &str) -> String {
                 continue;
             }
         }
-        out.push_str(line);
+        // GL ES names the vertex's index gl_VertexID, Vulkan GLSL gl_VertexIndex.
+        out.push_str(&line.replace("gl_VertexID", "gl_VertexIndex"));
         out.push('\n');
     }
     out
