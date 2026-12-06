@@ -141,7 +141,7 @@ impl Particles3D {
             // a column on the middle of the scene's floor, a fifth as wide as the scene
             let c = (lo + hi) * 0.5;
             let r = size.x.max(size.z).max(1e-3) * 0.1;
-            let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3) * if self.kind == ParticleKind::Fire { 0.8 } else { 1.5 };
+            let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3) * if self.kind == ParticleKind::Fire { 1.6 } else { 1.5 };
             return (Vec3::new(c.x - r, lo.y, c.z - r), Vec3::new(c.x + r, lo.y + height, c.z + r));
         }
         let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3);
@@ -155,8 +155,9 @@ impl Particles3D {
             ParticleKind::Snow => (self.size.unwrap_or(span.x.max(span.z) / 160.0), self.speed.unwrap_or(span.y / 9.0)),
             ParticleKind::Rain => (self.size.unwrap_or(span.y / 14.0), self.speed.unwrap_or(span.y / 0.8)),
             ParticleKind::Confetti => (self.size.unwrap_or(span.x.max(span.z) / 60.0), self.speed.unwrap_or(span.y / 6.0)),
-            // a flame climbs its column in about a second, a puff in four
-            ParticleKind::Fire => (self.size.unwrap_or(span.x.max(span.z) * 0.7), self.speed.unwrap_or(span.y / 1.1)),
+            // a fire's life takes about two seconds: a short flame (its first fifth), then smoke rising
+            // high; a smoke puff climbs its column in four
+            ParticleKind::Fire => (self.size.unwrap_or(span.x.max(span.z) * 0.7), self.speed.unwrap_or(span.y / 2.2)),
             ParticleKind::Smoke => (self.size.unwrap_or(span.x.max(span.z) * 0.8), self.speed.unwrap_or(span.y / 4.0)),
         }
     }
@@ -203,16 +204,18 @@ half4 main(float2 fragCoord) {
         // fire and smoke: born on the floor of the box, rising (life 0 to 1), carried by the wind;
         // a flame narrows and shrinks, then (fire's top, all of smoke) a puff spreads and grows
         float life = fall;
-        float puff = kind > 3.5 ? 1.0 : smoothstep(0.35, 0.6, life);
+        float puff = kind > 3.5 ? 1.0 : smoothstep(0.15, 0.3, life);
         // a flame starts anywhere on a round hearth and leans in to a tip
-        float spread = mix(max(1.0 - 1.7 * life, 0.12), 0.3 + 1.2 * life, puff);
+        // fire's smoke spreads wider than a smoke column as it rises high
+        float grow = kind > 3.5 ? 1.0 : 2.0;
+        float spread = mix(max(1.0 - 3.8 * life, 0.12), 0.3 + 1.2 * grow * life, puff);
         float ang = hash(id + 0.17) * 6.2832;
         float2 off = float2(cos(ang), sin(ang)) * sqrt(hash(id + 0.53)) * 0.5 * iParticleBox.xz * spread;
         float2 drift = iParticleMotion.yz * life * iParticleBox.y / max(iParticleMotion.x, 1e-3)
             + iParticleMotion.w * life * float2(sin(t * 1.7 + h * 6.2832), cos(t * 1.3 + k * 6.2832));
         float2 xz = iParticleLow.xz + iParticleBox.xz * 0.5 + off + drift;
         at = float3(xz.x, iParticleLow.y + life * iParticleBox.y, xz.y);
-        p *= mix(1.0 - 0.6 * life, 0.4 + 1.6 * life, puff);
+        p *= mix(1.0 - 1.35 * life, 0.4 + 1.6 * mix(1.0, 1.5, grow - 1.0) * life, puff);
     }
     // the corner, spread across the camera's view (a flake) or along the fall (a drop)
     return half4(at + iParticleRight * p.x - iParticleUp * p.y, 0.0);
@@ -245,13 +248,15 @@ half4 main(float2 fragCoord) {
     float kind = iParticleLook.y;
     if (kind > 2.5) {
         // fire and smoke: a soft round puff, in as it is born, out as it reaches the top; fire's
-        // smoke is thinner than its flame
+        // smoke is thinner than its flame and thins on as it rises
         float life = fall;
-        float puff = kind > 3.5 ? 1.0 : smoothstep(0.35, 0.6, life);
+        float smoke = kind > 3.5 ? 1.0 : 0.0;
+        float puff = kind > 3.5 ? 1.0 : smoothstep(0.15, 0.3, life);
         float soft = 1.0 - smoothstep(0.0, 1.0, length(p));
-        float flame = kind > 3.5 ? 1.0 : 1.0 - 0.55 * smoothstep(0.15, 0.45, life);
-        return half4(iParticleLook.x * soft * soft * flame * mix(1.0, 0.55, kind > 3.5 ? 0.0 : puff)
-            * smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.55, 1.0, life)));
+        float flame = kind > 3.5 ? 1.0 : 1.0 - 0.55 * smoothstep(0.07, 0.2, life);
+        float thin = mix(mix(1.0, 0.45, puff) * (1.0 - 0.6 * smoothstep(0.25, 0.8, life)), 1.0, smoke);
+        return half4(iParticleLook.x * soft * soft * flame * thin
+            * smoothstep(0.0, mix(0.04, 0.08, smoke), life) * (1.0 - smoothstep(mix(0.75, 0.55, smoke), 1.0, life)));
     }
     // a flake: round, soft at its rim; a streak: soft across, thinning toward both ends;
     // confetti: a strip with crisp edges
@@ -299,12 +304,12 @@ half4 main(float2 fragCoord) {
     float h = hash(id);
     float k = hash(id.yx + 0.31);
     float life = fract(h + iTime * (iParticleVary.x + iParticleVary.y * k) * iParticleMotion.x / iParticleBox.y);
-    half3 c = mix(half3(1.0, 0.92, 0.6), half3(1.0, 0.55, 0.12), smoothstep(0.05, 0.35, life));
-    c = mix(c, half3(0.7, 0.12, 0.03), smoothstep(0.2, 0.45, life));
+    half3 c = mix(half3(1.0, 0.92, 0.6), half3(1.0, 0.55, 0.12), smoothstep(0.02, 0.15, life));
+    c = mix(c, half3(0.7, 0.12, 0.03), smoothstep(0.09, 0.2, life));
     float heart = 1.0 - 0.35 * smoothstep(0.0, 1.0, length(p));
     // then thin grey smoke
-    float smoke = smoothstep(0.35, 0.6, life);
-    return half4(mix(c * heart, half3(0.30 + 0.08 * k), smoke), 1.0);
+    float smoke = smoothstep(0.15, 0.3, life);
+    return half4(mix(c * heart, half3(0.46 + 0.1 * k), smoke), 1.0);
 }";
 
 /// The particles made ready for a control: their scene (rebuilt when count, look or size change),
