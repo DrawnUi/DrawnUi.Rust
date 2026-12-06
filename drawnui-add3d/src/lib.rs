@@ -332,6 +332,11 @@ pub struct SkiaModel3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
+    /// Something it draws changed since its last render (`redraw`): a still model otherwise shows
+    /// `kept` again when its parent repaints, without a 3D pass.
+    stale: Cell<bool>,
+    /// The last render, with what it was made for (`Kept`).
+    kept: RefCell<Option<(Kept, drawnui::skia::Image)>>,
     /// Redraws it once those programs are built.
     waker: Option<drawnui::Waker>,
     /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
@@ -474,6 +479,8 @@ impl SkiaModel3D {
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
+            stale: Cell::new(true),
+            kept: RefCell::new(None),
             waker: None,
             app_lights: None,
             prefetch_queued: false,
@@ -722,7 +729,7 @@ impl SkiaModel3D {
         let done: scene::UrlDone = Box::new(move |cx, read| {
             if let Some(mut me) = cx.find_mut::<SkiaModel3D>(id) {
                 me.control_mut().loaded(read);
-                me.mark(Dirty::DRAW_APPLY);
+                redraw(&mut me, Dirty::DRAW_APPLY);
             }
         });
         match scene::load_url(cx, &url, done) {
@@ -761,6 +768,7 @@ impl SkiaModel3D {
         let revision = cx.lights_revision();
         if seen != revision {
             self.app_lights = Some(revision);
+            self.stale.set(true);
             self.shaders.set_lights(cx.lights());
         }
     }
@@ -977,7 +985,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         let model = me.control_mut();
         let keep = model.wants_frames();
         model.ticking = keep;
-        me.mark(Dirty::DRAW);
+        redraw(me, Dirty::DRAW);
         FrameTick { keep, state_touched: touched }
     })
     .unwrap_or_default()
@@ -998,7 +1006,36 @@ fn prefetch_cost_ms(size: ISize) -> f32 {
     1.0 + (size.width * size.height) as f32 / 30_000.0
 }
 
+/// What a kept render was made for: pixels, scale, the GPU context's epoch and the smoothing.
+type Kept = (ISize, u32, u32, u32);
+
+/// Marks the model for a new frame; a frame that draws it again renders it (`SkiaModel3D::image`).
+fn redraw(me: &mut Mut<'_, SkiaModel3D>, dirty: Dirty) {
+    if dirty.contains(Dirty::DRAW) {
+        me.stale.set(true);
+    }
+    me.mark(dirty);
+}
+
 impl SkiaModel3D {
+    /// The scene at `size` pixels: the last render again while nothing it draws changed (a still
+    /// model under a parent that repaints), else a new one.
+    fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
+        let kept: Kept = (size, scale.to_bits(), gpu.epoch(), antialias_samples(self.antialias));
+        if !self.stale.get()
+            && let Some((made, image)) = &*self.kept.borrow()
+            && *made == kept
+        {
+            return Some(image.clone());
+        }
+        // Dropped first: a snapshot still held would make the next draw copy the target.
+        self.kept.take();
+        self.stale.set(false);
+        let image = self.render(gpu, size, scale)?;
+        *self.kept.borrow_mut() = Some((kept, image.clone()));
+        Some(image)
+    }
+
     /// The scene at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
     fn render(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
         if size.width <= 0 || size.height <= 0 {
@@ -1105,6 +1142,7 @@ impl Control for SkiaModel3D {
         // until a frame leaves nothing out. Without this a still model that was left out twice
         // was never asked for again, and stood empty until something else redrew it.
         if self.left_out.take() {
+            self.stale.set(true);
             if let Some(waker) = &self.waker {
                 waker.invalidate(self.id, Dirty::DRAW);
             }
@@ -1127,7 +1165,7 @@ impl Control for SkiaModel3D {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.render(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.image(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
@@ -1141,6 +1179,7 @@ impl Control for SkiaModel3D {
         if let Some(kind) = pointer.filter(|_| self.shaders.reads_mouse(self.materials.iter())) {
             let rect = cx.base().rect;
             self.ask(kind, cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
+            self.stale.set(true);
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
@@ -1254,6 +1293,7 @@ impl Control for SkiaModel3D {
             _ => Handled::No,
         };
         if handled != Handled::No || self.glide.is_some() {
+            self.stale.set(true);
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
@@ -1269,7 +1309,7 @@ impl Control for SkiaModel3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.render(gpu, size, scale) else { return };
+        let Some(image) = self.image(gpu, size, scale) else { return };
         canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
     }
 }
@@ -1840,7 +1880,7 @@ pub trait Model3DSet {
 fn set_slot(me: &mut Mut<'_, SkiaModel3D>, slot: Slot, sksl: Option<&str>) {
     me.control_mut().shaders.set_slot(slot, sksl);
     // APPLY: the frame loop starts or stops with `iTime`.
-    me.mark(Dirty::DRAW_APPLY);
+    redraw(me, Dirty::DRAW_APPLY);
 }
 
 fn set_material_slot(me: &mut Mut<'_, SkiaModel3D>, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
@@ -1848,30 +1888,30 @@ fn set_material_slot(me: &mut Mut<'_, SkiaModel3D>, material: &str, slot: Slot, 
     let Some(i) = model.material_named(material) else { return false };
     model.materials[i].shaders.0[slot as usize] = sksl.map(Rc::from);
     model.shaders.changed();
-    me.mark(Dirty::DRAW_APPLY);
+    redraw(me, Dirty::DRAW_APPLY);
     true
 }
 
 impl Model3DSet for Mut<'_, SkiaModel3D> {
     fn set_look(&mut self, look: Look) {
         self.control_mut().look = look;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_outline(&mut self, width: f32, color: Color) {
         self.control_mut().outline = (width.max(0.0), color);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_particles(&mut self, particles: Option<Particles3D>) {
         self.control_mut().set_particles(particles);
         // APPLY: the frame loop starts or stops with their fall.
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_camera(&mut self, camera: Option<Camera3D>) {
@@ -1882,7 +1922,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
                 (model.fling_speed, model.glide) = ((0.0, 0.0), None);
             }
             model.app_camera = camera;
-            self.mark(Dirty::DRAW);
+            redraw(self, Dirty::DRAW);
         }
     }
 
@@ -1908,7 +1948,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_playing(&mut self, on: bool) {
         self.control_mut().player.playing = on;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_speed(&mut self, speed: f32) {
@@ -1921,12 +1961,12 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         (model.home.0, model.home.1) = (yaw, pitch);
         model.glide = None;
         // APPLY: a view-changed handler hears it.
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_auto_rotate(&mut self, degrees_per_second: f32) {
         self.control_mut().auto_rotate = degrees_per_second;
-        self.mark(Dirty::APPLY);
+        redraw(self, Dirty::APPLY);
     }
 
     fn set_node_visible(&mut self, name: &str, visible: bool) -> bool {
@@ -1958,7 +1998,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].color = color.map(linear);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1966,7 +2006,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].hidden = !visible;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1974,7 +2014,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].roughness = roughness.map(|r| r.clamp(0.0, 1.0));
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1982,13 +2022,13 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].image = image;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
     fn set_antialias(&mut self, on: bool) {
         self.control_mut().antialias = Some(on);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_glow_shader(&mut self, sksl: Option<&str>) {
@@ -2033,22 +2073,22 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_shader_size(&mut self, width: f32, height: f32) {
         self.control_mut().shaders.size = (width, height);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_lights(&mut self, lights: &[Light]) {
         self.control_mut().shaders.set_lights(lights);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shader_uniform(&mut self, name: &str, values: &[f32]) {
         self.control_mut().shaders.set_uniform(name, values);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shader_image(&mut self, name: &str, image: Option<Texture3D>) {
         self.control_mut().shaders.set_image(name, image);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_zoom(&mut self, zoom: f32) {
@@ -2056,12 +2096,12 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         model.zoom = zoom.max(0.05);
         model.home.2 = model.zoom;
         model.glide = None;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn reset_view(&mut self) {
         self.control_mut().start_glide();
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_pinch_zoom(&mut self, on: bool) {
@@ -2106,7 +2146,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         model.source = Some(url.to_owned());
         model.load_state = LoadState3D::Loading;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 }
 
@@ -2114,7 +2154,7 @@ fn with_animation(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut
     let model = me.control_mut();
     let Some(animation) = model.animation_named(name) else { return false };
     f(&mut model.player, animation);
-    me.mark(Dirty::DRAW_APPLY);
+    redraw(me, Dirty::DRAW_APPLY);
     true
 }
 
@@ -2122,7 +2162,7 @@ fn with_node(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut Node
     let model = me.control_mut();
     let Some(i) = model.node_named(name) else { return false };
     f(&mut model.nodes[i]);
-    me.mark(Dirty::DRAW);
+    redraw(me, Dirty::DRAW);
     true
 }
 
