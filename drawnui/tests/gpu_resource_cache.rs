@@ -15,4 +15,6 @@ fn the_budget_is_three_screens_by_default_and_follows_the_setting() {
     assert_eq!(drawnui::resolve_gpu_resource_cache_bytes(1080 * 2400), 64 << 20);
     drawnui::set_gpu_resource_cache_bytes(-5);
     assert_eq!(drawnui::gpu_resource_cache_bytes(), -1, "below -1 is auto");
+    // The automatic budget is native's: the browser keeps Skia's own default.
+    assert_eq!((drawnui::auto_budget_screens(false), drawnui::auto_budget_screens(true)), (3, 0));
 }

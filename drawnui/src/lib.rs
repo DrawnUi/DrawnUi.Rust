@@ -547,7 +547,8 @@ static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// GPU memory Skia may keep for uploaded pictures, caches and other GPU resources (its resource
 /// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 3 screens of 4-byte
-/// pixels (screen area x 12, as DrawnUI for .NET); 0: Skia's own default
+/// pixels (screen area x 12, as DrawnUI for .NET) on native platforms, Skia's own default in the
+/// browser; 0: Skia's own default
 /// (256 MB); above 0: that many bytes. The screen is the largest area the app can draw in: the
 /// monitor the window is on, the browser's screen, a phone's screen without its system bars. Every
 /// GPU host applies it at its next frame, and again when that changes (another monitor).
@@ -565,8 +566,15 @@ pub fn gpu_resource_cache_bytes() -> i64 {
 pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
     match gpu_resource_cache_bytes() {
         setting if setting >= 0 => setting as u64,
-        _ => screen_pixels * 4 * 3,
+        _ => screen_pixels * 4 * auto_budget_screens(cfg!(target_os = "emscripten")),
     }
+}
+
+/// Screens of 4-byte pixels the automatic budget gives: 3 on every native platform; 0 in the
+/// browser, which keeps Skia's own default (as DrawnUI for .NET, whose budget is Android's).
+#[doc(hidden)]
+pub fn auto_budget_screens(browser: bool) -> u64 {
+    if browser { 0 } else { 3 }
 }
 
 /// The host tells the largest area the app can draw in, pixels: the monitor on the desktop, the
