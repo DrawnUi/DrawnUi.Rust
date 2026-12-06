@@ -1,4 +1,4 @@
-//! Snow, rain and confetti (`particles` on `SkiaModel3D` and `SkiaScene3D`): many small shapes falling
+//! Snow, rain, confetti, fire and smoke (`particles` on `SkiaModel3D` and `SkiaScene3D`): many small shapes falling
 //! through a box, placed every frame on the GPU from time alone, as games do weather. One mesh
 //! holds them all (`Mesh3D::particles`), one quad each, known by its texture coordinate; a movement
 //! slot places it (fall, wind, sway, wrapping inside the box) and turns it to the camera (a flake)
@@ -24,9 +24,20 @@ pub enum ParticleKind {
     Rain,
     /// Strips of colored paper fluttering down, flipping and spinning.
     Confetti,
+    /// Flames rising from the bottom of the box, turning to smoke near its top.
+    Fire,
+    /// Puffs rising from the bottom of the box, growing and thinning out.
+    Smoke,
 }
 
-/// Snow, rain or confetti over a 3D control (`particles`): how many, where, how fast, the wind.
+impl ParticleKind {
+    /// Rises from the bottom of its box (fire, smoke) instead of falling through it.
+    fn rises(self) -> bool {
+        matches!(self, ParticleKind::Fire | ParticleKind::Smoke)
+    }
+}
+
+/// Snow, rain, confetti, fire or smoke over a 3D control (`particles`): how many, where, how fast, the wind.
 ///
 /// ```ignore
 /// SkiaModel3D::from_url("assets/city.glb").particles(Particles3D::snow(4000).wind(20.0, 0.0))
@@ -63,7 +74,19 @@ impl Particles3D {
         Particles3D { kind: ParticleKind::Confetti, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 1.0 }
     }
 
-    /// The box they fall through, lowest corner and highest; they come in at the top and wrap
+    /// `count` flames rising from the bottom of the box (its area), narrowing as they climb and
+    /// turning to dark smoke near the top. The flames glow: they stay bright in the dark.
+    pub fn fire(count: u32) -> Particles3D {
+        Particles3D { kind: ParticleKind::Fire, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 0.9 }
+    }
+
+    /// `count` puffs of grey smoke rising from the bottom of the box (its area), growing and
+    /// thinning out; `color` tints them.
+    pub fn smoke(count: u32) -> Particles3D {
+        Particles3D { kind: ParticleKind::Smoke, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::from_rgb(150, 150, 155), opacity: 0.45 }
+    }
+
+    /// The box they fall through (fire and smoke: rise in, from the footprint of its bottom), lowest corner and highest; they come in at the top and wrap
     /// around its sides.
     pub fn area(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
         self.area = Some((min, max));
@@ -114,6 +137,13 @@ impl Particles3D {
         }
         let (lo, hi) = bounds;
         let size = hi - lo;
+        if self.kind.rises() {
+            // a column on the middle of the scene's floor, a fifth as wide as the scene
+            let c = (lo + hi) * 0.5;
+            let r = size.x.max(size.z).max(1e-3) * 0.1;
+            let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3) * if self.kind == ParticleKind::Fire { 0.8 } else { 1.5 };
+            return (Vec3::new(c.x - r, lo.y, c.z - r), Vec3::new(c.x + r, lo.y + height, c.z + r));
+        }
         let height = size.y.max(size.x.max(size.z) * 0.5).max(1e-3);
         (lo, Vec3::new(hi.x, lo.y + height * 1.25, hi.z))
     }
@@ -125,6 +155,9 @@ impl Particles3D {
             ParticleKind::Snow => (self.size.unwrap_or(span.x.max(span.z) / 160.0), self.speed.unwrap_or(span.y / 9.0)),
             ParticleKind::Rain => (self.size.unwrap_or(span.y / 14.0), self.speed.unwrap_or(span.y / 0.8)),
             ParticleKind::Confetti => (self.size.unwrap_or(span.x.max(span.z) / 60.0), self.speed.unwrap_or(span.y / 6.0)),
+            // a flame climbs its column in about a second, a puff in four
+            ParticleKind::Fire => (self.size.unwrap_or(span.x.max(span.z) * 0.7), self.speed.unwrap_or(span.y / 1.1)),
+            ParticleKind::Smoke => (self.size.unwrap_or(span.x.max(span.z) * 0.8), self.speed.unwrap_or(span.y / 4.0)),
         }
     }
 }
@@ -148,7 +181,8 @@ half4 main(float2 fragCoord) {
     float2 p = (fract(cell) - 0.5) / 0.45;
     float h = hash(id);
     float k = hash(id.yx + 0.31);
-    if (iParticleLook.y > 1.5) {
+    float kind = iParticleLook.y;
+    if (kind > 1.5 && kind < 2.5) {
         // confetti: the strip flips about its length and spins in view
         float flip = iTime * (3.0 + 5.0 * hash(id + 0.71)) + h * 6.2832;
         float spin = iTime * (0.6 + 1.6 * k) * (k > 0.5 ? 1.0 : -1.0) + k * 6.2832;
@@ -161,6 +195,21 @@ half4 main(float2 fragCoord) {
     float sz = t * iParticleMotion.z + iParticleMotion.w * cos(t * 1.3 + k * 6.2832);
     float3 at = iParticleLow + float3(fract(hash(id + 0.17) + sx / iParticleBox.x) * iParticleBox.x, (1.0 - fall) * iParticleBox.y,
         fract(hash(id + 0.53) + sz / iParticleBox.z) * iParticleBox.z);
+    if (kind > 2.5) {
+        // fire and smoke: born on the floor of the box, rising (life 0 to 1), carried by the wind;
+        // a flame narrows and shrinks, then (fire's top, all of smoke) a puff spreads and grows
+        float life = fall;
+        float puff = kind > 3.5 ? 1.0 : smoothstep(0.35, 0.6, life);
+        // a flame starts anywhere on a round hearth and leans in to a tip
+        float spread = mix(max(1.0 - 1.7 * life, 0.12), 0.3 + 1.2 * life, puff);
+        float ang = hash(id + 0.17) * 6.2832;
+        float2 off = float2(cos(ang), sin(ang)) * sqrt(hash(id + 0.53)) * 0.5 * iParticleBox.xz * spread;
+        float2 drift = iParticleMotion.yz * life * iParticleBox.y / max(iParticleMotion.x, 1e-3)
+            + iParticleMotion.w * life * float2(sin(t * 1.7 + h * 6.2832), cos(t * 1.3 + k * 6.2832));
+        float2 xz = iParticleLow.xz + iParticleBox.xz * 0.5 + off + drift;
+        at = float3(xz.x, iParticleLow.y + life * iParticleBox.y, xz.y);
+        p *= mix(1.0 - 0.6 * life, 0.4 + 1.6 * life, puff);
+    }
     // the corner, spread across the camera's view (a flake) or along the fall (a drop)
     return half4(at + iParticleRight * p.x - iParticleUp * p.y, 0.0);
 }";
@@ -189,30 +238,72 @@ half4 main(float2 fragCoord) {
     float ex = fract(hash(id + 0.17) + sx / iParticleBox.x);
     float ez = fract(hash(id + 0.53) + sz / iParticleBox.z);
     float edge = min(min(ex, 1.0 - ex), min(ez, 1.0 - ez));
+    float kind = iParticleLook.y;
+    if (kind > 2.5) {
+        // fire and smoke: a soft round puff, in as it is born, out as it reaches the top; fire's
+        // smoke is thinner than its flame
+        float life = fall;
+        float puff = kind > 3.5 ? 1.0 : smoothstep(0.35, 0.6, life);
+        float soft = 1.0 - smoothstep(0.0, 1.0, length(p));
+        float flame = kind > 3.5 ? 1.0 : 1.0 - 0.55 * smoothstep(0.15, 0.45, life);
+        return half4(iParticleLook.x * soft * soft * flame * mix(1.0, 0.55, kind > 3.5 ? 0.0 : puff)
+            * smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.55, 1.0, life)));
+    }
     // a flake: round, soft at its rim; a streak: soft across, thinning toward both ends;
     // confetti: a strip with crisp edges
-    float shape = iParticleLook.y > 1.5 ? 1.0 - smoothstep(0.85, 1.0, max(abs(p.x), abs(p.y)))
-        : iParticleLook.y > 0.5 ? (1.0 - smoothstep(0.2, 1.0, abs(p.x))) * (1.0 - smoothstep(0.3, 1.0, abs(p.y)))
+    float shape = kind > 1.5 ? 1.0 - smoothstep(0.85, 1.0, max(abs(p.x), abs(p.y)))
+        : kind > 0.5 ? (1.0 - smoothstep(0.2, 1.0, abs(p.x))) * (1.0 - smoothstep(0.3, 1.0, abs(p.y)))
         : 1.0 - smoothstep(0.35, 1.0, length(p));
     float a = iParticleLook.x * shape * smoothstep(0.0, 0.05, fall) * (1.0 - smoothstep(0.9, 1.0, fall)) * smoothstep(0.0, 0.03, edge);
     return half4(a);
 }";
 
-/// The slot that colors confetti: one of five bright colors per strip, darker while it turns its
-/// edge to the viewer.
+/// The slot that colors confetti (one of five bright colors per strip, darker while it turns its
+/// edge to the viewer) and fire (no light of its own while a flame, the glow slot gives it; dark
+/// smoke after).
 const COLOR: &str = "
 uniform float iTime;
 uniform float2 iResolution;
+uniform float3 iParticleBox;
+uniform float4 iParticleMotion;
 uniform float3 iParticleVary;
+uniform float2 iParticleLook;
 float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 half4 main(float2 fragCoord) {
     float2 id = (floor(fragCoord / iResolution * iParticleVary.z) + 0.5) / iParticleVary.z;
     float h = hash(id);
+    if (iParticleLook.y > 2.5) {
+        float k = hash(id.yx + 0.31);
+        float life = fract(h + iTime * (iParticleVary.x + iParticleVary.y * k) * iParticleMotion.x / iParticleBox.y);
+        return half4(half3(0.30 + 0.08 * k) * smoothstep(0.35, 0.6, life), 1.0);
+    }
     float flip = iTime * (3.0 + 5.0 * hash(id + 0.71)) + h * 6.2832;
     float n = floor(hash(id + 0.91) * 5.0);
     half3 c = n < 1.0 ? half3(1.0, 0.39, 0.52) : n < 2.0 ? half3(1.0, 0.77, 0.24) : n < 3.0 ? half3(0.30, 0.79, 0.55)
         : n < 4.0 ? half3(0.36, 0.55, 1.0) : half3(0.70, 0.40, 1.0);
     return half4(c * (0.55 + 0.45 * abs(cos(flip))), 1.0);
+}";
+
+/// The slot that lights a flame: white-yellow at its birth, orange, then deep red as it becomes
+/// smoke; brighter at its heart. Added after the scene's light and tone, so fire glows in the dark.
+const GLOW: &str = "
+uniform float iTime;
+uniform float2 iResolution;
+uniform float3 iParticleBox;
+uniform float4 iParticleMotion;
+uniform float3 iParticleVary;
+float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+half4 main(float2 fragCoord) {
+    float2 cell = fragCoord / iResolution * iParticleVary.z;
+    float2 id = (floor(cell) + 0.5) / iParticleVary.z;
+    float2 p = (fract(cell) - 0.5) / 0.45;
+    float h = hash(id);
+    float k = hash(id.yx + 0.31);
+    float life = fract(h + iTime * (iParticleVary.x + iParticleVary.y * k) * iParticleMotion.x / iParticleBox.y);
+    half3 c = mix(half3(1.0, 0.92, 0.6), half3(1.0, 0.55, 0.12), smoothstep(0.05, 0.35, life));
+    c = mix(c, half3(0.7, 0.12, 0.03), smoothstep(0.2, 0.45, life));
+    float heart = 1.0 - 0.35 * smoothstep(0.0, 1.0, length(p));
+    return half4(c * heart * (1.0 - smoothstep(0.35, 0.6, life)), 1.0);
 }";
 
 /// The particles made ready for a control: their scene (rebuilt when count, look or size change),
@@ -264,8 +355,11 @@ pub(super) fn materials(kind: ParticleKind) -> Vec<MaterialOverride> {
     let mut m = MaterialOverride::default();
     m.shaders.0[Slot::Movement as usize] = Some(Rc::from(MOVE));
     m.shaders.0[Slot::Alpha as usize] = Some(Rc::from(FADE));
-    if kind == ParticleKind::Confetti {
+    if matches!(kind, ParticleKind::Confetti | ParticleKind::Fire) {
         m.shaders.0[Slot::Color as usize] = Some(Rc::from(COLOR));
+    }
+    if kind == ParticleKind::Fire {
+        m.shaders.0[Slot::Glow as usize] = Some(Rc::from(GLOW));
     }
     m.own_slots = true;
     vec![m]
@@ -284,13 +378,15 @@ impl Particles3D {
             ParticleKind::Snow => ([0.6, 0.8], size * 4.0),
             ParticleKind::Rain => ([0.9, 0.2], 0.0),
             ParticleKind::Confetti => ([0.7, 0.6], size * 3.0),
+            ParticleKind::Fire => ([0.8, 0.4], size * 0.15),
+            ParticleKind::Smoke => ([0.7, 0.6], size * 0.3),
         };
         let uniforms = [
             ("iParticleLow", [lo.x, lo.y, lo.z, 0.0], 3),
             ("iParticleBox", [box_.x, box_.y, box_.z, 0.0], 3),
             ("iParticleMotion", [speed, self.wind[0], self.wind[1], sway], 4),
             ("iParticleVary", [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
-            ("iParticleLook", [self.opacity, match self.kind { ParticleKind::Snow => 0.0, ParticleKind::Rain => 1.0, ParticleKind::Confetti => 2.0 }, 0.0, 0.0], 2),
+            ("iParticleLook", [self.opacity, self.kind as u8 as f32, 0.0, 0.0], 2),
             ("iParticleRight", [0.0; 4], 3),
             ("iParticleUp", [0.0; 4], 3),
         ];
@@ -298,6 +394,7 @@ impl Particles3D {
             ParticleKind::Snow => ((size * 0.5, size * 0.5), None),
             ParticleKind::Rain => ((size * 0.04, size * 0.5), Some(Vec3::new(self.wind[0], -speed, self.wind[1]).normalize_or(Vec3::NEG_Y))),
             ParticleKind::Confetti => ((size * 0.5, size * 0.22), None),
+            ParticleKind::Fire | ParticleKind::Smoke => ((size * 0.5, size * 0.5), None),
         };
         if let Some(mut old) = old
             && old.key == key
@@ -373,6 +470,21 @@ mod tests {
         // a strip, wider than tall, facing the camera
         c.face(Mat4::IDENTITY);
         assert!(c.uniforms[5].1[0] > c.uniforms[6].1[1] * 2.0);
+    }
+
+    #[test]
+    fn fire_rises_from_a_column_on_the_floor_and_glows() {
+        let bounds = (Vec3::ZERO, Vec3::new(100.0, 50.0, 100.0));
+        let f = Particles3D::fire(10).build(bounds, None);
+        // a column a fifth of the scene wide, on its floor, in the middle
+        assert_eq!(f.uniforms[0].1[..3], [40.0, 0.0, 40.0]);
+        assert_eq!(f.uniforms[1].1[0], 20.0);
+        assert_eq!(f.uniforms[4].1[1], ParticleKind::Fire as u8 as f32);
+        let m = &f.materials[0].shaders.0;
+        assert!(m[Slot::Glow as usize].is_some() && m[Slot::Color as usize].is_some());
+        // smoke keeps its own color: no color slot, no glow
+        let s = &materials(ParticleKind::Smoke)[0].shaders.0;
+        assert!(s[Slot::Glow as usize].is_none() && s[Slot::Color as usize].is_none());
     }
 
     #[test]

@@ -2208,8 +2208,8 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                     }),
                 )),
                 // The weather over the field: one radio group of its own.
-                SkiaLayout::wrap().spacing(8).horizontal_options(LayoutOptions::Start).accessibility_role(Aria::RADIO_GROUP).accessibility_label("Weather").children(
-                    ["Clear", "Snow", "Rain", "Confetti"].into_iter().enumerate().map(|(i, caption)| {
+                SkiaLayout::wrap().spacing(8).horizontal_options(LayoutOptions::Start).accessibility_role(Aria::RADIO_GROUP).accessibility_label("Over the field").children(
+                    ["Clear", "Snow", "Rain", "Confetti", "Campfire"].into_iter().enumerate().map(|(i, caption)| {
                         choice(caption, Some(90.0), move |app| app.mobs_weather == i).on_tapped(move |_me, app: &mut App, cx| {
                             app.mobs_weather = i;
                             if let Some(mut field) = cx.get_mut(app.field) {
@@ -2217,6 +2217,8 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                                     1 => Some(Particles3D::snow(1500).wind(-12.0, 0.0)),
                                     2 => Some(Particles3D::rain(2500).wind(-60.0, 0.0)),
                                     3 => Some(Particles3D::confetti(700).wind(-8.0, 0.0)),
+                                    // on the middle of the ground band, the mobs walking through it
+                                    4 => Some(Particles3D::fire(400).area([478.0, 0.0, 218.0], [522.0, 150.0, 242.0]).wind(-10.0, 0.0)),
                                     _ => None,
                                 });
                             }
