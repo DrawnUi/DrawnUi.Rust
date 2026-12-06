@@ -292,6 +292,30 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     ))
 }
 
+/// Every combination of slots the Slots screen draws with, for `prepare_shaders`: each one is a
+/// program of its own, and building them while the first screen lays out keeps the compile off the
+/// first frames. Kept beside the page above: a tile with a new combination belongs here too.
+pub(crate) fn warmup_sets() -> Vec<ShaderSet> {
+    let set = ShaderSet::new;
+    vec![
+        set().glow(GLOW),
+        set().glow(LEVEL),
+        set().color(IMAGE),
+        set().color(CHECKER),
+        set().normal(BUMPS),
+        set().movement(WAVE),
+        set().color(CHECKER).alpha(STRIPES),
+        set().color(CHECKER).glow(RIM),
+        set().color(HEIGHT),
+        set().movement(BOUNCE).color(TAP_SPOT),
+        set().color(PER_PART),
+        set().color(TINT),
+        // The per-material glows of `start`, over the control's own slots.
+        set().color(CHECKER).glow(GLOW),
+        set().normal(BUMPS).glow(GLOW),
+    ]
+}
+
 /// Starts the 2D effects' time and puts the per-material glow and the field's objects in place.
 pub(crate) fn start(cx: &mut Cx, app: &App) {
     for &effect in &app.effects {
