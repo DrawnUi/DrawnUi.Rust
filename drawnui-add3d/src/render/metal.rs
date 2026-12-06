@@ -70,6 +70,14 @@ struct At {
     fs: Option<vk_glsl::Member>,
 }
 
+impl At {
+    /// Whether either stage declares the uniform: what it takes to work the values out is skipped
+    /// where neither does, and a shadow or a pick program declares few of them.
+    fn used(&self) -> bool {
+        self.vs.is_some() || self.fs.is_some()
+    }
+}
+
 /// GL-style values into one uniform, in whichever stages declare it.
 fn put(vs: &mut [u8], fs: &mut [u8], at: &At, values: &[f32]) {
     if let Some(m) = &at.vs {
@@ -960,19 +968,28 @@ impl Staging {
         Staging { bytes: vec![0; 64 * 1024], used: 0 }
     }
 
-    /// `count` zeroed bytes at the next offset a uniform block may start at; their offset.
-    fn push(&mut self, count: usize) -> usize {
+    /// `count` bytes at the next offset a uniform block may start at, with the gap before them
+    /// zeroed and themselves left as they were; their offset. For what is written over whole.
+    fn reserve(&mut self, count: usize) -> usize {
         let at = self.used.div_ceil(ALIGN) * ALIGN;
         if at + count > self.bytes.len() {
             self.bytes.resize((self.bytes.len() * 2).max(at + count), 0);
         }
-        self.bytes[self.used..at + count].fill(0);
+        self.bytes[self.used..at].fill(0);
         self.used = at + count;
         at
     }
 
+    /// `count` zeroed bytes at the next offset a uniform block may start at; their offset. For a
+    /// block written member by member, where what no member covers must read as zero.
+    fn push(&mut self, count: usize) -> usize {
+        let at = self.reserve(count);
+        self.bytes[at..at + count].fill(0);
+        at
+    }
+
     fn push_bytes(&mut self, data: &[u8]) -> usize {
-        let at = self.push(data.len());
+        let at = self.reserve(data.len());
         self.bytes[at..at + data.len()].copy_from_slice(data);
         at
     }
@@ -1225,9 +1242,13 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let mut staging = Staging::new();
         let mut draws: Vec<DrawCall> = Vec::new();
         let mut textures: Vec<(&Texture, &Retained<ProtocolObject<dyn MTLSamplerState>>)> = Vec::new();
-        // The joints of unskinned draws: identities at 0.
+        // The joints of unskinned draws: identities at 0. The block is bound whole whatever the
+        // mesh needs, so it is this long even where the shader reads none of it.
         let identity = Mat4::IDENTITY.to_cols_array();
-        let no_joints = staging.push_bytes(bytes(&vec![identity; MAX_JOINTS]));
+        let no_joints = staging.reserve(MAX_JOINTS * 64);
+        for j in 0..MAX_JOINTS {
+            staging.bytes[no_joints + j * 64..no_joints + (j + 1) * 64].copy_from_slice(bytes(&identity));
+        }
         let mut surfaces: Vec<(u32, usize, usize)> = Vec::new();
 
         for (v, view) in views.iter().enumerate() {
@@ -1271,12 +1292,21 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if joints_at.is_none() {
                             joints_at = Some(match skin {
                                 None => no_joints,
+                                // Straight into the frame's bytes: a Vec of its own for every
+                                // posed node, a hundred of them a view, is what the mobs pay for.
                                 Some(skin) => {
-                                    let mut joints = vec![identity; MAX_JOINTS];
+                                    let at = staging.reserve(MAX_JOINTS * 64);
+                                    let used = skin.joints.len().min(MAX_JOINTS);
                                     for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                                        joints[j] = (item.pose[*joint] * *ibm).to_cols_array();
+                                        let pose = (item.pose[*joint] * *ibm).to_cols_array();
+                                        staging.bytes[at + j * 64..at + (j + 1) * 64].copy_from_slice(bytes(&pose));
                                     }
-                                    staging.push_bytes(bytes(&joints))
+                                    // The joints the skin does not use are never read; they are
+                                    // made identities so the block never holds another node's pose.
+                                    for j in used..MAX_JOINTS {
+                                        staging.bytes[at + j * 64..at + (j + 1) * 64].copy_from_slice(bytes(&identity));
+                                    }
+                                    at
                                 }
                             });
                         }
@@ -1301,17 +1331,25 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if view.pick == 1 {
                             surfaces.push((item.key, i, pi));
                         }
-                        // The surface's own image for `iMaterialImage`, and its size.
-                        let own_size = match changed.and_then(|c| c.image.as_ref()) {
-                            Some(image) => [image.0.1 as f32, image.0.2 as f32],
-                            None => material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or([1.0, 1.0], |i| [i.1 as f32, i.2 as f32]),
+                        // The surface's own image for `iMaterialImage`, and its size; only a slot
+                        // text reads the size, so it is looked up only where one does.
+                        let own_size = match program.at.material_image_resolution.used() {
+                            false => [1.0, 1.0],
+                            true => match changed.and_then(|c| c.image.as_ref()) {
+                                Some(image) => [image.0.1 as f32, image.0.2 as f32],
+                                None => material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or([1.0, 1.0], |i| [i.1 as f32, i.2 as f32]),
+                            },
                         };
                         {
                             let at = &program.at;
                             let (vs, fs) = staging.bytes.split_at_mut(fs_at);
                             let (vs, fs) = (&mut vs[vs_at..vs_at + vs_size], &mut fs[..fs_size]);
-                            put(vs, fs, &at.model, &model.to_cols_array());
-                            put(vs, fs, &at.field, &item.field.to_cols_array());
+                            if at.model.used() {
+                                put(vs, fs, &at.model, &model.to_cols_array());
+                            }
+                            if at.field.used() {
+                                put(vs, fs, &at.field, &item.field.to_cols_array());
+                            }
                             put(vs, fs, &at.color, &color);
                             put(vs, fs, &at.rough, &[changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness))]);
                             put(vs, fs, &at.cut, &[cut]);
@@ -1439,6 +1477,14 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let mut bound: Option<*const ProtocolObject<dyn MTLRenderPipelineState>> = None;
             let mut culled: Option<MTLCullMode> = None;
             let mut depth_write: Option<bool> = None;
+            // What the encoder already holds. Metal keeps a binding until it is set again, and a
+            // hundred mobs are one model, one material and one program: between two of their draws
+            // only the two uniform offsets change, and the offset alone is cheaper to set than the
+            // buffer. Without this a draw costs some forty messages to the encoder, and the field's
+            // hundred of them four thousand a frame.
+            let id = |p: *const c_void| p as usize;
+            let (mut vs_buffers, mut fs_buffers) = ([None::<(usize, usize)>; 16], [None::<(usize, usize)>; 16]);
+            let (mut vs_textures, mut fs_textures) = ([None::<(usize, usize)>; 8], [None::<(usize, usize)>; 8]);
             for d in draws.iter().filter(|d| d.map == map && d.kind == kind) {
                 let Some(pipeline) = d.program.pipeline(&context.dev, d.kind, if d.kind == Kind::Frame || d.kind == Kind::Ground { samples } else { 1 }, d.blend) else { continue };
                 if bound != Some(Retained::as_ptr(&pipeline)) {
@@ -1457,28 +1503,53 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
                 // SAFETY: the bound objects outlive the encoder; the indices are the translator's.
                 unsafe {
-                    encoder.setVertexBuffer_offset_atIndex(Some(&uniforms), d.vs_at, MSL_BUFFERS[VS_BLOCK] as usize);
-                    encoder.setVertexBuffer_offset_atIndex(Some(&uniforms), d.joints_at, MSL_BUFFERS[JOINTS] as usize);
-                    encoder.setFragmentBuffer_offset_atIndex(Some(&uniforms), d.fs_at, MSL_BUFFERS[FS_BLOCK] as usize);
-                    encoder.setVertexBuffer_offset_atIndex(Some(&uniforms), d.fs_at, MSL_BUFFERS[FS_BLOCK] as usize);
-                    encoder.setFragmentBuffer_offset_atIndex(Some(&uniforms), d.vs_at, MSL_BUFFERS[VS_BLOCK] as usize);
+                    let mut vs_buffer = |buffer: &Retained<ProtocolObject<dyn MTLBuffer>>, offset: usize, index: usize| {
+                        let want = (id(Retained::as_ptr(buffer).cast()), offset);
+                        match vs_buffers[index] {
+                            Some(held) if held == want => return,
+                            Some((held, _)) if held == want.0 => encoder.setVertexBufferOffset_atIndex(offset, index),
+                            _ => encoder.setVertexBuffer_offset_atIndex(Some(buffer), offset, index),
+                        }
+                        vs_buffers[index] = Some(want);
+                    };
+                    vs_buffer(&uniforms, d.vs_at, MSL_BUFFERS[VS_BLOCK] as usize);
+                    vs_buffer(&uniforms, d.joints_at, MSL_BUFFERS[JOINTS] as usize);
+                    vs_buffer(&uniforms, d.fs_at, MSL_BUFFERS[FS_BLOCK] as usize);
+                    let mut fs_buffer = |buffer: &Retained<ProtocolObject<dyn MTLBuffer>>, offset: usize, index: usize| {
+                        let want = (id(Retained::as_ptr(buffer).cast()), offset);
+                        match fs_buffers[index] {
+                            Some(held) if held == want => return,
+                            Some((held, _)) if held == want.0 => encoder.setFragmentBufferOffset_atIndex(offset, index),
+                            _ => encoder.setFragmentBuffer_offset_atIndex(Some(buffer), offset, index),
+                        }
+                        fs_buffers[index] = Some(want);
+                    };
+                    fs_buffer(&uniforms, d.fs_at, MSL_BUFFERS[FS_BLOCK] as usize);
+                    fs_buffer(&uniforms, d.vs_at, MSL_BUFFERS[VS_BLOCK] as usize);
                     // A movement slot may read a child in the vertex stage: textures go to both.
                     for (x, (t, sampler)) in d.program.t.textures.iter().zip(&textures[d.textures.clone()]) {
                         let at = (x.binding / 2) as usize;
-                        encoder.setFragmentTexture_atIndex(Some(t), at);
-                        encoder.setFragmentSamplerState_atIndex(Some(sampler), at);
-                        encoder.setVertexTexture_atIndex(Some(t), at);
-                        encoder.setVertexSamplerState_atIndex(Some(sampler), at);
+                        let want = (id(Retained::as_ptr(t).cast()), id(Retained::as_ptr(sampler).cast()));
+                        if fs_textures[at] != Some(want) {
+                            fs_textures[at] = Some(want);
+                            encoder.setFragmentTexture_atIndex(Some(t), at);
+                            encoder.setFragmentSamplerState_atIndex(Some(sampler), at);
+                        }
+                        if vs_textures[at] != Some(want) {
+                            vs_textures[at] = Some(want);
+                            encoder.setVertexTexture_atIndex(Some(t), at);
+                            encoder.setVertexSamplerState_atIndex(Some(sampler), at);
+                        }
                     }
                     match &d.primitive {
                         None => {
-                            encoder.setVertexBuffer_offset_atIndex(Some(&uniforms), d.corners, 0);
+                            vs_buffer(&uniforms, d.corners, 0);
                             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
                         }
                         Some((model, mesh, primitive)) => {
                             let Some(Some(gpu_p)) = model.meshes.get(*mesh).and_then(|m| m.get(*primitive)) else { continue };
                             for (index, b) in gpu_p.vertices.iter().enumerate() {
-                                encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                                vs_buffer(b, 0, index);
                             }
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(MTLPrimitiveType::Triangle, gpu_p.count, MTLIndexType::UInt32, &gpu_p.indices, 0);
                         }

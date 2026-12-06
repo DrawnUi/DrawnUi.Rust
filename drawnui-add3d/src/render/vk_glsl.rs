@@ -84,10 +84,26 @@ pub(super) struct TranslatedMsl {
     pub(super) textures: Vec<Tex>,
 }
 
+/// The floats as the little-endian bytes a block holds; both the devices this runs on are
+/// little-endian, so it is the values as they already lie in memory.
+fn bytemuck_le(values: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no padding and no invalid bit pattern, and the slice keeps its lifetime.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
+}
+
 /// Writes GL-style values (as `glUniform*v`: column-major matrices, packed arrays; ints as floats)
 /// into a block's bytes.
 pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
     let per = (m.rows * m.columns).max(1) as usize;
+    // The shapes a draw writes most — a float, a vec2, a vec3, a vec4, a mat4 — lie tight in the
+    // block, so they go in with one copy instead of an address worked out for every component.
+    if !m.int && m.count == 1 && (m.columns == 1 || m.rows == 4) && values.len() <= per {
+        let at = m.offset as usize;
+        if let Some(dst) = out.get_mut(at..at + values.len() * 4) {
+            dst.copy_from_slice(bytemuck_le(values));
+        }
+        return;
+    }
     for (i, v) in values.iter().enumerate() {
         let (e, k) = ((i / per) as u32, (i % per) as u32);
         if e >= m.count {
