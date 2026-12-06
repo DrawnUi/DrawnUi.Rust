@@ -366,7 +366,12 @@ struct Walker {
     x: f32,
     y: f32,
     speed: f32,
+    /// Seconds into a hop after a tap (`HOP` long), 0 = on the ground.
+    hop: f32,
 }
+
+/// A tapped mob's hop: how long and how high, points.
+const HOP: (f32, f32) = (0.5, 34.0);
 
 /// Which field of the sign-up form has the keyboard.
 #[derive(Clone, Copy, PartialEq)]
@@ -1475,7 +1480,7 @@ fn game_loop(game: &mut Mut<'_, DrawnGame>, app: &mut App, cx: &mut Cx, delta: f
         app.walkers.clear();
         for i in 0..app.mobs {
             let d = &mut app.random;
-            let w = Walker { x: d.next() * FIELD.0, y: GROUND.0 + 10.0 + d.next() * (GROUND.1 - GROUND.0 - 10.0), speed: (if d.next() < 0.5 { -1.0 } else { 1.0 }) * (30.0 + d.next() * 50.0) };
+            let w = Walker { x: d.next() * FIELD.0, y: GROUND.0 + 10.0 + d.next() * (GROUND.1 - GROUND.0 - 10.0), speed: (if d.next() < 0.5 { -1.0 } else { 1.0 }) * (30.0 + d.next() * 50.0), hop: 0.0 };
             let name = format!("m{i}");
             // The model is still loading: placed in a later frame.
             if !field.add(&name, "slime", w.x, w.y, 46.0) {
@@ -1514,7 +1519,10 @@ fn game_loop(game: &mut Mut<'_, DrawnGame>, app: &mut App, cx: &mut Cx, delta: f
                 } else if w.x > FIELD.0 + 40.0 {
                     w.x -= FIELD.0 + 80.0;
                 }
-                field.set_position(&format!("m{i}"), w.x, w.y);
+                // A tapped one hops: up and back down in an arc while its jump plays.
+                let lift = if w.hop > 0.0 { (std::f32::consts::PI * w.hop / HOP.0).sin() * HOP.1 } else { 0.0 };
+                w.hop = if w.hop > 0.0 && w.hop + delta < HOP.0 { w.hop + delta } else { 0.0 };
+                field.set_position(&format!("m{i}"), w.x, w.y - lift);
             }
         }
     }
@@ -2165,7 +2173,7 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
     ));
     let mobs = panel(
         "3D mobs on a 2D field",
-        "Many 3D monsters from one model, moved like sprites and drawn by one layer in one pass. Tap one to hit it.",
+        "Many 3D monsters from one model, moved like sprites and drawn by one layer in one pass. Tap one to make it jump.",
         (
             // The whole field scaled down to the card when the card is narrower than it.
             SkiaShape::new()
@@ -2184,8 +2192,11 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                     .tilt(30.0)
                     .fill()
                     .assign(&mut app.field)
-                    .on_tapped_3d(|me, _app: &mut App, _cx, hit| {
-                        me.play_once(&hit.object, "CharacterArmature|HitRecieve");
+                    .on_tapped_3d(|me, app: &mut App, _cx, hit| {
+                        me.play_once(&hit.object, "CharacterArmature|Jump");
+                        if let Some(w) = hit.object.strip_prefix('m').and_then(|i| i.parse::<usize>().ok()).and_then(|i| app.walkers.get_mut(i)).filter(|w| w.hop == 0.0) {
+                            w.hop = f32::EPSILON;
+                        }
                     }),
                 cover(app, MOB, STAGE, 0.0, false),
             )),)),
