@@ -256,6 +256,8 @@ pub(super) struct Scene {
     /// The box and the outline turned around the vertical (`Profile`) at rest (0) and through each
     /// animation (1 + its index), sampled, worked out when a viewer first frames them.
     extents: Vec<std::cell::OnceCell<Extent>>,
+    /// Per mesh, per primitive: the middle and radius of its box at rest (`sphere`).
+    spheres: std::cell::OnceCell<Vec<Vec<(Vec3, f32)>>>,
 }
 
 /// The box around a model at rest or through one animation, and its outline turned around the vertical.
@@ -307,6 +309,25 @@ const FOV_DEGREES: f32 = 35.0;
 const AIR: f32 = 1.1;
 
 impl Scene {
+    /// The sphere around primitive `prim` of mesh `mesh` at rest (its box's middle and half
+    /// diagonal), in the mesh's own space.
+    pub(super) fn sphere(&self, mesh: usize, prim: usize) -> (Vec3, f32) {
+        let all = self.spheres.get_or_init(|| {
+            self.meshes
+                .iter()
+                .map(|m| {
+                    m.iter()
+                        .map(|p| {
+                            let (lo, hi) = p.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(*v)), hi.max(Vec3::from(*v))));
+                            if p.positions.is_empty() { (Vec3::ZERO, 0.0) } else { ((lo + hi) * 0.5, (hi - lo).length() * 0.5) }
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+        all.get(mesh).and_then(|m| m.get(prim)).copied().unwrap_or((Vec3::ZERO, 0.0))
+    }
+
     pub(super) fn load(bytes: &[u8]) -> Result<Scene, String> {
         let gltf = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
         let blob = gltf.blob.clone();
@@ -449,7 +470,7 @@ impl Scene {
             .collect();
 
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents };
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default() };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
@@ -457,7 +478,7 @@ impl Scene {
     /// A scene from parts made in code (`Model3D`): no skins, no animations, no images.
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents };
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default() };
         scene.bounds = scene.rest_bounds();
         scene
     }

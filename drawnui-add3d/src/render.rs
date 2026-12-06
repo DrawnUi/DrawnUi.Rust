@@ -182,9 +182,6 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
     let mut casters = Vec::new();
     let (mut have_sun, mut have_spot, mut index) = (false, false, 0);
     for light in lights {
-        if index == drawnui::lights::MAX_LIGHTS as i32 {
-            break;
-        }
         match *light {
             Light::Sky { .. } => continue,
             Light::Directional { direction, .. } if !have_sun => {
@@ -280,6 +277,79 @@ pub(super) struct Shaders<'a> {
     pub(super) time: f32,
     pub(super) uniforms: &'a [(String, Vec<f32>)],
     pub(super) images: &'a [(String, Texture3D)],
+    /// The app's lights, all of them (`uniforms` holds the first `MAX_LIGHTS`).
+    pub(super) lights: &'a [drawnui::lights::Light],
+}
+
+/// More lights than a surface reads (`MAX_LIGHTS` that are not `Sky`): each surface then reads the
+/// ones that light it most (`LightPicks`).
+pub(super) fn many_lights(lights: &[drawnui::lights::Light]) -> bool {
+    lights.iter().filter(|l| !matches!(l, drawnui::lights::Light::Sky { .. })).count() > drawnui::lights::MAX_LIGHTS
+}
+
+/// The lights that light a sphere (lights' space) most, by their places among the lights that are
+/// not `Sky`, in their order: every directional light, then the points and spots by how much of
+/// them reaches the sphere's nearest point (their fall-off, `range` 0 = no fall-off).
+pub(super) fn nearest_lights(lights: &[drawnui::lights::Light], center: glam::Vec3, radius: f32) -> Vec<u16> {
+    use drawnui::lights::Light;
+    let luma = |c: drawnui::skia::Color, i: f32| (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0 * i.max(0.0);
+    let reach = |p: [f32; 3], range: f32| {
+        let d = (glam::Vec3::from(p).distance(center) - radius).max(0.0);
+        if range > 0.0 { (1.0 - d / range).clamp(0.0, 1.0).powi(2) } else { 1.0 }
+    };
+    let mut scored: Vec<(f32, u16)> = Vec::new();
+    for (n, light) in lights.iter().filter(|l| !matches!(l, Light::Sky { .. })).enumerate() {
+        // ponytail: a spot is scored as a point (its cone ignored); good enough to rank.
+        let score = match *light {
+            Light::Directional { .. } => f32::INFINITY,
+            Light::Point { position, color, intensity, range } | Light::Spot { position, color, intensity, range, .. } => luma(color, intensity) * reach(position, range),
+            Light::Sky { .. } => continue,
+        };
+        if score > 0.0 {
+            scored.push((score, n as u16));
+        }
+    }
+    let max = drawnui::lights::MAX_LIGHTS;
+    if scored.len() > max {
+        scored.select_nth_unstable_by(max - 1, |a, b| b.0.total_cmp(&a.0));
+        scored.truncate(max);
+    }
+    let mut chosen: Vec<u16> = scored.into_iter().map(|(_, n)| n).collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+/// The light uniforms of a surface when there are many lights: per choice of lights, made once a
+/// frame. `shadow_light` = each shadow caster's light among the chosen (-2 = not among them).
+pub(super) struct LightValues {
+    pub(super) uniforms: [(&'static str, Vec<f32>); 9],
+    pub(super) shadow_light: Vec<i32>,
+}
+
+#[derive(Default)]
+pub(super) struct LightPicks {
+    made: std::collections::HashMap<Vec<u16>, Rc<LightValues>>,
+}
+
+impl LightPicks {
+    /// The values for a surface of `item` placed by `model`, sphere `sphere` in its mesh's space.
+    pub(super) fn surface(&mut self, lights: &[drawnui::lights::Light], casters: &[Caster], item: &Item, model: Mat4, sphere: (glam::Vec3, f32)) -> Rc<LightValues> {
+        use drawnui::lights::Light;
+        let to_lights = item.field * model;
+        let center = to_lights.transform_point3(sphere.0);
+        let scale = to_lights.x_axis.truncate().length().max(to_lights.y_axis.truncate().length()).max(to_lights.z_axis.truncate().length());
+        let chosen = nearest_lights(lights, center, sphere.1 * scale);
+        self.made
+            .entry(chosen)
+            .or_insert_with_key(|chosen| {
+                let plain: Vec<&Light> = lights.iter().filter(|l| !matches!(l, Light::Sky { .. })).collect();
+                let mut list: Vec<Light> = chosen.iter().map(|&n| *plain[n as usize]).collect();
+                list.extend(lights.iter().filter(|l| matches!(l, Light::Sky { .. })).last().copied());
+                let shadow_light = casters.iter().map(|c| if c.light < 0 { c.light } else { chosen.iter().position(|&n| n as i32 == c.light).map_or(-2, |k| k as i32) }).collect();
+                Rc::new(LightValues { uniforms: drawnui::lights::light_uniforms(&list), shadow_light })
+            })
+            .clone()
+    }
 }
 
 /// Compiles the program of these slots on the GPU context now, ahead of the frame that first draws it.
@@ -2481,8 +2551,21 @@ void main() {
             glUniform2f(p.resolution, w, h);
             glUniform2f(p.image_resolution, image_size[0], image_size[1]);
             glUniform2f(p.offset, 0.0, 0.0);
+            write_values(p, shaders.uniforms);
+            for (name, at) in &p.children {
+                // `iMaterialImage`: the surface's own texture, bound per surface on the unit after the empty one.
+                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32) };
+                glUniform1i(*at, 1 + unit as i32);
+            }
+        }
+    }
+
+    /// Writes the values of `values` the program reads (by name; others are left as they are).
+    fn write_values<S: AsRef<str>>(p: &SlotProgram, values: &[(S, Vec<f32>)]) {
+        // SAFETY: as `shader`; the program is in use.
+        unsafe {
             for (name, at, (n, ints), len) in &p.values {
-                let Some((_, v)) = shaders.uniforms.iter().find(|(u, _)| u == name) else { continue };
+                let Some((_, v)) = values.iter().find(|(u, _)| u.as_ref() == name) else { continue };
                 let per = if *n < 0 { n * n } else { *n } as usize;
                 let count = (v.len() / per).min(*len as usize) as i32;
                 if count == 0 {
@@ -2507,11 +2590,6 @@ void main() {
                     -3 => glUniformMatrix3fv(*at, count, 0, v.as_ptr()),
                     _ => glUniformMatrix4fv(*at, count, 0, v.as_ptr()),
                 }
-            }
-            for (name, at) in &p.children {
-                // `iMaterialImage`: the surface's own texture, bound per surface on the unit after the empty one.
-                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32) };
-                glUniform1i(*at, 1 + unit as i32);
             }
         }
     }
@@ -2565,6 +2643,10 @@ void main() {
         CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
             let shaders = &style.shaders;
+            // More lights than a surface reads: each surface takes the ones that light it most.
+            let many = super::many_lights(shaders.lights);
+            let picks = std::cell::RefCell::new(super::LightPicks::default());
+            let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
             let base = slotted(shaders.slots);
             // Objects whose programs the worker is still building are left out until they are.
@@ -2676,6 +2758,8 @@ void main() {
                     // The first surface of the pass puts its program in use.
                     let mut current = None::<u32>;
                     let mut u = &context.uniforms;
+                    // The many-lights values the program in use holds now.
+                    let mut lights_set: Option<Rc<super::LightValues>> = None;
                     glCullFace(if outline_pass { FRONT } else { BACK });
                     if pass_blend && pick == 0 {
                         glEnable(BLEND);
@@ -2721,6 +2805,18 @@ void main() {
                                     u = program.map_or(&context.uniforms, |p| &p.uniforms);
                                     use_program(program, u, outline_pass);
                                     node_set = false;
+                                    lights_set = None;
+                                }
+                                // Many lights: this surface's own (the program's first ones were the control's).
+                                if let (true, Some(sp)) = (many && pick == 0, program) {
+                                    let values = picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], scene.sphere(m, pi));
+                                    if lights_set.as_ref().is_none_or(|v| !Rc::ptr_eq(v, &values)) {
+                                        write_values(sp, &values.uniforms);
+                                        if !values.shadow_light.is_empty() {
+                                            glUniform1iv(u.shadow_light, values.shadow_light.len() as i32, values.shadow_light.as_ptr());
+                                        }
+                                        lights_set = Some(values);
+                                    }
                                 }
                                 if !node_set {
                                     node_set = true;
@@ -3002,6 +3098,19 @@ mod shadow_tests {
     use drawnui::lights::Light;
     use drawnui::skia::Color;
     use glam::Vec3;
+
+    #[test]
+    fn a_surface_takes_every_sun_and_the_points_that_reach_it_most() {
+        let point = |x: f32| Light::Point { position: [x, 0.0, 0.0], color: Color::WHITE, intensity: 1.0, range: 3.0 };
+        let sky = Light::Sky { top: Color::WHITE, bottom: Color::BLACK };
+        let sun = Light::Directional { direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0 };
+        let lights: Vec<Light> = [sky, sun].into_iter().chain((0..20).map(|x| point(x as f32))).collect();
+        assert!(many_lights(&lights) && !many_lights(&lights[..9]));
+        // Points 7..=13 reach a ball of radius 0.5 at x = 10; they are lights 8..=14 after the sun.
+        assert_eq!(nearest_lights(&lights, Vec3::new(10.0, 0.0, 0.0), 0.5), [0, 8, 9, 10, 11, 12, 13, 14]);
+        // Far from all of them: the sun alone.
+        assert_eq!(nearest_lights(&lights, Vec3::new(100.0, 0.0, 0.0), 0.5), [0]);
+    }
 
     fn bounds() -> (Vec3, Vec3) {
         (Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 2.0))

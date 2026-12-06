@@ -1955,6 +1955,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             (vs, fs)
         };
         let mut templates: HashMap<(usize, usize), (Vec<u8>, Vec<u8>)> = HashMap::new();
+        // More lights than a surface reads: each surface takes the ones that light it most.
+        let many = super::many_lights(shaders.lights);
+        let mut picks = super::LightPicks::default();
         let mut images: Vec<vk::DescriptorImageInfo> = Vec::new();
         let mut draws: Vec<Draw> = Vec::new();
         // The surfaces a pick's first pass numbers (`u_pick_id` = place + 1).
@@ -2030,6 +2033,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             None => material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
                         };
                         set("iMaterialImageResolution", &[material_image_size.0 as f32, material_image_size.1 as f32]);
+                        if many && render.pick == 0 && render.map.is_none() {
+                            let values = picks.surface(shaders.lights, casters, item, item.pose[i], scene.sphere(m, pi));
+                            for (name, v) in &values.uniforms {
+                                set(name, v);
+                            }
+                            if !values.shadow_light.is_empty() {
+                                set("u_shadow_light", &values.shadow_light.iter().map(|&l| l as f32).collect::<Vec<_>>());
+                            }
+                        }
                         if render.pick == 1 {
                             surfaces.push((item.key, i, pi));
                             set("u_pick_id", &[surfaces.len() as f32]);

@@ -235,7 +235,7 @@ impl ShaderState {
     }
 
     pub(super) fn inputs(&self) -> render::Shaders<'_> {
-        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images }
+        render::Shaders { slots: &self.slots, size: [self.size.0, self.size.1], time: self.time, uniforms: &self.uniforms, images: &self.images, lights: &self.lights }
     }
 }
 
