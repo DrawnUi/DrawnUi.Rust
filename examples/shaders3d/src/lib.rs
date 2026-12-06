@@ -105,6 +105,14 @@ fn screen(content: Build<SkiaLayout>, index: usize) -> Build<SkiaScroll> {
 
 /// What shows while the screens' programs are built: the example's name and how far it has got.
 /// A game compiles its shaders on its loading screen; this is the same thing, in one panel.
+///
+/// It does not make the first launch faster, and it is not meant to. Measured on an iPhone after a
+/// fresh install, the worst frame of the first three hundred is about 750 ms with this screen and
+/// about the same without it: compiling the first shaders stalls the frame loop whoever asks for
+/// them and on whichever thread, because that cost is Apple's first compile and not the add-on's.
+/// What this buys is that the stall happens behind a screen that says what is going on, instead of
+/// on an empty 3D page. Every launch after the first reads the pipelines from the archive on disk
+/// and the worst frame is around 50 ms, so there is nothing here to chase.
 fn loading(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column()
         .fill()

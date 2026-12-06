@@ -947,6 +947,9 @@ struct DrawCall<'a> {
     map: i32,
     kind: Kind,
     blend: bool,
+    /// Which pick pass draws this, 1 or 2; 0 outside a pick. The two passes write different things
+    /// into the same one-pixel target, so each must draw only its own.
+    pick: i32,
     cull: MTLCullMode,
     vs_at: usize,
     fs_at: usize,
@@ -1407,6 +1410,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 _ => Kind::Frame,
                             },
                             blend,
+                            pick: if view.pick == 1 || view.pick == 2 { view.pick } else { 0 },
                             cull,
                             vs_at,
                             fs_at,
@@ -1451,6 +1455,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 map: -1,
                 kind: Kind::Ground,
                 blend: true,
+                pick: 0,
                 cull: MTLCullMode::None,
                 vs_at,
                 fs_at,
@@ -1466,7 +1471,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // SAFETY: a shared buffer of at least `used` bytes, not in flight (see `frame_buffer`).
         unsafe { std::ptr::copy_nonoverlapping(staging.bytes.as_ptr(), uniforms.contents().as_ptr().cast::<u8>(), staging.used) };
 
-        let encode = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, map: i32, kind: Kind, samples: usize| {
+        let encode = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, map: i32, kind: Kind, pick: i32, samples: usize| {
             // The image keeps GL's row order (the vertex shader turns y over), so GL's
             // counter-clockwise front faces are clockwise here.
             encoder.setFrontFacingWinding(MTLWinding::Clockwise);
@@ -1485,7 +1490,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let id = |p: *const c_void| p as usize;
             let (mut vs_buffers, mut fs_buffers) = ([None::<(usize, usize)>; 16], [None::<(usize, usize)>; 16]);
             let (mut vs_textures, mut fs_textures) = ([None::<(usize, usize)>; 8], [None::<(usize, usize)>; 8]);
-            for d in draws.iter().filter(|d| d.map == map && d.kind == kind) {
+            for d in draws.iter().filter(|d| d.map == map && d.kind == kind && d.pick == pick) {
                 let Some(pipeline) = d.program.pipeline(&context.dev, d.kind, if d.kind == Kind::Frame || d.kind == Kind::Ground { samples } else { 1 }, d.blend) else { continue };
                 if bound != Some(Retained::as_ptr(&pipeline)) {
                     bound = Some(Retained::as_ptr(&pipeline));
@@ -1563,14 +1568,14 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         if draw_maps {
             for k in 0..casting {
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&depth_pass(&maps[k])) else { continue };
-                encode(&encoder, k as i32, Kind::Shadow, 1);
+                encode(&encoder, k as i32, Kind::Shadow, 0, 1);
                 encoder.endEncoding();
             }
         }
         let descriptor = render_pass(&color_texture, &depth_texture, msaa_pair.as_ref());
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
-        encode(&encoder, -1, Kind::Frame, samples);
-        encode(&encoder, -1, Kind::Ground, samples);
+        encode(&encoder, -1, Kind::Frame, 0, samples);
+        encode(&encoder, -1, Kind::Ground, 0, samples);
         encoder.endEncoding();
         commands.commit();
         context.frame_in_flight(&uniforms, &commands);
@@ -1611,7 +1616,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             for mode in 0..2u32 {
                                 let descriptor = render_pass(color, depth, None);
                                 let Some(encoder) = picks.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
-                                encode(&encoder, -1, Kind::Pick, 1);
+                                // Pass 0 draws the views that write the surface's id, its texture
+                                // coordinate and the normal's x; pass 1 those that write the point
+                                // and the normal's y. Drawing both in each pass left the second
+                                // pass's pixels answering both reads.
+                                encode(&encoder, -1, Kind::Pick, 1 + mode as i32, 1);
                                 encoder.endEncoding();
                                 let _ = first_pick_view;
                                 if let Some(blit) = picks.blitCommandEncoder() {
