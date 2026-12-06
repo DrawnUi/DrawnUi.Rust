@@ -72,6 +72,8 @@ pub struct SkiaScene3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
+    /// Drawn without its environment, still being read: drawn again once it is.
+    env_waiting: Cell<bool>,
     /// Its last render, shown again while nothing it draws changed.
     last: super::LastImage,
     /// Redraws it once those programs are built.
@@ -104,6 +106,7 @@ pub struct SkiaScene3D {
     fog: super::Fog,
     bloom: Option<super::Bloom>,
     motion_blur: Option<super::MotionBlur>,
+    environment: Option<super::Environment>,
     /// The camera and each object's pose of the frame before, by its place in `objects` and its
     /// model, for motion blur.
     before: RefCell<Option<(Mat4, Vec<(u32, usize, Vec<Mat4>)>)>>,
@@ -140,6 +143,7 @@ impl SkiaScene3D {
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
+            env_waiting: Cell::new(false),
             last: super::LastImage::default(),
             waker: None,
             app_lights: None,
@@ -161,6 +165,7 @@ impl SkiaScene3D {
             fog: super::Fog::None,
             bloom: None,
             motion_blur: None,
+            environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
             antialias: None,
@@ -479,13 +484,17 @@ impl Control for SkiaScene3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials))) {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // An environment read between frames (the browser): a step in the time left of this one.
+        if self.environment.as_ref().is_some_and(|e| e.image.step((drawnui::FRAME_BUDGET_MS - cx.frame_ms).max(2.0))) {
+            return IdleGpu::Later;
+        }
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
@@ -584,6 +593,10 @@ fn redraw(me: &mut Mut<'_, SkiaScene3D>, dirty: Dirty) {
 impl SkiaScene3D {
     /// The visible objects at `size` pixels: the last render again while nothing it draws changed.
     fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
+        // The environment read since the last render (its reader woke this control).
+        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
+            self.last.stale();
+        }
         self.last.get(gpu, size, scale, super::antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
     }
 
@@ -611,7 +624,14 @@ impl SkiaScene3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
+        self.env_waiting.set(self.environment.is_some() && environment.is_none());
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        // An environment lights from all around in place of the lights' sky.
+        let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
+        if let Some((uniforms, lights)) = &sky_off {
+            (style.shaders.uniforms, style.shaders.lights) = (uniforms, lights);
+        }
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
@@ -718,6 +738,9 @@ pub trait Scene3DBuild: Sized {
 
     /// Motion blur on what moves between frames (see `Model3DBuild::motion_blur`).
     fn motion_blur(self, blur: super::MotionBlur) -> Self;
+
+    /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
+    fn environment(self, environment: super::Environment) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
@@ -826,6 +849,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
+    fn environment(mut self, environment: super::Environment) -> Self {
+        self.control_mut().environment = Some(environment);
+        self
+    }
+
     fn tilt(mut self, degrees: f32) -> Self {
         self.control_mut().tilt = degrees;
         self
@@ -903,6 +931,9 @@ pub trait Scene3DSet {
 
     /// Motion blur from now on (`None` = none): see `MotionBlur`.
     fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>);
+
+    /// The environment from now on (`None` = the sky of the lights): see `Environment`.
+    fn set_environment(&mut self, environment: Option<super::Environment>);
 
     /// Snow or rain over the field (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<super::Particles3D>);
@@ -1003,6 +1034,17 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>) {
         self.control_mut().motion_blur = blur;
         redraw(self, Dirty::DRAW);
+    }
+
+    fn set_environment(&mut self, environment: Option<super::Environment>) {
+        let me = self.control_mut();
+        me.environment = environment;
+        // One read between frames (the browser) asks for idle time from `arrange`.
+        let mut dirty = Dirty::DRAW;
+        if me.environment.as_ref().is_some_and(|e| e.image.stepping()) {
+            dirty |= Dirty::MEASURE;
+        }
+        redraw(self, dirty);
     }
 
     fn set_particles(&mut self, particles: Option<super::Particles3D>) {

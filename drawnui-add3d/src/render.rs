@@ -91,6 +91,8 @@ pub(super) struct Style<'a> {
     pub(super) bloom: Option<super::Bloom>,
     /// Motion blur: a velocity image drawn with the scene, the scene blurred along it before the glow.
     pub(super) motion_blur: Option<super::MotionBlur>,
+    /// Light and reflections from a panorama, once it is read (`None` = the lights' sky).
+    pub(super) environment: Option<Env>,
     /// The camera of the frame before (`None` = no frame before: no blur this frame).
     pub(super) before: Option<Mat4>,
     /// Outline width in pixels (0 = none).
@@ -107,6 +109,41 @@ pub(super) struct Style<'a> {
     pub(super) pick: Option<PickRequest>,
     /// Shadows cast by the lights (`shadows(true)`), with the floor that shows them.
     pub(super) shadows: Option<Shadows>,
+}
+
+/// An environment ready to draw with (`crate::Environment` whose panorama is read).
+pub(super) struct Env {
+    pub(super) data: std::sync::Arc<crate::env::EnvData>,
+    pub(super) intensity: f32,
+    pub(super) rotation: f32,
+    pub(super) background: bool,
+}
+
+impl Env {
+    /// The control's environment once its panorama is read (`control` redrawn when it is).
+    pub(super) fn of(e: Option<&crate::Environment>, control: drawnui::ControlId, waker: Option<&drawnui::Waker>) -> Option<Env> {
+        let e = e?;
+        Some(Env { data: e.image.data(control, waker)?, intensity: e.intensity.max(0.0), rotation: e.rotation, background: e.background })
+    }
+
+    /// The shaders' `u_env_look`: intensity, the turn's cosine and sine, the last level.
+    pub(super) fn look(&self) -> [f32; 4] {
+        let a = -self.rotation.to_radians();
+        [self.intensity, a.cos(), a.sin(), (self.data.levels.len() - 1) as f32]
+    }
+
+    /// The shaders' `u_env_sh`: 9 x vec4.
+    pub(super) fn sh(&self) -> Vec<f32> {
+        self.data.sh.iter().flatten().copied().collect()
+    }
+}
+
+/// The lights' uniforms and the lights without their sky: an environment lights from all around
+/// in its place.
+pub(super) fn without_sky(s: &Shaders) -> (Vec<(String, Vec<f32>)>, Vec<drawnui::lights::Light>) {
+    let uniforms = s.uniforms.iter().map(|(n, v)| (n.clone(), if n == "iSkyTop" || n == "iSkyBottom" { vec![0.0; v.len()] } else { v.clone() })).collect();
+    let lights = s.lights.iter().filter(|l| !matches!(l, drawnui::lights::Light::Sky { .. })).copied().collect();
+    (uniforms, lights)
 }
 
 /// Lights casting shadows at most, per control: the first sun and the first spot.
@@ -565,7 +602,7 @@ mod gl {
     }
 
     /// Tile side, pixels: the longest smear motion blur draws.
-    const BLUR_TILE: i32 = 32;
+    pub(super) const BLUR_TILE: i32 = 32;
 
     #[derive(Clone, Copy)]
     struct Level {
@@ -595,6 +632,25 @@ mod gl {
             glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
         }
         Level { frame, texture, size }
+    }
+
+    /// A panorama's texture: half floats, its levels as mipmaps, around in x, clamped in y.
+    fn env_texture(data: &crate::env::EnvData) -> u32 {
+        let mut texture = 0;
+        // SAFETY: as `shader`; the levels hold w * h * 4 half floats each.
+        unsafe {
+            glGenTextures(1, &mut texture);
+            glBindTexture(TEXTURE_2D, texture);
+            for (level, (w, h, px)) in data.levels.iter().enumerate() {
+                glTexImage2D(TEXTURE_2D, level as i32, RGBA16F as i32, *w as i32, *h as i32, 0, RGBA, HALF_FLOAT, px.as_ptr().cast());
+            }
+            // Min: linear between levels; mag linear; repeat in x (the seam), clamp in y (the poles).
+            for (name, value) in [(0x2801, 0x2703), (0x2800, 0x2601), (0x2802, 0x2901), (0x2803, 0x812F), (0x813D, data.levels.len() as i32 - 1)] {
+                glTexParameteri(TEXTURE_2D, name, value);
+            }
+            glBindTexture(TEXTURE_2D, 0);
+        }
+        texture
     }
 
     fn free_post(post: Post) {
@@ -762,6 +818,16 @@ vec3 dui_tone(vec3 c) {
         };
     }
 
+    /// The panorama's direction and place (env.rs `direction`, inverted; three.js `equirectUv`),
+    /// turned by `u_env_look`.
+    macro_rules! env_glsl {
+        () => {
+            "
+vec3 dui_env_dir(vec3 d) { return vec3(u_env_look.y * d.x - u_env_look.z * d.z, d.y, u_env_look.z * d.x + u_env_look.y * d.z); }
+vec2 dui_env_uv(vec3 d) { return vec2(atan(d.z, d.x) * 0.15915494 + 0.5, acos(clamp(d.y, -1.0, 1.0)) * 0.31830989); }"
+        };
+    }
+
     macro_rules! shadow_glsl {
         () => {
             "
@@ -898,9 +964,48 @@ vec3 dui_normal_map(vec3 n) {
     vec3 b = cross(n, t) * sign(v_tan.w);
     return normalize(mat3(t, b, n) * m);
 }
+// The environment (`crate::Environment`): an equirectangular panorama with its levels, each half
+// the one before, and its diffuse light as 9 spherical harmonics (env.rs).
+uniform sampler2D u_env;
+uniform int u_env_on;
+uniform vec4 u_env_sh[9];
+// Intensity, the turn's cosine and sine, the last level.
+uniform vec4 u_env_look;
+", env_glsl!(), "
+// The light a surface facing `n` gets from all around (white, linear).
+vec3 dui_env_diffuse(vec3 n) {
+    vec3 d = dui_env_dir(n);
+    vec3 e = u_env_sh[0].rgb * 0.282095 + u_env_sh[1].rgb * (0.488603 * d.y) + u_env_sh[2].rgb * (0.488603 * d.z)
+        + u_env_sh[3].rgb * (0.488603 * d.x) + u_env_sh[4].rgb * (1.092548 * d.x * d.y) + u_env_sh[5].rgb * (1.092548 * d.y * d.z)
+        + u_env_sh[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0)) + u_env_sh[7].rgb * (1.092548 * d.x * d.z)
+        + u_env_sh[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+    return max(e, 0.0) * u_env_look.x;
+}
+// The environment's light on a surface (`albedo`, glTF `metal` and `rough`) seen from `v`, as
+// three.js' MeshStandardMaterial takes it: what it mirrors along the reflected ray from a level as
+// blurred as it is rough, weighted by Karis' analytic environment BRDF (UE4 mobile), the light
+// bounced more than once inside rough metal (Fdez-Aguera 2019), and the diffuse light under what
+// the surface mirrors.
+// ponytail: box-filtered levels, softer than a GGX prefilter (PMREM) at high roughness.
+vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
+    vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + k.zw;
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    vec3 favg = f0 + (1.0 - f0) * 0.047619;
+    vec3 multi = single * favg / (1.0 - ems * favg) * ems;
+    vec3 diffuse = dui_env_diffuse(n);
+    // A level about as blurred as the GGX lobe (matched by eye to three.js' PMREM); the last two
+    // levels stay out, so a matte metal still shows where the light comes from.
+    float lod = max(u_env_look.w - 2.0, 0.0) * pow(rough, 0.4);
+    vec3 mirrored = textureLod(u_env, dui_env_uv(dui_env_dir(reflect(-v, n))), lod).rgb * u_env_look.x;
+    vec3 all_ = single + multi;
+    return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
+}
 // What a surface mirrors of `env` (the sky in the reflected direction, linear): glass and lacquer
 // at grazing angles (Schlick, 4% head-on), metal in its own color; rough surfaces mirror nothing.
-// ponytail: a sky gradient stands in for an environment map (IBL).
 vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough) {
     float gloss = 1.0 - clamp(rough, 0.0, 1.0);
     vec3 f0 = mix(vec3(0.04), albedo, metal);
@@ -969,12 +1074,23 @@ void main() {
     else {
         // Metal lights little by diffuse light; smooth surfaces mirror the app's sky.
         lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb * (1.0 - 0.8 * metal), rough);
-        vec3 dui_r = reflect(-dui_eye, dui_fn);
-        lit += dui_reflect(mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+        if (u_env_on != 0) {
+            // The environment in place of the sky: its light from all around, what it mirrors.
+            vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+            lit += dui_env_light(n, v, c.rgb, metal, rough) * ao;
+        } else {
+            vec3 dui_r = reflect(-dui_eye, dui_fn);
+            lit += dui_reflect(mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+        }
     }
 #else
     if (u_look == 2) lit = c.rgb;                                  // flat: the color as it is
     else if (u_look == 1) lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);  // toon: lit and shade, two tones
+    else if (u_env_on != 0) {
+        // The environment alone lights it, as three.js with `scene.environment` and no lights.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        lit = dui_env_light(n, v, c.rgb, metal, rough) * ao;
+    }
     else {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
         // material is smooth (glTF roughness 1 = none).
@@ -1598,6 +1714,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         hdr: i32,
         before: i32,
         velocity: i32,
+        env: i32,
+        env_on: i32,
+        env_sh: i32,
+        env_look: i32,
         fog: i32,
         fog_color: i32,
         fog_range: i32,
@@ -1635,8 +1755,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     /// The first texture unit of a material's maps: normal, metallic-roughness, emissive, occlusion.
-    // ponytail: below SHADOW_UNIT, above the slots' children while a slot reads at most 7 images.
+    // ponytail: below SHADOW_UNIT, above the slots' children while a slot reads at most 6 images.
     const MAP_UNIT: u32 = 10;
+    /// The environment's panorama (`u_env`), under the maps.
+    const ENV_UNIT: u32 = 9;
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
     struct Model {
@@ -1692,6 +1814,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         worker_lost: bool,
         /// The bloom passes' programs, made the first time a control draws with bloom.
         post: std::cell::OnceCell<PostPrograms>,
+        // ponytail: a panorama's texture stays until the context goes; free it with its image when
+        // apps switch between many.
+        /// Environment panoramas with their levels, by `EnvData::id`.
+        envs: HashMap<u64, u32>,
     }
 
     /// A program built off the UI thread; its uniforms are looked up on the frame's context once
@@ -1851,6 +1977,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 hdr: loc("u_hdr"),
                 before: loc("u_before"),
                 velocity: loc("u_velocity"),
+                env: loc("u_env"),
+                env_on: loc("u_env_on"),
+                env_sh: loc("u_env_sh"),
+                env_look: loc("u_env_look"),
                 fog: loc("u_fog"),
                 fog_color: loc("u_fog_color"),
                 fog_range: loc("u_fog_range"),
@@ -2100,6 +2230,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         blur: (u32, [i32; 6]),
         tiles: (u32, [i32; 4]),
         near: (u32, [i32; 1]),
+        env: (u32, [i32; 6]),
     }
 
     pub(super) const POST_VS: &str = "#version 300 es
@@ -2222,6 +2353,40 @@ void main() {
     o_color = vec4(best, 0.0, 1.0);
 }";
 
+    /// The environment behind the scene on Vulkan, drawn as the shadow floor is (four corners,
+    /// `a_pos` in clip space, at the far end of the depth range).
+    pub(super) const ENV_BACKGROUND_VS: &str = "#version 300 es
+layout(location=0) in vec3 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos.xy * 0.5 + 0.5;
+    gl_Position = vec4(a_pos.xy, 0.9999, 1.0);
+}";
+
+    /// The environment behind the scene: the panorama along each pixel's ray (`u_inverse` = clip to
+    /// world), as the surfaces show light: linear in the half-float frame, else tone mapped and sRGB.
+    pub(super) const ENV_BACKGROUND_FS: &str = concat!("#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_env;
+uniform vec4 u_env_look;
+uniform highp mat4 u_inverse;
+uniform int u_hdr;
+uniform int u_tone;
+uniform float u_exposure;
+layout(location=0) out vec4 o_color;
+layout(location=1) out vec4 o_velocity;
+", env_glsl!(), tone_glsl!(), "
+void main() {
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec4 a = u_inverse * vec4(ndc, -1.0, 1.0);
+    vec4 b = u_inverse * vec4(ndc, 1.0, 1.0);
+    vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+    vec3 c = textureLod(u_env, dui_env_uv(dui_env_dir(d)), 0.0).rgb * u_env_look.x;
+    o_velocity = vec4(0.0);
+    o_color = u_hdr != 0 ? vec4(c, 1.0) : vec4(pow(dui_tone(c), vec3(1.0 / 2.2)), 1.0);
+}");
+
     /// Motion blur, 3: the scene read at `u_samples` points along the neighbourhood's largest move,
     /// each weighted by whether its own move reaches this pixel or this pixel's move reaches it
     /// (McGuire et al., "A Reconstruction Filter for Plausible Motion Blur", 2012, without depth):
@@ -2272,7 +2437,7 @@ void main() {
             }
         };
         let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
-        let (tiles, near) = (link(POST_TILES_FS), link(POST_NEAR_FS));
+        let (tiles, near, env) = (link(POST_TILES_FS), link(POST_NEAR_FS), link(ENV_BACKGROUND_FS));
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -2285,6 +2450,7 @@ void main() {
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
             tiles: (tiles, locs(tiles, &["u_velocity", "u_shutter", "u_size", "u_tile"]).try_into().expect("4")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
+            env: (env, locs(env, &["u_env", "u_env_look", "u_inverse", "u_hdr", "u_tone", "u_exposure"]).try_into().expect("6")),
         }
     }
 
@@ -2499,7 +2665,7 @@ void main() {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new() }
+            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new() }
         })
     }
 
@@ -2850,6 +3016,9 @@ void main() {
             if style.shadows.as_ref().is_some_and(|s| s.ground > 0.0) && context.ground.is_none() {
                 context.ground = Some(ground_program());
             }
+            if let Some(e) = &style.environment {
+                context.envs.entry(e.data.id).or_insert_with(|| env_texture(&e.data));
+            }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
         let (output, color) = ensure_target(target, epoch, size);
@@ -2926,6 +3095,11 @@ void main() {
                 for k in 0..4 {
                     unbind_sampler(MAP_UNIT + k);
                 }
+                // The environment's panorama, with its own mipmaps (no shared sampler).
+                let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|&t| (e, t)));
+                glActiveTexture(TEXTURE0 + ENV_UNIT);
+                unbind_sampler(ENV_UNIT);
+                glBindTexture(TEXTURE_2D, env.map_or(0, |e| e.1));
                 glActiveTexture(TEXTURE0);
                 unbind_sampler(0);
                 // A program put in use: what it reads for the whole draw the first time (a program
@@ -2956,6 +3130,12 @@ void main() {
                     glUniform1i(u.tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
                     glUniform1f(u.exposure, style.tone.1);
                     glUniform1i(u.hdr, post.is_some() as i32);
+                    glUniform1i(u.env, ENV_UNIT as i32);
+                    glUniform1i(u.env_on, env.is_some() as i32);
+                    if let Some((e, _)) = env {
+                        glUniform4fv(u.env_sh, 9, e.sh().as_ptr());
+                        glUniform4fv(u.env_look, 1, e.look().as_ptr());
+                    }
                     let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
                     let (fog, color, range) = match style.fog {
                         crate::Fog::None => (0, [0.0; 3], [0.0, 0.0]),
@@ -3190,6 +3370,27 @@ void main() {
                         glBindTexture(TEXTURE_2D, depth);
                     }
                     glActiveTexture(TEXTURE0);
+                }
+                // The environment behind everything: no depth, the scene draws over it.
+                if let Some((e, texture)) = env.filter(|e| e.0.background) {
+                    let pp = context.post.get_or_init(post_programs);
+                    let (prog, [env_at, look, inverse, hdr, tone, exposure]) = pp.env;
+                    glUseProgram(prog);
+                    glBindVertexArray(pp.vao);
+                    glDisable(DEPTH_TEST);
+                    glDepthMask(0);
+                    glActiveTexture(TEXTURE0 + ENV_UNIT);
+                    glBindTexture(TEXTURE_2D, texture);
+                    glUniform1i(env_at, ENV_UNIT as i32);
+                    glUniform4fv(look, 1, e.look().as_ptr());
+                    glUniformMatrix4fv(inverse, 1, 0, view_proj.inverse().to_cols_array().as_ptr());
+                    glUniform1i(hdr, post.is_some() as i32);
+                    glUniform1i(tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
+                    glUniform1f(exposure, style.tone.1);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    glActiveTexture(TEXTURE0);
+                    glEnable(DEPTH_TEST);
+                    glDepthMask(1);
                 }
                 run(view_proj, 0, &mut Vec::new());
                 // The floor showing the shadows, over what is drawn, under nothing that stands on it.
@@ -3445,6 +3646,8 @@ mod vk_tests {
                 let _ = std::fs::write(format!("{dir}/p{n}.fs.metal"), &m.fs);
             }
         }
+        let t = translate(super::gl::ENV_BACKGROUND_VS, super::gl::ENV_BACKGROUND_FS).expect("the environment behind the scene");
+        assert!(!t.textures.is_empty());
         let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
         assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
         translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor on Metal");
@@ -3452,6 +3655,11 @@ mod vk_tests {
         for fs in [super::gl::POST_DOWN_FS, super::gl::POST_UP_FS, super::gl::POST_LAST_FS] {
             let t = translate(super::gl::POST_VS, fs).expect("a bloom pass");
             assert!(t.blocks[FS_BLOCK].get("u_texel").is_some() || t.blocks[FS_BLOCK].get("u_strength").is_some());
+        }
+        // Motion blur's passes: tile max, neighbour max, the gather.
+        for fs in [super::gl::POST_TILES_FS, super::gl::POST_NEAR_FS, super::gl::POST_BLUR_FS] {
+            let t = translate(super::gl::POST_VS, fs).expect("a motion blur pass");
+            assert!(!t.textures.is_empty());
         }
     }
 }

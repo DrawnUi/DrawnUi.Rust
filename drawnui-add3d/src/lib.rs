@@ -13,6 +13,7 @@
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
 // tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
 
+mod env;
 mod layer;
 mod particles;
 mod pick;
@@ -24,6 +25,7 @@ mod shaders;
 mod shapes;
 mod warmup;
 
+pub use env::{Environment, EnvironmentImage};
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
 pub use particles::{ParticleKind, Particles3D};
 pub use scene::Texture3D;
@@ -34,7 +36,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -372,6 +374,8 @@ pub struct SkiaModel3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
+    /// Drawn without its environment, still being read: drawn again once it is.
+    env_waiting: Cell<bool>,
     /// Its last render, shown again while nothing it draws changed.
     last: LastImage,
     /// Redraws it once those programs are built.
@@ -429,6 +433,8 @@ pub struct SkiaModel3D {
     bloom: Option<Bloom>,
     /// Motion blur (`motion_blur`), `None` = none.
     motion_blur: Option<MotionBlur>,
+    /// Light and reflections from an HDR panorama (`environment`).
+    environment: Option<Environment>,
     /// The camera and the pose of the frame before, for motion blur.
     before: RefCell<Option<(Mat4, Vec<Mat4>)>>,
     /// Outline width in points (0 = none) and color.
@@ -522,6 +528,7 @@ impl SkiaModel3D {
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
+            env_waiting: Cell::new(false),
             last: LastImage::default(),
             waker: None,
             app_lights: None,
@@ -555,6 +562,7 @@ impl SkiaModel3D {
             fog: Fog::None,
             bloom: None,
             motion_blur: None,
+            environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
             antialias: None,
@@ -1096,6 +1104,10 @@ impl SkiaModel3D {
     /// The scene at `size` pixels: the last render again while nothing it draws changed (a still
     /// model under a parent that repaints), else a new one.
     fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
+        // The environment read since the last render (its reader woke this control).
+        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
+            self.last.stale();
+        }
         self.last.get(gpu, size, scale, antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
     }
 
@@ -1117,7 +1129,14 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
+        self.env_waiting.set(self.environment.is_some() && environment.is_none());
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        // An environment lights from all around in place of the lights' sky.
+        let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
+        if let Some((uniforms, lights)) = &sky_off {
+            (style.shaders.uniforms, style.shaders.lights) = (uniforms, lights);
+        }
         // Motion blur: where the surfaces were the frame before (none yet = where they are).
         let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
         let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
@@ -1202,13 +1221,17 @@ impl Control for SkiaModel3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter())) {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // An environment read between frames (the browser): a step in the time left of this one.
+        if self.environment.as_ref().is_some_and(|e| e.image.step((drawnui::FRAME_BUDGET_MS - cx.frame_ms).max(2.0))) {
+            return IdleGpu::Later;
+        }
         // The slots' programs are built after the first frames, wherever the model is, as games
         // build their shaders while loading: not in the frame that first shows the model (a cold
         // compile takes 70-230 ms on desktop GL, which compiles in the call).
@@ -1467,6 +1490,9 @@ pub trait Model3DBuild: Sized {
     /// Motion blur on what moves between frames (`None` by default): see `MotionBlur`.
     fn motion_blur(self, blur: MotionBlur) -> Self;
 
+    /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
+    fn environment(self, environment: Environment) -> Self;
+
     /// Snow or rain over the scene: see `Particles3D`. Drawn with the scene (behind what stands in
     /// front of it, in its fog), cast no shadows and are never tapped.
     fn particles(self, particles: Particles3D) -> Self;
@@ -1709,6 +1735,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn environment(mut self, environment: Environment) -> Self {
+        self.control_mut().environment = Some(environment);
+        self
+    }
+
     fn particles(mut self, particles: Particles3D) -> Self {
         self.control_mut().set_particles(Some(particles));
         self
@@ -1845,6 +1876,9 @@ pub trait Model3DSet {
 
     /// Motion blur from now on (`None` = none): see `MotionBlur`.
     fn set_motion_blur(&mut self, blur: Option<MotionBlur>);
+
+    /// The environment from now on (`None` = the sky of the lights): see `Environment`.
+    fn set_environment(&mut self, environment: Option<Environment>);
 
     /// Snow or rain over the scene (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<Particles3D>);
@@ -2018,6 +2052,17 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     fn set_motion_blur(&mut self, blur: Option<MotionBlur>) {
         self.control_mut().motion_blur = blur;
         redraw(self, Dirty::DRAW);
+    }
+
+    fn set_environment(&mut self, environment: Option<Environment>) {
+        let me = self.control_mut();
+        me.environment = environment;
+        // One read between frames (the browser) asks for idle time from `arrange`.
+        let mut dirty = Dirty::DRAW;
+        if me.environment.as_ref().is_some_and(|e| e.image.stepping()) {
+            dirty |= Dirty::MEASURE;
+        }
+        redraw(self, dirty);
     }
 
     fn set_particles(&mut self, particles: Option<Particles3D>) {

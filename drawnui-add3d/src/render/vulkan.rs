@@ -103,11 +103,13 @@ struct Model {
 /// What a pipeline draws into: the control's frame (its sample count; half float with bloom), a
 /// shadow map, the shadow floor in the control's frame, a pick's one float pixel, or a bloom pass
 /// (into a half-float level, or the last one into the control's image).
+/// `Main` / `Ground`: (sample count, frame kind: 0 the control's image, 1 half float (bloom), 2
+/// half float with the velocity image as second target (motion blur)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pass {
-    Main(u32, bool),
+    Main(u32, u8),
     Shadow,
-    Ground(u32, bool),
+    Ground(u32, u8),
     Pick,
     Post(bool),
 }
@@ -137,6 +139,8 @@ struct Dev {
     passes: [vk::RenderPass; 3],
     /// The same with a half-float color, for bloom (null where the device cannot draw half floats).
     hdr_passes: [vk::RenderPass; 3],
+    /// The same with the velocity image as second target, for motion blur.
+    motion_passes: [vk::RenderPass; 3],
     /// Bloom's passes: into a half-float level, into the control's image (null as above).
     post_passes: [vk::RenderPass; 2],
     shadow_pass: vk::RenderPass,
@@ -166,12 +170,12 @@ impl Program {
         let counts: &[vk::SampleCountFlags] = if dev.level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, dev.level] } else { &[vk::SampleCountFlags::TYPE_1] };
         for &samples in counts {
             if ground {
-                program.pipeline(dev, Pass::Ground(samples.as_raw(), false), true, vk::CullModeFlags::NONE);
+                program.pipeline(dev, Pass::Ground(samples.as_raw(), 0), true, vk::CullModeFlags::NONE);
                 continue;
             }
             for blend in [false, true] {
                 for cull in CULLS {
-                    program.pipeline(dev, Pass::Main(samples.as_raw(), false), blend, cull);
+                    program.pipeline(dev, Pass::Main(samples.as_raw(), 0), blend, cull);
                 }
             }
         }
@@ -259,14 +263,22 @@ impl Program {
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(if shadow { &[] } else { &attachment });
+        // Motion blur's frame: the velocity target blends as the color (a blended surface writes
+        // none: 0 with alpha 0).
+        let two = [attachment[0], attachment[0]];
+        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(match pass {
+            Pass::Shadow => &[],
+            Pass::Main(_, 2) | Pass::Ground(_, 2) => &two,
+            _ => &attachment,
+        });
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let render_pass = match pass {
             Pass::Shadow => dev.shadow_pass,
             Pass::Pick => dev.pick_pass,
             Pass::Post(level) => dev.post_passes[if level { 0 } else { 1 }],
-            Pass::Main(_, true) | Pass::Ground(_, true) => dev.hdr_passes[pass_index(samples)],
+            Pass::Main(_, 2) | Pass::Ground(_, 2) => dev.motion_passes[pass_index(samples)],
+            Pass::Main(_, 1) | Pass::Ground(_, 1) => dev.hdr_passes[pass_index(samples)],
             _ => dev.passes[pass_index(samples)],
         };
         if render_pass == vk::RenderPass::null() {
@@ -330,6 +342,9 @@ struct Post {
     framebuffer: vk::Framebuffer,
     down: Vec<Level>,
     up: Vec<Level>,
+    /// Motion blur: the velocity image (its view; the image is in `images`), then the blurred
+    /// scene, the largest move per tile and per tile's neighbourhood.
+    motion: Option<(vk::ImageView, [Level; 3])>,
 }
 
 /// A level of the bloom chain: a half-float image, its frame and its size.
@@ -391,9 +406,12 @@ impl Drop for Target {
         let mut buffers = Vec::new();
         if let Some(p) = self.post.take() {
             frames.push(p.framebuffer);
-            frames.extend(p.down.iter().chain(&p.up).map(|l| l.frame));
+            let motion = p.motion.into_iter().flat_map(|m| m.1);
+            for l in p.down.into_iter().chain(p.up).chain(motion) {
+                frames.push(l.frame);
+                images.push(l.img);
+            }
             images.extend(p.images);
-            images.extend(p.down.into_iter().chain(p.up).map(|l| l.img));
         }
         if let Some((pick_images, frame, buffer)) = self.pick.take() {
             images.extend(pick_images);
@@ -423,6 +441,13 @@ struct Context {
     ground: Rc<Program>,
     /// Bloom's programs (down, up, last) once asked for; `Some(None)` = they cannot be built here.
     post: Option<Option<[Rc<Program>; 3]>>,
+    /// Motion blur's programs (tiles, neighbourhood, gather), the same way.
+    motion: Option<Option<[Rc<Program>; 3]>>,
+    /// The environment behind the scene, once asked for; `Some(None)` = it cannot be built here.
+    env_background: Option<Option<Rc<Program>>>,
+    // ponytail: a panorama stays until the context goes, as the models' textures.
+    /// Environment panoramas with their levels, by `EnvData::id`.
+    envs: HashMap<u64, Img>,
     /// The pools of the slots' uniforms sets.
     uniform_pools: Vec<vk::DescriptorPool>,
     building: HashMap<Slots, std::thread::JoinHandle<Result<Program, String>>>,
@@ -471,6 +496,9 @@ impl Context {
             plain: Rc::new(plain),
             ground: Rc::new(ground),
             post: None,
+            motion: None,
+            env_background: None,
+            envs: HashMap::new(),
             uniform_pools: Vec::new(),
             building: HashMap::new(),
             models: HashMap::new(),
@@ -629,6 +657,63 @@ impl Context {
         Some(img)
     }
 
+    /// A panorama's texture: half floats, its levels as they were made (env.rs).
+    fn env_texture(&self, data: &crate::env::EnvData) -> Option<Img> {
+        let (w, h, _) = data.levels[0];
+        let levels = data.levels.len() as u32;
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let img = self.image(HDR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
+        let mut bytes = Vec::new();
+        let mut copies = Vec::new();
+        for (level, (w, h, px)) in data.levels.iter().enumerate() {
+            copies.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(bytes.len() as u64)
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level as u32).layer_count(1))
+                    .image_extent(vk::Extent3D { width: *w, height: *h, depth: 1 }),
+            );
+            bytes.extend(px.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &bytes)?;
+        let device = self.device();
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(levels).layer_count(1);
+        let barrier = |from, to, src, dst| {
+            [vk::ImageMemoryBarrier::default()
+                .image(img.image)
+                .old_layout(from)
+                .new_layout(to)
+                .src_access_mask(src)
+                .dst_access_mask(dst)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(range)]
+        };
+        // SAFETY: recording into the upload's command buffer.
+        let done = self.once(|commands| unsafe {
+            let to_copy = barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_copy);
+            device.cmd_copy_buffer_to_image(commands, staging.buffer, img.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies);
+            let to_read = barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &to_read);
+        });
+        self.free_buffer(&staging);
+        if done.is_none() {
+            self.free_image(&img);
+            return None;
+        }
+        Some(img)
+    }
+
+    /// The environment behind the scene, built the first time.
+    fn env_background(&mut self) -> Option<Rc<Program>> {
+        let dev = &self.prep.dev;
+        self.env_background
+            .get_or_insert_with(|| {
+                Program::build(dev, super::gl::ENV_BACKGROUND_VS, super::gl::ENV_BACKGROUND_FS, false, true).map(Rc::new).map_err(|e| eprintln!("SkiaModel3D environment: {e}")).ok()
+            })
+            .clone()
+    }
+
     /// A `size` square shadow map (cleared to far, ready to be read: what a map not drawn shows).
     fn depth_map(&self, size: i32) -> Option<Img> {
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
@@ -757,10 +842,11 @@ impl Context {
 
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
-    fn target(&self, slot: &mut Option<Target>, size: ISize, samples: u32, serial: u64, bloom: bool) -> Option<()> {
+    fn target(&self, slot: &mut Option<Target>, size: ISize, samples: u32, serial: u64, bloom: bool, motion: bool) -> Option<()> {
         let samples = self.prep.sample_count(samples);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
-        if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_some() == bloom) {
+        let motion = bloom && motion;
+        if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_some() == bloom && t.post.as_ref().is_some_and(|p| p.motion.is_some()) == motion) {
             return Some(());
         }
         // The old one is freed once the GPU finished the frames that drew it (its Drop); a pick
@@ -774,7 +860,7 @@ impl Context {
         *slot = None;
         // With bloom the scene has its own half-float frame; the image only takes the last pass.
         if bloom {
-            let post = self.post_frames(size, samples)?;
+            let post = self.post_frames(size, samples, motion)?;
             let output = self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, COLOR_USAGE, vk::ImageAspectFlags::COLOR)?;
             let framebuffer = self.frame(self.prep.dev.post_passes[1], &[output.view], size)?;
             let color = output.image;
@@ -811,7 +897,7 @@ impl Context {
 
     /// Bloom's frames at `size`: the scene in half float (multisampled with `samples`) and the
     /// chain's levels, each half the one before, down to 4 pixels or `BLOOM_LEVELS` of them.
-    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags) -> Option<Post> {
+    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags, motion: bool) -> Option<Post> {
         let single = vk::SampleCountFlags::TYPE_1;
         let color = vk::ImageAspectFlags::COLOR;
         let msaa = samples != single;
@@ -821,8 +907,23 @@ impl Context {
         }
         let depth_usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         images.push(self.image(self.prep.depth_format, size, 1, samples, depth_usage, vk::ImageAspectFlags::DEPTH)?);
-        let views: Vec<vk::ImageView> = if msaa { vec![images[1].view, images[2].view, images[0].view] } else { vec![images[0].view, images[1].view] };
-        let framebuffer = self.frame(self.prep.dev.hdr_passes[pass_index(samples)], &views, size)?;
+        let mut views: Vec<vk::ImageView> = if msaa { vec![images[1].view, images[2].view, images[0].view] } else { vec![images[0].view, images[1].view] };
+        // Motion blur: the velocity image (and its multisampled one) after the color's.
+        let mut velocity = None;
+        if motion {
+            let v = self.image(HDR_FORMAT, size, 1, single, HDR_USAGE, color)?;
+            velocity = Some(v.view);
+            if msaa {
+                let ms = self.image(HDR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, color)?;
+                views.extend([ms.view, v.view]);
+                images.push(ms);
+            } else {
+                views.push(v.view);
+            }
+            images.push(v);
+        }
+        let pass = if motion { self.prep.dev.motion_passes } else { self.prep.dev.hdr_passes }[pass_index(samples)];
+        let framebuffer = self.frame(pass, &views, size)?;
         let level = |s: ISize| -> Option<Level> {
             let img = self.image(HDR_FORMAT, s, 1, single, HDR_USAGE, color)?;
             let frame = self.frame(self.prep.dev.post_passes[0], &[img.view], s)?;
@@ -835,7 +936,15 @@ impl Context {
             down.push(level(s)?);
         }
         let up = down.iter().take(down.len().saturating_sub(1)).map(|l| level(l.size)).collect::<Option<Vec<_>>>()?;
-        Some(Post { scene: images[0].view, images, framebuffer, down, up })
+        let motion = match velocity {
+            Some(v) => {
+                let tile = super::gl::BLUR_TILE;
+                let tiles = ISize::new((size.width + tile - 1) / tile, (size.height + tile - 1) / tile);
+                Some((v, [level(size)?, level(tiles)?, level(tiles)?]))
+            }
+            None => None,
+        };
+        Some(Post { scene: images[0].view, images, framebuffer, down, up, motion })
     }
 
     /// Bloom's programs (down, up, last), built the first time; `None` where this device cannot
@@ -858,6 +967,23 @@ impl Context {
             .clone()
     }
 
+    /// Motion blur's programs (tiles, neighbourhood, gather), built the first time; `None` as
+    /// `post_programs`.
+    fn motion_programs(&mut self) -> Option<[Rc<Program>; 3]> {
+        self.post_programs()?;
+        let dev = &self.prep.dev;
+        self.motion
+            .get_or_insert_with(|| {
+                let built = |fs: &str| -> Option<Rc<Program>> {
+                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| eprintln!("SkiaModel3D motion blur: {e}")).ok()?;
+                    p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE)?;
+                    Some(Rc::new(p))
+                };
+                Some([built(super::gl::POST_TILES_FS)?, built(super::gl::POST_NEAR_FS)?, built(super::gl::POST_BLUR_FS)?])
+            })
+            .clone()
+    }
+
     /// Bloom ready before its first frame: its programs and the half-float pipelines of the plain
     /// program and the shadow floor at the app's antialias level.
     fn prepare_bloom(&mut self) {
@@ -869,10 +995,10 @@ impl Context {
         for &samples in counts {
             for blend in [false, true] {
                 for cull in CULLS {
-                    self.plain.pipeline(dev, Pass::Main(samples.as_raw(), true), blend, cull);
+                    self.plain.pipeline(dev, Pass::Main(samples.as_raw(), 1), blend, cull);
                 }
             }
-            self.ground.pipeline(dev, Pass::Ground(samples.as_raw(), true), true, vk::CullModeFlags::NONE);
+            self.ground.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
         }
         save_pipelines(dev);
     }
@@ -1060,6 +1186,12 @@ struct Prepared {
 /// A render pass that clears color and depth and leaves the color ready to sample; multisampled,
 /// it resolves into the single-sampled color.
 fn render_pass(device: &ash::Device, samples: vk::SampleCountFlags, depth_format: vk::Format, format: vk::Format) -> Option<vk::RenderPass> {
+    render_pass_with(device, samples, depth_format, format, false)
+}
+
+/// `render_pass`, with `velocity` a second color target in half float (motion blur), resolved as
+/// the color: attachments color, depth, [color resolve], velocity, [velocity resolve].
+fn render_pass_with(device: &ash::Device, samples: vk::SampleCountFlags, depth_format: vk::Format, format: vk::Format, velocity: bool) -> Option<vk::RenderPass> {
     let multi = samples != vk::SampleCountFlags::TYPE_1;
     let color = vk::AttachmentDescription::default()
         .format(format)
@@ -1084,10 +1216,20 @@ fn render_pass(device: &ash::Device, samples: vk::SampleCountFlags, depth_format
         .store_op(vk::AttachmentStoreOp::STORE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    let attachments: Vec<_> = if multi { vec![color, depth, resolve] } else { vec![color, depth] };
-    let color_ref = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+    let mut attachments: Vec<_> = if multi { vec![color, depth, resolve] } else { vec![color, depth] };
+    let at = |attachment: u32| vk::AttachmentReference { attachment, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
+    let mut color_ref = vec![at(0)];
     let depth_ref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-    let resolve_ref = [vk::AttachmentReference { attachment: 2, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+    let mut resolve_ref = vec![at(2)];
+    if velocity {
+        let v = vk::AttachmentDescription { format: HDR_FORMAT, ..color };
+        color_ref.push(at(attachments.len() as u32));
+        attachments.push(v);
+        if multi {
+            resolve_ref.push(at(attachments.len() as u32));
+            attachments.push(vk::AttachmentDescription { format: HDR_FORMAT, ..resolve });
+        }
+    }
     let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref).depth_stencil_attachment(&depth_ref);
     if multi {
         subpass = subpass.resolve_attachments(&resolve_ref);
@@ -1275,11 +1417,12 @@ impl Prepared {
             // Bloom: the scene drawn (and blended) in half float, the chain read linearly.
             let null = vk::RenderPass::null();
             let hdr = features(HDR_FORMAT).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
-            let hdr_pass = |count: vk::SampleCountFlags| match hdr && samples.contains(count) {
-                true => render_pass(&device, count, depth_format, HDR_FORMAT).unwrap_or(null),
+            let hdr_pass = |count: vk::SampleCountFlags, velocity: bool| match hdr && samples.contains(count) {
+                true => render_pass_with(&device, count, depth_format, HDR_FORMAT, velocity).unwrap_or(null),
                 false => null,
             };
-            let hdr_passes = [hdr_pass(vk::SampleCountFlags::TYPE_1), hdr_pass(vk::SampleCountFlags::TYPE_2), hdr_pass(vk::SampleCountFlags::TYPE_4)];
+            let hdr_passes = [hdr_pass(vk::SampleCountFlags::TYPE_1, false), hdr_pass(vk::SampleCountFlags::TYPE_2, false), hdr_pass(vk::SampleCountFlags::TYPE_4, false)];
+            let motion_passes = [hdr_pass(vk::SampleCountFlags::TYPE_1, true), hdr_pass(vk::SampleCountFlags::TYPE_2, true), hdr_pass(vk::SampleCountFlags::TYPE_4, true)];
             let post_passes = match hdr {
                 true => [color_pass(&device, HDR_FORMAT).unwrap_or(null), color_pass(&device, COLOR_FORMAT).unwrap_or(null)],
                 false => [null; 2],
@@ -1326,6 +1469,7 @@ impl Prepared {
                 cache,
                 passes: [single, two, four],
                 hdr_passes,
+                motion_passes,
                 post_passes,
                 shadow_pass: shadow_pass(&device, shadow_format)?,
                 pick_pass: if features(PICK_FORMAT).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) { pick_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
@@ -1461,7 +1605,7 @@ impl Drop for Context {
                     self.free_image(t);
                 }
             }
-            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).chain(self.color_textures.drain().map(|(_, t)| t)).collect();
+            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).chain(self.color_textures.drain().map(|(_, t)| t)).chain(self.envs.drain().map(|(_, t)| t)).collect();
             for t in images {
                 self.free_image(&t);
             }
@@ -1479,11 +1623,11 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain([&self.plain, &self.ground]).chain(self.post.iter().flatten().flatten()) {
+            for p in self.programs.values().flatten().chain([&self.plain, &self.ground]).chain(self.post.iter().chain(&self.motion).flatten().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
-            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.pick_pass]) {
+            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.motion_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.pick_pass]) {
                 if pass != vk::RenderPass::null() {
                     device.destroy_render_pass(pass, None);
                 }
@@ -1703,11 +1847,13 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
         }
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
         // With bloom the scene goes into its half-float frame, the bloom passes into the image.
-        let (main_pass, frame) = match &t.post {
-            Some(p) => (c.prep.dev.hdr_passes[pass_index(samples)], p.framebuffer),
-            None => (c.prep.dev.passes[pass_index(samples)], t.framebuffer),
+        let (main_pass, frame, velocity) = match &t.post {
+            Some(p) if p.motion.is_some() => (c.prep.dev.motion_passes[pass_index(samples)], p.framebuffer, true),
+            Some(p) => (c.prep.dev.hdr_passes[pass_index(samples)], p.framebuffer, false),
+            None => (c.prep.dev.passes[pass_index(samples)], t.framebuffer, false),
         };
-        begin(main_pass, frame, t.size, &[color, depth, color][..if msaa { 3 } else { 2 }]);
+        let attachments = (2 + msaa as usize) * if velocity { 2 } else { 1 } - velocity as usize;
+        begin(main_pass, frame, t.size, &[color, depth, color, color, color][..attachments]);
         draw_all(None, 0);
         device.cmd_end_render_pass(commands);
         for (d, set) in post.iter().zip(&post_sets) {
@@ -1794,16 +1940,29 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             }
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
-        // Bloom where this device draws half floats; said once where it cannot.
-        let post_programs = style.bloom.and_then(|_| context.post_programs());
-        if style.bloom.is_some() && post_programs.is_none() && !NO_BLOOM.replace(true) {
-            eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
+        // The environment's panorama, uploaded the first time a control draws with it.
+        if let Some(e) = &style.environment
+            && !context.envs.contains_key(&e.data.id)
+            && let Some(t) = context.env_texture(&e.data)
+        {
+            context.envs.insert(e.data.id, t);
         }
-        context.target(target, size, style.samples, serial, post_programs.is_some())?;
+        let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|t| (e, t.view)));
+        let env_background = env.filter(|e| e.0.background).and_then(|_| context.env_background());
+        // Bloom where this device draws half floats; said once where it cannot.
+        // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
+        let post_programs = (style.bloom.is_some() || style.motion_blur.is_some()).then(|| context.post_programs()).flatten();
+        if (style.bloom.is_some() || style.motion_blur.is_some()) && post_programs.is_none() && !NO_BLOOM.replace(true) {
+            eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom and motion blur are off");
+        }
+        let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
+        context.target(target, size, style.samples, serial, post_programs.is_some(), motion_programs.is_some())?;
         let t = target.as_mut()?;
         t.serial = serial;
         let samples = t.samples;
         let hdr = t.post.is_some();
+        let motion = t.post.as_ref().is_some_and(|p| p.motion.is_some());
+        let kind = hdr as u8 + motion as u8;
 
         // A pick drawn earlier: answered once its frame's GPU work finished, never waited for.
         if t.pending.as_ref().is_some_and(|p| p.serial <= completed) {
@@ -1943,6 +2102,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             set("u_fog_range", &fog_range);
             set("u_viewport", &[size.width as f32, size.height as f32]);
             set("u_outline_color", &style.outline_color);
+            set("u_env_on", &[env.is_some() as i32 as f32]);
+            if let Some((e, _)) = env {
+                set("u_env_sh", &e.sh());
+                set("u_env_look", &e.look());
+            }
             set("u_shader_size", &shaders.size);
             set("iTime", &[shaders.time]);
             set("iResolution", &shaders.size);
@@ -2042,6 +2206,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 set("u_shadow_light", &values.shadow_light.iter().map(|&l| l as f32).collect::<Vec<_>>());
                             }
                         }
+                        if motion && render.pick == 0 && render.map.is_none() {
+                            // Where the node was the frame before: its camera, its matrix then (a new
+                            // object: where it is now, no blur).
+                            let was = if skin.is_some() { Some(Mat4::IDENTITY) } else { item.before.and_then(|b| b.get(i)).copied() };
+                            let before = match was {
+                                Some(m) => style.before.unwrap_or(render.view_proj) * m,
+                                None => render.view_proj * model,
+                            };
+                            set("u_before", &before.to_cols_array());
+                            set("u_velocity", &[(!render.blend) as i32 as f32]);
+                        }
                         if render.pick == 1 {
                             surfaces.push((item.key, i, pi));
                             set("u_pick_id", &[surfaces.len() as f32]);
@@ -2052,6 +2227,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         for x in &program.textures {
                             let (view, layout, sampler) = match x.name.as_str() {
                                 "u_texture" => (texture.unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                // ponytail: the materials' sampler repeats in y too: a pixel row of the other pole bleeds in at the very top and bottom.
+                                "u_env" => (env.map_or(blank.0, |e| e.1), blank.1, context.prep.sampler),
                                 "u_normal_map" => (map_views[0].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
@@ -2072,7 +2249,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         }
                         let (pass, pick) = match (render.map, render.pick) {
                             (Some(_), _) => (Pass::Shadow, 0),
-                            (None, 0) => (Pass::Main(samples.as_raw(), hdr), 0),
+                            (None, 0) => (Pass::Main(samples.as_raw(), kind), 0),
                             (None, p) => (Pass::Pick, p),
                         };
                         let blend = blend && pick == 0;
@@ -2101,12 +2278,31 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), hdr), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+        }
+        // The environment behind everything: first in the frame, no depth written.
+        if let (Some(b), Some((e, view))) = (env_background, env) {
+            let mut vs = vec![0u8; b.blocks[VS_BLOCK].size as usize];
+            let mut fs = vec![0u8; b.blocks[FS_BLOCK].size as usize];
+            put(&b, &mut vs, &mut fs, "u_env_look", &e.look());
+            put(&b, &mut vs, &mut fs, "u_inverse", &view_proj.inverse().to_cols_array());
+            put(&b, &mut vs, &mut fs, "u_hdr", &[hdr as i32 as f32]);
+            put(&b, &mut vs, &mut fs, "u_tone", &[(style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32]);
+            put(&b, &mut vs, &mut fs, "u_exposure", &[style.tone.1]);
+            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            let corners: [f32; 12] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+            let corners = push(&mut staging, bytes(&corners), 16);
+            let start = images.len();
+            for _ in &b.textures {
+                images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+                images.push(vk::DescriptorImageInfo::default().sampler(context.prep.sampler));
+            }
+            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).
         let mut post_draws: Vec<PostDraw> = Vec::new();
-        if let (Some(bloom), Some([down, up, last]), Some(p)) = (style.bloom, post_programs.as_ref(), t.post.as_ref()) {
+        if let (Some([down, up, last]), Some(p)) = (post_programs.as_ref(), t.post.as_ref()) {
             let linear = context.prep.child_sampler;
             let mut pass = |program: &Rc<Program>, level: bool, frame: vk::Framebuffer, at: ISize, values: &[(&str, &[f32])], textures: &[(&str, vk::ImageView)]| {
                 let mut vs = vec![0u8; program.blocks[VS_BLOCK].size as usize];
@@ -2123,7 +2319,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
                 post_draws.push(PostDraw { program: program.clone(), level, frame, size: at, offsets, textures: start..images.len() });
             };
-            let n = p.down.len();
+            // The scene the glow and the last pass read: blurred along the motion, or as drawn.
+            let mut scene = p.scene;
+            if let (Some(blur), Some([tiles, near, gather]), Some((velocity, [blurred, tile_max, near_max]))) = (style.motion_blur, motion_programs.as_ref(), p.motion.as_ref()) {
+                let shutter = blur.shutter.clamp(0.0, 2.0);
+                let full = [size.width as f32, size.height as f32];
+                let tile = super::gl::BLUR_TILE as f32;
+                let values: [(&str, &[f32]); 3] = [("u_shutter", &[shutter]), ("u_size", &full), ("u_tile", &[tile])];
+                pass(tiles, true, tile_max.frame, tile_max.size, &values, &[("u_velocity", *velocity)]);
+                pass(near, true, near_max.frame, near_max.size, &[], &[("u_tiles", tile_max.img.view)]);
+                let samples = blur.samples.clamp(2, 32) as f32;
+                let values: [(&str, &[f32]); 3] = [("u_shutter", &[shutter]), ("u_samples", &[samples]), ("u_size", &full)];
+                pass(gather, true, blurred.frame, blurred.size, &values, &[("u_scene", p.scene), ("u_velocity", *velocity), ("u_near", near_max.img.view)]);
+                scene = blurred.img.view;
+            }
+            // Without bloom: no chain, the last pass adds no glow.
+            let n = if style.bloom.is_some() { p.down.len() } else { 0 };
+            let bloom = style.bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
             let radius = bloom.radius.clamp(0.0, 1.0);
             let factor = |i: usize| {
                 let f = super::gl::BLOOM_FACTORS[i];
@@ -2132,7 +2344,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let texel = |s: ISize| [1.0 / s.width as f32, 1.0 / s.height as f32];
             if n >= 2 {
                 for (i, l) in p.down.iter().enumerate() {
-                    let (from, from_size) = if i == 0 { (p.scene, size) } else { (p.down[i - 1].img.view, p.down[i - 1].size) };
+                    let (from, from_size) = if i == 0 { (scene, size) } else { (p.down[i - 1].img.view, p.down[i - 1].size) };
                     let threshold = if i == 0 { bloom.threshold.max(0.0) } else { -1.0 };
                     let values: [(&str, &[f32]); 2] = [("u_texel", &texel(from_size)), ("u_threshold", &[threshold])];
                     pass(down, true, l.frame, l.size, &values, &[("u_src", from)]);
@@ -2145,11 +2357,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
             // A control too small for the chain shows the scene alone.
-            let glow = p.up.first().map_or(p.scene, |l| l.img.view);
-            let strength = if p.up.is_empty() { 0.0 } else { bloom.strength.max(0.0) };
+            let glow = p.up.first().filter(|_| n >= 2).map_or(scene, |l| l.img.view);
+            let strength = if p.up.is_empty() || n < 2 { 0.0 } else { bloom.strength.max(0.0) };
             let tone = (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32;
             let values: [(&str, &[f32]); 3] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1])];
-            pass(last, false, t.framebuffer, size, &values, &[("u_scene", p.scene), ("u_bloom", glow)]);
+            pass(last, false, t.framebuffer, size, &values, &[("u_scene", scene), ("u_bloom", glow)]);
         }
         // Room for the last block's whole bound range.
         let bytes_needed = staging.len() as u64 + BLOCK_RANGE.max(JOINT_BYTES);

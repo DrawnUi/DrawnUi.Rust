@@ -5,3 +5,6 @@ target/
 
 # Large app files fetched by dev/fetch-assets.ps1 (see the .fetch beside each)
 examples/shaders3d/assets/city.glb
+examples/shaders3d/assets/studio.hdr
+examples/shaders3d/assets/outdoor.hdr
+examples/shaders3d/assets/brass_vase.glb

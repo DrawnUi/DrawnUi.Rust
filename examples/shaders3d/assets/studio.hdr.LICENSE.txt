@@ -1,0 +1,3 @@
+studio.hdr: "Studio Small 09" by Sergej Majboroda, Poly Haven (https://polyhaven.com/a/studio_small_09), 1k, CC0 1.0 (public domain).
+outdoor.hdr: "Kloofendal 48d Partly Cloudy (Pure Sky)" by Greg Zaal, sky edits by Jarod Guest, Poly Haven (https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky), 1k, CC0 1.0 (public domain).
+brass_vase.glb: "Brass Vase 01" by Rico Cilliers, Poly Haven (https://polyhaven.com/a/brass_vase_01), 1k textures, packed into one GLB, CC0 1.0 (public domain).

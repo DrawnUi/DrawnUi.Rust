@@ -345,6 +345,9 @@ struct Part {
     parent: Option<String>,
     /// Light it gives off, linear (glTF `emissiveFactor` times `emissive_strength`).
     emissive: [f32; 3],
+    /// glTF metallic and roughness.
+    metallic: f32,
+    roughness: f32,
 }
 
 /// A 3D model made in code: named, colored parts, each a mesh with its own place (`at`, `turned`,
@@ -362,7 +365,7 @@ impl Model3D {
 
     /// Adds a part: a mesh in one color. Its name is its node's and its material's.
     pub fn part(mut self, name: impl Into<String>, mesh: Mesh3D, color: Color) -> Model3D {
-        self.parts.push(Part { name: name.into(), mesh, color, translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, parent: None, emissive: [0.0; 3] });
+        self.parts.push(Part { name: name.into(), mesh, color, translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, parent: None, emissive: [0.0; 3], metallic: 0.0, roughness: 1.0 });
         self
     }
 
@@ -401,6 +404,16 @@ impl Model3D {
         if let Some(p) = self.last() {
             let linear = |v: u8| (v as f32 / 255.0).powf(2.2) * strength.max(0.0);
             p.emissive = [linear(color.r()), linear(color.g()), linear(color.b())];
+        }
+        self
+    }
+
+    /// The last part's surface, as glTF says it: `metallic` 0 (paint, plastic, stone) to 1 (bare
+    /// metal, in its own color), `roughness` 0 (polished, mirrors what is around it) to 1 (matte,
+    /// the default).
+    pub fn surface(mut self, metallic: f32, roughness: f32) -> Model3D {
+        if let Some(p) = self.last() {
+            (p.metallic, p.roughness) = (metallic.clamp(0.0, 1.0), roughness.clamp(0.0, 1.0));
         }
         self
     }
@@ -455,13 +468,13 @@ impl Model3D {
             .map(|p| Material {
                 name: p.name.clone(),
                 color: [linear(p.color.r()), linear(p.color.g()), linear(p.color.b()), p.color.a() as f32 / 255.0],
-                roughness: 1.0,
+                roughness: p.roughness,
                 texture: None,
                 double_sided: false,
                 blend: p.color.a() < 255,
                 mask: None,
                 texture_alpha: 255,
-                maps: super::scene::Maps { emissive: p.emissive, ..Default::default() },
+                maps: super::scene::Maps { emissive: p.emissive, metallic: p.metallic, ..Default::default() },
             })
             .collect();
         Scene::assemble(nodes, meshes, materials)
