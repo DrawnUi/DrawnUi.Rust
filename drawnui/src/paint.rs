@@ -44,6 +44,9 @@ pub(crate) struct CachedObject {
     /// A picture drawn into an image for the shader effects drawn in its place (DrawnUI
     /// CachedObject.GetPictureImage): made at their first draw, kept while the cache lives.
     picture_image: Option<Image>,
+    /// An image's top-left part the cache drew, pixels: the whole image, or less on a GPU surface
+    /// made in size steps (`Gpu::cache_surface`).
+    used: (i32, i32),
 }
 
 pub(crate) enum CachedContent {
@@ -68,7 +71,8 @@ impl CachedObject {
     fn double_buffered(image: Image, bounds: Rect, margin: Thickness, scale: f32) -> Self {
         let (playback_distorted, image_blits) = (false, false);
         let picture_image = None;
-        Self { content: CachedContent::Image(image), bounds, margin, scale, kind: CacheType::ImageDoubleBuffered, playback_distorted, image_blits, picture_image }
+        let used = (image.width(), image.height());
+        Self { content: CachedContent::Image(image), bounds, margin, scale, kind: CacheType::ImageDoubleBuffered, playback_distorted, image_blits, picture_image, used }
     }
 
     /// The bitmap of an Image cache and the canvas rect it was recorded for.
@@ -104,6 +108,15 @@ impl CachedObject {
         }
     }
 
+    /// The pixels of `image` (this cache's image, or its effect image) it covers: an image made in
+    /// size steps covers its top-left part.
+    pub(crate) fn used_size(&self, image: &Image) -> (i32, i32) {
+        match &self.content {
+            CachedContent::Image(own) if own.unique_id() == image.unique_id() => self.used,
+            _ => (image.width(), image.height()),
+        }
+    }
+
     /// The effects margin it was recorded with: its bounds are the control's rect grown by it.
     pub(crate) fn margin(&self) -> Thickness {
         self.margin
@@ -130,7 +143,16 @@ impl CachedObject {
                 // PaintRenderObject): a turned bitmap has no stair steps along its border either.
                 let mut paint = Paint::default();
                 paint.set_anti_alias(true).set_dither(distorted);
-                canvas.draw_image_with_sampling_options(image, (left, top), sampling, Some(&paint));
+                let (w, h) = self.used;
+                if (w, h) == (image.width(), image.height()) {
+                    canvas.draw_image_with_sampling_options(image, (left, top), sampling, Some(&paint));
+                } else {
+                    // A surface made in size steps: only the part the cache drew, sampled strictly
+                    // inside it, so a scaled or turned cache has the edges of an exact-size one.
+                    let src = Rect::from_iwh(w, h);
+                    let dst = Rect::from_xywh(left, top, w as f32, h as f32);
+                    canvas.draw_image_rect_with_sampling_options(image, Some((&src, skia_safe::canvas::SrcRectConstraint::Strict)), dst, sampling, &paint);
+                }
             }
             CachedContent::Picture(picture) => {
                 canvas.save();
@@ -445,7 +467,8 @@ fn draw_cache(cx: &mut PaintCx, id: ControlId, base: &Base, rect: Rect, r: Rect,
     // drawn into an image (drawnui-cross 6ae).
     let texture = match &mut cx.render[slot].cache {
         Some(cache) if post && !cx.offthread => cache.effect_image(cx.gpu).map(|image| {
-            let bounds = Rect::from_xywh(left, top, image.width() as f32, image.height() as f32);
+            let (w, h) = cache.used_size(&image);
+            let bounds = Rect::from_xywh(left, top, w as f32, h as f32);
             CachedTexture { image, bounds }
         }),
         _ => None,
@@ -668,7 +691,7 @@ fn record(
             cx.target = outer;
             let picture = recorder.finish_recording_as_picture(None)?;
             let content = CachedContent::Picture(picture);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, used: (0, 0) })
         }
         CacheType::Image | CacheType::ImageDoubleBuffered => {
             let (w, h) = ((r.width().round() as i32).max(1), (r.height().round() as i32).max(1));
@@ -683,15 +706,17 @@ fn record(
             let image = offscreen.image_snapshot();
             let (playback_distorted, image_blits) = (false, false);
             let content = CachedContent::Image(image);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, used: (w, h) })
         }
         CacheType::ImageComposite => {
             let playback = std::mem::replace(&mut cx.playback_distorted, false);
             let image = record_composite(cx, id, base, r, margin);
             cx.playback_distorted = playback;
             let (playback_distorted, image_blits) = (false, false);
-            let content = CachedContent::Image(image?);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            let image = image?;
+            let used = (image.width(), image.height());
+            let content = CachedContent::Image(image);
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, used })
         }
         // `resolved` turned the GPU names into the caches above.
         CacheType::None | CacheType::GPU | CacheType::ImageCompositeGPU => None,

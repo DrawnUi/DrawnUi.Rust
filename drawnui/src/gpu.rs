@@ -47,6 +47,9 @@ type GlJob = (Box<dyn FnOnce(GlLoad<'_>) + Send>, std::sync::Arc<std::sync::atom
 /// (`Gpu::gl_worker`): GL work too slow for a frame (compiling and linking shader programs,
 /// uploading big buffers) runs there, and what it makes is used by the frame's context once its
 /// ticket is done. Jobs run one at a time, in the order submitted, and never touch Skia.
+/// Pixels a GPU cache surface's sides are rounded up to (`Gpu::cache_surface`).
+pub(crate) const CACHE_STEP: i32 = 16;
+
 pub struct GlWorker {
     jobs: std::sync::mpsc::Sender<GlJob>,
     epoch: u32,
@@ -295,12 +298,20 @@ impl Gpu {
         }
     }
 
+    /// On the GPU the surface is made in steps of `CACHE_STEP` pixels: a cache of a size between two
+    /// steps takes the texture a cache of another size left (rows of mixed heights, widths a pixel
+    /// apart), where an exact size made a new texture each time. The cache uses its top-left
+    /// `width` x `height` (`CachedObject::used`). A CPU surface is made at its exact size.
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
             return surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None);
         }
-        self.offscreen(width, height)
+        if self.ctx.is_none() {
+            return self.offscreen(width, height);
+        }
+        let step = |v: i32| ((v + CACHE_STEP - 1) / CACHE_STEP * CACHE_STEP).min(max);
+        self.offscreen(step(width), step(height))
     }
 
     pub fn snapshot(&mut self, surface: &mut Surface, subset: Option<IRect>) -> Option<Image> {

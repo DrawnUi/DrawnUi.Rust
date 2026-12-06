@@ -266,7 +266,8 @@ impl SkiaEffect for CarouselTransition {
             let cache = cx.render[slide.id.index as usize].cache.as_ref()?;
             let (image, m) = (cache.image()?.0, cache.margin());
             let (left, top) = ((inner.left - m.left).floor(), (inner.top - m.top).floor());
-            Some((image.clone(), Rect::from_xywh(left, top, image.width() as f32, image.height() as f32)))
+            let (w, h) = cache.used_size(image);
+            Some((image.clone(), Rect::from_xywh(left, top, w as f32, h as f32)))
         };
         // No texture of the slide it comes from yet: the plain carousel shows.
         let Some((image, bounds)) = texture(cx, from) else { return false };
