@@ -1373,6 +1373,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         static API_EPOCH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
         /// glBindSampler of the current context, when it has sampler objects (GL 3.3+, GL ES 3).
         static BIND_SAMPLER: std::cell::Cell<Option<unsafe extern "system" fn(u32, u32)>> = const { std::cell::Cell::new(None) };
+        /// glInvalidateFramebuffer of the current context, when it has one (GL 4.3+, GL ES 3).
+        static INVALIDATE: std::cell::Cell<Option<unsafe extern "system" fn(u32, i32, *const u32)>> = const { std::cell::Cell::new(None) };
         /// glGenSamplers and glSamplerParameteri of the current context, when it has them.
         static MAKE_SAMPLER: std::cell::Cell<Option<MakeSampler>> = const { std::cell::Cell::new(None) };
     }
@@ -1389,6 +1391,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         API.set(Api::load(gpu).map(|api| &*Box::leak(Box::new(api))));
         load_async_read(gpu);
         load_timer(gpu);
+        let at = gpu.gl_proc_address("glInvalidateFramebuffer");
+        // SAFETY: the context's glInvalidateFramebuffer(target, count, attachments), when it has one.
+        INVALIDATE.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, i32, *const u32)>(at) }));
         let at = gpu.gl_proc_address("glBindSampler");
         // SAFETY: the context's glBindSampler(unit, sampler), when it has one.
         BIND_SAMPLER.set((!at.is_null()).then(|| unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(at) }));
@@ -1442,6 +1447,24 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     /// Binds `sampler` on texture unit `unit` (0 = none), when the context has sampler objects.
+    /// Tells the GPU the bound draw framebuffer's `attachments` need not be kept: a tiling GPU
+    /// then never writes them to memory.
+    fn invalidate(attachments: &[u32]) {
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn glInvalidateFramebuffer(target: u32, count: i32, attachments: *const u32);
+            }
+            // SAFETY: WebGL2 has it; the slice lives through the call.
+            unsafe { glInvalidateFramebuffer(DRAW_FRAMEBUFFER, attachments.len() as i32, attachments.as_ptr()) };
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some(invalidate) = INVALIDATE.get() {
+            // SAFETY: loaded with this context's functions (`load_api`); the slice lives through the call.
+            unsafe { invalidate(DRAW_FRAMEBUFFER, attachments.len() as i32, attachments.as_ptr()) };
+        }
+    }
+
     fn bind_sampler(unit: u32, sampler: u32) {
         #[cfg(target_os = "emscripten")]
         {
@@ -3745,6 +3768,13 @@ void main() {
                     } else {
                         glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
                     }
+                    // The multisampled frame is resolved: its samples and depth never go to memory.
+                    glBindFramebuffer(DRAW_FRAMEBUFFER, msaa);
+                    invalidate(if motion { &[COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1, DEPTH_ATTACHMENT] } else { &[COLOR_ATTACHMENT0, DEPTH_ATTACHMENT] });
+                } else {
+                    // Nothing reads the depth after the scene.
+                    glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
+                    invalidate(&[DEPTH_ATTACHMENT]);
                 }
                 if let Some(p) = target.post.as_ref() {
                     post_passes(context, p, style.bloom, style.motion_blur, style.tone, output);

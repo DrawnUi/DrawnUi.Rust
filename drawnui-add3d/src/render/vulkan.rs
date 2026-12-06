@@ -578,10 +578,11 @@ impl Context {
             let image = device.create_image(&info, None).ok()?;
             let needs = device.get_image_memory_requirements(image);
             let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
-            let kind = transient
-                .then(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED))
-                .flatten()
-                .or_else(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
+            let lazy = transient.then(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED)).flatten();
+            if transient && super::gpu_times_on() {
+                eprintln!("SkiaModel3D attachment {format:?} x{} {}x{}: {}", samples.as_raw(), size.width, size.height, if lazy.is_some() { "lazily allocated" } else { "ordinary memory" });
+            }
+            let kind = lazy.or_else(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
             let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
             device.bind_image_memory(image, memory, 0).ok()?;
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(1);
