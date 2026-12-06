@@ -34,7 +34,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -92,6 +92,25 @@ pub struct Bloom {
 impl Default for Bloom {
     fn default() -> Self {
         Self { strength: 1.0, radius: 0.4, threshold: 1.0 }
+    }
+}
+
+/// Motion blur: what moves on screen between two frames (the camera, a turning model, a running
+/// mob) is smeared along its path, as a camera with an open shutter sees it. Each pixel knows how
+/// far its surface moved since the frame before (a velocity image drawn with the scene), and the
+/// image is blurred along that path in a last pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlur {
+    /// How long the shutter stays open, as a part of the time between frames: 0.5 (the default)
+    /// blurs over half of each move, 1 over all of it.
+    pub shutter: f32,
+    /// Reads along each pixel's path (4 to 16, 8 by default): more is smoother on fast moves.
+    pub samples: u32,
+}
+
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self { shutter: 0.5, samples: 8 }
     }
 }
 
@@ -408,6 +427,10 @@ pub struct SkiaModel3D {
     fog: Fog,
     /// Glow around the bright parts (`bloom`), `None` = none.
     bloom: Option<Bloom>,
+    /// Motion blur (`motion_blur`), `None` = none.
+    motion_blur: Option<MotionBlur>,
+    /// The camera and the pose of the frame before, for motion blur.
+    before: RefCell<Option<(Mat4, Vec<Mat4>)>>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
@@ -531,6 +554,8 @@ impl SkiaModel3D {
             tone: (ToneMapping::None, 1.0),
             fog: Fog::None,
             bloom: None,
+            motion_blur: None,
+            before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
@@ -1092,8 +1117,12 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
-        let item = render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        // Motion blur: where the surfaces were the frame before (none yet = where they are).
+        let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
+        let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
+        style.before = before.as_ref().map(|b| b.0);
+        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
@@ -1103,7 +1132,7 @@ impl SkiaModel3D {
                 let b = built.insert(p.build(scene.bounds, old));
                 b.face(view_proj);
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-                let falling = render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
+                let falling = render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
                 render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)
             }
             None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
@@ -1118,6 +1147,18 @@ impl SkiaModel3D {
             |fx, fy| self.hit(fx * w, fy * h, (w, h)),
         );
         self.shaders.drawn(self.labeled_materials());
+        if self.motion_blur.is_some() {
+            *self.before.borrow_mut() = Some((view_proj, pose.clone()));
+            // A move blurred this frame: one more once it stops, so the still image is sharp.
+            if moved {
+                self.last.stale();
+                if let Some(waker) = &self.waker {
+                    waker.invalidate(self.id, Dirty::DRAW);
+                }
+            }
+        } else {
+            self.before.borrow_mut().take();
+        }
         let image = image?;
         self.left_out.set(render::waiting());
         self.gpu_ready.set(true);
@@ -1423,6 +1464,9 @@ pub trait Model3DBuild: Sized {
     /// `ToneMapping::AcesFilmic`, which rolls the glow off softly instead of clipping it.
     fn bloom(self, bloom: Bloom) -> Self;
 
+    /// Motion blur on what moves between frames (`None` by default): see `MotionBlur`.
+    fn motion_blur(self, blur: MotionBlur) -> Self;
+
     /// Snow or rain over the scene: see `Particles3D`. Drawn with the scene (behind what stands in
     /// front of it, in its fog), cast no shadows and are never tapped.
     fn particles(self, particles: Particles3D) -> Self;
@@ -1660,6 +1704,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn motion_blur(mut self, blur: MotionBlur) -> Self {
+        self.control_mut().motion_blur = Some(blur);
+        self
+    }
+
     fn particles(mut self, particles: Particles3D) -> Self {
         self.control_mut().set_particles(Some(particles));
         self
@@ -1793,6 +1842,9 @@ pub trait Model3DSet {
 
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<Bloom>);
+
+    /// Motion blur from now on (`None` = none): see `MotionBlur`.
+    fn set_motion_blur(&mut self, blur: Option<MotionBlur>);
 
     /// Snow or rain over the scene (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<Particles3D>);
@@ -1960,6 +2012,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_bloom(&mut self, bloom: Option<Bloom>) {
         self.control_mut().bloom = bloom;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_motion_blur(&mut self, blur: Option<MotionBlur>) {
+        self.control_mut().motion_blur = blur;
         redraw(self, Dirty::DRAW);
     }
 

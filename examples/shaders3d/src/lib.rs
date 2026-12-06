@@ -8,6 +8,7 @@ use drawnui::prelude::*;
 mod city;
 mod glow;
 mod lights;
+mod motion;
 mod slots;
 mod street;
 
@@ -48,6 +49,9 @@ pub(crate) struct App {
     street: Handle<SkiaModel3D>,
     /// The street gets all its lights (else the first 8 only).
     street_all: bool,
+    motion: Handle<SkiaModel3D>,
+    /// Motion blur on the Motion screen.
+    motion_blur: bool,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -102,6 +106,11 @@ fn tab(caption: &str, index: usize) -> Build<SkiaButton> {
         .on_tapped(move |_me, app: &mut App, _cx| app.tab = index)
 }
 
+/// The screens' tabs, in the order they are shown.
+fn tabs() -> (Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>) {
+    (tab("Slots", 0), tab("Lights", 1), tab("Street", 4), tab("City", 2), tab("Glow", 3), tab("Motion", 5))
+}
+
 /// A screen in its own vertical scroll, shown while its tab is on.
 fn screen(content: Build<SkiaLayout>, index: usize) -> Build<SkiaScroll> {
     SkiaScroll::new().fill().content(content).is_visible(index == 0).observe(move |me, app: &App| me.set_is_visible(app.tab == index))
@@ -118,13 +127,22 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                 SkiaLayout::row()
                     .spacing(8)
                     .horizontal_options(LayoutOptions::End)
-                    .observe(|me, app: &App| me.set_horizontal_options(if app.width > 0.0 && app.width < NARROW { LayoutOptions::Center } else { LayoutOptions::End }))
                     .vertical_options(LayoutOptions::Center)
+                    .observe(|me, app: &App| me.set_is_visible(app.width <= 0.0 || app.width >= NARROW))
                     .accessibility_role(Aria::TAB_LIST)
                     .accessibility_label("Screens")
-                    .children((tab("Slots", 0), tab("Lights", 1), tab("Street", 4), tab("City", 2), tab("Glow", 3))),
+                    .children(tabs()),
+                // A phone: the tabs scroll sideways.
+                SkiaScroll::new()
+                    .orientation(ScrollOrientation::Horizontal)
+                    .fill_x()
+                    .height_request(44)
+                    .vertical_options(LayoutOptions::Center)
+                    .is_visible(false)
+                    .observe(|me, app: &App| me.set_is_visible(app.width > 0.0 && app.width < NARROW))
+                    .content(SkiaLayout::row().spacing(8).vertical_options(LayoutOptions::Center).accessibility_role(Aria::TAB_LIST).accessibility_label("Screens").children(tabs())),
             )),
-            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(street::page(app), 4), screen(city::page(app), 2), screen(glow::page(app), 3))),
+            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(street::page(app), 4), screen(city::page(app), 2), screen(glow::page(app), 3), screen(motion::page(app), 5))),
         )),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
@@ -138,13 +156,14 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 
 impl App {
     /// The screen the example opens on, and the City's weather, from the environment: S3D_TAB
-    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street), S3D_WEATHER (0 clear, 1 snow, 2 rain),
-    /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only).
+    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion), S3D_WEATHER (0 clear, 1 snow, 2 rain),
+    /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only),
+    /// S3D_BLUR (0 = motion blur off).
     /// Unset: the first screen, clear, a tight glow, as a hand starts the
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
         let n = |key: &str, unset: usize| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
-        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, ..Self::default() }
+        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, ..Self::default() }
     }
 }
 
@@ -153,17 +172,18 @@ pub fn run() {
         let mut built = None;
         let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);
-            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.glow_square, app.street));
+            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.glow_square, app.street, app.motion));
             root
         });
-        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, ..App::start_state() };
+        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion) = built.expect("built");
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);
         city::start(cx, &handles);
         glow::start(cx, &handles);
         street::start(cx, &handles);
+        motion::start(cx, &handles);
         // The bloom passes built after the first frames, before the Glow screen asks for them.
         drawnui_add3d::prepare_shaders(cx, &[drawnui_add3d::ShaderSet::new().bloom(true)]);
         Box::new(

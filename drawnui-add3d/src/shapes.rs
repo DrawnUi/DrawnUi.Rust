@@ -394,7 +394,6 @@ impl Model3D {
         self
     }
 
-    /// Hangs the last part under another one by name: it moves, turns and hides with it.
     /// Makes the last part give off light in `color`, `strength` times as bright (glTF
     /// `emissiveFactor` and `KHR_materials_emissive_strength`): a lamp, a screen, embers. Over 1 it
     /// is brighter than white, which `bloom` turns into a glow.
@@ -406,6 +405,7 @@ impl Model3D {
         self
     }
 
+    /// Hangs the last part under another one by name: it moves, turns and hides with it.
     pub fn inside(mut self, parent: impl Into<String>) -> Model3D {
         if let Some(p) = self.last() {
             p.parent = Some(parent.into());

@@ -67,6 +67,8 @@ pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(S
 pub(super) struct Item<'a> {
     pub(super) scene: &'a Rc<Scene>,
     pub(super) pose: &'a [Mat4],
+    /// Its pose the frame before, for motion blur (`None` = it was not there: no blur).
+    pub(super) before: Option<&'a [Mat4]>,
     pub(super) hidden: &'a [bool],
     pub(super) materials: &'a [MaterialOverride],
     /// World to the lights' space (`lights`): field space for a layer's object, the model's own
@@ -87,6 +89,10 @@ pub(super) struct Style<'a> {
     pub(super) fog: super::Fog,
     /// Glow around the bright parts: drawn in a half-float target, then tone mapped in a last pass.
     pub(super) bloom: Option<super::Bloom>,
+    /// Motion blur: a velocity image drawn with the scene, the scene blurred along it before the glow.
+    pub(super) motion_blur: Option<super::MotionBlur>,
+    /// The camera of the frame before (`None` = no frame before: no blur this frame).
+    pub(super) before: Option<Mat4>,
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
@@ -524,6 +530,8 @@ mod gl {
         frame: u32,
         color: u32,
         depth: u32,
+        /// Motion blur's velocity (half float), 0 = none.
+        velocity: u32,
         size: ISize,
         samples: i32,
         /// RGBA8, or RGBA16F with bloom.
@@ -540,7 +548,24 @@ mod gl {
         depth: u32,
         down: Vec<Level>,
         up: Vec<Level>,
+        /// With motion blur: how far each pixel's surface moved since the frame before (a second
+        /// color target of `frame`), and the scene blurred along it.
+        motion: Option<Motion>,
     }
+
+    /// Motion blur's images: the velocity (full size, the scene frame's second target), the blurred
+    /// scene, and the largest move per tile and per tile's neighbourhood (McGuire's reconstruction
+    /// filter, 2012: a moving edge smears over the still pixels next to it).
+    #[derive(Clone, Copy)]
+    struct Motion {
+        velocity: u32,
+        blurred: Level,
+        tiles: Level,
+        near: Level,
+    }
+
+    /// Tile side, pixels: the longest smear motion blur draws.
+    const BLUR_TILE: i32 = 32;
 
     #[derive(Clone, Copy)]
     struct Level {
@@ -582,6 +607,13 @@ mod gl {
             glDeleteFramebuffers(1, &post.frame);
             glDeleteTextures(1, &post.color);
             glDeleteRenderbuffers(1, &post.depth);
+            if let Some(m) = post.motion {
+                glDeleteTextures(1, &m.velocity);
+                for l in [m.blurred, m.tiles, m.near] {
+                    glDeleteFramebuffers(1, &l.frame);
+                    glDeleteTextures(1, &l.texture);
+                }
+            }
         }
     }
 
@@ -593,9 +625,9 @@ mod gl {
 
     /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
     /// cannot draw half floats; frees them when bloom goes off.
-    fn ensure_post(target: &mut Option<Target>, on: bool, size: ISize) -> Option<&Post> {
+    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, size: ISize) -> Option<&Post> {
         let target = target.as_mut()?;
-        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size) {
+        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion) {
             if let Some(p) = target.post.take() {
                 free_post(p);
             }
@@ -621,7 +653,21 @@ mod gl {
                 down.push(half_float_level(s));
             }
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
-            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up };
+            let motion = motion.then(|| {
+                let blurred = half_float_level(size);
+                let velocity = half_float_level(size);
+                // SAFETY: as `shader`; the velocity texture goes on the scene frame as its second
+                // target, its own frame is not needed.
+                unsafe {
+                    glDeleteFramebuffers(1, &velocity.frame);
+                    glBindFramebuffer(FRAMEBUFFER, scene.frame);
+                    glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, TEXTURE_2D, velocity.texture, 0);
+                    glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
+                }
+                let tiles = ISize::new((size.width + BLUR_TILE - 1) / BLUR_TILE, (size.height + BLUR_TILE - 1) / BLUR_TILE);
+                Motion { velocity: velocity.texture, blurred, tiles: half_float_level(tiles), near: half_float_level(tiles) }
+            });
+            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, motion };
             if !complete {
                 eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
@@ -649,10 +695,14 @@ uniform float u_outline;
 uniform vec2 u_viewport;
 uniform highp int u_pick;
 uniform highp mat4 u_field;
+// Motion blur: the frame before's camera times the node's matrix then (skinned meshes: its camera).
+uniform highp mat4 u_before;
 out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
 out vec4 v_tan;
+out highp vec4 v_clip;
+out highp vec4 v_before;
 //DUI_SLOTS
 void main() {
     vec3 dui_p = a_pos;
@@ -677,6 +727,9 @@ void main() {
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
     gl_Position = u_view_proj * world;
+    v_clip = gl_Position;
+    // ponytail: a skinned mesh's limbs are placed where they are now; its blur is the camera's only.
+    v_before = u_before * (u_skinned ? world : vec4(dui_p, 1.0));
     // A shadow map: the point in field space, seen from the light (`u_view_proj` there).
     if (u_pick == 3) { gl_Position = u_view_proj * (u_field * world); return; }
     if (u_outline > 0.0) {
@@ -763,9 +816,12 @@ void main() {
 precision highp float;
 in vec3 v_field;
 uniform float u_ground;
-out vec4 o_color;
+layout(location=0) out vec4 o_color;
+// With motion blur: nothing (alpha 0 under its blending), the floor keeps what is under it.
+layout(location=1) out vec4 o_velocity;
 ", shadow_glsl!(), "
 void main() {
+    o_velocity = vec4(0.0);
     float k = 1.0;
     for (int s = 0; s < 2; s++) {
         if (s >= u_shadow_count) break;
@@ -811,7 +867,13 @@ uniform vec4 u_outline_color;
 uniform highp mat4 u_field;
 uniform highp int u_pick;
 uniform float u_pick_id;
-out vec4 o_color;
+// Motion blur: 1 = write how far this point moved on screen since the frame before (half the
+// clip-space move: uv units) into o_velocity; 0 = nothing (a blended surface leaves what is under it).
+uniform int u_velocity;
+in highp vec4 v_clip;
+in highp vec4 v_before;
+layout(location=0) out vec4 o_color;
+layout(location=1) out vec4 o_velocity;
 ", shadow_glsl!(), "
 // A tangent-space normal map's color (rgb = n * 0.5 + 0.5, green up, as glTF normal textures) on
 // normal `n`, its frame from the surface's texture coordinates on screen.
@@ -848,6 +910,7 @@ vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough)
 ", tone_glsl!(), "
 //DUI_SLOTS
 void main() {
+    o_velocity = u_velocity == 1 ? vec4((v_clip.xy / v_clip.w - v_before.xy / v_before.w) * 0.5, 0.0, 1.0) : vec4(0.0);
     if (u_outline_pass) { o_color = vec4((u_hdr != 0 ? pow(u_outline_color.rgb, vec3(2.2)) : u_outline_color.rgb) * u_outline_color.a, u_outline_color.a); return; }
 #ifdef DUI_INPUTS
     // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
@@ -1325,6 +1388,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         fn glPolygonOffset(factor: f32, units: f32);
         fn glDrawArrays(mode: u32, first: i32, count: i32);
         fn glDrawBuffers(n: i32, buffers: *const u32);
+        fn glReadBuffer(source: u32);
         fn glDeleteTextures(n: i32, textures: *const u32);
         fn glCreateShader(kind: u32) -> u32;
         fn glShaderSource(shader: u32, count: i32, strings: *const *const u8, lengths: *const i32);
@@ -1532,6 +1596,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         tone: i32,
         exposure: i32,
         hdr: i32,
+        before: i32,
+        velocity: i32,
         fog: i32,
         fog_color: i32,
         fog_range: i32,
@@ -1783,6 +1849,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 tone: loc("u_tone"),
                 exposure: loc("u_exposure"),
                 hdr: loc("u_hdr"),
+                before: loc("u_before"),
+                velocity: loc("u_velocity"),
                 fog: loc("u_fog"),
                 fog_color: loc("u_fog_color"),
                 fog_range: loc("u_fog_range"),
@@ -2029,6 +2097,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
         last: (u32, [i32; 5]),
+        blur: (u32, [i32; 6]),
+        tiles: (u32, [i32; 4]),
+        near: (u32, [i32; 1]),
     }
 
     pub(super) const POST_VS: &str = "#version 300 es
@@ -2039,8 +2110,10 @@ void main() {
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }";
 
-    /// A level of the chain from the one twice its size: 13 reads, the bright parts only on the
-    /// first (u_threshold >= 0), as Jimenez's downsample (Call of Duty, SIGGRAPH 2014).
+    /// A level of the chain from the one twice its size. The first (u_threshold >= 0) reads the
+    /// full-size scene: 4 linear reads (a 4 x 4 box), the bright parts only, as the prefilter of
+    /// Unity URP and Unreal mobile. The others: 13 reads, as Jimenez's downsample (Call of Duty,
+    /// SIGGRAPH 2014).
     pub(super) const POST_DOWN_FS: &str = "#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -2054,6 +2127,10 @@ vec3 dui_read(float x, float y) {
     return c;
 }
 void main() {
+    if (u_threshold >= 0.0) {
+        o_color = vec4((dui_read(-1.0, -1.0) + dui_read(1.0, -1.0) + dui_read(-1.0, 1.0) + dui_read(1.0, 1.0)) * 0.25, 1.0);
+        return;
+    }
     vec3 o = dui_read(0.0, 0.0) * 0.125
         + (dui_read(-2.0, 2.0) + dui_read(2.0, 2.0) + dui_read(-2.0, -2.0) + dui_read(2.0, -2.0)) * 0.03125
         + (dui_read(0.0, 2.0) + dui_read(-2.0, 0.0) + dui_read(2.0, 0.0) + dui_read(0.0, -2.0)) * 0.0625
@@ -2101,6 +2178,87 @@ void main() {
     o_color = vec4(pow(dui_tone(c / a), vec3(1.0 / 2.2)) * a, a);
 }");
 
+    /// Motion blur, 1: the largest move (pixels, times the shutter, at most a tile) among the pixels
+    /// of each tile.
+    pub(super) const POST_TILES_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_velocity;
+uniform float u_shutter;
+uniform vec2 u_size;
+uniform int u_tile;
+out vec4 o_color;
+void main() {
+    vec2 corner = floor(gl_FragCoord.xy) * float(u_tile);
+    vec2 best = vec2(0.0);
+    for (int y = 0; y < 64; y += 2) {
+        if (y >= u_tile) break;
+        for (int x = 0; x < 64; x += 2) {
+            if (x >= u_tile) break;
+            vec2 v = texture(u_velocity, (corner + vec2(float(x), float(y)) + 0.5) / u_size).xy * u_size * u_shutter;
+            if (dot(v, v) > dot(best, best)) best = v;
+        }
+    }
+    float len = length(best);
+    o_color = vec4(len > float(u_tile) ? best * float(u_tile) / len : best, 0.0, 1.0);
+}";
+
+    /// Motion blur, 2: the largest move among a tile and its 8 neighbours.
+    pub(super) const POST_NEAR_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tiles;
+out vec4 o_color;
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(u_tiles, 0) - 1;
+    vec2 best = vec2(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 v = texelFetch(u_tiles, clamp(at + ivec2(x, y), ivec2(0), last), 0).xy;
+            if (dot(v, v) > dot(best, best)) best = v;
+        }
+    }
+    o_color = vec4(best, 0.0, 1.0);
+}";
+
+    /// Motion blur, 3: the scene read at `u_samples` points along the neighbourhood's largest move,
+    /// each weighted by whether its own move reaches this pixel or this pixel's move reaches it
+    /// (McGuire et al., "A Reconstruction Filter for Plausible Motion Blur", 2012, without depth):
+    /// a moving ball smears over the still floor next to it, the floor does not smear over the ball.
+    pub(super) const POST_BLUR_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_scene;
+uniform sampler2D u_velocity;
+uniform sampler2D u_near;
+uniform float u_shutter;
+uniform int u_samples;
+uniform vec2 u_size;
+out vec4 o_color;
+float dui_cone(float dist, float len) { return clamp(1.0 - dist / max(len, 1e-3), 0.0, 1.0); }
+void main() {
+    vec4 here = texture(u_scene, v_uv);
+    vec2 far = texture(u_near, v_uv).xy;
+    float far_len = length(far);
+    if (far_len < 0.5) { o_color = here; return; }
+    float own = length(texture(u_velocity, v_uv).xy * u_size * u_shutter);
+    float w0 = 1.0 / max(own, 1.0);
+    vec4 sum = here * w0;
+    float weight = w0;
+    for (int i = 0; i < 32; i++) {
+        if (i >= u_samples) break;
+        float t = (float(i) + 0.5) / float(u_samples) - 0.5;
+        vec2 at = v_uv + far * t / u_size;
+        float dist = abs(t) * far_len;
+        float theirs = length(texture(u_velocity, at).xy * u_size * u_shutter);
+        float w = dui_cone(dist, theirs) / max(theirs, 1.0) + dui_cone(dist, own) / max(own, 1.0);
+        sum += texture(u_scene, at) * w;
+        weight += w;
+    }
+    o_color = sum / weight;
+}";
+
     fn post_programs() -> PostPrograms {
         let link = |fs: &str| {
             // SAFETY: as `compile`.
@@ -2113,7 +2271,8 @@ void main() {
                 program
             }
         };
-        let (down, up, last) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS));
+        let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
+        let (tiles, near) = (link(POST_TILES_FS), link(POST_NEAR_FS));
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -2123,14 +2282,19 @@ void main() {
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
             last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure"]).try_into().expect("5")),
+            blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
+            tiles: (tiles, locs(tiles, &["u_velocity", "u_shutter", "u_size", "u_tile"]).try_into().expect("4")),
+            near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
         }
     }
 
-    /// Bloom after the scene is drawn into `p.frame` (resolved): the chain down, the glow back up,
-    /// then the scene plus its glow, tone mapped, into `output`.
-    fn bloom_passes(context: &Context, p: &Post, bloom: crate::Bloom, tone: (crate::ToneMapping, f32), output: u32) {
+    /// After the scene is drawn into `p.frame` (resolved): motion blur along the velocity image, the
+    /// glow's chain down and back up, then the scene plus its glow, tone mapped, into `output`.
+    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, tone: (crate::ToneMapping, f32), output: u32) {
         let pp = context.post.get_or_init(post_programs);
-        let n = p.down.len();
+        // Without bloom: no chain, the last pass adds no glow.
+        let n = if bloom.is_some() { p.down.len() } else { 0 };
+        let bloom = bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
         let radius = bloom.radius.clamp(0.0, 1.0);
         let factor = |i: usize| {
             let f = BLOOM_FACTORS[i];
@@ -2144,7 +2308,7 @@ void main() {
             glDisable(CULL_FACE);
             glDisable(BLEND);
             glBindVertexArray(pp.vao);
-            for unit in 0..2 {
+            for unit in 0..3 {
                 unbind_sampler(unit);
             }
             let draw_into = |l: &Level| {
@@ -2155,12 +2319,52 @@ void main() {
                 glActiveTexture(TEXTURE0 + unit);
                 glBindTexture(TEXTURE_2D, texture);
             };
+            // The scene the glow and the last pass read: blurred along the motion, or as drawn.
+            let scene_color = match (blur, p.motion) {
+                (Some(blur), Some(m)) => {
+                    let shutter_scale = blur.shutter.clamp(0.0, 2.0);
+                    let size = [p.size.width as f32, p.size.height as f32];
+                    // The largest move in each tile, then in each tile's neighbourhood.
+                    let (prog, [vel, shutter, full, tile]) = pp.tiles;
+                    glUseProgram(prog);
+                    draw_into(&m.tiles);
+                    bind(0, m.velocity);
+                    glUniform1i(vel, 0);
+                    glUniform1f(shutter, shutter_scale);
+                    glUniform2f(full, size[0], size[1]);
+                    glUniform1i(tile, BLUR_TILE);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    let (prog, [tiles]) = pp.near;
+                    glUseProgram(prog);
+                    draw_into(&m.near);
+                    bind(0, m.tiles.texture);
+                    glUniform1i(tiles, 0);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    let (prog, [scene, vel, near, shutter, samples, full]) = pp.blur;
+                    glUseProgram(prog);
+                    draw_into(&m.blurred);
+                    bind(0, p.color);
+                    bind(1, m.velocity);
+                    bind(2, m.near.texture);
+                    glUniform1i(scene, 0);
+                    glUniform1i(vel, 1);
+                    glUniform1i(near, 2);
+                    glUniform1f(shutter, shutter_scale);
+                    glUniform1i(samples, blur.samples.clamp(2, 32) as i32);
+                    glUniform2f(full, size[0], size[1]);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    bind(2, 0);
+                    glActiveTexture(TEXTURE0);
+                    m.blurred.texture
+                }
+                _ => p.color,
+            };
             if n >= 2 {
                 let (prog, [src, tex, threshold]) = pp.down;
                 glUseProgram(prog);
                 glUniform1i(src, 0);
                 for (i, l) in p.down.iter().enumerate() {
-                    let (from, size) = if i == 0 { (p.color, p.size) } else { (p.down[i - 1].texture, p.down[i - 1].size) };
+                    let (from, size) = if i == 0 { (scene_color, p.size) } else { (p.down[i - 1].texture, p.down[i - 1].size) };
                     draw_into(l);
                     bind(0, from);
                     let t = texel(size);
@@ -2189,12 +2393,12 @@ void main() {
             glUseProgram(prog);
             glBindFramebuffer(FRAMEBUFFER, output);
             glViewport(0, 0, p.size.width, p.size.height);
-            bind(0, p.color);
+            bind(0, scene_color);
             // A control too small for the chain shows the scene alone.
-            bind(1, p.up.first().map_or(p.color, |l| l.texture));
+            bind(1, p.up.first().filter(|_| n >= 2).map_or(scene_color, |l| l.texture));
             glUniform1i(scene, 0);
             glUniform1i(glow, 1);
-            glUniform1f(strength, if p.up.is_empty() { 0.0 } else { bloom.strength.max(0.0) });
+            glUniform1f(strength, if p.up.is_empty() || n < 2 { 0.0 } else { bloom.strength.max(0.0) });
             glUniform1i(tone_at, (tone.0 == crate::ToneMapping::AcesFilmic) as i32);
             glUniform1f(exposure, tone.1);
             glDrawArrays(TRIANGLES, 0, 3);
@@ -2493,7 +2697,7 @@ void main() {
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
     /// another count here), `None` at 0 or when the device has no multisampling; 0 frees its buffers.
-    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize, format: u32) -> Option<u32> {
+    fn ensure_msaa(target: &mut Option<Target>, asked: u32, size: ISize, format: u32, motion: bool) -> Option<u32> {
         let target = target.as_mut()?;
         let samples = if asked > 0 {
             let mut max = 0;
@@ -2508,7 +2712,7 @@ void main() {
                 // SAFETY: as `shader`; these objects belong to this target only.
                 unsafe {
                     glDeleteFramebuffers(1, &m.frame);
-                    glDeleteRenderbuffers(2, [m.color, m.depth].as_ptr());
+                    glDeleteRenderbuffers(3, [m.color, m.depth, m.velocity].as_ptr());
                 }
             }
             return None;
@@ -2520,9 +2724,9 @@ void main() {
                 glGenFramebuffers(1, &mut frame);
                 glGenRenderbuffers(2, buffers.as_mut_ptr());
             }
-            Msaa { frame, color: buffers[0], depth: buffers[1], size: ISize::new(0, 0), samples: 0, format }
+            Msaa { frame, color: buffers[0], depth: buffers[1], velocity: 0, size: ISize::new(0, 0), samples: 0, format }
         });
-        if msaa.size != size || msaa.samples != samples || msaa.format != format {
+        if msaa.size != size || msaa.samples != samples || msaa.format != format || (msaa.velocity != 0) != motion {
             // SAFETY: as `shader`.
             unsafe {
                 glBindRenderbuffer(RENDERBUFFER, msaa.color);
@@ -2532,6 +2736,22 @@ void main() {
                 glBindFramebuffer(FRAMEBUFFER, msaa.frame);
                 glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, msaa.color);
                 glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, msaa.depth);
+                // Motion blur's velocity, multisampled as the color; averaged on the resolve.
+                if motion && msaa.velocity == 0 {
+                    glGenRenderbuffers(1, &mut msaa.velocity);
+                } else if !motion && msaa.velocity != 0 {
+                    glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, RENDERBUFFER, 0);
+                    glDeleteRenderbuffers(1, &msaa.velocity);
+                    msaa.velocity = 0;
+                }
+                if motion {
+                    glBindRenderbuffer(RENDERBUFFER, msaa.velocity);
+                    glRenderbufferStorageMultisample(RENDERBUFFER, samples, RGBA16F, size.width, size.height);
+                    glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, RENDERBUFFER, msaa.velocity);
+                    glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
+                } else {
+                    glDrawBuffers(1, [COLOR_ATTACHMENT0].as_ptr());
+                }
             }
             msaa.size = size;
             msaa.samples = samples;
@@ -2634,10 +2854,14 @@ void main() {
         });
         let (output, color) = ensure_target(target, epoch, size);
         // With bloom the scene goes into the half-float frame, the last pass into `output`.
-        let post = ensure_post(target, style.bloom.is_some(), size).map(|p| p.frame);
+        // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
+        let motion = style.motion_blur.is_some();
+        let post = ensure_post(target, style.bloom.is_some() || motion, motion, size).map(|p| (p.frame, p.motion.is_some()));
+        let motion = post.is_some_and(|p| p.1);
+        let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
-        let msaa = ensure_msaa(target, style.samples, size, if post.is_some() { RGBA16F } else { RGBA8 });
+        let msaa = ensure_msaa(target, style.samples, size, if post.is_some() { RGBA16F } else { RGBA8 }, motion);
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         CONTEXT.with_borrow(|context| {
@@ -2830,6 +3054,19 @@ void main() {
                                         glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
                                     }
                                     glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
+                                    if motion && pick == 0 {
+                                        // Where the node was the frame before: its camera, its matrix then
+                                        // (a new object: where it is now, no blur).
+                                        let was = if skin.is_some() { Some(Mat4::IDENTITY) } else { item.before.and_then(|b| b.get(i)).copied() };
+                                        let before = match was {
+                                            Some(m) => style.before.unwrap_or(vp) * m,
+                                            None => vp * model,
+                                        };
+                                        glUniformMatrix4fv(u.before, 1, 0, before.to_cols_array().as_ptr());
+                                        glUniform1i(u.velocity, (!pass_blend) as i32);
+                                    } else {
+                                        glUniform1i(u.velocity, 0);
+                                    }
                                     if u.mouse >= 0 {
                                         glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
                                     }
@@ -3045,10 +3282,22 @@ void main() {
                 if let Some(msaa) = msaa {
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
-                    glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                    if motion {
+                        // One target at a time: the color, then the velocity.
+                        glReadBuffer(COLOR_ATTACHMENT0);
+                        glDrawBuffers(1, [COLOR_ATTACHMENT0].as_ptr());
+                        glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                        glReadBuffer(COLOR_ATTACHMENT0 + 1);
+                        glDrawBuffers(2, [0, COLOR_ATTACHMENT0 + 1].as_ptr());
+                        glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                        glReadBuffer(COLOR_ATTACHMENT0);
+                        glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
+                    } else {
+                        glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
+                    }
                 }
-                if let (Some(bloom), Some(p)) = (style.bloom, target.post.as_ref()) {
-                    bloom_passes(context, p, bloom, style.tone, output);
+                if let Some(p) = target.post.as_ref() {
+                    post_passes(context, p, style.bloom, style.motion_blur, style.tone, output);
                 }
                 glBindFramebuffer(FRAMEBUFFER, 0);
                 glBindBuffer(ARRAY_BUFFER, 0);

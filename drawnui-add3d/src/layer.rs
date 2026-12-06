@@ -103,6 +103,10 @@ pub struct SkiaScene3D {
     tone: (super::ToneMapping, f32),
     fog: super::Fog,
     bloom: Option<super::Bloom>,
+    motion_blur: Option<super::MotionBlur>,
+    /// The camera and each object's pose of the frame before, by its place in `objects` and its
+    /// model, for motion blur.
+    before: RefCell<Option<(Mat4, Vec<(u32, usize, Vec<Mat4>)>)>>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
@@ -156,6 +160,8 @@ impl SkiaScene3D {
             tone: (super::ToneMapping::None, 1.0),
             fog: super::Fog::None,
             bloom: None,
+            motion_blur: None,
+            before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: super::ShadowSettings::default(),
@@ -592,16 +598,20 @@ impl SkiaScene3D {
         let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| o.visible).map(|(i, o)| (i as u32, o)).collect();
         let poses: Vec<Vec<Mat4>> = visible.iter().map(|(_, o)| self.pose(o)).collect();
         let hidden: Vec<Vec<bool>> = visible.iter().map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()]).collect();
+        // Motion blur: where each object was the frame before, if it was there (same place, same model).
+        let before = self.motion_blur.and_then(|_| self.before.borrow_mut().take());
+        let was = |key: u32, model: usize| before.as_ref().and_then(|(_, b)| b.iter().find(|(k, m, _)| *k == key && *m == model)).map(|b| &b.2[..]);
         let mut items: Vec<render::Item> = visible
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key })
             .collect();
+        let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
@@ -619,7 +629,7 @@ impl SkiaScene3D {
             b.pose.iter_mut().for_each(|m| *m = ground * swap);
             b.face(view_proj);
             style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-            items.push(render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES });
+            items.push(render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES });
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -636,6 +646,19 @@ impl SkiaScene3D {
             |fx, fy| self.hit(fx * w, fy * h, (w, h)),
         );
         self.shaders.drawn(self.labeled_materials());
+        drop(items);
+        if self.motion_blur.is_some() {
+            *self.before.borrow_mut() = Some((view_proj, visible.iter().zip(poses).map(|(&(key, o), p)| (key, o.model, p)).collect()));
+            // A move blurred this frame: one more once it stops, so the still image is sharp.
+            if moved {
+                self.last.stale();
+                if let Some(waker) = &self.waker {
+                    waker.invalidate(self.id, Dirty::DRAW);
+                }
+            }
+        } else {
+            self.before.borrow_mut().take();
+        }
         let image = image?;
         self.left_out.set(render::waiting());
         self.gpu_ready.set(true);
@@ -692,6 +715,9 @@ pub trait Scene3DBuild: Sized {
 
     /// A glow around the bright parts of the image (see `Model3DBuild::bloom`).
     fn bloom(self, bloom: super::Bloom) -> Self;
+
+    /// Motion blur on what moves between frames (see `Model3DBuild::motion_blur`).
+    fn motion_blur(self, blur: super::MotionBlur) -> Self;
 
     /// Forward tilt of every object, degrees (15 by default): how much of its top the player sees.
     fn tilt(self, degrees: f32) -> Self;
@@ -795,6 +821,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
+    fn motion_blur(mut self, blur: super::MotionBlur) -> Self {
+        self.control_mut().motion_blur = Some(blur);
+        self
+    }
+
     fn tilt(mut self, degrees: f32) -> Self {
         self.control_mut().tilt = degrees;
         self
@@ -869,6 +900,9 @@ pub trait Scene3DSet {
 
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<super::Bloom>);
+
+    /// Motion blur from now on (`None` = none): see `MotionBlur`.
+    fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>);
 
     /// Snow or rain over the field (`None` = none): see `Particles3D`.
     fn set_particles(&mut self, particles: Option<super::Particles3D>);
@@ -963,6 +997,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_bloom(&mut self, bloom: Option<super::Bloom>) {
         self.control_mut().bloom = bloom;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>) {
+        self.control_mut().motion_blur = blur;
         redraw(self, Dirty::DRAW);
     }
 
