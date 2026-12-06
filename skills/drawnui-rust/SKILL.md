@@ -639,6 +639,15 @@ once per new piece of data: every call is a frame, and nothing is drawn while no
 In the browser there is no other thread: the page script that hands data to the app (an exported
 function) calls the `requestFrame` that `DrawnUi.start` returns, after `invalidate`.
 
+Keep the UI thread free to answer the system. A worker that shares a lock with the UI thread
+holds it only to copy data, never across a system call: calls on the app's window from another
+thread (`ShowWindow`, `FlashWindowEx`, `SetForegroundWindow`, `SetWindowPos` on Windows) send a
+message the UI thread must answer, and UI Automation calls can wait on other windows. Ask the
+UI thread for window changes instead (a flag in the shared slot plus `waker.invalidate`, then act
+in the next frame), or use the asynchronous form (`ShowWindowAsync`). Code on the UI thread (a
+`cx.after` tick, an observer) takes only locks no worker keeps across such calls; with that, a
+hidden, minimized or covered window keeps answering.
+
 ## Textures from outside Skia (camera, video)
 
 A control draws a texture made elsewhere through `PaintCx::gpu()`, in its `paint`. It answers
