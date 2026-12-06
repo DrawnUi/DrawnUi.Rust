@@ -478,10 +478,16 @@ impl Control for SkiaScene3D {
         if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
             return IdleGpu::Later;
         }
-        if self.left_out.take()
-            && let Some(waker) = &self.waker
-        {
-            waker.invalidate(self.id, Dirty::DRAW);
+        // A frame that left objects out because their programs were still building is drawn
+        // again once they are. The draw after the invalidation can find them building still — on
+        // a phone a program takes longer than one frame — so the control stays in the idle loop
+        // until a frame leaves nothing out. Without this a still model that was left out twice
+        // was never asked for again, and stood empty until something else redrew it.
+        if self.left_out.take() {
+            if let Some(waker) = &self.waker {
+                waker.invalidate(self.id, Dirty::DRAW);
+            }
+            return IdleGpu::Later;
         }
         if self.gpu_ready.get() {
             // Slots or lights set later (an object added, a material given a slot) are built
