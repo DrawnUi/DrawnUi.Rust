@@ -72,6 +72,8 @@ pub struct SkiaScene3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
+    /// Its last render, shown again while nothing it draws changed.
+    last: super::LastImage,
     /// Redraws it once those programs are built.
     waker: Option<drawnui::Waker>,
     /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
@@ -133,6 +135,7 @@ impl SkiaScene3D {
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
+            last: super::LastImage::default(),
             waker: None,
             app_lights: None,
             prefetch_queued: false,
@@ -196,7 +199,7 @@ impl SkiaScene3D {
             let done: scene::UrlDone = Box::new(move |cx, read| {
                 if let Some(mut me) = cx.find_mut::<SkiaScene3D>(id) {
                     me.control_mut().add_model(model, read);
-                    me.mark(Dirty::DRAW);
+                    redraw(&mut me, Dirty::DRAW);
                 }
             });
             if let Some(read) = scene::load_url(cx, &url, done) {
@@ -254,6 +257,7 @@ impl SkiaScene3D {
         let revision = cx.lights_revision();
         if seen != revision {
             self.app_lights = Some(revision);
+            self.last.stale();
             self.shaders.set_lights(cx.lights());
         }
     }
@@ -435,7 +439,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         let layer = me.control_mut();
         let keep = layer.wants_frames();
         layer.ticking = keep;
-        me.mark(Dirty::DRAW);
+        redraw(me, Dirty::DRAW);
         FrameTick { keep, state_touched: touched }
     })
     .unwrap_or_default()
@@ -485,6 +489,7 @@ impl Control for SkiaScene3D {
         // was never asked for again, and stood empty until something else redrew it.
         if self.left_out.take() {
             if let Some(waker) = &self.waker {
+                self.last.stale();
                 waker.invalidate(self.id, Dirty::DRAW);
             }
             return IdleGpu::Later;
@@ -506,7 +511,7 @@ impl Control for SkiaScene3D {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.render(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.image(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
@@ -555,12 +560,25 @@ impl Control for SkiaScene3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.render(gpu, size, scale) else { return };
+        let Some(image) = self.image(gpu, size, scale) else { return };
         canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
     }
 }
 
+/// Marks the layer for a new frame; a frame that draws it again renders it (`LastImage`).
+fn redraw(me: &mut Mut<'_, SkiaScene3D>, dirty: Dirty) {
+    if dirty.contains(Dirty::DRAW) {
+        me.last.stale();
+    }
+    me.mark(dirty);
+}
+
 impl SkiaScene3D {
+    /// The visible objects at `size` pixels: the last render again while nothing it draws changed.
+    fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
+        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
+    }
+
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
     fn render(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
         if size.width <= 0 || size.height <= 0 || (self.objects.is_empty() && self.particles.is_none()) {
@@ -917,23 +935,23 @@ pub trait Scene3DSet {
 impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn set_look(&mut self, look: super::Look) {
         self.control_mut().look = look;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_outline(&mut self, width: f32, color: Color) {
         self.control_mut().outline = (width.max(0.0), color);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_particles(&mut self, particles: Option<super::Particles3D>) {
         self.control_mut().set_particles(particles);
         // APPLY: the frame loop starts or stops with their fall.
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn add(&mut self, name: &str, model: &str, x: f32, y: f32, size: f32) -> bool {
@@ -956,7 +974,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             Some(old) => *old = object,
             None => layer.objects.push(object),
         }
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
         true
     }
 
@@ -965,13 +983,13 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         let before = layer.objects.len();
         layer.objects.retain(|o| o.name != name);
         let removed = layer.objects.len() != before;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
         removed
     }
 
     fn clear(&mut self) {
         self.control_mut().objects.clear();
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_position(&mut self, name: &str, x: f32, y: f32) -> bool {
@@ -1043,12 +1061,12 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_playing(&mut self, on: bool) {
         self.control_mut().playing = on;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_antialias(&mut self, on: bool) {
         self.control_mut().antialias = Some(on);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_glow_shader(&mut self, sksl: Option<&str>) {
@@ -1093,22 +1111,22 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_shader_size(&mut self, width: f32, height: f32) {
         self.control_mut().shaders.size = (width, height);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shader_uniform(&mut self, name: &str, values: &[f32]) {
         self.control_mut().shaders.set_uniform(name, values);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_shader_image(&mut self, name: &str, image: Option<super::Texture3D>) {
         self.control_mut().shaders.set_image(name, image);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_lights(&mut self, lights: &[super::Light]) {
         self.control_mut().shaders.set_lights(lights);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 }
 
@@ -1120,7 +1138,7 @@ fn with_slot(mut build: Build<SkiaScene3D>, slot: Slot, sksl: String) -> Build<S
 fn set_slot(me: &mut Mut<'_, SkiaScene3D>, slot: Slot, sksl: Option<&str>) {
     me.control_mut().shaders.set_slot(slot, sksl);
     // APPLY: the frame loop starts or stops with `iTime`.
-    me.mark(Dirty::DRAW_APPLY);
+    redraw(me, Dirty::DRAW_APPLY);
 }
 
 fn set_material_slot(me: &mut Mut<'_, SkiaScene3D>, name: &str, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
@@ -1141,6 +1159,6 @@ fn with_object(me: &mut Mut<'_, SkiaScene3D>, name: &str, dirty: Dirty, f: impl 
     let layer = me.control_mut();
     let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) else { return false };
     let done = f(o, &layer.models[o.model].scene);
-    me.mark(dirty);
+    redraw(me, dirty);
     done
 }

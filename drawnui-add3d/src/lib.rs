@@ -332,11 +332,8 @@ pub struct SkiaModel3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
-    /// Something it draws changed since its last render (`redraw`): a still model otherwise shows
-    /// `kept` again when its parent repaints, without a 3D pass.
-    stale: Cell<bool>,
-    /// The last render, with what it was made for (`Kept`).
-    kept: RefCell<Option<(Kept, drawnui::skia::Image)>>,
+    /// Its last render, shown again while nothing it draws changed.
+    last: LastImage,
     /// Redraws it once those programs are built.
     waker: Option<drawnui::Waker>,
     /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
@@ -479,8 +476,7 @@ impl SkiaModel3D {
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
-            stale: Cell::new(true),
-            kept: RefCell::new(None),
+            last: LastImage::default(),
             waker: None,
             app_lights: None,
             prefetch_queued: false,
@@ -768,7 +764,7 @@ impl SkiaModel3D {
         let revision = cx.lights_revision();
         if seen != revision {
             self.app_lights = Some(revision);
-            self.stale.set(true);
+            self.last.stale();
             self.shaders.set_lights(cx.lights());
         }
     }
@@ -1006,13 +1002,43 @@ fn prefetch_cost_ms(size: ISize) -> f32 {
     1.0 + (size.width * size.height) as f32 / 30_000.0
 }
 
-/// What a kept render was made for: pixels, scale, the GPU context's epoch and the smoothing.
-type Kept = (ISize, u32, u32, u32);
+/// A 3D control's last render. Without a cached ancestor every frame paints every visible control
+/// (DrawnUI has no partial redraw), so a still model beside something that moves, or in a scroll,
+/// shows this again instead of a new 3D pass. Every change of its own marks it stale.
+#[derive(Default)]
+struct LastImage {
+    changed: Cell<bool>,
+    /// The image and what it was made for: pixels, scale, the GPU context's epoch, the smoothing.
+    kept: RefCell<Option<((ISize, u32, u32, u32), drawnui::skia::Image)>>,
+}
 
-/// Marks the model for a new frame; a frame that draws it again renders it (`SkiaModel3D::image`).
+impl LastImage {
+    fn stale(&self) {
+        self.changed.set(true);
+    }
+
+    /// The kept image while nothing changed, else `render`'s, kept.
+    fn get(&self, gpu: &mut Gpu, size: ISize, scale: f32, samples: u32, render: impl FnOnce(&mut Gpu) -> Option<drawnui::skia::Image>) -> Option<drawnui::skia::Image> {
+        let made = (size, scale.to_bits(), gpu.epoch(), samples);
+        if !self.changed.get()
+            && let Some((at, image)) = &*self.kept.borrow()
+            && *at == made
+        {
+            return Some(image.clone());
+        }
+        // Dropped first: a snapshot still held would make the next draw copy the target.
+        self.kept.take();
+        self.changed.set(false);
+        let image = render(gpu)?;
+        *self.kept.borrow_mut() = Some((made, image.clone()));
+        Some(image)
+    }
+}
+
+/// Marks the model for a new frame; a frame that draws it again renders it (`LastImage`).
 fn redraw(me: &mut Mut<'_, SkiaModel3D>, dirty: Dirty) {
     if dirty.contains(Dirty::DRAW) {
-        me.stale.set(true);
+        me.last.stale();
     }
     me.mark(dirty);
 }
@@ -1021,19 +1047,7 @@ impl SkiaModel3D {
     /// The scene at `size` pixels: the last render again while nothing it draws changed (a still
     /// model under a parent that repaints), else a new one.
     fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
-        let kept: Kept = (size, scale.to_bits(), gpu.epoch(), antialias_samples(self.antialias));
-        if !self.stale.get()
-            && let Some((made, image)) = &*self.kept.borrow()
-            && *made == kept
-        {
-            return Some(image.clone());
-        }
-        // Dropped first: a snapshot still held would make the next draw copy the target.
-        self.kept.take();
-        self.stale.set(false);
-        let image = self.render(gpu, size, scale)?;
-        *self.kept.borrow_mut() = Some((kept, image.clone()));
-        Some(image)
+        self.last.get(gpu, size, scale, antialias_samples(self.antialias), |gpu| self.render(gpu, size, scale))
     }
 
     /// The scene at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -1142,7 +1156,7 @@ impl Control for SkiaModel3D {
         // until a frame leaves nothing out. Without this a still model that was left out twice
         // was never asked for again, and stood empty until something else redrew it.
         if self.left_out.take() {
-            self.stale.set(true);
+            self.last.stale();
             if let Some(waker) = &self.waker {
                 waker.invalidate(self.id, Dirty::DRAW);
             }
@@ -1179,7 +1193,7 @@ impl Control for SkiaModel3D {
         if let Some(kind) = pointer.filter(|_| self.shaders.reads_mouse(self.materials.iter())) {
             let rect = cx.base().rect;
             self.ask(kind, cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
-            self.stale.set(true);
+            self.last.stale();
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
@@ -1293,7 +1307,7 @@ impl Control for SkiaModel3D {
             _ => Handled::No,
         };
         if handled != Handled::No || self.glide.is_some() {
-            self.stale.set(true);
+            self.last.stale();
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
