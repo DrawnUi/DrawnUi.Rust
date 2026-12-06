@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use drawnui::skia::Data;
 use glam::{Mat4, Quat, Vec3};
+use drawnui::skia::Data;
 
 /// An animation playing: its index and seconds into it.
 #[derive(Clone, Copy)]
@@ -34,11 +34,7 @@ pub(super) struct MaterialOverride {
 impl MaterialOverride {
     /// The slots this material draws with: its own over the control's, or its own alone.
     pub(super) fn slots_over(&self, control: &super::shaders::Slots) -> super::shaders::Slots {
-        if self.own_slots {
-            super::shaders::Slots(self.shaders.0.clone(), control.1, control.2)
-        } else {
-            control.with(&self.shaders)
-        }
+        if self.own_slots { super::shaders::Slots(self.shaders.0.clone(), control.1, control.2) } else { control.with(&self.shaders) }
     }
 }
 
@@ -96,11 +92,7 @@ thread_local! {
 /// The scene of `url`: at once when a control holds it already (`Some`), else `done` runs when it
 /// arrives. Every control asking for a url while it loads waits for the same fetch, and they
 /// share the one copy read from it. A failure is not remembered: the next request fetches again.
-pub(super) fn load_url(
-    cx: &mut drawnui::Cx<'_>,
-    url: &str,
-    done: UrlDone,
-) -> Option<Result<Rc<Scene>, String>> {
+pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, done: UrlDone) -> Option<Result<Rc<Scene>, String>> {
     let fetch = URLS.with_borrow_mut(|urls| {
         if let Some(UrlEntry::Loaded(scene)) = urls.get(url)
             && let Some(scene) = scene.upgrade()
@@ -126,11 +118,7 @@ pub(super) fn load_url(
     }
     let key = url.to_owned();
     cx.fetch_bytes(url, move |cx, bytes| {
-        let read = if bytes.is_empty() {
-            Err("the url could not be loaded".to_owned())
-        } else {
-            Scene::load(&bytes).map(Rc::new)
-        };
+        let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(Rc::new) };
         let waiting = URLS.with_borrow_mut(|urls| {
             let waiting = match urls.remove(&key) {
                 Some(UrlEntry::Loading(waiting)) => waiting,
@@ -160,6 +148,7 @@ pub(super) fn shared(bytes: &[u8]) -> Result<Rc<Scene>, String> {
     });
     Ok(scene)
 }
+
 
 pub(super) struct Node {
     pub(super) name: String,
@@ -224,14 +213,7 @@ pub(super) struct Maps {
 
 impl Default for Maps {
     fn default() -> Self {
-        Maps {
-            normal: None,
-            metal_rough: None,
-            metallic: 0.0,
-            emissive: [0.0; 3],
-            emissive_map: None,
-            occlusion: None,
-        }
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None }
     }
 }
 
@@ -298,24 +280,14 @@ const PROFILE_BANDS: usize = 48;
 
 impl Profile {
     fn new(axis: glam::Vec2, y0: f32, y1: f32) -> Profile {
-        Profile {
-            axis,
-            y0,
-            step: (y1 - y0).max(1e-3) / PROFILE_BANDS as f32,
-            bands: [(-1.0, 0.0, 0.0); PROFILE_BANDS],
-        }
+        Profile { axis, y0, step: (y1 - y0).max(1e-3) / PROFILE_BANDS as f32, bands: [(-1.0, 0.0, 0.0); PROFILE_BANDS] }
     }
 
     fn add(&mut self, p: Vec3) {
-        let band =
-            (((p.y - self.y0) / self.step) as i32).clamp(0, PROFILE_BANDS as i32 - 1) as usize;
+        let band = (((p.y - self.y0) / self.step) as i32).clamp(0, PROFILE_BANDS as i32 - 1) as usize;
         let reach = glam::Vec2::new(p.x - self.axis.x, p.z - self.axis.y).length();
         let b = &mut self.bands[band];
-        *b = if b.0 < 0.0 {
-            (reach, p.y, p.y)
-        } else {
-            (b.0.max(reach), b.1.min(p.y), b.2.max(p.y))
-        };
+        *b = if b.0 < 0.0 { (reach, p.y, p.y) } else { (b.0.max(reach), b.1.min(p.y), b.2.max(p.y)) };
     }
 
     /// Its points (reach, height): each band's reach at the band's lowest and highest point.
@@ -341,12 +313,8 @@ impl Scene {
         let buffers: Vec<Vec<u8>> = gltf
             .buffers()
             .map(|b| match b.source() {
-                gltf::buffer::Source::Bin => {
-                    blob.clone().ok_or_else(|| "no binary chunk".to_owned())
-                }
-                gltf::buffer::Source::Uri(uri) => {
-                    data_uri(uri).ok_or_else(|| format!("external buffer {uri} (use a .glb)"))
-                }
+                gltf::buffer::Source::Bin => blob.clone().ok_or_else(|| "no binary chunk".to_owned()),
+                gltf::buffer::Source::Uri(uri) => data_uri(uri).ok_or_else(|| format!("external buffer {uri} (use a .glb)")),
             })
             .collect::<Result<_, _>>()?;
         let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
@@ -373,32 +341,18 @@ impl Scene {
                     name: m.name().unwrap_or_default().to_owned(),
                     color: pbr.base_color_factor(),
                     roughness: pbr.roughness_factor(),
-                    texture: pbr
-                        .base_color_texture()
-                        .map(|t| t.texture().source().index()),
+                    texture: pbr.base_color_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
                     blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
-                    mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask)
-                        .then(|| m.alpha_cutoff().unwrap_or(0.5)),
-                    texture_alpha: pbr
-                        .base_color_texture()
-                        .and_then(|t| images.get(t.texture().source().index()))
-                        .map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
+                    mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask).then(|| m.alpha_cutoff().unwrap_or(0.5)),
+                    texture_alpha: pbr.base_color_texture().and_then(|t| images.get(t.texture().source().index())).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
                     maps: Maps {
-                        normal: m
-                            .normal_texture()
-                            .map(|t| (t.texture().source().index(), t.scale())),
-                        metal_rough: pbr
-                            .metallic_roughness_texture()
-                            .map(|t| t.texture().source().index()),
+                        normal: m.normal_texture().map(|t| (t.texture().source().index(), t.scale())),
+                        metal_rough: pbr.metallic_roughness_texture().map(|t| t.texture().source().index()),
                         metallic: pbr.metallic_factor(),
-                        emissive: m
-                            .emissive_factor()
-                            .map(|v| v * m.emissive_strength().unwrap_or(1.0)),
+                        emissive: m.emissive_factor().map(|v| v * m.emissive_strength().unwrap_or(1.0)),
                         emissive_map: m.emissive_texture().map(|t| t.texture().source().index()),
-                        occlusion: m
-                            .occlusion_texture()
-                            .map(|t| (t.texture().source().index(), t.strength())),
+                        occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
                     },
                 }
             })
@@ -413,40 +367,14 @@ impl Scene {
                         let reader = p.reader(get);
                         let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
                         let n = positions.len();
-                        let normals = reader
-                            .read_normals()
-                            .map_or_else(|| vec![[0.0, 1.0, 0.0]; n], |r| r.collect());
-                        let uvs = reader
-                            .read_tex_coords(0)
-                            .map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().collect());
-                        let tangents = reader
-                            .read_tangents()
-                            .map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
-                        let tangents = if tangents.len() == n {
-                            tangents
-                        } else {
-                            Vec::new()
-                        };
-                        let joints = reader.read_joints(0).map_or_else(Vec::new, |r| {
-                            r.into_u16().map(|j| j.map(f32::from)).collect()
-                        });
-                        let weights = reader
-                            .read_weights(0)
-                            .map_or_else(Vec::new, |r| r.into_f32().collect());
-                        let indices = reader
-                            .read_indices()
-                            .map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive {
-                            positions,
-                            normals,
-                            outline_normals: Vec::new(),
-                            uvs,
-                            tangents,
-                            joints,
-                            weights,
-                            indices,
-                            material: p.material().index(),
-                        };
+                        let normals = reader.read_normals().map_or_else(|| vec![[0.0, 1.0, 0.0]; n], |r| r.collect());
+                        let uvs = reader.read_tex_coords(0).map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().collect());
+                        let tangents = reader.read_tangents().map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
+                        let tangents = if tangents.len() == n { tangents } else { Vec::new() };
+                        let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
+                        let weights = reader.read_weights(0).map_or_else(Vec::new, |r| r.into_f32().collect());
+                        let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, tangents, joints, weights, indices, material: p.material().index() };
                         // Vertex colors are folded into the material color only when uniform; a
                         // per-vertex color set is left out (ponytail above).
                         if primitive.joints.len() != n || primitive.weights.len() != n {
@@ -462,14 +390,11 @@ impl Scene {
             .skins()
             .map(|skin| {
                 let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
-                let inverse_bind = skin.reader(get).read_inverse_bind_matrices().map_or_else(
-                    || vec![Mat4::IDENTITY; joints.len()],
-                    |r| r.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
-                );
-                Skin {
-                    joints,
-                    inverse_bind,
-                }
+                let inverse_bind = skin
+                    .reader(get)
+                    .read_inverse_bind_matrices()
+                    .map_or_else(|| vec![Mat4::IDENTITY; joints.len()], |r| r.map(|m| Mat4::from_cols_array_2d(&m)).collect());
+                Skin { joints, inverse_bind }
             })
             .collect();
 
@@ -506,82 +431,33 @@ impl Scene {
                         let times: Vec<f32> = reader.read_inputs()?.collect();
                         duration = duration.max(times.last().copied().unwrap_or(0.0));
                         let (path, values): (Path, Vec<f32>) = match reader.read_outputs()? {
-                            gltf::animation::util::ReadOutputs::Translations(v) => {
-                                (Path::Translation, v.flatten().collect())
-                            }
-                            gltf::animation::util::ReadOutputs::Rotations(v) => {
-                                (Path::Rotation, v.into_f32().flatten().collect())
-                            }
-                            gltf::animation::util::ReadOutputs::Scales(v) => {
-                                (Path::Scale, v.flatten().collect())
-                            }
-                            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {
-                                return None;
-                            }
+                            gltf::animation::util::ReadOutputs::Translations(v) => (Path::Translation, v.flatten().collect()),
+                            gltf::animation::util::ReadOutputs::Rotations(v) => (Path::Rotation, v.into_f32().flatten().collect()),
+                            gltf::animation::util::ReadOutputs::Scales(v) => (Path::Scale, v.flatten().collect()),
+                            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => return None,
                         };
                         let interpolation = c.sampler().interpolation();
                         let cubic = interpolation == gltf::animation::Interpolation::CubicSpline;
                         // Cubic spline keys hold (in tangent, value, out tangent): keep the values.
                         let width = if matches!(path, Path::Rotation) { 4 } else { 3 };
-                        let values = if cubic {
-                            values
-                                .chunks(width * 3)
-                                .flat_map(|k| k[width..width * 2].to_vec())
-                                .collect()
-                        } else {
-                            values
-                        };
-                        Some(Channel {
-                            node: c.target().node().index(),
-                            path,
-                            step: interpolation == gltf::animation::Interpolation::Step,
-                            times,
-                            values,
-                        })
+                        let values = if cubic { values.chunks(width * 3).flat_map(|k| k[width..width * 2].to_vec()).collect() } else { values };
+                        Some(Channel { node: c.target().node().index(), path, step: interpolation == gltf::animation::Interpolation::Step, times, values })
                     })
                     .collect();
-                Animation {
-                    name: a
-                        .name()
-                        .map_or_else(|| format!("Animation {}", i + 1), str::to_owned),
-                    duration,
-                    channels,
-                }
+                Animation { name: a.name().map_or_else(|| format!("Animation {}", i + 1), str::to_owned), duration, channels }
             })
             .collect();
 
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
-        let mut scene = Scene {
-            nodes,
-            meshes,
-            materials,
-            images,
-            skins,
-            animations,
-            bounds: (Vec3::ZERO, Vec3::ZERO),
-            extents,
-        };
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
 
     /// A scene from parts made in code (`Model3D`): no skins, no animations, no images.
-    pub(super) fn assemble(
-        nodes: Vec<Node>,
-        meshes: Vec<Vec<Primitive>>,
-        materials: Vec<Material>,
-    ) -> Scene {
+    pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
-        let mut scene = Scene {
-            nodes,
-            meshes,
-            materials,
-            images: Vec::new(),
-            skins: Vec::new(),
-            animations: Vec::new(),
-            bounds: (Vec3::ZERO, Vec3::ZERO),
-            extents,
-        };
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents };
         scene.bounds = scene.rest_bounds();
         scene
     }
@@ -593,45 +469,31 @@ impl Scene {
 
     /// Nodes hidden: those `hidden` says, with everything under them.
     pub(super) fn hidden_by(&self, hidden: impl Fn(usize) -> bool) -> Vec<bool> {
-        (0..self.nodes.len())
-            .map(|i| std::iter::successors(Some(i), |n| self.nodes[*n].parent).any(&hidden))
-            .collect()
+        (0..self.nodes.len()).map(|i| std::iter::successors(Some(i), |n| self.nodes[*n].parent).any(&hidden)).collect()
     }
 
     /// The name of the material a node's primitive is drawn with ("" when none).
     pub(super) fn material_of(&self, node: usize, primitive: usize) -> String {
-        let material = self.nodes[node]
-            .mesh
-            .and_then(|m| self.meshes[m].get(primitive))
-            .and_then(|p| p.material);
-        material
-            .and_then(|m| self.materials.get(m))
-            .map_or(String::new(), |m| m.name.clone())
+        let material = self.nodes[node].mesh.and_then(|m| self.meshes[m].get(primitive)).and_then(|p| p.material);
+        material.and_then(|m| self.materials.get(m)).map_or(String::new(), |m| m.name.clone())
     }
 
     /// Every node's own transform as the file gives it.
     pub(super) fn rest(&self) -> Vec<(Vec3, Quat, Vec3)> {
-        self.nodes
-            .iter()
-            .map(|n| (n.translation, n.rotation, n.scale))
-            .collect()
+        self.nodes.iter().map(|n| (n.translation, n.rotation, n.scale)).collect()
     }
 
     /// Writes an animation's values at its time into the nodes it moves; a looped one wraps, a
     /// once-only one stops at its end.
     pub(super) fn apply(&self, track: Track, local: &mut [(Vec3, Quat, Vec3)]) {
-        let Some(a) = self.animations.get(track.animation) else {
-            return;
-        };
+        let Some(a) = self.animations.get(track.animation) else { return };
         let t = match (a.duration > 0.0, track.looped) {
             (false, _) => 0.0,
             (true, true) => track.time.rem_euclid(a.duration),
             (true, false) => track.time.clamp(0.0, a.duration),
         };
         for c in &a.channels {
-            let Some(l) = local.get_mut(c.node) else {
-                continue;
-            };
+            let Some(l) = local.get_mut(c.node) else { continue };
             match c.path {
                 Path::Translation => l.0 = Vec3::from_slice(&sample(c, t, 3)),
                 Path::Rotation => l.1 = Quat::from_slice(&sample(c, t, 4)).normalize(),
@@ -643,12 +505,7 @@ impl Scene {
     /// Every node's world matrix from the local transforms.
     pub(super) fn world(&self, local: &[(Vec3, Quat, Vec3)]) -> Vec<Mat4> {
         let mut world = vec![None; self.nodes.len()];
-        fn resolve(
-            i: usize,
-            nodes: &[Node],
-            local: &[(Vec3, Quat, Vec3)],
-            world: &mut [Option<Mat4>],
-        ) -> Mat4 {
+        fn resolve(i: usize, nodes: &[Node], local: &[(Vec3, Quat, Vec3)], world: &mut [Option<Mat4>]) -> Mat4 {
             if let Some(m) = world[i] {
                 return m;
             }
@@ -661,45 +518,21 @@ impl Scene {
             world[i] = Some(m);
             m
         }
-        (0..self.nodes.len())
-            .map(|i| resolve(i, &self.nodes, local, &mut world))
-            .collect()
+        (0..self.nodes.len()).map(|i| resolve(i, &self.nodes, local, &mut world)).collect()
     }
 
     /// The world matrices with one looped animation at this time (bounds, tests).
     pub(super) fn pose(&self, animation: Option<usize>, time: f32) -> Vec<Mat4> {
         let mut local = self.rest();
         if let Some(animation) = animation {
-            self.apply(
-                Track {
-                    animation,
-                    time,
-                    looped: true,
-                },
-                &mut local,
-            );
+            self.apply(Track { animation, time, looped: true }, &mut local);
         }
         self.world(&local)
     }
 
     /// A primitive's vertices in the scene as posed: skinned by its joints, else moved by its node.
-    pub(super) fn posed_positions(
-        &self,
-        node: usize,
-        primitive: &Primitive,
-        pose: &[Mat4],
-    ) -> Vec<Vec3> {
-        let joints: Option<Vec<Mat4>> =
-            self.nodes[node]
-                .skin
-                .and_then(|s| self.skins.get(s))
-                .map(|skin| {
-                    skin.joints
-                        .iter()
-                        .zip(&skin.inverse_bind)
-                        .map(|(j, ibm)| pose[*j] * *ibm)
-                        .collect()
-                });
+    pub(super) fn posed_positions(&self, node: usize, primitive: &Primitive, pose: &[Mat4]) -> Vec<Vec3> {
+        let joints: Option<Vec<Mat4>> = self.nodes[node].skin.and_then(|s| self.skins.get(s)).map(|skin| skin.joints.iter().zip(&skin.inverse_bind).map(|(j, ibm)| pose[*j] * *ibm).collect());
         primitive
             .positions
             .iter()
@@ -707,12 +540,10 @@ impl Scene {
             .map(|(v, position)| {
                 let at = Vec3::from(*position);
                 match (&joints, primitive.joints.get(v), primitive.weights.get(v)) {
-                    (Some(joints), Some(j), Some(w)) => {
-                        (0..4).fold(Vec3::ZERO, |sum, k| match joints.get(j[k] as usize) {
-                            Some(m) => sum + m.transform_point3(at) * w[k],
-                            None => sum,
-                        })
-                    }
+                    (Some(joints), Some(j), Some(w)) => (0..4).fold(Vec3::ZERO, |sum, k| match joints.get(j[k] as usize) {
+                        Some(m) => sum + m.transform_point3(at) * w[k],
+                        None => sum,
+                    }),
                     _ => pose[node].transform_point3(at),
                 }
             })
@@ -720,51 +551,22 @@ impl Scene {
     }
 
     /// The nearest surface a ray meets. Hidden nodes and materials are passed through.
-    pub(super) fn ray_hit(
-        &self,
-        pose: &[Mat4],
-        hidden: &[bool],
-        materials: &[MaterialOverride],
-        from: Vec3,
-        dir: Vec3,
-    ) -> Option<RayHit> {
+    pub(super) fn ray_hit(&self, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<RayHit> {
         let mut best: Option<RayHit> = None;
         for (i, node) in self.nodes.iter().enumerate() {
-            let Some(mesh) = node
-                .mesh
-                .and_then(|m| self.meshes.get(m))
-                .filter(|_| !hidden[i])
-            else {
-                continue;
-            };
+            let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)).filter(|_| !hidden[i]) else { continue };
             for (p, primitive) in mesh.iter().enumerate() {
-                if primitive
-                    .material
-                    .and_then(|m| materials.get(m))
-                    .is_some_and(|m| m.hidden)
-                {
+                if primitive.material.and_then(|m| materials.get(m)).is_some_and(|m| m.hidden) {
                     continue;
                 }
                 let at = self.posed_positions(i, primitive, pose);
                 for tri in primitive.indices.chunks_exact(3) {
-                    let (Some(a), Some(b), Some(c)) = (
-                        at.get(tri[0] as usize),
-                        at.get(tri[1] as usize),
-                        at.get(tri[2] as usize),
-                    ) else {
-                        continue;
-                    };
+                    let (Some(a), Some(b), Some(c)) = (at.get(tri[0] as usize), at.get(tri[1] as usize), at.get(tri[2] as usize)) else { continue };
                     if let Some((t, u, v)) = ray_triangle(from, dir, *a, *b, *c)
                         && best.as_ref().is_none_or(|h| t < h.t)
                     {
                         let n = (*b - *a).cross(*c - *a).normalize_or_zero();
-                        let uv = |k: usize| {
-                            primitive
-                                .uvs
-                                .get(tri[k] as usize)
-                                .copied()
-                                .unwrap_or([0.0; 2])
-                        };
+                        let uv = |k: usize| primitive.uvs.get(tri[k] as usize).copied().unwrap_or([0.0; 2]);
                         let (ua, ub, uc) = (uv(0), uv(1), uv(2));
                         let w = 1.0 - u - v;
                         best = Some(RayHit {
@@ -772,10 +574,7 @@ impl Scene {
                             primitive: p,
                             t,
                             normal: if n.dot(dir) > 0.0 { -n } else { n },
-                            uv: [
-                                ua[0] * w + ub[0] * u + uc[0] * v,
-                                ua[1] * w + ub[1] * u + uc[1] * v,
-                            ],
+                            uv: [ua[0] * w + ub[0] * u + uc[0] * v, ua[1] * w + ub[1] * u + uc[1] * v],
                         });
                     }
                 }
@@ -786,11 +585,7 @@ impl Scene {
 
     pub(super) fn rest_bounds(&self) -> (Vec3, Vec3) {
         let (lo, hi) = self.sweep(None, &mut |_| {});
-        if lo.x > hi.x {
-            (Vec3::splat(-1.0), Vec3::splat(1.0))
-        } else {
-            (lo, hi)
-        }
+        if lo.x > hi.x { (Vec3::splat(-1.0), Vec3::splat(1.0)) } else { (lo, hi) }
     }
 
     /// Every vertex of the model at rest (`None`) or through one animation (sampled) to `each`;
@@ -799,9 +594,7 @@ impl Scene {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut add = |pose: Vec<Mat4>| {
             for (i, node) in self.nodes.iter().enumerate() {
-                let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)) else {
-                    continue;
-                };
+                let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)) else { continue };
                 for p in mesh {
                     for v in self.posed_positions(i, p, &pose) {
                         (lo, hi) = (lo.min(v), hi.max(v));
@@ -828,17 +621,9 @@ impl Scene {
         self.extents[slot].get_or_init(|| {
             let (lo, hi) = self.bounds;
             let height = (hi.y - lo.y).max(1e-3);
-            let mut profile = Profile::new(
-                glam::Vec2::new((lo.x + hi.x) / 2.0, (lo.z + hi.z) / 2.0),
-                lo.y - height,
-                hi.y + height,
-            );
+            let mut profile = Profile::new(glam::Vec2::new((lo.x + hi.x) / 2.0, (lo.z + hi.z) / 2.0), lo.y - height, hi.y + height);
             let (min, max) = self.sweep(animation, &mut |v| profile.add(v));
-            let (min, max) = if min.x > max.x {
-                self.bounds
-            } else {
-                (min, max)
-            };
+            let (min, max) = if min.x > max.x { self.bounds } else { (min, max) };
             Extent { min, max, profile }
         })
     }
@@ -846,15 +631,7 @@ impl Scene {
     /// View and projection for a view nobody turns: the box `min..max` (`margin` scene units
     /// around it) fitted exactly as it is seen from this yaw and pitch.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn camera_as_seen(
-        min: Vec3,
-        max: Vec3,
-        yaw: f32,
-        pitch: f32,
-        zoom: f32,
-        aspect: f32,
-        margin: f32,
-    ) -> Mat4 {
+    pub(super) fn camera_as_seen(min: Vec3, max: Vec3, yaw: f32, pitch: f32, zoom: f32, aspect: f32, margin: f32) -> Mat4 {
         let center = (min + max) * 0.5;
         let half = (max - min) * 0.5 + Vec3::splat(margin.max(0.0));
         let tan_v = (FOV_DEGREES.to_radians() * 0.5).tan();
@@ -863,16 +640,9 @@ impl Scene {
         let (right, upward, back) = (rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z);
         let mut fit = 1e-3f32;
         for i in 0..8 {
-            let corner = Vec3::new(
-                if i & 1 == 0 { -half.x } else { half.x },
-                if i & 2 == 0 { -half.y } else { half.y },
-                if i & 4 == 0 { -half.z } else { half.z },
-            );
+            let corner = Vec3::new(if i & 1 == 0 { -half.x } else { half.x }, if i & 2 == 0 { -half.y } else { half.y }, if i & 4 == 0 { -half.z } else { half.z });
             let near = corner.dot(back);
-            fit = fit.max(
-                (near + corner.dot(right).abs() / tan_h)
-                    .max(near + corner.dot(upward).abs() / tan_v),
-            );
+            fit = fit.max((near + corner.dot(right).abs() / tan_h).max(near + corner.dot(upward).abs() / tan_v));
         }
         Scene::camera_at(center, half.length(), fit * AIR * zoom, yaw, pitch, aspect)
     }
@@ -880,21 +650,13 @@ impl Scene {
     /// How far the camera stands (before zoom) so an outline turned around the vertical (`Profile`
     /// points: reach from the axis, height) stays in view at any yaw and at every pitch from
     /// `pitch_from` to `pitch_to`: across, each band's widest turn; up and down, the band tilted.
-    pub(super) fn outline_fit(
-        outline: &[glam::Vec2],
-        center_y: f32,
-        pitch_from: f32,
-        pitch_to: f32,
-        aspect: f32,
-        margin: f32,
-    ) -> f32 {
+    pub(super) fn outline_fit(outline: &[glam::Vec2], center_y: f32, pitch_from: f32, pitch_to: f32, aspect: f32, margin: f32) -> f32 {
         let tan_v = (FOV_DEGREES.to_radians() * 0.5).tan();
         let tan_h = tan_v * aspect;
         let mut fit = 1e-3f32;
         let steps = (((pitch_to - pitch_from) / 10.0).ceil() as i32).max(1);
         for k in 0..=steps {
-            let tilt =
-                (pitch_from + (pitch_to - pitch_from) * k as f32 / steps as f32).to_radians();
+            let tilt = (pitch_from + (pitch_to - pitch_from) * k as f32 / steps as f32).to_radians();
             let (sin, cos) = tilt.sin_cos();
             let across = (cos * cos + 1.0 / (tan_h * tan_h)).sqrt();
             for point in outline {
@@ -916,25 +678,14 @@ impl Scene {
     }
 
     /// View and projection looking at `center` from `distance`, turned by yaw / pitch.
-    pub(super) fn camera_at(
-        center: Vec3,
-        radius: f32,
-        distance: f32,
-        yaw: f32,
-        pitch: f32,
-        aspect: f32,
-    ) -> Mat4 {
+    pub(super) fn camera_at(center: Vec3, radius: f32, distance: f32, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
         let radius = radius.max(1e-3);
         let eye = center + turn(yaw, pitch) * Vec3::new(0.0, 0.0, distance);
         let view = Mat4::look_at_rh(eye, center, Vec3::Y);
-        let proj = Mat4::perspective_rh_gl(
-            FOV_DEGREES.to_radians(),
-            aspect,
-            (distance - radius * 2.0).max(distance * 0.01),
-            distance + radius * 2.0,
-        );
+        let proj = Mat4::perspective_rh_gl(FOV_DEGREES.to_radians(), aspect, (distance - radius * 2.0).max(distance * 0.01), distance + radius * 2.0);
         proj * view
     }
+
 }
 
 /// glam: from_rotation_y(yaw) * from_rotation_x(-pitch), applied to (0, 0, distance).
@@ -947,10 +698,7 @@ fn turn(yaw: f32, pitch: f32) -> Quat {
 pub(super) fn ray(view_proj: Mat4, fx: f32, fy: f32) -> (Vec3, Vec3) {
     let inverse = view_proj.inverse();
     let (nx, ny) = (fx * 2.0 - 1.0, 1.0 - fy * 2.0);
-    let (near, far) = (
-        inverse.project_point3(Vec3::new(nx, ny, -1.0)),
-        inverse.project_point3(Vec3::new(nx, ny, 1.0)),
-    );
+    let (near, far) = (inverse.project_point3(Vec3::new(nx, ny, -1.0)), inverse.project_point3(Vec3::new(nx, ny, 1.0)));
     (near, (far - near).normalize())
 }
 
@@ -966,13 +714,7 @@ pub(super) struct RayHit {
 }
 
 /// Distance along the ray and the point's weights of `b` and `c` (Moller-Trumbore).
-pub(super) fn ray_triangle(
-    from: Vec3,
-    dir: Vec3,
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-) -> Option<(f32, f32, f32)> {
+pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
     let (e1, e2) = (b - a, c - a);
     let p = dir.cross(e2);
     let det = e1.dot(p);
@@ -1018,11 +760,7 @@ pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
         let (a, b) = (Quat::from_slice(at(k0)), Quat::from_slice(at(k1)));
         return a.slerp(b, f).to_array().to_vec();
     }
-    at(k0)
-        .iter()
-        .zip(at(k1))
-        .map(|(a, b)| a + (b - a) * f)
-        .collect()
+    at(k0).iter().zip(at(k1)).map(|(a, b)| a + (b - a) * f).collect()
 }
 
 /// `data:...;base64,` contents.
@@ -1050,29 +788,14 @@ pub(super) fn data_uri(uri: &str) -> Option<Vec<u8>> {
 
 /// PNG / JPEG / WebP through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    pixels(&drawnui::skia::images::deferred_from_encoded_data(
-        Data::new_copy(encoded),
-        None,
-    )?)
+    pixels(&drawnui::skia::images::deferred_from_encoded_data(Data::new_copy(encoded), None)?)
 }
 
 /// An image's pixels as unpremultiplied RGBA.
 fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
     let (w, h) = (image.width(), image.height());
-    let info = drawnui::skia::ImageInfo::new(
-        (w, h),
-        drawnui::skia::ColorType::RGBA8888,
-        drawnui::skia::AlphaType::Unpremul,
-        None,
-    );
+    let info = drawnui::skia::ImageInfo::new((w, h), drawnui::skia::ColorType::RGBA8888, drawnui::skia::AlphaType::Unpremul, None);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
-    image
-        .read_pixels(
-            &info,
-            &mut pixels,
-            (w * 4) as usize,
-            (0, 0),
-            drawnui::skia::image::CachingHint::Disallow,
-        )
-        .then_some((pixels, w as u32, h as u32))
+    image.read_pixels(&info, &mut pixels, (w * 4) as usize, (0, 0), drawnui::skia::image::CachingHint::Disallow).then_some((pixels, w as u32, h as u32))
 }
+

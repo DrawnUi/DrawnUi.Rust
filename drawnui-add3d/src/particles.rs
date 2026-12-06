@@ -50,44 +50,17 @@ pub struct Particles3D {
 impl Particles3D {
     /// `count` snowflakes, white.
     pub fn snow(count: u32) -> Particles3D {
-        Particles3D {
-            kind: ParticleKind::Snow,
-            count,
-            area: None,
-            speed: None,
-            wind: [0.0, 0.0],
-            size: None,
-            color: Color::WHITE,
-            opacity: 0.95,
-        }
+        Particles3D { kind: ParticleKind::Snow, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 0.95 }
     }
 
     /// `count` raindrops, pale blue grey streaks.
     pub fn rain(count: u32) -> Particles3D {
-        Particles3D {
-            kind: ParticleKind::Rain,
-            count,
-            area: None,
-            speed: None,
-            wind: [0.0, 0.0],
-            size: None,
-            color: Color::from_rgb(190, 205, 225),
-            opacity: 0.45,
-        }
+        Particles3D { kind: ParticleKind::Rain, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::from_rgb(190, 205, 225), opacity: 0.45 }
     }
 
     /// `count` strips of paper in bright colors (pink, yellow, green, blue, violet).
     pub fn confetti(count: u32) -> Particles3D {
-        Particles3D {
-            kind: ParticleKind::Confetti,
-            count,
-            area: None,
-            speed: None,
-            wind: [0.0, 0.0],
-            size: None,
-            color: Color::WHITE,
-            opacity: 1.0,
-        }
+        Particles3D { kind: ParticleKind::Confetti, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 1.0 }
     }
 
     /// The box they fall through, lowest corner and highest; they come in at the top and wrap
@@ -149,18 +122,9 @@ impl Particles3D {
     fn size_speed(&self, (lo, hi): (Vec3, Vec3)) -> (f32, f32) {
         let span = hi - lo;
         match self.kind {
-            ParticleKind::Snow => (
-                self.size.unwrap_or(span.x.max(span.z) / 160.0),
-                self.speed.unwrap_or(span.y / 9.0),
-            ),
-            ParticleKind::Rain => (
-                self.size.unwrap_or(span.y / 14.0),
-                self.speed.unwrap_or(span.y / 0.8),
-            ),
-            ParticleKind::Confetti => (
-                self.size.unwrap_or(span.x.max(span.z) / 60.0),
-                self.speed.unwrap_or(span.y / 6.0),
-            ),
+            ParticleKind::Snow => (self.size.unwrap_or(span.x.max(span.z) / 160.0), self.speed.unwrap_or(span.y / 9.0)),
+            ParticleKind::Rain => (self.size.unwrap_or(span.y / 14.0), self.speed.unwrap_or(span.y / 0.8)),
+            ParticleKind::Confetti => (self.size.unwrap_or(span.x.max(span.z) / 60.0), self.speed.unwrap_or(span.y / 6.0)),
         }
     }
 }
@@ -309,11 +273,7 @@ pub(super) fn materials(kind: ParticleKind) -> Vec<MaterialOverride> {
 
 impl Particles3D {
     /// Ready to draw over a scene whose box is `bounds`; `old` is kept when its mesh still fits.
-    pub(super) fn build(
-        &self,
-        bounds: (Vec3, Vec3),
-        old: Option<BuiltParticles>,
-    ) -> BuiltParticles {
+    pub(super) fn build(&self, bounds: (Vec3, Vec3), old: Option<BuiltParticles>) -> BuiltParticles {
         let area = self.area_in(bounds);
         let (size, speed) = self.size_speed(area);
         let c = self.color;
@@ -328,39 +288,15 @@ impl Particles3D {
         let uniforms = [
             ("iParticleLow", [lo.x, lo.y, lo.z, 0.0], 3),
             ("iParticleBox", [box_.x, box_.y, box_.z, 0.0], 3),
-            (
-                "iParticleMotion",
-                [speed, self.wind[0], self.wind[1], sway],
-                4,
-            ),
-            (
-                "iParticleVary",
-                [vary[0], vary[1], particle_grid(self.count) as f32, 0.0],
-                3,
-            ),
-            (
-                "iParticleLook",
-                [
-                    self.opacity,
-                    match self.kind {
-                        ParticleKind::Snow => 0.0,
-                        ParticleKind::Rain => 1.0,
-                        ParticleKind::Confetti => 2.0,
-                    },
-                    0.0,
-                    0.0,
-                ],
-                2,
-            ),
+            ("iParticleMotion", [speed, self.wind[0], self.wind[1], sway], 4),
+            ("iParticleVary", [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
+            ("iParticleLook", [self.opacity, match self.kind { ParticleKind::Snow => 0.0, ParticleKind::Rain => 1.0, ParticleKind::Confetti => 2.0 }, 0.0, 0.0], 2),
             ("iParticleRight", [0.0; 4], 3),
             ("iParticleUp", [0.0; 4], 3),
         ];
         let (half, fall) = match self.kind {
             ParticleKind::Snow => ((size * 0.5, size * 0.5), None),
-            ParticleKind::Rain => (
-                (size * 0.04, size * 0.5),
-                Some(Vec3::new(self.wind[0], -speed, self.wind[1]).normalize_or(Vec3::NEG_Y)),
-            ),
+            ParticleKind::Rain => ((size * 0.04, size * 0.5), Some(Vec3::new(self.wind[0], -speed, self.wind[1]).normalize_or(Vec3::NEG_Y))),
             ParticleKind::Confetti => ((size * 0.5, size * 0.22), None),
         };
         if let Some(mut old) = old
@@ -369,51 +305,23 @@ impl Particles3D {
             (old.uniforms, old.half, old.fall) = (uniforms, half, fall);
             return old;
         }
-        let scene = Rc::new(
-            Model3D::new()
-                .part("particles", Mesh3D::particles(self.count), c)
-                .to_scene(),
-        );
+        let scene = Rc::new(Model3D::new().part("particles", Mesh3D::particles(self.count), c).to_scene());
         let pose = scene.world(&scene.rest());
         let hidden = vec![false; scene.nodes.len()];
-        let node = scene
-            .nodes
-            .iter()
-            .position(|n| n.mesh.is_some())
-            .unwrap_or(0);
-        BuiltParticles {
-            key,
-            scene,
-            node,
-            half,
-            fall,
-            pose,
-            hidden,
-            materials: materials(self.kind),
-            uniforms,
-        }
+        let node = scene.nodes.iter().position(|n| n.mesh.is_some()).unwrap_or(0);
+        BuiltParticles { key, scene, node, half, fall, pose, hidden, materials: materials(self.kind), uniforms }
     }
 }
 
 /// The app's slot inputs with the particles' added, kept in `cache` (rebuilt only when names change).
-pub(super) fn merged_uniforms<'a>(
-    cache: &'a mut Vec<(String, Vec<f32>)>,
-    app: &[(String, Vec<f32>)],
-    ours: &[(&'static str, [f32; 4], usize)],
-) -> &'a [(String, Vec<f32>)] {
+pub(super) fn merged_uniforms<'a>(cache: &'a mut Vec<(String, Vec<f32>)>, app: &[(String, Vec<f32>)], ours: &[(&'static str, [f32; 4], usize)]) -> &'a [(String, Vec<f32>)] {
     let fits = cache.len() == app.len() + ours.len()
         && cache.iter().zip(app.iter()).all(|(a, b)| a.0 == b.0)
-        && cache[app.len()..]
-            .iter()
-            .zip(ours.iter())
-            .all(|(a, b)| a.0 == b.0);
+        && cache[app.len()..].iter().zip(ours.iter()).all(|(a, b)| a.0 == b.0);
     if !fits {
         cache.clear();
         cache.extend(app.iter().cloned());
-        cache.extend(
-            ours.iter()
-                .map(|(n, v, k)| (n.to_string(), v[..*k].to_vec())),
-        );
+        cache.extend(ours.iter().map(|(n, v, k)| (n.to_string(), v[..*k].to_vec())));
         return cache;
     }
     for (a, b) in cache.iter_mut().zip(app.iter()) {
@@ -446,10 +354,7 @@ mod tests {
         assert!(c.uniforms[5].1[0] > 0.0 && c.uniforms[6].1[1] > 0.0);
         let mut s = Particles3D::snow(10).size(2.0).build(bounds, None);
         s.face(Mat4::IDENTITY);
-        assert_eq!(
-            (s.uniforms[5].1, s.uniforms[6].1),
-            ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0])
-        );
+        assert_eq!((s.uniforms[5].1, s.uniforms[6].1), ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]));
         // 10 particles on a 4 x 4 grid of cells
         assert_eq!(c.uniforms[3].1[2], 4.0);
     }

@@ -33,12 +33,8 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
-    pub use crate::{
-        Antialias3D, Camera3D, Fog, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet,
-        ModelHit, ParticleKind, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit,
-        ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, prepare_shaders,
-    };
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -103,8 +99,7 @@ impl Antialias3D {
     }
 }
 
-static ANTIALIAS: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(Antialias3D::X4 as u8);
+static ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Antialias3D::X4 as u8);
 
 thread_local! {
     /// The 3D controls alive, redrawn when the level changes.
@@ -157,23 +152,21 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use drawnui::skia::{Color, ISize, Paint, Rect, SamplingOptions};
 use glam::{Mat4, Quat, Vec3};
+use drawnui::skia::{Color, ISize, Paint, Rect, SamplingOptions};
 
 use drawnui::{
-    Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled,
-    IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, VelocityAccumulator, downcast_state,
+    Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled, IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, VelocityAccumulator,
+    downcast_state,
 };
-use lights::Light;
 use pick::{PickKind, Picker};
 use player::Player;
 use scene::{MaterialOverride, Scene};
 use shaders::{ShaderState, Slot};
+use lights::Light;
 
 /// The lights' axes from a model's (x right, y toward the front, z up); see `light_space`.
-const MODEL_LIGHT_SPACE: Mat4 = Mat4::from_cols_array(&[
-    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-]);
+const MODEL_LIGHT_SPACE: Mat4 = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
 
 /// Where a point of the scene is on screen (`screen_position`): in the control's points from its
 /// top left, and whether the model's own surface lies in front of it (a pin on the far side of a
@@ -214,11 +207,9 @@ pub struct ModelHit {
 }
 
 type EndedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, &str)>;
-type TappedHandler =
-    Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, &ModelHit)>;
+type TappedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, &ModelHit)>;
 type ViewHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>)>;
-type LoadHandler =
-    Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, LoadState3D)>;
+type LoadHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, LoadState3D)>;
 
 /// A node's own transform set from code (`set_node_translation` and the rest): it replaces what
 /// the file and the animations give that part.
@@ -263,38 +254,18 @@ pub struct Camera3D {
 }
 
 impl Camera3D {
-    pub fn new(
-        position: [f32; 3],
-        look_at: [f32; 3],
-        fov_deg: f32,
-        near: f32,
-        far: f32,
-    ) -> Camera3D {
-        Camera3D {
-            position,
-            look_at,
-            fov_deg,
-            near,
-            far,
-        }
+    pub fn new(position: [f32; 3], look_at: [f32; 3], fov_deg: f32, near: f32, far: f32) -> Camera3D {
+        Camera3D { position, look_at, fov_deg, near, far }
     }
 
     /// One frame of a camera trailing `target`: it glides toward `target + offset` and turns toward
     /// `target`, `stiffness` per second (about 5: catches up in under a second; large = locked on),
     /// the same on any frame rate. Call it each frame with the frame's seconds, then `set_camera`.
-    pub fn follow(
-        self,
-        target: [f32; 3],
-        offset: [f32; 3],
-        seconds: f32,
-        stiffness: f32,
-    ) -> Camera3D {
+    pub fn follow(self, target: [f32; 3], offset: [f32; 3], seconds: f32, stiffness: f32) -> Camera3D {
         let k = 1.0 - (-stiffness.max(0.0) * seconds.max(0.0)).exp();
         let target = Vec3::from(target);
         Camera3D {
-            position: Vec3::from(self.position)
-                .lerp(target + Vec3::from(offset), k)
-                .to_array(),
+            position: Vec3::from(self.position).lerp(target + Vec3::from(offset), k).to_array(),
             look_at: Vec3::from(self.look_at).lerp(target, k).to_array(),
             ..self
         }
@@ -305,18 +276,9 @@ impl Camera3D {
         let (eye, at) = (Vec3::from(self.position), Vec3::from(self.look_at));
         let toward = (at - eye).normalize_or(Vec3::NEG_Z);
         // Looking straight up or down: z is up on screen instead of y.
-        let up = if toward.cross(Vec3::Y).length_squared() < 1e-6 {
-            Vec3::NEG_Z * toward.y.signum()
-        } else {
-            Vec3::Y
-        };
+        let up = if toward.cross(Vec3::Y).length_squared() < 1e-6 { Vec3::NEG_Z * toward.y.signum() } else { Vec3::Y };
         let near = self.near.max(1e-4);
-        let proj = Mat4::perspective_rh_gl(
-            self.fov_deg.clamp(1.0, 179.0).to_radians(),
-            aspect,
-            near,
-            self.far.max(near * 1.001),
-        );
+        let proj = Mat4::perspective_rh_gl(self.fov_deg.clamp(1.0, 179.0).to_radians(), aspect, near, self.far.max(near * 1.001));
         proj * Mat4::look_at_rh(eye, eye + toward, up)
     }
 }
@@ -333,11 +295,7 @@ pub(crate) struct ShadowSettings {
 
 impl Default for ShadowSettings {
     fn default() -> Self {
-        ShadowSettings {
-            on: false,
-            ground: 0.35,
-            soft: 0.5,
-        }
+        ShadowSettings { on: false, ground: 0.35, soft: 0.5 }
     }
 }
 
@@ -345,11 +303,7 @@ impl Default for ShadowSettings {
 pub(crate) fn moved_bounds(m: Mat4, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
     let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     for i in 0..8 {
-        let p = m.transform_point3(Vec3::new(
-            if i & 1 == 0 { lo.x } else { hi.x },
-            if i & 2 == 0 { lo.y } else { hi.y },
-            if i & 4 == 0 { lo.z } else { hi.z },
-        ));
+        let p = m.transform_point3(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
         a = a.min(p);
         b = b.max(p);
     }
@@ -357,12 +311,7 @@ pub(crate) fn moved_bounds(m: Mat4, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
 }
 
 fn outline_color(c: Color) -> [f32; 4] {
-    [
-        c.r() as f32 / 255.0,
-        c.g() as f32 / 255.0,
-        c.b() as f32 / 255.0,
-        c.a() as f32 / 255.0,
-    ]
+    [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }
 
 /// A UI color (sRGB) as a glTF material color (linear).
@@ -507,8 +456,7 @@ impl SkiaModel3D {
     pub fn from_url(url: impl Into<String>) -> Build<SkiaModel3D> {
         let mut build = SkiaModel3D::with_scene(Err(String::new()));
         let model = build.control_mut();
-        (model.error, model.source, model.load_state) =
-            (None, Some(url.into()), LoadState3D::Loading);
+        (model.error, model.source, model.load_state) = (None, Some(url.into()), LoadState3D::Loading);
         build
     }
 
@@ -517,9 +465,7 @@ impl SkiaModel3D {
             Ok(scene) => (Some(scene), None),
             Err(why) => (None, Some(why)),
         };
-        let (nodes, materials) = scene
-            .as_ref()
-            .map_or((0, 0), |s| (s.nodes.len(), s.materials.len()));
+        let (nodes, materials) = scene.as_ref().map_or((0, 0), |s| (s.nodes.len(), s.materials.len()));
         let model = SkiaModel3D {
             id: ControlId::from_bits(0),
             player: Player::new(scene.as_deref()),
@@ -593,16 +539,12 @@ impl SkiaModel3D {
 
     /// The names of the scene's animations, in file order.
     pub fn animations(&self) -> Vec<String> {
-        self.scene.as_ref().map_or(Vec::new(), |s| {
-            s.animations.iter().map(|a| a.name.clone()).collect()
-        })
+        self.scene.as_ref().map_or(Vec::new(), |s| s.animations.iter().map(|a| a.name.clone()).collect())
     }
 
     /// The names of the scene's nodes (objects, bones, cameras), in file order.
     pub fn node_names(&self) -> Vec<String> {
-        self.scene.as_ref().map_or(Vec::new(), |s| {
-            s.nodes.iter().map(|n| n.name.clone()).collect()
-        })
+        self.scene.as_ref().map_or(Vec::new(), |s| s.nodes.iter().map(|n| n.name.clone()).collect())
     }
 
     /// Smooth edges on: its own choice (`antialias`), else the app's level (`set_antialias`).
@@ -641,14 +583,8 @@ impl SkiaModel3D {
         let (lo, hi) = scene.bounds;
         // A hit closer than the point by more than a hair of the scene's size covers it.
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
-        let occluded = scene
-            .ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)
-            .is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
-        Some(PointOnScreen {
-            x: fx * width / scale,
-            y: fy * height / scale,
-            occluded,
-        })
+        let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
+        Some(PointOnScreen { x: fx * width / scale, y: fy * height / scale, occluded })
     }
 
     /// Where a node is now, posed by its animations and the app's changes, in the scene's units (as
@@ -657,33 +593,17 @@ impl SkiaModel3D {
     pub fn node_position(&self, name: &str) -> Option<[f32; 3]> {
         let scene = self.scene.as_ref()?;
         let i = self.node_named(name)?;
-        Some(
-            scene
-                .world(&self.locals(scene))
-                .get(i)?
-                .w_axis
-                .truncate()
-                .to_array(),
-        )
+        Some(scene.world(&self.locals(scene)).get(i)?.w_axis.truncate().to_array())
     }
 
     /// The names of the scene's materials (its parts by look), in file order.
     pub fn material_names(&self) -> Vec<String> {
-        self.scene.as_ref().map_or(Vec::new(), |s| {
-            s.materials.iter().map(|m| m.name.clone()).collect()
-        })
+        self.scene.as_ref().map_or(Vec::new(), |s| s.materials.iter().map(|m| m.name.clone()).collect())
     }
 
     /// The main animation playing, by name.
     pub fn current_animation(&self) -> Option<&str> {
-        Some(
-            self.scene
-                .as_ref()?
-                .animations
-                .get(self.player.main?.animation)?
-                .name
-                .as_str(),
-        )
+        Some(self.scene.as_ref()?.animations.get(self.player.main?.animation)?.name.as_str())
     }
 
     /// The file could not be read, or an SkSL slot did not compile: why (`None` when all is well).
@@ -694,15 +614,10 @@ impl SkiaModel3D {
     /// The lights' space: the model as framed (`camera`), its center at 0 and the sphere around it
     /// of radius 1, whatever units the file uses; x right, y toward its front, z up.
     fn light_space(&self) -> Mat4 {
-        self.framing
-            .borrow()
-            .as_ref()
-            .map_or(MODEL_LIGHT_SPACE, |f| {
-                let radius = ((f.max - f.min).length() * 0.5).max(1e-6);
-                MODEL_LIGHT_SPACE
-                    * Mat4::from_scale(Vec3::splat(1.0 / radius))
-                    * Mat4::from_translation(-(f.min + f.max) * 0.5)
-            })
+        self.framing.borrow().as_ref().map_or(MODEL_LIGHT_SPACE, |f| {
+            let radius = ((f.max - f.min).length() * 0.5).max(1e-6);
+            MODEL_LIGHT_SPACE * Mat4::from_scale(Vec3::splat(1.0 / radius)) * Mat4::from_translation(-(f.min + f.max) * 0.5)
+        })
     }
 
     /// The material overrides with their names from the file, for messages.
@@ -712,21 +627,14 @@ impl SkiaModel3D {
             .flat_map(|s| s.materials.iter())
             .map(|m| format!("material '{}'", m.name))
             .zip(&self.materials)
-            .chain(
-                self.particle_materials
-                    .iter()
-                    .map(|m| ("particles".to_string(), m)),
-            )
+            .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
 
     fn set_particles(&mut self, particles: Option<Particles3D>) {
         if self.particles == particles {
             return;
         }
-        self.particle_materials = particles
-            .as_ref()
-            .map(|p| particles::materials(p.kind()))
-            .unwrap_or_default();
+        self.particle_materials = particles.as_ref().map(|p| particles::materials(p.kind())).unwrap_or_default();
         if particles.is_none() {
             *self.built_particles.get_mut() = None;
         }
@@ -737,8 +645,7 @@ impl SkiaModel3D {
 
     /// A slot moves with time: its SkSL reads `iTime` (falling particles do).
     fn shaders_animate(&self) -> bool {
-        self.shaders
-            .animates(self.materials.iter().chain(&self.particle_materials))
+        self.shaders.animates(self.materials.iter().chain(&self.particle_materials))
     }
 
     fn animation_named(&self, name: &str) -> Option<usize> {
@@ -746,19 +653,11 @@ impl SkiaModel3D {
     }
 
     fn node_named(&self, name: &str) -> Option<usize> {
-        self.scene
-            .as_ref()?
-            .nodes
-            .iter()
-            .position(|n| n.name == name)
+        self.scene.as_ref()?.nodes.iter().position(|n| n.name == name)
     }
 
     fn material_named(&self, name: &str) -> Option<usize> {
-        self.scene
-            .as_ref()?
-            .materials
-            .iter()
-            .position(|m| m.name == name)
+        self.scene.as_ref()?.materials.iter().position(|m| m.name == name)
     }
 
     /// Turns the model on by itself from these speeds (degrees per second) until it slows to a stop.
@@ -776,10 +675,8 @@ impl SkiaModel3D {
         }
         let flinging = self.fling_speed != (0.0, 0.0);
         // Under the app's camera the framed view's own motion shows nothing.
-        let view_moves = self.app_camera.is_none()
-            && (self.auto_rotate != 0.0 || self.glide.is_some() || flinging);
-        let moving =
-            !self.off_screen && (view_moves || self.shaders_animate() || self.player.busy());
+        let view_moves = self.app_camera.is_none() && (self.auto_rotate != 0.0 || self.glide.is_some() || flinging);
+        let moving = !self.off_screen && (view_moves || self.shaders_animate() || self.player.busy());
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
         !self.events.is_empty() || (self.scene.is_some() && (moving || unreported))
     }
@@ -790,8 +687,7 @@ impl SkiaModel3D {
             Ok(scene) => {
                 // What the app set before the scene was there: play or not, speed, crossfade, and
                 // the animation to start with.
-                let (playing, speed, fade) =
-                    (self.player.playing, self.player.speed, self.player.fade);
+                let (playing, speed, fade) = (self.player.playing, self.player.speed, self.player.fade);
                 self.player = Player::new(Some(&scene));
                 (self.player.playing, self.player.speed, self.player.fade) = (playing, speed, fade);
                 self.nodes = vec![NodeOverride::default(); scene.nodes.len()];
@@ -799,9 +695,7 @@ impl SkiaModel3D {
                 (self.scene, self.error, self.load_state) = (Some(scene), None, LoadState3D::Ready);
                 self.start_named_animation();
             }
-            Err(why) => {
-                (self.scene, self.error, self.load_state) = (None, Some(why), LoadState3D::Failed)
-            }
+            Err(why) => (self.scene, self.error, self.load_state) = (None, Some(why), LoadState3D::Failed),
         }
         self.events.push(Event::LoadState(self.load_state));
     }
@@ -823,9 +717,7 @@ impl SkiaModel3D {
     /// Starts loading the url asked for, if any.
     fn load_source(&mut self, cx: &mut Cx) {
         // An empty url waits for `set_source` (an app that starts its loads in an order of its own).
-        let Some(url) = self.source.take().filter(|url| !url.is_empty()) else {
-            return;
-        };
+        let Some(url) = self.source.take().filter(|url| !url.is_empty()) else { return };
         let id = self.id;
         let done: scene::UrlDone = Box::new(move |cx, read| {
             if let Some(mut me) = cx.find_mut::<SkiaModel3D>(id) {
@@ -850,10 +742,7 @@ impl SkiaModel3D {
 
     /// Turns toward a point of the control (pixels from its corner), from home.
     fn tilt_toward(&mut self, x: f32, y: f32, size: (f32, f32)) {
-        let (nx, ny) = (
-            (x / size.0.max(1.0)) * 2.0 - 1.0,
-            (y / size.1.max(1.0)) * 2.0 - 1.0,
-        );
+        let (nx, ny) = ((x / size.0.max(1.0)) * 2.0 - 1.0, (y / size.1.max(1.0)) * 2.0 - 1.0);
         let (nx, ny) = (nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0));
         // The face turns to the pointer: the camera goes the other way.
         self.yaw = self.home.0 - nx * self.tilt_to_pointer;
@@ -889,9 +778,7 @@ impl SkiaModel3D {
 
     /// One frame of time: the animations advance, an animation played once that ended is reported.
     fn advance(&mut self, delta: f32) {
-        let Some(scene) = self.scene.clone() else {
-            return;
-        };
+        let Some(scene) = self.scene.clone() else { return };
         self.yaw = (self.yaw + self.auto_rotate * self.auto_direction * delta) % 360.0;
         if self.fling_speed != (0.0, 0.0) {
             let (yaw, pitch) = self.fling_speed;
@@ -918,8 +805,7 @@ impl SkiaModel3D {
             self.glide = (t < 1.0).then_some((from, t));
         }
         if let Some(ended) = self.player.advance(&scene, delta) {
-            self.events
-                .push(Event::Ended(scene.animations[ended].name.clone()));
+            self.events.push(Event::Ended(scene.animations[ended].name.clone()));
         }
     }
 
@@ -954,10 +840,7 @@ impl SkiaModel3D {
         let aspect = size.0 / size.1.max(1.0);
         let margin = self.frame_margin;
         let mut framing = self.framing.borrow_mut();
-        if framing
-            .as_ref()
-            .is_none_or(|f| !Rc::ptr_eq(&f.scene, scene))
-        {
+        if framing.as_ref().is_none_or(|f| !Rc::ptr_eq(&f.scene, scene)) {
             *framing = Some(Framing::new(scene, self.frame_animations.as_deref()));
         }
         let f = framing.as_mut().expect("just made");
@@ -965,34 +848,18 @@ impl SkiaModel3D {
             return camera.view_proj(aspect);
         }
         if !self.orbit && self.tilt_to_pointer == 0.0 && self.auto_rotate == 0.0 {
-            return Scene::camera_as_seen(
-                f.min, f.max, self.yaw, self.pitch, self.zoom, aspect, margin,
-            );
+            return Scene::camera_as_seen(f.min, f.max, self.yaw, self.pitch, self.zoom, aspect, margin);
         }
         let axis = scene.extent(None).profile.axis;
         let center = Vec3::new(axis.x, (f.min.y + f.max.y) / 2.0, axis.y);
         let tilt = self.tilt_to_pointer;
-        let (from, to) = if tilt > 0.0 {
-            (self.home.1 - tilt, self.home.1 + tilt)
-        } else {
-            (self.pitch, self.pitch)
-        };
+        let (from, to) = if tilt > 0.0 { (self.home.1 - tilt, self.home.1 + tilt) } else { (self.pitch, self.pitch) };
         let key = (aspect, from, to, margin);
         if f.fit.is_none_or(|(k, _)| k != key) {
-            f.fit = Some((
-                key,
-                Scene::outline_fit(&f.outline, center.y, from, to, aspect, margin),
-            ));
+            f.fit = Some((key, Scene::outline_fit(&f.outline, center.y, from, to, aspect, margin)));
         }
         let fit = f.fit.map_or(1.0, |(_, fit)| fit);
-        Scene::camera_at(
-            center,
-            (f.max - f.min).length() * 0.5 + margin,
-            fit * self.zoom,
-            self.yaw,
-            self.pitch,
-            aspect,
-        )
+        Scene::camera_at(center, (f.max - f.min).length() * 0.5 + margin, fit * self.zoom, self.yaw, self.pitch, aspect)
     }
 
     /// A movement slot moves the surfaces and the control has drawn on a GPU: picks wait for it.
@@ -1006,16 +873,7 @@ impl SkiaModel3D {
         if self.picks_on_gpu() {
             self.picks.ask(kind, fx, fy);
         } else {
-            self.picks.answer(
-                kind,
-                if kind == PickKind::Release {
-                    None
-                } else {
-                    self.hit(x, y, size)
-                },
-                fx,
-                fy,
-            );
+            self.picks.answer(kind, if kind == PickKind::Release { None } else { self.hit(x, y, size) }, fx, fy);
         }
     }
 
@@ -1025,13 +883,7 @@ impl SkiaModel3D {
         let pose = scene.world(&self.locals(scene));
         let (from, dir) = scene::ray(self.camera(scene, size), x / size.0, y / size.1);
         let h = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
-        Some(ModelHit {
-            node: scene.nodes[h.node].name.clone(),
-            material: scene.material_of(h.node, h.primitive),
-            point: (from + dir * h.t).to_array(),
-            normal: h.normal.to_array(),
-            uv: h.uv,
-        })
+        Some(ModelHit { node: scene.nodes[h.node].name.clone(), material: scene.material_of(h.node, h.primitive), point: (from + dir * h.t).to_array(), normal: h.normal.to_array(), uv: h.uv })
     }
 }
 
@@ -1058,13 +910,7 @@ impl Framing {
             (min, max) = (min.min(extent.min), max.max(extent.max));
             extent.profile.points(&mut outline);
         }
-        Framing {
-            scene: scene.clone(),
-            min,
-            max,
-            outline,
-            fit: None,
-        }
+        Framing { scene: scene.clone(), min, max, outline, fit: None }
     }
 }
 
@@ -1073,9 +919,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let off_screen = cx.visible_rect(id).is_empty();
     cx.with_control::<SkiaModel3D, _>(id, state, |me, state, cx| {
         let model = me.control_mut();
-        let delta = model
-            .last_ms
-            .map_or(0.0, |last| ((time_ms - last) / 1000.0) as f32);
+        let delta = model.last_ms.map_or(0.0, |last| ((time_ms - last) / 1000.0) as f32);
         model.last_ms = Some(time_ms);
         model.off_screen = off_screen;
         if !off_screen {
@@ -1089,15 +933,9 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
             let at = hit.as_ref().map(|h| model.shaders.mouse_at(h.uv));
             match (kind, hit, at) {
                 (PickKind::Tap, Some(hit), _) => model.events.push(Event::Tapped(hit)),
-                (PickKind::Press, _, Some([x, y])) => {
-                    (model.mouse, model.pressed) = ([x, y, x, y], true)
-                }
-                (PickKind::Move, _, Some([x, y])) if model.pressed => {
-                    model.mouse[..2].copy_from_slice(&[x, y])
-                }
-                (PickKind::Release, ..) if model.pressed => {
-                    (model.mouse[2], model.mouse[3], model.pressed) = (0.0, 0.0, false)
-                }
+                (PickKind::Press, _, Some([x, y])) => (model.mouse, model.pressed) = ([x, y, x, y], true),
+                (PickKind::Move, _, Some([x, y])) if model.pressed => model.mouse[..2].copy_from_slice(&[x, y]),
+                (PickKind::Release, ..) if model.pressed => (model.mouse[2], model.mouse[3], model.pressed) = (0.0, 0.0, false),
                 _ => {}
             }
         }
@@ -1140,10 +978,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         let keep = model.wants_frames();
         model.ticking = keep;
         me.mark(Dirty::DRAW);
-        FrameTick {
-            keep,
-            state_touched: touched,
-        }
+        FrameTick { keep, state_touched: touched }
     })
     .unwrap_or_default()
 }
@@ -1180,36 +1015,10 @@ impl SkiaModel3D {
         let field = self.light_space();
         let shadows = self.shadows.on.then(|| {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
-            render::shadows(
-                &self.shaders.lights,
-                own,
-                moved_bounds(field, scene.bounds),
-                self.shadows.soft,
-                self.shadows.ground,
-                field.inverse(),
-                size,
-            )
+            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });
-        let mut style = render::Style {
-            look: self.look,
-            tone: self.tone,
-            fog: self.fog,
-            outline: self.outline.0 * scale,
-            outline_color: outline_color(self.outline.1),
-            samples: antialias_samples(self.antialias),
-            shaders: self.shaders.inputs(),
-            pick,
-            shadows,
-        };
-        let item = render::Item {
-            scene,
-            pose: &pose,
-            hidden: &hidden,
-            materials: &self.materials,
-            field,
-            mouse: self.mouse,
-            key: 0,
-        };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias_samples(self.antialias), shaders: self.shaders.inputs(), pick, shadows };
+        let item = render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
@@ -1218,49 +1027,18 @@ impl SkiaModel3D {
                 let old = built.take();
                 let b = built.insert(p.build(scene.bounds, old));
                 b.face(view_proj);
-                style.shaders.uniforms =
-                    particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-                let falling = render::Item {
-                    scene: &b.scene,
-                    pose: &b.pose,
-                    hidden: &b.hidden,
-                    materials: &b.materials,
-                    field,
-                    mouse: [0.0; 4],
-                    key: PARTICLES,
-                };
-                render::draw(
-                    &mut self.target.borrow_mut(),
-                    gpu,
-                    &[item, falling],
-                    &style,
-                    view_proj,
-                    size,
-                )
+                style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
+                let falling = render::Item { scene: &b.scene, pose: &b.pose, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
+                render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)
             }
-            None => render::draw(
-                &mut self.target.borrow_mut(),
-                gpu,
-                &[item],
-                &style,
-                view_proj,
-                size,
-            ),
+            None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
         };
         self.picks.after_draw(
             pick.is_some(),
             (w, h),
             // ponytail: a particle in front of the model answers a tap as nothing; skip particles in the
             // pick passes (render.rs) once the Metal move there has landed.
-            |p| {
-                (p.item != PARTICLES).then(|| ModelHit {
-                    node: scene.nodes[p.node].name.clone(),
-                    material: scene.material_of(p.node, p.primitive),
-                    point: p.point,
-                    normal: p.normal,
-                    uv: p.uv,
-                })
-            },
+            |p| (p.item != PARTICLES).then(|| ModelHit { node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), point: p.point, normal: p.normal, uv: p.uv }),
             // No GPU pick here: the CPU ray, where the surfaces were before moving.
             |fx, fy| self.hit(fx * w, fy * h, (w, h)),
         );
@@ -1295,9 +1073,7 @@ impl Control for SkiaModel3D {
     fn arrange(&mut self, cx: &mut LayoutCx) {
         let rect = cx.base().rect;
         let laid_out = (rect.width(), rect.height(), cx.scale.max(0.01));
-        if std::mem::replace(&mut self.laid_out, laid_out) != laid_out
-            && self.on_view_changed.is_some()
-        {
+        if std::mem::replace(&mut self.laid_out, laid_out) != laid_out && self.on_view_changed.is_some() {
             // Points on screen moved with the size: the app hears it as a view change.
             self.reported_view = (f32::NAN, f32::NAN, f32::NAN);
             self.update_ticking(&mut cx.cx());
@@ -1310,9 +1086,7 @@ impl Control for SkiaModel3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        if !self.prefetch_queued
-            && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()))
-        {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -1342,19 +1116,12 @@ impl Control for SkiaModel3D {
         if self.scene.is_none() || !prefetch_near(cx) {
             return IdleGpu::Wait;
         }
-        let size = ISize::new(
-            cx.rect.width().round() as i32,
-            cx.rect.height().round() as i32,
-        );
+        let size = ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32);
         if !cx.fits(prefetch_cost_ms(size)) {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.render(cx.gpu, size, cx.scale).is_some() {
-            IdleGpu::Worked
-        } else {
-            IdleGpu::Done
-        }
+        if self.render(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
@@ -1367,12 +1134,7 @@ impl Control for SkiaModel3D {
         };
         if let Some(kind) = pointer.filter(|_| self.shaders.reads_mouse(self.materials.iter())) {
             let rect = cx.base().rect;
-            self.ask(
-                kind,
-                cx.point.x - rect.left,
-                cx.point.y - rect.top,
-                (rect.width(), rect.height()),
-            );
+            self.ask(kind, cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
@@ -1389,14 +1151,10 @@ impl Control for SkiaModel3D {
                 self.velocity.clear();
                 Handled::Yes
             }
-            GestureKind::Up
-                if self.fling && std::mem::take(&mut self.dragged) && self.pinch.is_none() =>
-            {
+            GestureKind::Up if self.fling && std::mem::take(&mut self.dragged) && self.pinch.is_none() => {
                 // The drag's speed when let go, points per second, turned the way the drag turns it.
                 let scale = cx.base().scale.max(0.1);
-                let v = self
-                    .velocity
-                    .final_velocity(gesture.time_ms, 4000.0 * scale);
+                let v = self.velocity.final_velocity(gesture.time_ms, 4000.0 * scale);
                 self.start_fling(-v.x / scale * 0.5, v.y / scale * 0.3);
                 Handled::Yes
             }
@@ -1414,23 +1172,13 @@ impl Control for SkiaModel3D {
             GestureKind::Panning if self.pinch.is_some() => Handled::Yes,
             // A drag on a card that leans toward the finger: mostly up or down is the scroll's around.
             GestureKind::Panning
-                if self.tilt_to_pointer > 0.0
-                    && !self.orbit
-                    && !*self.drag.get_or_insert(
-                        gesture.total.x.abs() >= gesture.total.y.abs() || !cx.scroll_around(true),
-                    ) =>
+                if self.tilt_to_pointer > 0.0 && !self.orbit && !*self.drag.get_or_insert(gesture.total.x.abs() >= gesture.total.y.abs() || !cx.scroll_around(true)) =>
             {
                 return Handled::No;
             }
-            GestureKind::Pointer | GestureKind::Panning
-                if self.tilt_to_pointer > 0.0 && !self.orbit =>
-            {
+            GestureKind::Pointer | GestureKind::Panning if self.tilt_to_pointer > 0.0 && !self.orbit => {
                 let rect = cx.base().rect;
-                self.tilt_toward(
-                    cx.point.x - rect.left,
-                    cx.point.y - rect.top,
-                    (rect.width(), rect.height()),
-                );
+                self.tilt_toward(cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
                 Handled::Yes
             }
             GestureKind::PointerExit if self.tilt_to_pointer > 0.0 => {
@@ -1447,9 +1195,7 @@ impl Control for SkiaModel3D {
                 // as a web model viewer's touch-action pan-y), mostly sideways turns the model, its
                 // vertical part tilting it too unless lock_pitch. With no scroll around to take it,
                 // every drag is the model's.
-                let turns = *self.drag.get_or_insert(
-                    gesture.total.x.abs() >= gesture.total.y.abs() || !cx.scroll_around(true),
-                );
+                let turns = *self.drag.get_or_insert(gesture.total.x.abs() >= gesture.total.y.abs() || !cx.scroll_around(true));
                 if !turns {
                     return Handled::No;
                 }
@@ -1468,29 +1214,19 @@ impl Control for SkiaModel3D {
             }
             // Only a wheel that asks to zoom (Ctrl / Cmd, a touchpad pinch): a plain wheel scrolls
             // the page around the model.
-            GestureKind::Wheel
-                if self.pinch_zoom && gesture.wheel_zoom && !gesture.wheel_horizontal =>
-            {
+            GestureKind::Wheel if self.pinch_zoom && gesture.wheel_zoom && !gesture.wheel_horizontal => {
                 self.set_zoom_clamped(self.zoom * 0.9f32.powf(gesture.wheel));
                 self.glide = None;
                 Handled::Yes
             }
             GestureKind::Tapped => {
-                let double = self.reset_on_double_tap
-                    && self.app_camera.is_none()
-                    && self
-                        .last_tap_ms
-                        .is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
+                let double = self.reset_on_double_tap && self.app_camera.is_none() && self.last_tap_ms.is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
                 self.last_tap_ms = if double { None } else { Some(gesture.time_ms) };
                 if double {
                     self.start_glide();
                 }
                 let rect = cx.base().rect;
-                let (x, y, size) = (
-                    cx.point.x - rect.left,
-                    cx.point.y - rect.top,
-                    (rect.width(), rect.height()),
-                );
+                let (x, y, size) = (cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
                 // Hit-tested for the app; picked on the GPU where a movement slot moves the surfaces
                 // and the control has drawn on a GPU.
                 let wanted = self.on_tapped.is_some();
@@ -1499,11 +1235,7 @@ impl Control for SkiaModel3D {
                     // Picked after the next frame, where the movement slot drew the surfaces.
                     self.picks.ask(PickKind::Tap, x / size.0, y / size.1);
                 }
-                let hit = if wanted && !gpu {
-                    self.hit(x, y, size)
-                } else {
-                    None
-                };
+                let hit = if wanted && !gpu { self.hit(x, y, size) } else { None };
                 match hit {
                     Some(hit) => {
                         self.events.push(Event::Tapped(hit));
@@ -1531,16 +1263,8 @@ impl Control for SkiaModel3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.render(gpu, size, scale) else {
-            return;
-        };
-        canvas.draw_image_rect_with_sampling_options(
-            &image,
-            None,
-            Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32),
-            SamplingOptions::default(),
-            &Paint::default(),
-        );
+        let Some(image) = self.render(gpu, size, scale) else { return };
+        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
     }
 }
 
@@ -1716,33 +1440,21 @@ pub trait Model3DBuild: Sized {
     /// Runs once per frame in which the view moved (a drag, a pinch, auto-rotate, a reset, code)
     /// or the control got a new size, the first layout included: move labels anchored with
     /// `screen_position` here.
-    fn on_view_changed<S: Any>(
-        self,
-        f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>) + 'static,
-    ) -> Self;
+    fn on_view_changed<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>) + 'static) -> Self;
 
     /// Runs when loading from a url (`SkiaModel3D::from_url`, `set_source`) starts, succeeds or
     /// fails.
-    fn on_load_state<S: Any>(
-        self,
-        f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, LoadState3D) + 'static,
-    ) -> Self;
+    fn on_load_state<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, LoadState3D) + 'static) -> Self;
 
     /// Starts with an image on a material (see `Model3DSet::set_material_image`).
     fn material_image(self, name: &str, image: Texture3D) -> Self;
 
     /// Runs when an animation played with `play_once` or `hold` ended, with its name.
-    fn on_animation_ended<S: Any>(
-        self,
-        f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &str) + 'static,
-    ) -> Self;
+    fn on_animation_ended<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self;
 
     /// Runs when a tap lands on the scene's surface (not on empty space around it), with what it
     /// hit: the node, the material and the point.
-    fn on_tapped_3d<S: Any>(
-        self,
-        f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static,
-    ) -> Self;
+    fn on_tapped_3d<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static) -> Self;
 }
 
 fn with_slot(mut build: Build<SkiaModel3D>, slot: Slot, sksl: String) -> Build<SkiaModel3D> {
@@ -1954,43 +1666,23 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
-    fn on_view_changed<S: Any>(
-        mut self,
-        mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>) + 'static,
-    ) -> Self {
-        self.control_mut().on_view_changed = Some(Box::new(move |me, state, cx| {
-            f(me, downcast_state::<S>(state), cx)
-        }));
+    fn on_view_changed<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.control_mut().on_view_changed = Some(Box::new(move |me, state, cx| f(me, downcast_state::<S>(state), cx)));
         self
     }
 
-    fn on_load_state<S: Any>(
-        mut self,
-        mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, LoadState3D) + 'static,
-    ) -> Self {
-        self.control_mut().on_load_state = Some(Box::new(move |me, state, cx, load| {
-            f(me, downcast_state::<S>(state), cx, load)
-        }));
+    fn on_load_state<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, LoadState3D) + 'static) -> Self {
+        self.control_mut().on_load_state = Some(Box::new(move |me, state, cx, load| f(me, downcast_state::<S>(state), cx, load)));
         self
     }
 
-    fn on_animation_ended<S: Any>(
-        mut self,
-        mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &str) + 'static,
-    ) -> Self {
-        self.control_mut().on_ended = Some(Box::new(move |me, state, cx, name| {
-            f(me, downcast_state::<S>(state), cx, name)
-        }));
+    fn on_animation_ended<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
+        self.control_mut().on_ended = Some(Box::new(move |me, state, cx, name| f(me, downcast_state::<S>(state), cx, name)));
         self
     }
 
-    fn on_tapped_3d<S: Any>(
-        mut self,
-        mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static,
-    ) -> Self {
-        self.control_mut().on_tapped = Some(Box::new(move |me, state, cx, hit| {
-            f(me, downcast_state::<S>(state), cx, hit)
-        }));
+    fn on_tapped_3d<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static) -> Self {
+        self.control_mut().on_tapped = Some(Box::new(move |me, state, cx, hit| f(me, downcast_state::<S>(state), cx, hit)));
         self
     }
 }
@@ -2145,16 +1837,9 @@ fn set_slot(me: &mut Mut<'_, SkiaModel3D>, slot: Slot, sksl: Option<&str>) {
     me.mark(Dirty::DRAW_APPLY);
 }
 
-fn set_material_slot(
-    me: &mut Mut<'_, SkiaModel3D>,
-    material: &str,
-    slot: Slot,
-    sksl: Option<&str>,
-) -> bool {
+fn set_material_slot(me: &mut Mut<'_, SkiaModel3D>, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
     let model = me.control_mut();
-    let Some(i) = model.material_named(material) else {
-        return false;
-    };
+    let Some(i) = model.material_named(material) else { return false };
     model.materials[i].shaders.0[slot as usize] = sksl.map(Rc::from);
     model.shaders.changed();
     me.mark(Dirty::DRAW_APPLY);
@@ -2248,15 +1933,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_node_rotation(&mut self, name: &str, degrees: [f32; 3]) -> bool {
         let [x, y, z] = degrees.map(f32::to_radians);
-        with_node(self, name, |n| {
-            n.rotation = Some(Quat::from_euler(glam::EulerRot::XYZ, x, y, z))
-        })
+        with_node(self, name, |n| n.rotation = Some(Quat::from_euler(glam::EulerRot::XYZ, x, y, z)))
     }
 
     fn set_node_rotation_quat(&mut self, name: &str, xyzw: [f32; 4]) -> bool {
-        with_node(self, name, |n| {
-            n.rotation = Some(Quat::from_array(xyzw).normalize())
-        })
+        with_node(self, name, |n| n.rotation = Some(Quat::from_array(xyzw).normalize()))
     }
 
     fn set_node_scale(&mut self, name: &str, xyz: [f32; 3]) -> bool {
@@ -2269,9 +1950,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_material_color(&mut self, name: &str, color: Option<Color>) -> bool {
         let model = self.control_mut();
-        let Some(i) = model.material_named(name) else {
-            return false;
-        };
+        let Some(i) = model.material_named(name) else { return false };
         model.materials[i].color = color.map(linear);
         self.mark(Dirty::DRAW);
         true
@@ -2279,9 +1958,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_material_visible(&mut self, name: &str, visible: bool) -> bool {
         let model = self.control_mut();
-        let Some(i) = model.material_named(name) else {
-            return false;
-        };
+        let Some(i) = model.material_named(name) else { return false };
         model.materials[i].hidden = !visible;
         self.mark(Dirty::DRAW);
         true
@@ -2289,9 +1966,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_material_roughness(&mut self, name: &str, roughness: Option<f32>) -> bool {
         let model = self.control_mut();
-        let Some(i) = model.material_named(name) else {
-            return false;
-        };
+        let Some(i) = model.material_named(name) else { return false };
         model.materials[i].roughness = roughness.map(|r| r.clamp(0.0, 1.0));
         self.mark(Dirty::DRAW);
         true
@@ -2299,9 +1974,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_material_image(&mut self, name: &str, image: Option<Texture3D>) -> bool {
         let model = self.control_mut();
-        let Some(i) = model.material_named(name) else {
-            return false;
-        };
+        let Some(i) = model.material_named(name) else { return false };
         model.materials[i].image = image;
         self.mark(Dirty::DRAW);
         true
@@ -2431,15 +2104,9 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
     }
 }
 
-fn with_animation(
-    me: &mut Mut<'_, SkiaModel3D>,
-    name: &str,
-    f: impl FnOnce(&mut Player, usize),
-) -> bool {
+fn with_animation(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut Player, usize)) -> bool {
     let model = me.control_mut();
-    let Some(animation) = model.animation_named(name) else {
-        return false;
-    };
+    let Some(animation) = model.animation_named(name) else { return false };
     f(&mut model.player, animation);
     me.mark(Dirty::DRAW_APPLY);
     true
@@ -2447,9 +2114,7 @@ fn with_animation(
 
 fn with_node(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut NodeOverride)) -> bool {
     let model = me.control_mut();
-    let Some(i) = model.node_named(name) else {
-        return false;
-    };
+    let Some(i) = model.node_named(name) else { return false };
     f(&mut model.nodes[i]);
     me.mark(Dirty::DRAW);
     true
@@ -2465,31 +2130,15 @@ mod tests {
     fn a_skinned_glb_loads_with_its_animations_and_moves_over_time() {
         let scene = Scene::load(DRAGON).expect("loads");
         assert_eq!(scene.animations.len(), 8);
-        assert!(
-            scene
-                .animations
-                .iter()
-                .any(|a| a.name == "CharacterArmature|Punch")
-        );
+        assert!(scene.animations.iter().any(|a| a.name == "CharacterArmature|Punch"));
         assert_eq!(scene.skins.len(), 1);
-        let vertices: usize = scene
-            .meshes
-            .iter()
-            .flatten()
-            .map(|p| p.positions.len())
-            .sum();
+        let vertices: usize = scene.meshes.iter().flatten().map(|p| p.positions.len()).sum();
         assert_eq!(vertices, 4350);
         let (lo, hi) = scene.bounds;
         assert!((hi - lo).min_element() > 0.0, "a real box: {lo} {hi}");
-        let punch = scene
-            .animations
-            .iter()
-            .position(|a| a.name == "CharacterArmature|Punch");
+        let punch = scene.animations.iter().position(|a| a.name == "CharacterArmature|Punch");
         let (a, b) = (scene.pose(punch, 0.0), scene.pose(punch, 0.4));
-        assert!(
-            a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)),
-            "the bones move"
-        );
+        assert!(a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)), "the bones move");
     }
 
     #[test]
@@ -2504,50 +2153,21 @@ mod tests {
         let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
         let ui = Ui::new(App::default(), move |app: &mut App| {
             SkiaLayout::row().children((
-                SkiaModel3D::from_model(&ball)
-                    .app_lights(true)
-                    .width_request(50)
-                    .height_request(50)
-                    .assign(&mut app.follows),
-                SkiaModel3D::from_model(&ball)
-                    .width_request(50)
-                    .height_request(50)
-                    .assign(&mut app.own),
+                SkiaModel3D::from_model(&ball).app_lights(true).width_request(50).height_request(50).assign(&mut app.follows),
+                SkiaModel3D::from_model(&ball).width_request(50).height_request(50).assign(&mut app.own),
             ))
         });
         let mut host = Headless::new(ui, 120, 60, 1.0);
         host.settle();
         let (follows, own) = (host.ui.state.follows, host.ui.state.own);
-        let lit = |host: &mut Headless<App>, h: Handle<SkiaModel3D>| {
-            host.ui
-                .tree
-                .cx()
-                .get_mut(h)
-                .expect("there")
-                .control_mut()
-                .shaders
-                .lit()
-        };
-        assert!(
-            !lit(&mut host, follows),
-            "no app lights yet: the look's own light"
-        );
-        let sun = Light::Directional {
-            direction: [0.0, 1.0, -1.0],
-            color: Color::WHITE,
-            intensity: 1.0,
-        };
+        let lit = |host: &mut Headless<App>, h: Handle<SkiaModel3D>| host.ui.tree.cx().get_mut(h).expect("there").control_mut().shaders.lit();
+        assert!(!lit(&mut host, follows), "no app lights yet: the look's own light");
+        let sun = Light::Directional { direction: [0.0, 1.0, -1.0], color: Color::WHITE, intensity: 1.0 };
         host.ui.tree.cx().set_lights(&[sun]);
         assert!(lit(&mut host, follows), "takes the app's lights");
-        assert!(
-            !lit(&mut host, own),
-            "a model without app_lights keeps its own"
-        );
+        assert!(!lit(&mut host, own), "a model without app_lights keeps its own");
         host.ui.tree.cx().set_lights(&[]);
-        assert!(
-            !lit(&mut host, follows),
-            "no lights again: the look's own light"
-        );
+        assert!(!lit(&mut host, follows), "no lights again: the look's own light");
     }
 
     #[test]
@@ -2558,20 +2178,14 @@ mod tests {
         assert_eq!(antialias_samples(None), 2);
         set_antialias(Antialias3D::Off);
         assert_eq!(antialias_samples(None), 0);
-        assert_eq!(
-            antialias_samples(Some(true)),
-            4,
-            "a control's own choice wins"
-        );
+        assert_eq!(antialias_samples(Some(true)), 4, "a control's own choice wins");
         set_antialias(Antialias3D::X4);
         assert_eq!(antialias_samples(Some(false)), 0);
     }
 
     #[test]
     fn a_broken_file_reports_why() {
-        let Err(why) = Scene::load(b"not a model") else {
-            panic!("loaded garbage")
-        };
+        let Err(why) = Scene::load(b"not a model") else { panic!("loaded garbage") };
         assert!(!why.is_empty());
     }
 
@@ -2579,31 +2193,16 @@ mod tests {
     fn smooth_edges_take_the_level_asked_for_or_the_most_the_device_has() {
         assert_eq!(render::msaa_level(4, 16), 4);
         assert_eq!(render::msaa_level(4, 4), 4);
-        assert_eq!(
-            render::msaa_level(4, 2),
-            2,
-            "a device with 2 gives 2 where 4 was asked"
-        );
-        assert_eq!(
-            render::msaa_level(2, 16),
-            2,
-            "and never more than was asked"
-        );
+        assert_eq!(render::msaa_level(4, 2), 2, "a device with 2 gives 2 where 4 was asked");
+        assert_eq!(render::msaa_level(2, 16), 2, "and never more than was asked");
         assert_eq!(render::msaa_level(0, 16), 0, "off stays off on any device");
-        assert_eq!(
-            render::msaa_level(4, 1),
-            0,
-            "one sample is no smoothing: the plain path"
-        );
+        assert_eq!(render::msaa_level(4, 1), 0, "one sample is no smoothing: the plain path");
         assert_eq!(render::msaa_level(4, 0), 0);
     }
 
     #[test]
     fn the_same_bytes_are_read_once() {
-        let (a, b) = (
-            scene::shared(DRAGON).unwrap(),
-            scene::shared(DRAGON).unwrap(),
-        );
+        let (a, b) = (scene::shared(DRAGON).unwrap(), scene::shared(DRAGON).unwrap());
         assert!(Rc::ptr_eq(&a, &b));
     }
 }

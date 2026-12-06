@@ -50,9 +50,7 @@ pub(super) struct Block {
 impl Block {
     /// The member a GL uniform became.
     pub(super) fn get(&self, name: &str) -> Option<&Member> {
-        self.members
-            .get(name)
-            .or_else(|| self.members.get(&format!("{name}_b")))
+        self.members.get(name).or_else(|| self.members.get(&format!("{name}_b")))
     }
 }
 
@@ -95,11 +93,7 @@ pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
             break;
         }
         let at = (m.offset + e * m.stride + (k / m.rows) * 16 + (k % m.rows) * 4) as usize;
-        let bytes = if m.int {
-            (*v as i32).to_le_bytes()
-        } else {
-            v.to_le_bytes()
-        };
+        let bytes = if m.int { (*v as i32).to_le_bytes() } else { v.to_le_bytes() };
         if let Some(dst) = out.get_mut(at..at + 4) {
             dst.copy_from_slice(&bytes);
         }
@@ -109,16 +103,8 @@ pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
 /// The GL program `vs` + `fs` for Vulkan; `Err` = the compiler's message.
 pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
     let (vs, fs, textures) = texts(vs, fs, false);
-    let (vs, fs) = (
-        parse(&vs, naga::ShaderStage::Vertex)?,
-        parse(&fs, naga::ShaderStage::Fragment)?,
-    );
-    Ok(Translated {
-        vs: spv(&vs, "vertex")?,
-        fs: spv(&fs, "fragment")?,
-        blocks: blocks(&vs.0, &fs.0),
-        textures,
-    })
+    let (vs, fs) = (parse(&vs, naga::ShaderStage::Vertex)?, parse(&fs, naga::ShaderStage::Fragment)?);
+    Ok(Translated { vs: spv(&vs, "vertex")?, fs: spv(&fs, "fragment")?, blocks: blocks(&vs.0, &fs.0), textures })
 }
 
 /// The GL program `vs` + `fs` for Metal; `Err` = the compiler's message.
@@ -126,85 +112,32 @@ pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
 pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String> {
     use naga::back::msl;
     let (vs, fs, textures) = texts(vs, fs, true);
-    let (vs, fs) = (
-        parse(&vs, naga::ShaderStage::Vertex)?,
-        parse(&fs, naga::ShaderStage::Fragment)?,
-    );
+    let (vs, fs) = (parse(&vs, naga::ShaderStage::Vertex)?, parse(&fs, naga::ShaderStage::Fragment)?);
     let mut resources = msl::BindingMap::new();
     for (binding, buffer) in MSL_BUFFERS.iter().enumerate() {
-        resources.insert(
-            naga::ResourceBinding {
-                group: 0,
-                binding: binding as u32,
-            },
-            msl::BindTarget {
-                buffer: Some(*buffer),
-                ..Default::default()
-            },
-        );
+        resources.insert(naga::ResourceBinding { group: 0, binding: binding as u32 }, msl::BindTarget { buffer: Some(*buffer), ..Default::default() });
     }
     for t in &textures {
         let slot = (t.binding / 2) as u8;
-        resources.insert(
-            naga::ResourceBinding {
-                group: 1,
-                binding: t.binding,
-            },
-            msl::BindTarget {
-                texture: Some(slot),
-                ..Default::default()
-            },
-        );
-        resources.insert(
-            naga::ResourceBinding {
-                group: 1,
-                binding: t.binding + 1,
-            },
-            msl::BindTarget {
-                sampler: Some(msl::BindSamplerTarget::Resource(slot)),
-                ..Default::default()
-            },
-        );
+        resources.insert(naga::ResourceBinding { group: 1, binding: t.binding }, msl::BindTarget { texture: Some(slot), ..Default::default() });
+        resources.insert(naga::ResourceBinding { group: 1, binding: t.binding + 1 }, msl::BindTarget { sampler: Some(msl::BindSamplerTarget::Resource(slot)), ..Default::default() });
     }
     let options = msl::Options {
         // MSL 2.1: iOS 12 and macOS 10.14, below every OS the add-on runs on.
         lang_version: (2, 1),
-        per_entry_point_map: [(
-            "main".to_string(),
-            msl::EntryPointResources {
-                resources,
-                ..Default::default()
-            },
-        )]
-        .into(),
+        per_entry_point_map: [("main".to_string(), msl::EntryPointResources { resources, ..Default::default() })].into(),
         fake_missing_bindings: false,
         // The GL text's loops all have constant bounds.
         force_loop_bounding: false,
         ..Default::default()
     };
-    let write = |(module, info): &(naga::Module, naga::valid::ModuleInfo),
-                 kind: &str|
-     -> Result<(String, String), String> {
-        let (text, t) = msl::write_string(module, info, &options, &msl::PipelineOptions::default())
-            .map_err(|e| format!("{kind} shader: {e}"))?;
-        let entry = t
-            .entry_point_names
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("{kind} shader: no entry point"))?
-            .map_err(|e| format!("{kind} shader: {e}"))?;
+    let write = |(module, info): &(naga::Module, naga::valid::ModuleInfo), kind: &str| -> Result<(String, String), String> {
+        let (text, t) = msl::write_string(module, info, &options, &msl::PipelineOptions::default()).map_err(|e| format!("{kind} shader: {e}"))?;
+        let entry = t.entry_point_names.into_iter().next().ok_or_else(|| format!("{kind} shader: no entry point"))?.map_err(|e| format!("{kind} shader: {e}"))?;
         Ok((text, entry))
     };
-    let ((vs_text, vs_entry), (fs_text, fs_entry)) =
-        (write(&vs, "vertex")?, write(&fs, "fragment")?);
-    Ok(TranslatedMsl {
-        vs: vs_text,
-        fs: fs_text,
-        vs_entry,
-        fs_entry,
-        blocks: blocks(&vs.0, &fs.0),
-        textures,
-    })
+    let ((vs_text, vs_entry), (fs_text, fs_entry)) = (write(&vs, "vertex")?, write(&fs, "fragment")?);
+    Ok(TranslatedMsl { vs: vs_text, fs: fs_text, vs_entry, fs_entry, blocks: blocks(&vs.0, &fs.0), textures })
 }
 
 /// Both stages' texts for Vulkan (`metal`: for Metal) and the program's textures.
@@ -214,11 +147,7 @@ fn texts(vs: &str, fs: &str, metal: bool) -> (String, String, Vec<Tex>) {
     let mut textures: Vec<Tex> = Vec::new();
     for (name, shadow) in samplers(&vs).into_iter().chain(samplers(&fs)) {
         if !textures.iter().any(|t| t.name == name) {
-            textures.push(Tex {
-                name,
-                binding: 2 * textures.len() as u32,
-                shadow,
-            });
+            textures.push(Tex { name, binding: 2 * textures.len() as u32, shadow });
         }
     }
     let vs_text = vulkanize(&vs, true, &varyings, &textures, metal);
@@ -231,21 +160,12 @@ fn blocks(vs: &naga::Module, fs: &naga::Module) -> [Block; 3] {
     let mut blocks: [Block; 3] = Default::default();
     for module in [vs, fs] {
         for (_, var) in module.global_variables.iter() {
-            let (naga::AddressSpace::Uniform, Some(binding)) = (var.space, var.binding.as_ref())
-            else {
-                continue;
-            };
-            let naga::TypeInner::Struct { members, span } = &module.types[var.ty].inner else {
-                continue;
-            };
-            let Some(block) = blocks.get_mut(binding.binding as usize) else {
-                continue;
-            };
+            let (naga::AddressSpace::Uniform, Some(binding)) = (var.space, var.binding.as_ref()) else { continue };
+            let naga::TypeInner::Struct { members, span } = &module.types[var.ty].inner else { continue };
+            let Some(block) = blocks.get_mut(binding.binding as usize) else { continue };
             block.size = *span;
             for m in members {
-                if let (Some(name), Some(member)) =
-                    (m.name.as_ref(), member(module, m.ty, m.offset))
-                {
+                if let (Some(name), Some(member)) = (m.name.as_ref(), member(module, m.ty, m.offset)) {
                     block.members.insert(name.clone(), member);
                 }
             }
@@ -255,73 +175,36 @@ fn blocks(vs: &naga::Module, fs: &naga::Module) -> [Block; 3] {
 }
 
 fn member(module: &naga::Module, ty: naga::Handle<naga::Type>, offset: u32) -> Option<Member> {
-    let one = |int: bool, rows: u32, columns: u32| Member {
-        offset,
-        int,
-        rows,
-        columns,
-        count: 1,
-        stride: 0,
-    };
+    let one = |int: bool, rows: u32, columns: u32| Member { offset, int, rows, columns, count: 1, stride: 0 };
     let int = |s: &naga::Scalar| s.kind != naga::ScalarKind::Float;
     match &module.types[ty].inner {
         naga::TypeInner::Scalar(s) => Some(one(int(s), 1, 1)),
         naga::TypeInner::Vector { size, scalar } => Some(one(int(scalar), *size as u32, 1)),
-        naga::TypeInner::Matrix {
-            columns,
-            rows,
-            scalar,
-        } => Some(one(int(scalar), *rows as u32, *columns as u32)),
-        naga::TypeInner::Array {
-            base,
-            size: naga::ArraySize::Constant(n),
-            stride,
-        } => {
+        naga::TypeInner::Matrix { columns, rows, scalar } => Some(one(int(scalar), *rows as u32, *columns as u32)),
+        naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } => {
             let element = member(module, *base, offset)?;
-            Some(Member {
-                count: n.get(),
-                stride: *stride,
-                ..element
-            })
+            Some(Member { count: n.get(), stride: *stride, ..element })
         }
         _ => None,
     }
 }
 
 /// One stage's Vulkan GLSL parsed and validated.
-fn parse(
-    text: &str,
-    stage: naga::ShaderStage,
-) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
-    let kind = if stage == naga::ShaderStage::Vertex {
-        "vertex"
-    } else {
-        "fragment"
-    };
+fn parse(text: &str, stage: naga::ShaderStage) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
+    let kind = if stage == naga::ShaderStage::Vertex { "vertex" } else { "fragment" };
     let module = naga::front::glsl::Frontend::default()
         .parse(&naga::front::glsl::Options::from(stage), text)
         .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
     Ok((module, info))
 }
 
-fn spv(
-    (module, info): &(naga::Module, naga::valid::ModuleInfo),
-    kind: &str,
-) -> Result<Vec<u32>, String> {
+fn spv((module, info): &(naga::Module, naga::valid::ModuleInfo), kind: &str) -> Result<Vec<u32>, String> {
     // No coordinate adjustment: the text already says what Vulkan should do.
-    let options = naga::back::spv::Options {
-        lang_version: (1, 0),
-        flags: naga::back::spv::WriterFlags::empty(),
-        ..Default::default()
-    };
-    naga::back::spv::write_vec(module, info, &options, None)
-        .map_err(|e| format!("{kind} shader: {e}"))
+    let options = naga::back::spv::Options { lang_version: (1, 0), flags: naga::back::spv::WriterFlags::empty(), ..Default::default() };
+    naga::back::spv::write_vec(module, info, &options, None).map_err(|e| format!("{kind} shader: {e}"))
 }
 
 /// `#ifdef` / `#ifndef` / `#else` / `#endif` of names defined without a value resolved; `#version`
@@ -376,10 +259,7 @@ fn declaration<'a>(t: &'a str, qualifier: &str) -> Option<(&'a str, &'a str)> {
     if rest.contains(['(', '{', ',', '=']) {
         return None;
     }
-    let words: Vec<&str> = rest
-        .split_whitespace()
-        .filter(|w| !matches!(*w, "highp" | "mediump" | "lowp"))
-        .collect();
+    let words: Vec<&str> = rest.split_whitespace().filter(|w| !matches!(*w, "highp" | "mediump" | "lowp")).collect();
     let [ty, name] = words[..] else { return None };
     Some((ty, name.split('[').next().unwrap_or(name)))
 }
@@ -395,20 +275,12 @@ fn samplers(src: &str) -> Vec<(String, bool)> {
 
 /// Locations of the varyings: the vertex outputs and fragment inputs, by sorted name.
 fn varyings(vs: &str, fs: &str) -> BTreeMap<String, u32> {
-    let names = |src: &str, q: &str| -> Vec<String> {
-        src.lines()
-            .filter_map(|l| declaration(l.trim(), q))
-            .map(|(_, n)| n.to_string())
-            .collect()
-    };
+    let names = |src: &str, q: &str| -> Vec<String> { src.lines().filter_map(|l| declaration(l.trim(), q)).map(|(_, n)| n.to_string()).collect() };
     let mut all = names(vs, "out ");
     all.extend(names(fs, "in "));
     all.sort();
     all.dedup();
-    all.into_iter()
-        .enumerate()
-        .map(|(i, n)| (n, i as u32))
-        .collect()
+    all.into_iter().enumerate().map(|(i, n)| (n, i as u32)).collect()
 }
 
 /// `line` with whole words replaced by `map`.
@@ -434,17 +306,8 @@ fn words(line: &str, map: &HashMap<String, String>) -> String {
 }
 
 /// One stage's text for Vulkan (see the module).
-fn vulkanize(
-    src: &str,
-    vertex: bool,
-    varyings: &BTreeMap<String, u32>,
-    textures: &[Tex],
-    metal: bool,
-) -> String {
-    let mut macros: HashMap<String, String> = ["highp", "mediump", "lowp"]
-        .iter()
-        .map(|w| (w.to_string(), String::new()))
-        .collect();
+fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures: &[Tex], metal: bool) -> String {
+    let mut macros: HashMap<String, String> = ["highp", "mediump", "lowp"].iter().map(|w| (w.to_string(), String::new())).collect();
     let (mut block, mut joints, mut body) = (String::new(), String::new(), String::new());
     let mut eval_body = false;
     let mut wrapped = false;
@@ -465,22 +328,11 @@ fn vulkanize(
         }
         let t = words(t, &macros);
         if let Some((ty, name)) = declaration(&t, "uniform ") {
-            let decl = t
-                .trim_start_matches("uniform ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let decl = t.trim_start_matches("uniform ").split_whitespace().collect::<Vec<_>>().join(" ");
             match ty {
                 "sampler2D" | "sampler2DShadow" => {
-                    let b = textures
-                        .iter()
-                        .find(|x| x.name == name)
-                        .map_or(0, |x| x.binding);
-                    let sampler = if ty == "sampler2D" {
-                        "sampler"
-                    } else {
-                        "samplerShadow"
-                    };
+                    let b = textures.iter().find(|x| x.name == name).map_or(0, |x| x.binding);
+                    let sampler = if ty == "sampler2D" { "sampler" } else { "samplerShadow" };
                     body.push_str(&format!("layout(set = 1, binding = {b}) uniform texture2D {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
                     macros.insert(name.to_string(), format!("{ty}({name}_t, {name}_s)"));
                 }
@@ -512,9 +364,7 @@ fn vulkanize(
         let mut from = 0;
         while let Some(at) = line[from..].find("dui_eval(sampler2D(").map(|i| i + from) {
             let open = at + "dui_eval(".len();
-            let Some(close) = line[open..].find(')').map(|i| i + open) else {
-                break;
-            };
+            let Some(close) = line[open..].find(')').map(|i| i + open) else { break };
             let parts = line[open + "sampler2D(".len()..close].to_string();
             line.replace_range(open..=close, &parts);
             from = open;
@@ -541,29 +391,17 @@ fn vulkanize(
         body.push('\n');
     }
     let mut out = String::from("#version 450\n");
-    let (name, binding) = if vertex {
-        ("DuiVs", VS_BLOCK)
-    } else {
-        ("DuiFs", FS_BLOCK)
-    };
+    let (name, binding) = if vertex { ("DuiVs", VS_BLOCK) } else { ("DuiFs", FS_BLOCK) };
     if !block.is_empty() {
-        out.push_str(&format!(
-            "layout(std140, set = 0, binding = {binding}) uniform {name} {{\n{block}}};\n"
-        ));
+        out.push_str(&format!("layout(std140, set = 0, binding = {binding}) uniform {name} {{\n{block}}};\n"));
     }
     if !joints.is_empty() {
-        out.push_str(&format!(
-            "layout(std140, set = 0, binding = {JOINTS}) uniform DuiJoints {{\n{joints}}};\n"
-        ));
+        out.push_str(&format!("layout(std140, set = 0, binding = {JOINTS}) uniform DuiJoints {{\n{joints}}};\n"));
     }
     out.push_str(&body);
     if wrapped {
         // Metal's first row is clip y = +1, GL's and Vulkan's (as drawn here) y = -1.
-        let flip = if metal {
-            "    gl_Position.y = -gl_Position.y;\n"
-        } else {
-            ""
-        };
+        let flip = if metal { "    gl_Position.y = -gl_Position.y;\n" } else { "" };
         out.push_str(&format!("void main() {{\n    dui_vk_main();\n    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n{flip}}}\n"));
     }
     out
@@ -572,19 +410,10 @@ fn vulkanize(
 /// `translate`, kept in `dir` by a hash of the texts and of this translator: a second launch reads
 /// the program instead of compiling it. `None` = no cache. A file that does not read back is
 /// compiled again and written over.
-pub(super) fn translate_cached(
-    vs: &str,
-    fs: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<Translated, String> {
-    let Some(dir) = dir else {
-        return translate(vs, fs);
-    };
+pub(super) fn translate_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<Translated, String> {
+    let Some(dir) = dir else { return translate(vs, fs) };
     let path = dir.join(format!("{}.spv", cache_name(vs, fs)));
-    if let Some(t) = std::fs::read(&path)
-        .ok()
-        .and_then(|b| Translated::decode(&b))
-    {
+    if let Some(t) = std::fs::read(&path).ok().and_then(|b| Translated::decode(&b)) {
         return Ok(t);
     }
     let t = translate(vs, fs)?;
@@ -596,16 +425,9 @@ pub(super) fn translate_cached(
 /// the text pass, and naga's version).
 fn cache_name(vs: &str, fs: &str) -> String {
     let fnv = |basis: u64| {
-        [include_str!("vk_glsl.rs"), "naga 27", vs, fs]
-            .iter()
-            .flat_map(|t| t.bytes().chain([0]))
-            .fold(basis, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+        [include_str!("vk_glsl.rs"), "naga 27", vs, fs].iter().flat_map(|t| t.bytes().chain([0])).fold(basis, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
     };
-    format!(
-        "{:016x}{:016x}",
-        fnv(0xcbf29ce484222325),
-        fnv(0x84222325cbf29ce4)
-    )
+    format!("{:016x}{:016x}", fnv(0xcbf29ce484222325), fnv(0x84222325cbf29ce4))
 }
 
 /// Writes `bytes` to `path` whole or not at all (a temporary file renamed over it); errors are
@@ -613,10 +435,7 @@ fn cache_name(vs: &str, fs: &str) -> String {
 pub(super) fn write_file(path: &std::path::Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::create_dir_all(dir).is_ok()
-        && std::fs::write(&temp, bytes).is_ok()
-        && std::fs::rename(&temp, path).is_err()
-    {
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, path).is_err() {
         let _ = std::fs::remove_file(&temp);
     }
 }
@@ -642,12 +461,7 @@ impl Translated {
         }
         let (vs, fs) = (r.words()?, r.words()?);
         let (blocks, textures) = r.layout()?;
-        r.0.is_empty().then_some(Translated {
-            vs,
-            fs,
-            blocks,
-            textures,
-        })
+        r.0.is_empty().then_some(Translated { vs, fs, blocks, textures })
     }
 }
 
@@ -672,32 +486,16 @@ impl TranslatedMsl {
         }
         let [vs, fs, vs_entry, fs_entry] = [r.text()?, r.text()?, r.text()?, r.text()?];
         let (blocks, textures) = r.layout()?;
-        r.0.is_empty().then_some(TranslatedMsl {
-            vs,
-            fs,
-            vs_entry,
-            fs_entry,
-            blocks,
-            textures,
-        })
+        r.0.is_empty().then_some(TranslatedMsl { vs, fs, vs_entry, fs_entry, blocks, textures })
     }
 }
 
 /// `translate_msl`, kept in `dir` as `translate_cached` keeps the Vulkan program.
 #[cfg(any(test, target_os = "macos", target_os = "ios"))]
-pub(super) fn translate_msl_cached(
-    vs: &str,
-    fs: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<TranslatedMsl, String> {
-    let Some(dir) = dir else {
-        return translate_msl(vs, fs);
-    };
+pub(super) fn translate_msl_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<TranslatedMsl, String> {
+    let Some(dir) = dir else { return translate_msl(vs, fs) };
     let path = dir.join(format!("{}.msl", cache_name(vs, fs)));
-    if let Some(t) = std::fs::read(&path)
-        .ok()
-        .and_then(|b| TranslatedMsl::decode(&b))
-    {
+    if let Some(t) = std::fs::read(&path).ok().and_then(|b| TranslatedMsl::decode(&b)) {
         return Ok(t);
     }
     let t = translate_msl(vs, fs)?;
@@ -760,34 +558,13 @@ impl Reader<'_> {
             b.size = self.u()?;
             for _ in 0..self.u()? {
                 let name = self.text()?;
-                let [offset, int, rows, columns, count, stride] = [
-                    self.u()?,
-                    self.u()?,
-                    self.u()?,
-                    self.u()?,
-                    self.u()?,
-                    self.u()?,
-                ];
-                b.members.insert(
-                    name,
-                    Member {
-                        offset,
-                        int: int != 0,
-                        rows,
-                        columns,
-                        count,
-                        stride,
-                    },
-                );
+                let [offset, int, rows, columns, count, stride] = [self.u()?, self.u()?, self.u()?, self.u()?, self.u()?, self.u()?];
+                b.members.insert(name, Member { offset, int: int != 0, rows, columns, count, stride });
             }
         }
         let mut textures = Vec::new();
         for _ in 0..self.u()? {
-            textures.push(Tex {
-                name: self.text()?,
-                binding: self.u()?,
-                shadow: self.u()? != 0,
-            });
+            textures.push(Tex { name: self.text()?, binding: self.u()?, shadow: self.u()? != 0 });
         }
         Some((blocks, textures))
     }
@@ -807,10 +584,7 @@ mod tests {
         assert_eq!(files.len(), 1);
         let second = translate_cached(&vs, &fs, Some(&dir)).expect("reads back");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            (first.vs, first.fs, first.textures),
-            (second.vs, second.fs, second.textures)
-        );
+        assert_eq!((first.vs, first.fs, first.textures), (second.vs, second.fs, second.textures));
         for (a, b) in first.blocks.iter().zip(&second.blocks) {
             assert_eq!((a.size, &a.members), (b.size, &b.members));
         }
@@ -820,68 +594,26 @@ mod tests {
         let first = translate_msl_cached(&vs, &fs, Some(&dir)).expect("compiles for Metal");
         let second = translate_msl_cached(&vs, &fs, Some(&dir)).expect("reads back");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
-        assert_eq!(
-            (
-                first.vs,
-                first.fs,
-                first.vs_entry,
-                first.fs_entry,
-                first.textures
-            ),
-            (
-                second.vs,
-                second.fs,
-                second.vs_entry,
-                second.fs_entry,
-                second.textures
-            )
-        );
+        assert_eq!((first.vs, first.fs, first.vs_entry, first.fs_entry, first.textures), (second.vs, second.fs, second.vs_entry, second.fs_entry, second.textures));
         assert!(TranslatedMsl::decode(&[1, 2, 3]).is_none());
     }
 
     #[test]
     fn values_land_where_std140_puts_them() {
         // vec3 array: 16 bytes per element; mat3: three 16-byte columns; ints written as ints.
-        let arr = Member {
-            offset: 32,
-            int: false,
-            rows: 3,
-            columns: 1,
-            count: 2,
-            stride: 16,
-        };
-        let mat = Member {
-            offset: 0,
-            int: false,
-            rows: 3,
-            columns: 3,
-            count: 1,
-            stride: 0,
-        };
-        let int = Member {
-            offset: 64,
-            int: true,
-            rows: 1,
-            columns: 1,
-            count: 1,
-            stride: 0,
-        };
+        let arr = Member { offset: 32, int: false, rows: 3, columns: 1, count: 2, stride: 16 };
+        let mat = Member { offset: 0, int: false, rows: 3, columns: 3, count: 1, stride: 0 };
+        let int = Member { offset: 64, int: true, rows: 1, columns: 1, count: 1, stride: 0 };
         let mut out = vec![0u8; 80];
         write(&mut out, &arr, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         write(&mut out, &int, &[3.0]);
         let f = |at: usize| f32::from_le_bytes(out[at..at + 4].try_into().unwrap());
-        assert_eq!(
-            [f(32), f(36), f(40), f(48), f(52), f(56)],
-            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-        );
+        assert_eq!([f(32), f(36), f(40), f(48), f(52), f(56)], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(i32::from_le_bytes(out[64..68].try_into().unwrap()), 3);
         let mut m = vec![0u8; 48];
         write(&mut m, &mat, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
         let g = |at: usize| f32::from_le_bytes(m[at..at + 4].try_into().unwrap());
-        assert_eq!(
-            [g(0), g(8), g(16), g(24), g(32), g(40)],
-            [1.0, 3.0, 4.0, 6.0, 7.0, 9.0]
-        );
+        assert_eq!([g(0), g(8), g(16), g(24), g(32), g(40)], [1.0, 3.0, 4.0, 6.0, 7.0, 9.0]);
     }
 
     #[test]
@@ -890,40 +622,12 @@ mod tests {
         let fs = "#version 300 es\nprecision mediump float;\nin vec3 v_a;\nin vec2 v_b;\nuniform highp sampler2D u_tex;\nuniform vec4 u_color[2];\nout vec4 o_color;\nvoid main() { o_color = texture(u_tex, v_b) * u_color[1] + vec4(v_a, 0.0); }";
         let t = translate(vs, fs).expect("compiles");
         assert!(t.vs.len() > 10 && t.fs.len() > 10);
-        assert_eq!(
-            t.textures,
-            vec![Tex {
-                name: "u_tex".into(),
-                binding: 0,
-                shadow: false
-            }]
-        );
-        assert_eq!(
-            t.blocks[VS_BLOCK].get("u_m").map(|m| (m.offset, m.columns)),
-            Some((0, 4))
-        );
-        assert!(
-            t.blocks[VS_BLOCK]
-                .get("u_on")
-                .is_some_and(|m| m.int && m.offset == 64)
-        );
-        assert_eq!(
-            t.blocks[FS_BLOCK]
-                .get("u_color")
-                .map(|m| (m.count, m.stride)),
-            Some((2, 16))
-        );
-        let text = vulkanize(
-            &preprocess(vs),
-            true,
-            &varyings(&preprocess(vs), &preprocess(fs)),
-            &t.textures,
-            false,
-        );
-        assert!(
-            text.contains("layout(location = 0) out vec3 v_a;")
-                && text.contains("layout(location = 1) out vec2 v_b;")
-        );
+        assert_eq!(t.textures, vec![Tex { name: "u_tex".into(), binding: 0, shadow: false }]);
+        assert_eq!(t.blocks[VS_BLOCK].get("u_m").map(|m| (m.offset, m.columns)), Some((0, 4)));
+        assert!(t.blocks[VS_BLOCK].get("u_on").is_some_and(|m| m.int && m.offset == 64));
+        assert_eq!(t.blocks[FS_BLOCK].get("u_color").map(|m| (m.count, m.stride)), Some((2, 16)));
+        let text = vulkanize(&preprocess(vs), true, &varyings(&preprocess(vs), &preprocess(fs)), &t.textures, false);
+        assert!(text.contains("layout(location = 0) out vec3 v_a;") && text.contains("layout(location = 1) out vec2 v_b;"));
         assert!(text.contains("gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w)"));
     }
 }

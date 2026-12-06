@@ -67,10 +67,7 @@ impl ShaderWarmup {
 
     /// The programs built so far (failed ones included: see `errors`).
     pub fn built(&self) -> usize {
-        self.0
-            .iter()
-            .filter(|s| render::slots_state(s).is_some())
-            .count()
+        self.0.iter().filter(|s| render::slots_state(s).is_some()).count()
     }
 
     pub fn is_done(&self) -> bool {
@@ -79,11 +76,7 @@ impl ShaderWarmup {
 
     /// Why programs did not compile, one line each.
     pub fn errors(&self) -> Vec<String> {
-        self.0
-            .iter()
-            .filter_map(|s| render::slots_state(s)?.err())
-            .map(|log| log.trim().to_string())
-            .collect()
+        self.0.iter().filter_map(|s| render::slots_state(s)?.err()).map(|log| log.trim().to_string()).collect()
     }
 }
 
@@ -96,11 +89,7 @@ thread_local! {
 /// (see the 3D skill). Opt-in: call it while the loading screen shows, then wait for
 /// `is_done` (or go on: a surface whose program is not built yet shows once it is).
 pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
-    let slots: Vec<Slots> = sets
-        .iter()
-        .map(|s| s.0.clone())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let slots: Vec<Slots> = sets.iter().map(|s| s.0.clone()).filter(|s| !s.is_empty()).collect();
     let idle = PENDING.with_borrow_mut(|pending| {
         let idle = pending.is_empty();
         for s in &slots {
@@ -112,13 +101,7 @@ pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
     });
     // One task drains the queue (no 3D control needs to exist yet); it ends once all are built.
     if idle {
-        cx.queue_gpu_task(|cx| {
-            if drain(cx.gpu) {
-                IdleGpu::Later
-            } else {
-                IdleGpu::Done
-            }
-        });
+        cx.queue_gpu_task(|cx| if drain(cx.gpu) { IdleGpu::Later } else { IdleGpu::Done });
     }
     render::start_program();
     ShaderWarmup(Rc::new(slots))

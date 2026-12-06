@@ -23,31 +23,15 @@ pub(super) struct Player {
 impl Player {
     /// Loops the scene's first animation (none when it has none).
     pub(super) fn new(scene: Option<&Scene>) -> Player {
-        let main = scene.filter(|s| !s.animations.is_empty()).map(|_| Track {
-            animation: 0,
-            time: 0.0,
-            looped: true,
-        });
-        Player {
-            main,
-            fading: None,
-            fade: 0.25,
-            back_to: None,
-            layers: Vec::new(),
-            playing: true,
-            speed: 1.0,
-        }
+        let main = scene.filter(|s| !s.animations.is_empty()).map(|_| Track { animation: 0, time: 0.0, looped: true });
+        Player { main, fading: None, fade: 0.25, back_to: None, layers: Vec::new(), playing: true, speed: 1.0 }
     }
 
     fn start(&mut self, animation: usize, looped: bool) {
         if let Some(old) = self.main.filter(|_| self.fade > 0.0) {
             self.fading = Some((old, 0.0));
         }
-        self.main = Some(Track {
-            animation,
-            time: 0.0,
-            looped,
-        });
+        self.main = Some(Track { animation, time: 0.0, looped });
         self.playing = true;
     }
 
@@ -79,11 +63,7 @@ impl Player {
     /// Loops another animation together with the main one.
     pub(super) fn add_layer(&mut self, animation: usize) {
         if !self.layers.iter().any(|l| l.animation == animation) {
-            self.layers.push(Track {
-                animation,
-                time: 0.0,
-                looped: true,
-            });
+            self.layers.push(Track { animation, time: 0.0, looped: true });
         }
         self.playing = true;
     }
@@ -115,10 +95,7 @@ impl Player {
         }
         let main = self.main.as_mut()?;
         main.time += step;
-        let duration = scene
-            .animations
-            .get(main.animation)
-            .map_or(0.0, |a| a.duration);
+        let duration = scene.animations.get(main.animation).map_or(0.0, |a| a.duration);
         if main.looped || main.time < duration {
             return None;
         }
