@@ -28,9 +28,9 @@ written for the version before it. Commits in parentheses.
   direction of the scroll, so their pictures are ready when the rows come into view.
 - During a fast fling, pictures already on the device (app files, the disk cache) load at once;
   only web downloads wait until the fling slows.
-- Android: decoded pictures stay in a cache of 10 % of the app's memory class (7.5 % on low-RAM
-  devices), and the GPU keeps 3 screens of pixels: a photo grid uses about a quarter less memory
-  with the same frames.
+- Less memory on phones: picture and GPU caches sized to the device (Android: decoded pictures in
+  10 % of the app's memory class, 7.5 % on low-RAM devices; the GPU keeps 3 screens of pixels), a
+  photo grid uses about a quarter less.
 - A Fill child of a row or column takes what its siblings leave of the room, also when the row or
   column is sized to its content, as in DrawnUI for .NET; a Fill column in a row centers its
   children within its own width.
