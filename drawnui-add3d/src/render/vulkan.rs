@@ -9,6 +9,9 @@
 //! queue: the shadow maps first (each a depth-only pass), then the control's frame. Skia's work of
 //! the frame comes after it in the queue, and each pass waits for the previous frame's reads of its
 //! image before it draws again.
+//!
+//! A pick (a tap on surfaces a movement slot moved) draws the GL pick passes after the frame into
+//! one float pixel, copies each to a buffer, and is read once that frame's GPU work finished.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,11 +26,13 @@ use glam::{Mat4, Vec3};
 use super::super::scene::{Scene, Texture3D};
 use super::super::shaders::{Slot, Slots};
 use super::vk_glsl::{self, FS_BLOCK, JOINTS, VS_BLOCK};
-use super::{Item, MAX_CASTERS, Shadows, Style};
+use super::{Item, MAX_CASTERS, PickOutcome, PickRequest, Shadows, Style};
 
 /// Joint matrices a skinned mesh may use, as in the other paths.
 const MAX_JOINTS: usize = 64;
 const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// A pick's target: the point and the normal as they are, not as 8-bit color.
+const PICK_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 /// What the control's image is used for: drawn into, sampled by Skia, and copied from or into
 /// (Skia borrows an image only with the transfer usages: it may copy it).
 const COLOR_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -89,13 +94,14 @@ struct Model {
     textures: Vec<Option<Img>>,
 }
 
-/// What a pipeline draws into: the control's frame (its sample count), a shadow map, or the shadow
-/// floor in the control's frame.
+/// What a pipeline draws into: the control's frame (its sample count), a shadow map, the shadow
+/// floor in the control's frame, or a pick's one float pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pass {
     Main(u32),
     Shadow,
     Ground(u32),
+    Pick,
 }
 
 /// A program on the device: its two shaders, its uniform blocks and textures (`vk_glsl`), the layout
@@ -122,6 +128,8 @@ struct Dev {
     /// The frame's render passes: single sampled, 2 and 4 samples (null where the device has none).
     passes: [vk::RenderPass; 3],
     shadow_pass: vk::RenderPass,
+    /// Into a pick's float pixel (null where the device cannot draw into one: the CPU ray picks).
+    pick_pass: vk::RenderPass,
     uniforms_layout: vk::DescriptorSetLayout,
     /// The sample count of the app's antialias level on this device.
     level: vk::SampleCountFlags,
@@ -218,7 +226,7 @@ impl Program {
             .line_width(1.0);
         let samples = match pass {
             Pass::Main(s) | Pass::Ground(s) => vk::SampleCountFlags::from_raw(s),
-            Pass::Shadow => vk::SampleCountFlags::TYPE_1,
+            Pass::Shadow | Pass::Pick => vk::SampleCountFlags::TYPE_1,
         };
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(!blend).depth_compare_op(vk::CompareOp::LESS);
@@ -234,7 +242,11 @@ impl Program {
         let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(if shadow { &[] } else { &attachment });
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let render_pass = if shadow { dev.shadow_pass } else { dev.passes[pass_index(samples)] };
+        let render_pass = match pass {
+            Pass::Shadow => dev.shadow_pass,
+            Pass::Pick => dev.pick_pass,
+            _ => dev.passes[pass_index(samples)],
+        };
         if render_pass == vk::RenderPass::null() {
             return None;
         }
@@ -286,7 +298,7 @@ struct Submit {
 }
 
 /// What goes once the GPU finished the frames that used it.
-type Retired = Rc<RefCell<Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>)>>>;
+type Retired = Rc<RefCell<Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>, Vec<Buffer>)>>>;
 
 /// A control's frame: the image it draws into (handed to Skia), its depth buffer, with `antialias`
 /// the multisampled color and depth drawn into and resolved into `color`; and with shadows, per
@@ -305,13 +317,26 @@ pub(in super::super) struct Target {
     /// The frame serial of the last draw into it.
     serial: u64,
     retired: Retired,
+    /// A pick's float pixel and its depth, their frame, and the buffer its two pixels are copied to;
+    /// made the first time the control is picked on.
+    pick: Option<(Vec<Img>, vk::Framebuffer, Buffer)>,
+    /// A pick whose pixels the GPU is still writing: nothing waits for it.
+    pending: Option<Picking>,
+}
+
+/// A pick on its way back: what it asked, the surfaces its first pass numbered, and the frame it
+/// was drawn in (read once that frame's GPU work finished).
+struct Picking {
+    request: PickRequest,
+    surfaces: Vec<(u32, usize, usize)>,
+    serial: u64,
 }
 
 impl Target {
     fn retire_shadows(&mut self) {
         let (images, frames): (Vec<_>, Vec<_>) = self.shadow_maps.drain(..).unzip();
         if !images.is_empty() {
-            self.retired.borrow_mut().push((self.serial, images, frames));
+            self.retired.borrow_mut().push((self.serial, images, frames, Vec::new()));
         }
         self.shadow_key = None;
     }
@@ -320,8 +345,15 @@ impl Target {
 impl Drop for Target {
     fn drop(&mut self) {
         self.retire_shadows();
-        let images = std::mem::take(&mut self.images);
-        self.retired.borrow_mut().push((self.serial, images, vec![self.framebuffer]));
+        let mut images = std::mem::take(&mut self.images);
+        let mut frames = vec![self.framebuffer];
+        let mut buffers = Vec::new();
+        if let Some((pick_images, frame, buffer)) = self.pick.take() {
+            images.extend(pick_images);
+            frames.push(frame);
+            buffers.push(buffer);
+        }
+        self.retired.borrow_mut().push((self.serial, images, frames, buffers));
     }
 }
 
@@ -640,7 +672,7 @@ impl Context {
             // ponytail: freed at once; an image dropped this frame was not drawn by a frame in flight
             // after its control dropped it, as on the GL path.
             if let Some((_, img)) = self.images.remove(&k) {
-                self.retired.borrow_mut().push((u64::MAX, vec![img], Vec::new()));
+                self.retired.borrow_mut().push((u64::MAX, vec![img], Vec::new(), Vec::new()));
             }
         }
         self.images.insert(key, (Rc::downgrade(&image.0), t));
@@ -648,22 +680,25 @@ impl Context {
 
     /// Frees what the GPU finished with: replaced or dropped frames up to `completed`.
     fn free_retired(&mut self, completed: u64) {
-        let done: Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>)> = {
+        let done: Vec<(u64, Vec<Img>, Vec<vk::Framebuffer>, Vec<Buffer>)> = {
             let mut list = self.retired.borrow_mut();
             // Images retired without a serial (`u64::MAX`) wait for the frame after the next one.
             for entry in list.iter_mut().filter(|e| e.0 == u64::MAX) {
                 entry.0 = completed + 2;
             }
-            let (done, keep): (Vec<_>, Vec<_>) = list.drain(..).partition(|(serial, _, _)| *serial <= completed);
+            let (done, keep): (Vec<_>, Vec<_>) = list.drain(..).partition(|(serial, _, _, _)| *serial <= completed);
             *list = keep;
             done
         };
-        for (_, images, frames) in &done {
+        for (_, images, frames, buffers) in &done {
             for f in frames {
                 unsafe { self.device().destroy_framebuffer(*f, None) };
             }
             for i in images {
                 self.free_image(i);
+            }
+            for b in buffers {
+                self.free_buffer(b);
             }
         }
     }
@@ -676,9 +711,13 @@ impl Context {
         if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples) {
             return Some(());
         }
-        // The old one is freed once the GPU finished the frames that drew it (its Drop).
+        // The old one is freed once the GPU finished the frames that drew it (its Drop); a pick
+        // it still waited for is answered by the CPU ray.
         if let Some(old) = slot.as_mut() {
             old.serial = old.serial.max(serial.saturating_sub(1));
+            if let Some(p) = old.pending.take() {
+                super::PICKS.with_borrow_mut(|r| r.answered.push((p.request, PickOutcome::Cpu)));
+            }
         }
         *slot = None;
         let depth_usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
@@ -698,7 +737,7 @@ impl Context {
                 .ok()?
         };
         let color = images[0].image;
-        *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone() });
+        *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None });
         Some(())
     }
 
@@ -719,6 +758,25 @@ impl Context {
             t.shadow_maps.push((img, frame));
             t.shadow_key = None;
         }
+        Some(())
+    }
+
+    /// The target's pick pixel, made the first time; `None` where the device cannot draw one.
+    fn pick_target(&self, t: &mut Target) -> Option<()> {
+        if t.pick.is_some() {
+            return Some(());
+        }
+        if self.prep.dev.pick_pass == vk::RenderPass::null() {
+            return None;
+        }
+        let one = ISize::new(1, 1);
+        let single = vk::SampleCountFlags::TYPE_1;
+        let color = self.image(PICK_FORMAT, one, 1, single, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC, vk::ImageAspectFlags::COLOR)?;
+        let depth = self.image(self.prep.depth_format, one, 1, single, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageAspectFlags::DEPTH)?;
+        let views = [color.view, depth.view];
+        let frame = unsafe { self.device().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.prep.dev.pick_pass).attachments(&views).width(1).height(1).layers(1), None).ok()? };
+        let buffer = self.buffer(vk::BufferUsageFlags::TRANSFER_DST, 32)?;
+        t.pick = Some((vec![color, depth], frame, buffer));
         Some(())
     }
 
@@ -960,6 +1018,54 @@ fn shadow_pass(device: &ash::Device, format: vk::Format) -> Option<vk::RenderPas
     unsafe { device.create_render_pass(&info, None) }.ok()
 }
 
+/// A pass into a pick's one float pixel and its depth, the pixel left ready to copy to the CPU's
+/// buffer; drawn twice per pick, each waiting for the copy of the one before.
+fn pick_pass(device: &ash::Device, depth_format: vk::Format) -> Option<vk::RenderPass> {
+    let attachments = [
+        vk::AttachmentDescription::default()
+            .format(PICK_FORMAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ];
+    let color_ref = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+    let depth_ref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let subpass = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref).depth_stencil_attachment(&depth_ref)];
+    let draw_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+    let dependencies = [
+        // The copy of the pass before has read the pixel before it is drawn again.
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::TRANSFER | draw_stages)
+            .dst_stage_mask(draw_stages)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        // The pixel is written before it is copied.
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpass).dependencies(&dependencies);
+    // SAFETY: a valid description on the live device.
+    unsafe { device.create_render_pass(&info, None) }.ok()
+}
+
 /// SAFETY (whole impl): Vulkan calls on the device Skia draws with; the objects made here are
 /// destroyed by the context that takes them over (`Drop for Context`).
 impl Prepared {
@@ -1036,6 +1142,7 @@ impl Prepared {
                 cache,
                 passes: [single, two, four],
                 shadow_pass: shadow_pass(&device, shadow_format)?,
+                pick_pass: if features(PICK_FORMAT).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) { pick_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
                 uniforms_layout,
                 level: vk::SampleCountFlags::TYPE_1,
             };
@@ -1145,12 +1252,15 @@ impl Drop for Context {
             let device = self.prep.dev.device.clone();
             let _ = device.device_wait_idle();
             let retired: Vec<_> = self.retired.borrow_mut().drain(..).collect();
-            for (_, images, frames) in &retired {
+            for (_, images, frames, buffers) in &retired {
                 for f in frames {
                     device.destroy_framebuffer(*f, None);
                 }
                 for i in images {
                     self.free_image(i);
+                }
+                for b in buffers {
+                    self.free_buffer(b);
                 }
             }
             let models: Vec<_> = self.models.drain().map(|(_, (_, model))| model).collect();
@@ -1186,7 +1296,7 @@ impl Drop for Context {
             for p in self.programs.values().flatten().chain([&self.plain, &self.ground]) {
                 p.free(&device);
             }
-            for pass in self.prep.dev.passes.into_iter().chain([self.prep.dev.shadow_pass]) {
+            for pass in self.prep.dev.passes.into_iter().chain([self.prep.dev.shadow_pass, self.prep.dev.pick_pass]) {
                 if pass != vk::RenderPass::null() {
                     device.destroy_render_pass(pass, None);
                 }
@@ -1257,7 +1367,7 @@ fn push(staging: &mut Vec<u8>, data: &[u8], align_to: u64) -> u32 {
 /// One pass of a draw: into the frame (`map` = None) or into the shadow map of caster `map`.
 struct Render {
     view_proj: Mat4,
-    /// GL's `u_pick`: 0 the frame, 3 a shadow map.
+    /// GL's `u_pick`: 0 the frame, 1 and 2 a pick's passes, 3 a shadow map.
     pick: i32,
     outline: bool,
     blend: bool,
@@ -1267,8 +1377,10 @@ struct Render {
 /// One surface drawn: its program, pipeline state, uniform offsets, textures and buffers.
 struct Draw<'a> {
     program: Rc<Program>,
-    /// The shadow map it draws into (`None` = the frame).
+    /// The shadow map it draws into (`None` = the frame or a pick).
     map: Option<usize>,
+    /// The pick pass it draws in (1, 2), 0 = none.
+    pick: i32,
     pass: Pass,
     blend: bool,
     cull: vk::CullModeFlags,
@@ -1281,9 +1393,10 @@ struct Draw<'a> {
 }
 
 /// Records the frame into a free slot and submits it: the shadow maps to draw (`maps`), then the
-/// control's frame; `staging` = the draws' uniforms, `bytes` = the room they need.
+/// control's frame, then with `picking` a pick's two passes, each copied to the target's buffer;
+/// `staging` = the draws' uniforms, `bytes` = the room they need.
 #[allow(clippy::too_many_arguments)]
-fn record(context: &mut Context, t: &Target, draws: &[Draw], images: &[vk::DescriptorImageInfo], staging: &[u8], bytes: u64, maps: usize, samples: vk::SampleCountFlags) -> Option<()> {
+fn record(context: &mut Context, t: &Target, draws: &[Draw], images: &[vk::DescriptorImageInfo], staging: &[u8], bytes: u64, maps: usize, samples: vk::SampleCountFlags, picking: bool) -> Option<()> {
     let index = context.slot(bytes)?;
     // SAFETY: the slot's buffer holds at least `bytes` >= `staging.len()`; the GPU finished with it.
     unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), context.slots[index].uniforms.mapped, staging.len()) };
@@ -1329,9 +1442,9 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], images: &[vk::Descr
     unsafe {
         device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).ok()?;
         device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
-        let draw_all = |map: Option<usize>| {
+        let draw_all = |map: Option<usize>, pick: i32| {
             let mut bound = vk::Pipeline::null();
-            for (d, set) in draws.iter().zip(&sets).filter(|(d, _)| d.map == map) {
+            for (d, set) in draws.iter().zip(&sets).filter(|(d, _)| d.map == map && d.pick == pick) {
                 let Some(pipeline) = d.program.pipeline(&c.prep.dev, d.pass, d.blend, d.cull) else { continue };
                 if pipeline != bound {
                     device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -1366,13 +1479,32 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], images: &[vk::Descr
         let color = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } };
         for (k, (_, frame)) in t.shadow_maps.iter().enumerate().take(maps) {
             begin(c.prep.dev.shadow_pass, *frame, ISize::new(t.shadow_size, t.shadow_size), &[depth]);
-            draw_all(Some(k));
+            draw_all(Some(k), 0);
             device.cmd_end_render_pass(commands);
         }
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
         begin(c.prep.dev.passes[pass_index(samples)], t.framebuffer, t.size, &[color, depth, color][..if msaa { 3 } else { 2 }]);
-        draw_all(None);
+        draw_all(None, 0);
         device.cmd_end_render_pass(commands);
+        if let (true, Some((pick_images, frame, buffer))) = (picking, &t.pick) {
+            for pass in 1..=2 {
+                begin(c.prep.dev.pick_pass, *frame, ISize::new(1, 1), &[color, depth]);
+                draw_all(None, pass);
+                device.cmd_end_render_pass(commands);
+                let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let region = vk::BufferImageCopy::default().buffer_offset((pass as u64 - 1) * 16).image_subresource(layers).image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
+                device.cmd_copy_image_to_buffer(commands, pick_images[0].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer.buffer, &[region]);
+            }
+            // The CPU reads the two pixels once the frame's work finished.
+            let to_host = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer.buffer)
+                .size(vk::WHOLE_SIZE);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[to_host], &[]);
+        }
         device.end_command_buffer(commands).ok()?;
         let list = [commands];
         let submit = [vk::SubmitInfo::default().command_buffers(&list)];
@@ -1432,6 +1564,37 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         t.serial = serial;
         let samples = t.samples;
 
+        // A pick drawn earlier: answered once its frame's GPU work finished, never waited for.
+        if t.pending.as_ref().is_some_and(|p| p.serial <= completed) {
+            let p = t.pending.take().expect("checked");
+            let outcome = match &t.pick {
+                Some((_, _, buffer)) => {
+                    let mut read = [[0f32; 4]; 2];
+                    // SAFETY: 32 bytes of a coherent buffer the GPU finished writing.
+                    unsafe { std::ptr::copy_nonoverlapping(buffer.mapped, read.as_mut_ptr().cast::<u8>(), 32) };
+                    PickOutcome::Found(super::picked(&p.surfaces, read))
+                }
+                None => PickOutcome::Cpu,
+            };
+            super::PICKS.with_borrow_mut(|r| r.answered.push((p.request, outcome)));
+        }
+        // A pick asked now: drawn after the frame into one float pixel. Busy with an earlier one:
+        // the control asks again next frame; no float pixel here: the CPU ray answers it.
+        let pick = match style.pick {
+            Some(_) if t.pending.is_some() => {
+                super::PICKS.with_borrow_mut(|r| r.taken = Some(false));
+                None
+            }
+            Some(request) if context.pick_target(t).is_none() => {
+                super::PICKS.with_borrow_mut(|r| {
+                    r.taken = Some(true);
+                    r.answered.push((request, PickOutcome::Cpu));
+                });
+                None
+            }
+            other => other,
+        };
+
         // Objects whose programs are still being built are left out until they are.
         let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
         let all_wait = building(shaders.slots);
@@ -1471,6 +1634,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         renders.push(Render { view_proj, pick: 0, outline: false, blend: false, map: None });
         renders.push(Render { view_proj, pick: 0, outline: false, blend: true, map: None });
+        // The picked pixel made the whole 1 x 1 target (as on GL); opaque then blended, unblended.
+        if let Some(request) = pick {
+            let (w, h) = (size.width as f32, size.height as f32);
+            let (nx, ny) = ((request.x + 0.5) / w * 2.0 - 1.0, 1.0 - (request.y + 0.5) / h * 2.0);
+            let vp = Mat4::from_scale(Vec3::new(w, h, 1.0)) * Mat4::from_translation(Vec3::new(-nx, -ny, 0.0)) * view_proj;
+            for pass in 1..=2 {
+                for blend in [false, true] {
+                    renders.push(Render { view_proj: vp, pick: pass, outline: false, blend, map: None });
+                }
+            }
+        }
 
         // The uniforms of every surface, written into `staging`; the joints of each skinned node once.
         let align_to = context.prep.uniform_align;
@@ -1541,13 +1715,16 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let mut templates: HashMap<(usize, usize), (Vec<u8>, Vec<u8>)> = HashMap::new();
         let mut images: Vec<vk::DescriptorImageInfo> = Vec::new();
         let mut draws: Vec<Draw> = Vec::new();
+        // The surfaces a pick's first pass numbers (`u_pick_id` = place + 1).
+        let mut surfaces: Vec<(u32, usize, usize)> = Vec::new();
         let blank = (context.blank.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let read_only_depth = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         let shadow_view = |k: usize| t.shadow_maps.get(k).filter(|_| k < casters.len()).map_or(context.blank_depth.view, |m| m.0.view);
         let view_of = |image: &Texture3D| context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| e.1.view);
         for (r, render) in renders.iter().enumerate() {
             for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
-                if waiting[n] {
+                // Snow and rain are never picked: a tap goes through them.
+                if waiting[n] || (matches!(render.pick, 1 | 2) && item.key == crate::PARTICLES) {
                     continue;
                 }
                 let scene = item.scene;
@@ -1561,7 +1738,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     // transform); the object's place is in the joints' world matrices.
                     let model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
                     let joints = joint_offsets.get(&(n, i)).copied().unwrap_or(no_joints);
-                    for (prim, gpu_p) in scene.meshes[m].iter().zip(primitives) {
+                    for (pi, (prim, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = prim.material.and_then(|i| scene.materials.get(i));
                         let changed = prim.material.and_then(|i| item.materials.get(i));
@@ -1611,6 +1788,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             None => material.and_then(|m| m.texture).and_then(|t| scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
                         };
                         set("iMaterialImageResolution", &[material_image_size.0 as f32, material_image_size.1 as f32]);
+                        if render.pick == 1 {
+                            surfaces.push((item.key, i, pi));
+                            set("u_pick_id", &[surfaces.len() as f32]);
+                        }
                         let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), joints];
                         // The textures the program declares, from what this surface has.
                         let start = images.len();
@@ -1621,8 +1802,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_occlusion_map" => (map_views[3].unwrap_or(blank.0), blank.1, context.prep.sampler),
-                                "u_shadow0" => (if render.map.is_none() { shadow_view(0) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
-                                "u_shadow1" => (if render.map.is_none() { shadow_view(1) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
+                                "u_shadow0" => (if render.map.is_none() && render.pick == 0 { shadow_view(0) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
+                                "u_shadow1" => (if render.map.is_none() && render.pick == 0 { shadow_view(1) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
                                 "iMaterialImage" => {
                                     let own = texture.or_else(|| context.color_textures.get(&super::gl::srgb8(color)).map(|t| t.view));
                                     (own.unwrap_or(blank.0), blank.1, context.prep.child_sampler)
@@ -1635,8 +1816,13 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(layout));
                             images.push(vk::DescriptorImageInfo::default().sampler(sampler));
                         }
-                        let pass = if render.map.is_some() { Pass::Shadow } else { Pass::Main(samples.as_raw()) };
-                        draws.push(Draw { program, map: render.map, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0 });
+                        let (pass, pick) = match (render.map, render.pick) {
+                            (Some(_), _) => (Pass::Shadow, 0),
+                            (None, 0) => (Pass::Main(samples.as_raw()), 0),
+                            (None, p) => (Pass::Pick, p),
+                        };
+                        let blend = blend && pick == 0;
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0 });
                     }
                 }
             }
@@ -1661,15 +1847,19 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pass: Pass::Ground(samples.as_raw()), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw()), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
         }
         // Room for the last block's whole bound range.
         let bytes_needed = staging.len() as u64 + BLOCK_RANGE.max(JOINT_BYTES);
 
         let maps = if draw_maps { t.shadow_maps.len().min(casters.len()) } else { 0 };
-        let recorded = record(context, t, &draws, &images, &staging, bytes_needed, maps, samples);
+        let recorded = record(context, t, &draws, &images, &staging, bytes_needed, maps, samples, pick.is_some());
         context.staging = staging;
         recorded?;
+        if let Some(request) = pick {
+            t.pending = Some(Picking { request, surfaces, serial });
+            super::PICKS.with_borrow_mut(|r| r.taken = Some(true));
+        }
         Some(t.color)
     })?;
     // SAFETY: the image is the control's, of Skia's device, in SHADER_READ_ONLY_OPTIMAL after the
