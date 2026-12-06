@@ -502,6 +502,12 @@ impl App {
         std::env::var("G3D_MOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(40)
     }
 
+    /// The weather over the mobs' field the gallery opens with, from `G3D_WEATHER`: 0 clear,
+    /// 1 snow, 2 rain, 3 confetti, 4 campfire, as the buttons offer. Unset, it is 0.
+    fn start_weather() -> usize {
+        std::env::var("G3D_WEATHER").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
     /// How far down the gallery opens, in points, from `G3D_SCROLL`; 0 (unset) is the top, as a
     /// hand sees it. Together with `G3D_MOBS` it puts the mobs' field on screen without a tap.
     /// iOS and the desktop only: Android's `am start -e` sets no environment variable.
@@ -2122,6 +2128,18 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
     ))
 }
 
+/// What falls over the mobs' field: the buttons and `G3D_WEATHER` choose by the same numbers.
+fn weather(index: usize) -> Option<Particles3D> {
+    match index {
+        1 => Some(Particles3D::snow(1500).wind(-12.0, 0.0)),
+        2 => Some(Particles3D::rain(2500).wind(-60.0, 0.0)),
+        3 => Some(Particles3D::confetti(700).wind(-8.0, 0.0)),
+        // on the middle of the ground band, the mobs walking through it
+        4 => Some(Particles3D::fire(400).area([478.0, 0.0, 218.0], [522.0, 150.0, 242.0]).wind(-10.0, 0.0)),
+        _ => None,
+    }
+}
+
 /// The gallery screen.
 fn gallery(app: &mut App) -> Build<DrawnGame> {
     (app.mobs, app.random) = (App::start_mobs(), Random(7));
@@ -2233,14 +2251,7 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                         choice(caption, Some(90.0), move |app| app.mobs_weather == i).on_tapped(move |_me, app: &mut App, cx| {
                             app.mobs_weather = i;
                             if let Some(mut field) = cx.get_mut(app.field) {
-                                field.set_particles(match i {
-                                    1 => Some(Particles3D::snow(1500).wind(-12.0, 0.0)),
-                                    2 => Some(Particles3D::rain(2500).wind(-60.0, 0.0)),
-                                    3 => Some(Particles3D::confetti(700).wind(-8.0, 0.0)),
-                                    // on the middle of the ground band, the mobs walking through it
-                                    4 => Some(Particles3D::fire(400).area([478.0, 0.0, 218.0], [522.0, 150.0, 242.0]).wind(-10.0, 0.0)),
-                                    _ => None,
-                                });
+                                field.set_particles(weather(i));
                             }
                         })
                     }).collect::<Vec<_>>(),
@@ -2353,6 +2364,14 @@ pub fn run() {
                     // left alone, as `scroll_to_index` aims at a row it has not measured.
                     if !app.opened {
                         app.opened = true;
+                        // The weather the gallery opened with (G3D_WEATHER): the buttons set it
+                        // from here on.
+                        app.mobs_weather = App::start_weather();
+                        if app.mobs_weather > 0
+                            && let Some(mut field) = cx.get_mut(app.field)
+                        {
+                            field.set_particles(weather(app.mobs_weather));
+                        }
                         let down = App::start_scroll();
                         if down > 0.0 {
                             let (scroll, id) = (app.scroll, std::rc::Rc::new(std::cell::Cell::new(None)));
