@@ -447,7 +447,7 @@ struct Context {
     env_background: Option<Option<Rc<Program>>>,
     // ponytail: a panorama stays until the context goes, as the models' textures.
     /// Environment panoramas with their levels, by `EnvData::id`.
-    envs: HashMap<u64, Img>,
+    envs: HashMap<u64, (Img, Img)>,
     /// The pools of the slots' uniforms sets.
     uniform_pools: Vec<vk::DescriptorPool>,
     building: HashMap<Slots, std::thread::JoinHandle<Result<Program, String>>>,
@@ -657,15 +657,26 @@ impl Context {
         Some(img)
     }
 
-    /// A panorama's texture: half floats, its levels as they were made (env.rs).
-    fn env_texture(&self, data: &crate::env::EnvData) -> Option<Img> {
-        let (w, h, _) = data.levels[0];
-        let levels = data.levels.len() as u32;
+    /// A panorama's textures: half floats, its levels and its rough bands as they were made (env.rs).
+    fn env_textures(&self, data: &crate::env::EnvData) -> Option<(Img, Img)> {
+        let levels = self.env_texture(&data.levels)?;
+        match self.env_texture(std::slice::from_ref(&data.rough)) {
+            Some(rough) => Some((levels, rough)),
+            None => {
+                self.free_image(&levels);
+                None
+            }
+        }
+    }
+
+    fn env_texture(&self, data: &[(u32, u32, Vec<u16>)]) -> Option<Img> {
+        let (w, h, _) = data[0];
+        let levels = data.len() as u32;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let img = self.image(HDR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
         let mut bytes = Vec::new();
         let mut copies = Vec::new();
-        for (level, (w, h, px)) in data.levels.iter().enumerate() {
+        for (level, (w, h, px)) in data.iter().enumerate() {
             copies.push(
                 vk::BufferImageCopy::default()
                     .buffer_offset(bytes.len() as u64)
@@ -1605,7 +1616,7 @@ impl Drop for Context {
                     self.free_image(t);
                 }
             }
-            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).chain(self.color_textures.drain().map(|(_, t)| t)).chain(self.envs.drain().map(|(_, t)| t)).collect();
+            let images: Vec<_> = self.images.drain().map(|(_, (_, t))| t).chain(self.color_textures.drain().map(|(_, t)| t)).chain(self.envs.drain().flat_map(|(_, (a, b))| [a, b])).collect();
             for t in images {
                 self.free_image(&t);
             }
@@ -1943,11 +1954,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The environment's panorama, uploaded the first time a control draws with it.
         if let Some(e) = &style.environment
             && !context.envs.contains_key(&e.data.id)
-            && let Some(t) = context.env_texture(&e.data)
+            && let Some(t) = context.env_textures(&e.data)
         {
             context.envs.insert(e.data.id, t);
         }
-        let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|t| (e, t.view)));
+        let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|t| (e, t.0.view, t.1.view)));
         let env_background = env.filter(|e| e.0.background).and_then(|_| context.env_background());
         // Bloom where this device draws half floats; said once where it cannot.
         // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
@@ -2103,7 +2114,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             set("u_viewport", &[size.width as f32, size.height as f32]);
             set("u_outline_color", &style.outline_color);
             set("u_env_on", &[env.is_some() as i32 as f32]);
-            if let Some((e, _)) = env {
+            if let Some((e, _, _)) = env {
                 set("u_env_sh", &e.sh());
                 set("u_env_look", &e.look());
             }
@@ -2229,6 +2240,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 "u_texture" => (texture.unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 // ponytail: the materials' sampler repeats in y too: a pixel row of the other pole bleeds in at the very top and bottom.
                                 "u_env" => (env.map_or(blank.0, |e| e.1), blank.1, context.prep.sampler),
+                                // The bands are read clamped inside each band by the shader.
+                                "u_env_rough" => (env.map_or(blank.0, |e| e.2), blank.1, context.prep.sampler),
                                 "u_normal_map" => (map_views[0].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
@@ -2281,7 +2294,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
         }
         // The environment behind everything: first in the frame, no depth written.
-        if let (Some(b), Some((e, view))) = (env_background, env) {
+        if let (Some(b), Some((e, view, _))) = (env_background, env) {
             let mut vs = vec![0u8; b.blocks[VS_BLOCK].size as usize];
             let mut fs = vec![0u8; b.blocks[FS_BLOCK].size as usize];
             put(&b, &mut vs, &mut fs, "u_env_look", &e.look());

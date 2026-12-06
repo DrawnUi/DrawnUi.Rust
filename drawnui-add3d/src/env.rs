@@ -46,14 +46,25 @@ enum State {
     Failed,
 }
 
-/// The panorama ready for the GPU: its levels, each half the one before, in half floats (RGBA), and
-/// the light it sends to a surface facing each way (9 spherical harmonics, already the diffuse
-/// light: a white surface facing `n` shows sum(sh[k] * Y_k(n))).
+/// The panorama ready for the GPU, in half floats (RGBA): its levels, each half the one before,
+/// level 0 as read and levels 1..=`rough_mip` blurred as a surface of their roughness mirrors it
+/// (GGX, three.js' roughness for that size); `rough`, 64 x 32 bands for the rougher surfaces
+/// (`ROUGH_BANDS` from `ROUGH_64` to 1); the light it sends to a surface facing each way (9
+/// spherical harmonics, already the diffuse light: a white surface facing `n` shows
+/// sum(sh[k] * Y_k(n))).
 pub(crate) struct EnvData {
     pub(crate) id: u64,
     pub(crate) levels: Vec<(u32, u32, Vec<u16>)>,
+    pub(crate) rough_mip: u32,
+    pub(crate) rough: (u32, u32, Vec<u16>),
     pub(crate) sh: [[f32; 4]; 9],
 }
+
+/// The roughness three.js mirrors from a level 64 pixels wide (its `roughnessToMip`, inverted: a
+/// level `w` wide holds roughness sqrt(4 / w) / 1.16), and the bands from it to 1.
+pub(crate) const ROUGH_64: f32 = 0.25 / 1.16;
+pub(crate) const ROUGH_BANDS: usize = 7;
+const BAND: (usize, usize) = (64, 32);
 
 impl EnvironmentImage {
     /// A Radiance `.hdr` panorama (2:1), shrunk to at most `max_width` pixels wide (1024 is plenty
@@ -164,12 +175,14 @@ struct Reader {
     /// Linear RGB of the rows read so far.
     rgb: Vec<f32>,
     row: usize,
+    /// Once read: the blurring of the levels, a row at a time.
+    filter: Option<Box<Filter>>,
     spent_ms: f32,
 }
 
 impl Reader {
     fn new(bytes: Vec<u8>, max_width: u32, id: u64) -> Self {
-        Self { id, bytes, max_width, at: 0, size: None, rgb: Vec::new(), row: 0, spent_ms: 0.0 }
+        Self { id, bytes, max_width, at: 0, size: None, rgb: Vec::new(), row: 0, filter: None, spent_ms: 0.0 }
     }
 
     /// Reads on for about `budget_ms`; the panorama once all of it is done.
@@ -181,6 +194,9 @@ impl Reader {
     }
 
     fn step_inner(&mut self, started: f64, budget_ms: f32) -> Option<Result<EnvData, String>> {
+        if let Some(filter) = &mut self.filter {
+            return filter.step(started, budget_ms).then(|| Ok(self.filter.take().expect("filter").finish()));
+        }
         let (w, h) = match self.size {
             Some(s) => s,
             None => match header(&self.bytes) {
@@ -202,8 +218,9 @@ impl Reader {
                 return None;
             }
         }
-        // ponytail: levels and light in one step (a few ms for 1k); split if a browser shows a hitch.
-        Some(Ok(levels_and_light(std::mem::take(&mut self.rgb), w, h, self.max_width as usize, self.id)))
+        self.bytes = Vec::new();
+        self.filter = Some(Box::new(Filter::new(std::mem::take(&mut self.rgb), w, h, self.max_width as usize, self.id)));
+        self.step_inner(started, budget_ms)
     }
 }
 
@@ -313,29 +330,152 @@ fn halve(rgb: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     (out, nw, nh)
 }
 
-/// The levels in half floats and the diffuse light (9 spherical harmonics) of a panorama.
-fn levels_and_light(mut rgb: Vec<f32>, mut w: usize, mut h: usize, max_width: usize, id: u64) -> EnvData {
-    while w > max_width {
-        (rgb, w, h) = halve(&rgb, w, h);
+/// What a level blurred as a rough surface mirrors it is made of: the panorama and its box levels
+/// (read by the samples), and the levels and bands still to make, a row at a time.
+struct Filter {
+    id: u64,
+    src: Vec<(Vec<f32>, usize, usize)>,
+    sh: [[f32; 4]; 9],
+    rough_mip: usize,
+    jobs: Vec<Job>,
+    job: usize,
+    row: usize,
+}
+
+/// A level (or a band) to blur: its size, its roughness, the samples per pixel, linear RGB out.
+struct Job {
+    w: usize,
+    h: usize,
+    rough: f32,
+    samples: usize,
+    out: Vec<f32>,
+}
+
+impl Filter {
+    fn new(mut rgb: Vec<f32>, mut w: usize, mut h: usize, max_width: usize, id: u64) -> Self {
+        while w > max_width {
+            (rgb, w, h) = halve(&rgb, w, h);
+        }
+        let mut src = vec![(rgb, w, h)];
+        while src.last().is_some_and(|l| l.1 > 1 || l.2 > 1) {
+            let (rgb, w, h) = src.last().expect("a level");
+            src.push(halve(rgb, *w, *h));
+        }
+        let sh_level = src.iter().find(|l| l.1 <= 64).expect("a level of 64 or less");
+        let sh = diffuse_sh(&sh_level.0, sh_level.1, sh_level.2);
+        // The levels down to 64 wide take three.js' roughness for their size; then the bands.
+        let rough_mip = src.iter().position(|l| l.1 <= 64).unwrap_or(0);
+        let mut jobs: Vec<Job> = (1..=rough_mip)
+            .map(|k| {
+                let (_, w, h) = src[k];
+                // Fewer samples where the lobe is narrow and the level large.
+                let samples = if w > 256 { 32 } else if w > 128 { 64 } else { 128 };
+                Job { w, h, rough: (4.0 / w as f32).sqrt() / 1.16, samples, out: Vec::new() }
+            })
+            .collect();
+        for b in 0..ROUGH_BANDS {
+            let rough = ROUGH_64 + (1.0 - ROUGH_64) * b as f32 / (ROUGH_BANDS - 1) as f32;
+            jobs.push(Job { w: BAND.0, h: BAND.1, rough, samples: 128, out: Vec::new() });
+        }
+        Self { id, src, sh, rough_mip, jobs, job: 0, row: 0 }
     }
-    let mut levels = Vec::new();
-    let mut sh_source = None;
-    loop {
-        let mut half = Vec::with_capacity(w * h * 4);
-        for p in rgb.chunks_exact(3) {
-            half.extend([f16(p[0]), f16(p[1]), f16(p[2]), f16(1.0)]);
+
+    /// Blurs rows for about `budget_ms`; true once every level and band is made.
+    fn step(&mut self, started: f64, budget_ms: f32) -> bool {
+        while let Some(job) = self.jobs.get_mut(self.job) {
+            filter_row(&self.src, job, self.row);
+            self.row += 1;
+            if self.row == job.h {
+                (self.job, self.row) = (self.job + 1, 0);
+            }
+            if (now_ms() - started) as f32 > budget_ms {
+                return self.job == self.jobs.len();
+            }
         }
-        levels.push((w as u32, h as u32, half));
-        if sh_source.is_none() && w <= 64 {
-            sh_source = Some((rgb.clone(), w, h));
-        }
-        if w == 1 && h == 1 {
-            break;
-        }
-        (rgb, w, h) = halve(&rgb, w, h);
+        true
     }
-    let (rgb, w, h) = sh_source.expect("a level of 64 or less");
-    EnvData { id, levels, sh: diffuse_sh(&rgb, w, h) }
+
+    fn finish(self) -> EnvData {
+        let half = |rgb: &[f32]| rgb.chunks_exact(3).flat_map(|p| [f16(p[0]), f16(p[1]), f16(p[2]), f16(1.0)]).collect::<Vec<u16>>();
+        let mut jobs = self.jobs.into_iter();
+        let levels = self
+            .src
+            .iter()
+            .enumerate()
+            .map(|(k, (rgb, w, h))| {
+                let px = if (1..=self.rough_mip).contains(&k) { half(&jobs.next().expect("a level").out) } else { half(rgb) };
+                (*w as u32, *h as u32, px)
+            })
+            .collect();
+        let bands: Vec<f32> = jobs.flat_map(|j| j.out).collect();
+        let rough = (BAND.0 as u32, (BAND.1 * ROUGH_BANDS) as u32, half(&bands));
+        EnvData { id: self.id, levels, rough_mip: self.rough_mip as u32, rough, sh: self.sh }
+    }
+}
+
+/// One row of `job`: each pixel the panorama as a mirror of its roughness shows it in that
+/// direction, GGX importance sampled (Karis 2013, split sum with the view along the normal), each
+/// sample read from a box level as wide as its share of the lobe (Krivanek 2008, filtered
+/// importance sampling). A turn around the up axis only moves along the row, so the samples are
+/// worked out once per row and each pixel only reads.
+fn filter_row(src: &[(Vec<f32>, usize, usize)], job: &mut Job, y: usize) {
+    use std::f32::consts::{PI, TAU};
+    let theta = (y as f32 + 0.5) / job.h as f32 * PI;
+    let (st, ct) = theta.sin_cos();
+    // The normal at u = 0.5 (toward +x), its tangent and bitangent.
+    let (n, t, b) = ([st, ct, 0.0], [-ct, st, 0.0], [0.0, 0.0, 1.0]);
+    let a2 = (job.rough * job.rough).powi(2).max(1e-8);
+    let texel = 4.0 * PI / (src[0].1 * src[0].2) as f32;
+    let last = (src.len() - 1) as f32;
+    let mut table = Vec::with_capacity(job.samples);
+    for i in 0..job.samples {
+        let (x1, x2) = (i as f32 / job.samples as f32, (i as u32).reverse_bits() as f32 / 4_294_967_296.0);
+        let phi = TAU * x1;
+        let ch = ((1.0 - x2) / (1.0 + (a2 - 1.0) * x2)).sqrt();
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        let (sp, cp) = phi.sin_cos();
+        let hv: [f32; 3] = std::array::from_fn(|k| t[k] * sh * cp + b[k] * sh * sp + n[k] * ch);
+        let nl = 2.0 * ch * ch - 1.0;
+        if nl <= 0.0 {
+            continue;
+        }
+        let l: [f32; 3] = std::array::from_fn(|k| 2.0 * ch * hv[k] - n[k]);
+        let d = ch * ch * (a2 - 1.0) + 1.0;
+        let pdf = a2 / (PI * d * d) / 4.0;
+        let lod = (0.5 * (1.0 / (job.samples as f32 * pdf * texel)).log2() + 1.0).clamp(0.0, last).round() as usize;
+        let du = l[2].atan2(l[0]) / TAU;
+        let v = l[1].clamp(-1.0, 1.0).acos() / PI;
+        table.push((du, v, lod, nl));
+    }
+    let total: f32 = table.iter().map(|s| s.3).sum::<f32>().max(1e-8);
+    job.out.reserve(job.w * 3);
+    for x in 0..job.w {
+        let u = (x as f32 + 0.5) / job.w as f32;
+        let mut sum = [0.0f32; 3];
+        for &(du, v, lod, w) in &table {
+            let c = bilinear(&src[lod], u + du, v);
+            for k in 0..3 {
+                sum[k] += c[k] * w;
+            }
+        }
+        job.out.extend(sum.map(|c| c / total));
+    }
+}
+
+/// A level read between its pixels: around in x (the seam), clamped at the poles.
+fn bilinear((px, w, h): &(Vec<f32>, usize, usize), u: f32, v: f32) -> [f32; 3] {
+    let (w, h) = (*w, *h);
+    let x = u * w as f32 - 0.5;
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let x0 = (x0 as i64).rem_euclid(w as i64) as usize;
+    let x1 = (x0 + 1) % w;
+    let (y0, y1) = (y0 as usize, (y0 as usize + 1).min(h - 1));
+    std::array::from_fn(|c| {
+        let at = |x: usize, y: usize| px[(y * w + x) * 3 + c];
+        (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy) + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
+    })
 }
 
 /// The direction of a panorama point (u, v in 0..1, v = 0 up): y up, u = 0.5 toward +x, as
@@ -413,6 +553,11 @@ mod tests {
         let data = r.step(f32::INFINITY).expect("done").expect("read");
         assert_eq!((data.levels[0].0, data.levels[0].1), (128, 64));
         assert_eq!(data.levels.last().map(|l| (l.0, l.1)), Some((1, 1)));
+        // Blurring an even light leaves it even, in every level and band.
+        assert_eq!((data.rough_mip, data.rough.0, data.rough.1), (1, 64, 32 * ROUGH_BANDS as u32));
+        for px in [&data.levels[1].2, &data.rough.2] {
+            assert!(px.chunks_exact(4).all(|p| (p[0] as i32 - 0x3c00).abs() <= 2), "not even");
+        }
         for d in [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]] {
             let b = basis(d);
             let e: f32 = data.sh.iter().zip(b).map(|(s, b)| s[0] * b).sum();

@@ -126,10 +126,10 @@ impl Env {
         Some(Env { data: e.image.data(control, waker)?, intensity: e.intensity.max(0.0), rotation: e.rotation, background: e.background })
     }
 
-    /// The shaders' `u_env_look`: intensity, the turn's cosine and sine, the last level.
+    /// The shaders' `u_env_look`: intensity, the turn's cosine and sine, the level 64 wide.
     pub(super) fn look(&self) -> [f32; 4] {
         let a = -self.rotation.to_radians();
-        [self.intensity, a.cos(), a.sin(), (self.data.levels.len() - 1) as f32]
+        [self.intensity, a.cos(), a.sin(), self.data.rough_mip as f32]
     }
 
     /// The shaders' `u_env_sh`: 9 x vec4.
@@ -634,23 +634,28 @@ mod gl {
         Level { frame, texture, size }
     }
 
-    /// A panorama's texture: half floats, its levels as mipmaps, around in x, clamped in y.
-    fn env_texture(data: &crate::env::EnvData) -> u32 {
-        let mut texture = 0;
-        // SAFETY: as `shader`; the levels hold w * h * 4 half floats each.
-        unsafe {
-            glGenTextures(1, &mut texture);
-            glBindTexture(TEXTURE_2D, texture);
-            for (level, (w, h, px)) in data.levels.iter().enumerate() {
-                glTexImage2D(TEXTURE_2D, level as i32, RGBA16F as i32, *w as i32, *h as i32, 0, RGBA, HALF_FLOAT, px.as_ptr().cast());
+    /// A panorama's textures: half floats, its levels as mipmaps, and the rough bands; around in x,
+    /// clamped in y.
+    fn env_texture(data: &crate::env::EnvData) -> (u32, u32) {
+        let upload = |levels: &[(u32, u32, Vec<u16>)]| {
+            let mut texture = 0;
+            // SAFETY: as `shader`; the levels hold w * h * 4 half floats each.
+            unsafe {
+                glGenTextures(1, &mut texture);
+                glBindTexture(TEXTURE_2D, texture);
+                for (level, (w, h, px)) in levels.iter().enumerate() {
+                    glTexImage2D(TEXTURE_2D, level as i32, RGBA16F as i32, *w as i32, *h as i32, 0, RGBA, HALF_FLOAT, px.as_ptr().cast());
+                }
+                // Min: linear between levels; mag linear; repeat in x (the seam), clamp in y (the poles).
+                let min = if levels.len() > 1 { 0x2703 } else { 0x2601 };
+                for (name, value) in [(0x2801, min), (0x2800, 0x2601), (0x2802, 0x2901), (0x2803, 0x812F), (0x813D, levels.len() as i32 - 1)] {
+                    glTexParameteri(TEXTURE_2D, name, value);
+                }
+                glBindTexture(TEXTURE_2D, 0);
             }
-            // Min: linear between levels; mag linear; repeat in x (the seam), clamp in y (the poles).
-            for (name, value) in [(0x2801, 0x2703), (0x2800, 0x2601), (0x2802, 0x2901), (0x2803, 0x812F), (0x813D, data.levels.len() as i32 - 1)] {
-                glTexParameteri(TEXTURE_2D, name, value);
-            }
-            glBindTexture(TEXTURE_2D, 0);
-        }
-        texture
+            texture
+        };
+        (upload(&data.levels), upload(std::slice::from_ref(&data.rough)))
     }
 
     fn free_post(post: Post) {
@@ -967,9 +972,11 @@ vec3 dui_normal_map(vec3 n) {
 // The environment (`crate::Environment`): an equirectangular panorama with its levels, each half
 // the one before, and its diffuse light as 9 spherical harmonics (env.rs).
 uniform sampler2D u_env;
+// The rougher surfaces' bands, 64 x 32 each, roughness ROUGH_64 to 1 (env.rs).
+uniform sampler2D u_env_rough;
 uniform int u_env_on;
 uniform vec4 u_env_sh[9];
-// Intensity, the turn's cosine and sine, the last level.
+// Intensity, the turn's cosine and sine, the level 64 wide.
 uniform vec4 u_env_look;
 ", env_glsl!(), "
 // The light a surface facing `n` gets from all around (white, linear).
@@ -986,7 +993,6 @@ vec3 dui_env_diffuse(vec3 n) {
 // blurred as it is rough, weighted by Karis' analytic environment BRDF (UE4 mobile), the light
 // bounced more than once inside rough metal (Fdez-Aguera 2019), and the diffuse light under what
 // the surface mirrors.
-// ponytail: box-filtered levels, softer than a GGX prefilter (PMREM) at high roughness.
 vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
     vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
@@ -997,10 +1003,21 @@ vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
     vec3 favg = f0 + (1.0 - f0) * 0.047619;
     vec3 multi = single * favg / (1.0 - ems * favg) * ems;
     vec3 diffuse = dui_env_diffuse(n);
-    // A level about as blurred as the GGX lobe (matched by eye to three.js' PMREM); the last two
-    // levels stay out, so a matte metal still shows where the light comes from.
-    float lod = max(u_env_look.w - 2.0, 0.0) * pow(rough, 0.4);
-    vec3 mirrored = textureLod(u_env, dui_env_uv(dui_env_dir(reflect(-v, n))), lod).rgb * u_env_look.x;
+    // What it mirrors, blurred with GGX for its roughness when the panorama was read (env.rs):
+    // the levels down to 64 wide at three.js' roughness for their size, then the bands.
+    vec2 uv = dui_env_uv(dui_env_dir(reflect(-v, n)));
+    vec3 mirrored;
+    if (rough <= 0.21552) {
+        mirrored = textureLod(u_env, uv, clamp(u_env_look.w + 4.0 + 2.0 * log2(max(1.16 * rough, 1e-4)), 0.0, u_env_look.w)).rgb;
+    } else {
+        float t = (rough - 0.21552) / (1.0 - 0.21552) * 6.0;
+        float b = min(floor(t), 5.0);
+        float y = clamp(uv.y * 32.0, 0.5, 31.5);
+        vec3 lo = textureLod(u_env_rough, vec2(uv.x, (b * 32.0 + y) / 224.0), 0.0).rgb;
+        vec3 hi = textureLod(u_env_rough, vec2(uv.x, (b * 32.0 + 32.0 + y) / 224.0), 0.0).rgb;
+        mirrored = mix(lo, hi, t - b);
+    }
+    mirrored *= u_env_look.x;
     vec3 all_ = single + multi;
     return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
 }
@@ -1718,6 +1735,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         env_on: i32,
         env_sh: i32,
         env_look: i32,
+        env_rough: i32,
         fog: i32,
         fog_color: i32,
         fog_range: i32,
@@ -1757,8 +1775,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// The first texture unit of a material's maps: normal, metallic-roughness, emissive, occlusion.
     // ponytail: below SHADOW_UNIT, above the slots' children while a slot reads at most 6 images.
     const MAP_UNIT: u32 = 10;
-    /// The environment's panorama (`u_env`), under the maps.
+    /// The environment's panorama (`u_env`) and its rough bands (`u_env_rough`), under the maps
+    /// and over the slots' children (at most 6 images on units 1..7).
     const ENV_UNIT: u32 = 9;
+    const ENV_ROUGH_UNIT: u32 = 8;
 
     /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
     struct Model {
@@ -1817,7 +1837,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // ponytail: a panorama's texture stays until the context goes; free it with its image when
         // apps switch between many.
         /// Environment panoramas with their levels, by `EnvData::id`.
-        envs: HashMap<u64, u32>,
+        envs: HashMap<u64, (u32, u32)>,
     }
 
     /// A program built off the UI thread; its uniforms are looked up on the frame's context once
@@ -1981,6 +2001,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 env_on: loc("u_env_on"),
                 env_sh: loc("u_env_sh"),
                 env_look: loc("u_env_look"),
+                env_rough: loc("u_env_rough"),
                 fog: loc("u_fog"),
                 fog_color: loc("u_fog_color"),
                 fog_range: loc("u_fog_range"),
@@ -3099,7 +3120,10 @@ void main() {
                 let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|&t| (e, t)));
                 glActiveTexture(TEXTURE0 + ENV_UNIT);
                 unbind_sampler(ENV_UNIT);
-                glBindTexture(TEXTURE_2D, env.map_or(0, |e| e.1));
+                glBindTexture(TEXTURE_2D, env.map_or(0, |e| e.1.0));
+                glActiveTexture(TEXTURE0 + ENV_ROUGH_UNIT);
+                unbind_sampler(ENV_ROUGH_UNIT);
+                glBindTexture(TEXTURE_2D, env.map_or(0, |e| e.1.1));
                 glActiveTexture(TEXTURE0);
                 unbind_sampler(0);
                 // A program put in use: what it reads for the whole draw the first time (a program
@@ -3131,6 +3155,7 @@ void main() {
                     glUniform1f(u.exposure, style.tone.1);
                     glUniform1i(u.hdr, post.is_some() as i32);
                     glUniform1i(u.env, ENV_UNIT as i32);
+                    glUniform1i(u.env_rough, ENV_ROUGH_UNIT as i32);
                     glUniform1i(u.env_on, env.is_some() as i32);
                     if let Some((e, _)) = env {
                         glUniform4fv(u.env_sh, 9, e.sh().as_ptr());
@@ -3372,7 +3397,7 @@ void main() {
                     glActiveTexture(TEXTURE0);
                 }
                 // The environment behind everything: no depth, the scene draws over it.
-                if let Some((e, texture)) = env.filter(|e| e.0.background) {
+                if let Some((e, (texture, _))) = env.filter(|e| e.0.background) {
                     let pp = context.post.get_or_init(post_programs);
                     let (prog, [env_at, look, inverse, hdr, tone, exposure]) = pp.env;
                     glUseProgram(prog);
