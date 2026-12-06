@@ -15,4 +15,6 @@ fn the_budget_is_three_screens_by_default_and_follows_the_setting() {
     assert_eq!(drawnui::resolve_gpu_resource_cache_bytes(1080 * 2400), 64 << 20);
     drawnui::set_gpu_resource_cache_bytes(-5);
     assert_eq!(drawnui::gpu_resource_cache_bytes(), -1, "below -1 is auto");
+    // The browser keeps 6 screens (WebGL makes each texture at once), every other platform 3.
+    assert_eq!((drawnui::auto_budget_screens(true), drawnui::auto_budget_screens(false)), (6, 3));
 }
