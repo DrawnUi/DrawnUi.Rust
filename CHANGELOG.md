@@ -34,7 +34,9 @@ written for the version before it. Commits in parentheses.
 - A Fill child of a row or column takes what its siblings leave of the room, also when the row or
   column is sized to its content, as in DrawnUI for .NET; a Fill column in a row centers its
   children within its own width.
-- The headless test host loads fonts registered by path (`Ui::font`) from the working folder.
+- The headless test host loads fonts registered by path (`Ui::font`) from the working folder, and
+  `settle()` returns while an editor has the focus (timers that wait still run).
+- The starter templates' `web.sh` copies `drawnui_host.js` from drawnui as it comes from crates.io.
 - crates.io and the HelloRust page describe the crate for every platform it runs on.
 
 ## 1.7.1 (crates.io, 2026-12-04)
