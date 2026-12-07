@@ -48,7 +48,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                 .accessibility_label("A yard full of steel barrels, panning slowly")
                 .assign(&mut app.crowd),),
         ),
-        SkiaLayout::row()
+        SkiaLayout::wrap()
             .spacing(8)
             .horizontal_options(LayoutOptions::Center)
             .accessibility_role(Aria::RADIO_GROUP)
