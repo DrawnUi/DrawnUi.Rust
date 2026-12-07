@@ -2024,7 +2024,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom and motion blur are off");
         }
         let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
-        let asked = if super::debug_flag("msaa1") { (1, false) } else { style.samples };
+        let asked = if super::debug_flag("msaa1") { (1, false) } else if super::debug_flag("msaa4") { (4, false) } else { style.samples };
         context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some())?;
         let t = target.as_mut()?;
         t.serial = serial;
@@ -2442,7 +2442,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let strength = if p.up.is_empty() || n < 2 { 0.0 } else { bloom.strength.max(0.0) };
             let tone = (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32;
             let blur_on = blurred_views.is_some() as i32 as f32;
-            let values: [(&str, &[f32]); 4] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on])];
+            // Smoothing asked but the scene drawn single sampled: FXAA in the last pass.
+            let aa = (t.samples == vk::SampleCountFlags::TYPE_1 && style.samples.0 > 0 && !super::debug_flag("noaa")) as i32 as f32;
+            let values: [(&str, &[f32]); 5] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on]), ("u_aa", &[aa])];
             let (blurred_view, near_view) = blurred_views.unwrap_or((scene, scene));
             pass("last", last, false, t.framebuffer, size, &values, &[("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view)]);
         }

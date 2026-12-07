@@ -514,8 +514,8 @@ pub(super) fn gpu_times_on() -> bool {
 
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
-/// multisampling, `noshadow` = no shadows, `notiles` / `nogather` = motion blur without that
-/// pass (Vulkan). Only to find what a pass costs by leaving it out.
+/// multisampling, `msaa4` = 4x even in HDR (Vulkan), `noaa` = no FXAA in the last pass, `noshadow` =
+/// no shadows, `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -2493,7 +2493,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vao: u32,
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
-        last: (u32, [i32; 8]),
+        last: (u32, [i32; 9]),
         blur: (u32, [i32; 6]),
         tiles: (u32, [i32; 6]),
         near: (u32, [i32; 1]),
@@ -2569,11 +2569,34 @@ uniform sampler2D u_near;
 uniform float u_strength;
 uniform int u_tone;
 uniform float u_exposure;
+// Smooth edges here (FXAA) when the scene was drawn without multisampling but smoothing was asked.
+uniform int u_aa;
 out vec4 o_color;
 ", tone_glsl!(), "
+float dui_luma(vec4 c) { return dot(c.rgb / (1.0 + c.rgb), vec3(0.299, 0.587, 0.114)) + c.a * 0.25; }
+// FXAA (Lottes), the light variant: 4 corner reads find the edge, 2 to 4 reads along it.
+vec4 dui_fxaa(vec2 uv) {
+    vec2 px = 1.0 / vec2(textureSize(u_scene, 0));
+    vec4 m = texture(u_scene, uv);
+    float nw = dui_luma(texture(u_scene, uv + vec2(-0.5, -0.5) * px));
+    float ne = dui_luma(texture(u_scene, uv + vec2(0.5, -0.5) * px));
+    float sw = dui_luma(texture(u_scene, uv + vec2(-0.5, 0.5) * px));
+    float se = dui_luma(texture(u_scene, uv + vec2(0.5, 0.5) * px));
+    float lm = dui_luma(m);
+    float lo = min(lm, min(min(nw, ne), min(sw, se)));
+    float hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.0312, hi * 0.125)) return m;
+    vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float reduce = max((nw + ne + sw + se) * 0.03125, 1.0 / 128.0);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0) * px;
+    vec4 a = 0.5 * (texture(u_scene, uv - dir / 6.0) + texture(u_scene, uv + dir / 6.0));
+    vec4 b = 0.5 * a + 0.25 * (texture(u_scene, uv - dir * 0.5) + texture(u_scene, uv + dir * 0.5));
+    float lb = dui_luma(b);
+    return lb < lo || lb > hi ? a : b;
+}
 void main() {
     vec2 far = u_blur != 0 ? texture(u_near, v_uv).xy : vec2(0.0);
-    vec4 s = dot(far, far) >= 0.25 ? texture(u_blurred, v_uv) : texture(u_scene, v_uv);
+    vec4 s = dot(far, far) >= 0.25 ? texture(u_blurred, v_uv) : u_aa != 0 ? dui_fxaa(v_uv) : texture(u_scene, v_uv);
     vec3 b = texture(u_bloom, v_uv).rgb * u_strength;
     vec3 c = s.rgb + b;
     float a = clamp(max(s.a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
@@ -2723,7 +2746,7 @@ void main() {
             vao,
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
-            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near"]).try_into().expect("8")),
+            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa"]).try_into().expect("9")),
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
             tiles: (tiles, locs(tiles, &["u_velocity", "u_scale", "u_size", "u_tile", "u_step", "u_max"]).try_into().expect("6")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
@@ -2733,7 +2756,8 @@ void main() {
 
     /// After the scene is drawn into `p.frame` (resolved): motion blur along the velocity image, the
     /// glow's chain down and back up, then the scene plus its glow, tone mapped, into `output`.
-    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, tone: (crate::ToneMapping, f32), output: u32) {
+    /// `aa`: smooth the edges in the last pass (the scene drawn without multisampling).
+    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
         let pp = context.post.get_or_init(post_programs);
         // Without bloom: no chain, the last pass adds no glow.
         let n = if bloom.is_some() { p.down.len() } else { 0 };
@@ -2846,7 +2870,7 @@ void main() {
                     glDrawArrays(TRIANGLES, 0, 3);
                 }
             }
-            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at]) = pp.last;
+            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at]) = pp.last;
             timer_pass("last");
             glUseProgram(prog);
             glBindFramebuffer(FRAMEBUFFER, output);
@@ -2864,6 +2888,7 @@ void main() {
             bind(3, blurred.map_or(0, |b| b.1));
             glUniform1i(blurred_at, 2);
             glUniform1i(near_at, 3);
+            glUniform1i(aa_at, aa as i32);
             glDrawArrays(TRIANGLES, 0, 3);
             for unit in [3, 2, 1, 0] {
                 bind(unit, 0);
@@ -3328,7 +3353,7 @@ void main() {
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
-        let msaa = ensure_msaa(target, style.samples, size, if post.is_some() { RGBA16F } else { RGBA8 }, motion);
+        let msaa = ensure_msaa(target, if super::debug_flag("msaa1") { (0, false) } else { style.samples }, size, if post.is_some() { RGBA16F } else { RGBA8 }, motion);
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         CONTEXT.with_borrow(|context| {
@@ -3811,7 +3836,7 @@ void main() {
                     invalidate(&[DEPTH_ATTACHMENT]);
                 }
                 if let Some(p) = target.post.as_ref() {
-                    post_passes(context, p, style.bloom, style.motion_blur, style.tone, output);
+                    post_passes(context, p, style.bloom, style.motion_blur, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
                 }
                 timer_done();
                 glBindFramebuffer(FRAMEBUFFER, 0);
