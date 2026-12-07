@@ -62,6 +62,20 @@ const FORMATS: [vk::Format; STREAMS] = [
     vk::Format::R32G32B32_SFLOAT,
     vk::Format::R32G32B32A32_SFLOAT,
 ];
+/// Bytes per object in an instanced draw (GL's `INSTANCE_FLOATS`): its matrix's 3 rows, its color,
+/// its field space's place, its matrix the frame before; the instance inputs' locations and offsets.
+const INSTANCE_STRIDE: u32 = 144;
+const INSTANCE_INPUTS: [(u32, vk::Format, u32); 9] = [
+    (7, vk::Format::R32G32B32A32_SFLOAT, 0),
+    (8, vk::Format::R32G32B32A32_SFLOAT, 16),
+    (9, vk::Format::R32G32B32A32_SFLOAT, 32),
+    (10, vk::Format::R32G32B32A32_SFLOAT, 48),
+    (15, vk::Format::R32G32B32_SFLOAT, 64),
+    (11, vk::Format::R32G32B32A32_SFLOAT, 80),
+    (12, vk::Format::R32G32B32A32_SFLOAT, 96),
+    (13, vk::Format::R32G32B32A32_SFLOAT, 112),
+    (14, vk::Format::R32G32B32A32_SFLOAT, 128),
+];
 /// SkSL inputs the draw sets itself: an app uniform of the same name is not written over them.
 const STANDARD: [&str; 10] = ["iTime", "iResolution", "iImageResolution", "iOffset", "iMouse", "iPosition", "iNormal", "iViewDirection", "iMaterialIndex", "iMaterialImageResolution"];
 
@@ -234,8 +248,14 @@ impl Program {
         // A bloom pass: a triangle made from the vertex index, over the whole frame, no depth.
         let post = matches!(pass, Pass::Post(_));
         let streams = if post { 0 } else if ground { 1 } else { STREAMS as u32 };
-        let bindings: Vec<_> = (0..streams).map(|i| vk::VertexInputBindingDescription { binding: i, stride: STRIDES[i as usize], input_rate: vk::VertexInputRate::VERTEX }).collect();
-        let attributes: Vec<_> = (0..streams).map(|i| vk::VertexInputAttributeDescription { location: i, binding: i, format: FORMATS[i as usize], offset: 0 }).collect();
+        let mut bindings: Vec<_> = (0..streams).map(|i| vk::VertexInputBindingDescription { binding: i, stride: STRIDES[i as usize], input_rate: vk::VertexInputRate::VERTEX }).collect();
+        let mut attributes: Vec<_> = (0..streams).map(|i| vk::VertexInputAttributeDescription { location: i, binding: i, format: FORMATS[i as usize], offset: 0 }).collect();
+        // A mesh's objects: one row each (`INSTANCE_INPUTS`), one row for a draw of one.
+        if streams == STREAMS as u32 {
+            let binding = STREAMS as u32;
+            bindings.push(vk::VertexInputBindingDescription { binding, stride: INSTANCE_STRIDE, input_rate: vk::VertexInputRate::INSTANCE });
+            attributes.extend(INSTANCE_INPUTS.map(|(location, format, offset)| vk::VertexInputAttributeDescription { location, binding, format, offset }));
+        }
         let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
         let topology = if ground { vk::PrimitiveTopology::TRIANGLE_STRIP } else { vk::PrimitiveTopology::TRIANGLE_LIST };
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
@@ -1754,6 +1774,23 @@ fn push(staging: &mut Vec<u8>, data: &[u8], align_to: u64) -> u32 {
     at as u32
 }
 
+/// What surfaces drawn in one instanced call share (GL's `BatchKey`; the pass, the cull and the
+/// textures follow from these).
+#[derive(Hash, PartialEq, Eq)]
+struct InstanceKey {
+    program: usize,
+    model: usize,
+    mesh: usize,
+    prim: usize,
+    cut: u32,
+    rough: u32,
+    image: usize,
+    color: [u32; 4],
+    mouse: [u32; 4],
+    /// The field space's turn (its place goes per object).
+    field: [u32; 12],
+}
+
 /// One pass of a draw: into the frame (`map` = None) or into the shadow map of caster `map`.
 struct Render {
     view_proj: Mat4,
@@ -1780,6 +1817,8 @@ struct Draw<'a> {
     mesh: Option<&'a Primitive>,
     /// The floor's corners: their offset in the slot's buffer.
     corners: u32,
+    /// Its objects' rows (`INSTANCE_STRIDE` each): their offset in the slot's buffer and count.
+    instances: (u32, u32),
 }
 
 /// One bloom pass: its program, what it draws into (a half-float level, or the control's image),
@@ -1879,10 +1918,12 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
                 }
                 match d.mesh {
                     Some(p) => {
-                        let buffers: Vec<vk::Buffer> = p.vertices.iter().map(|b| b.buffer).collect();
-                        device.cmd_bind_vertex_buffers(commands, 0, &buffers, &[0; STREAMS]);
+                        let buffers: Vec<vk::Buffer> = p.vertices.iter().map(|b| b.buffer).chain([slot.uniforms.buffer]).collect();
+                        let mut offsets = [0u64; STREAMS + 1];
+                        offsets[STREAMS] = d.instances.0 as u64;
+                        device.cmd_bind_vertex_buffers(commands, 0, &buffers, &offsets);
                         device.cmd_bind_index_buffer(commands, p.indices.buffer, 0, vk::IndexType::UINT32);
-                        device.cmd_draw_indexed(commands, p.count, 1, 0, 0, 0);
+                        device.cmd_draw_indexed(commands, p.count, d.instances.1, 0, 0, 0);
                     }
                     None => {
                         device.cmd_bind_vertex_buffers(commands, 0, &[slot.uniforms.buffer], &[d.corners as u64]);
@@ -1986,7 +2027,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Per material: its program's slots and cut, when not every surface takes the control's.
         let own = super::material_programs(items, shaders.slots);
         // Each program in the variants drawn (plain, skinned), reading the shadow maps drawn.
-        let maps = style.shadows.as_ref().filter(|s| !super::debug_flag("noshadow")).map_or(0, |s| s.casters.len().min(MAX_CASTERS) as u8);
+        let maps = style.shadows.as_ref().filter(|_| !super::debug_flag("noshadow")).map_or(0, |s| s.casters.len().min(MAX_CASTERS) as u8);
         let any_skins = items.iter().any(|i| !i.scene.skins.is_empty());
         let base_keys = [shaders.slots.variant(false, maps), shaders.slots.variant(true, maps)];
         let own_keys: Vec<[Slots; 2]> = own.iter().flat_map(|(keys, _)| keys).map(|(k, _)| [k.variant(false, maps), k.variant(true, maps)]).collect();
@@ -2212,7 +2253,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let read_only_depth = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         let shadow_view = |k: usize| t.shadow_maps.get(k).filter(|_| k < casters.len()).map_or(context.blank_depth.view, |m| m.0.view);
         let view_of = |image: &Texture3D| context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| e.1.view);
+        // A draw of one object reads this row (never used: `u_instanced` is off there).
+        let one_row = push(&mut staging, &[0u8; INSTANCE_STRIDE as usize], 16);
+        let instancing = !super::debug_flag("noinst");
+        // As GL: surfaces outside a pass's frustum are not drawn, but for objects whose slots move
+        // vertices (their bounds at rest do not hold) and snow or rain.
+        let moving = |s: &Slots| s.get(Slot::Movement).is_some();
+        let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(shaders.slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
         for (r, render) in renders.iter().enumerate() {
+            let planes = super::frustum(render.view_proj);
+            // Surfaces of several objects drawn in one call: per shared key its draw and rows.
+            let mut groups: HashMap<InstanceKey, (usize, Vec<f32>)> = HashMap::new();
             for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
                 // Snow and rain are never picked: a tap goes through them.
                 if waiting[n] || (matches!(render.pick, 1 | 2) && item.key == crate::PARTICLES) {
@@ -2244,15 +2295,52 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
                         }
+                        if !kept[n] && !super::may_show(&planes, scene, skin.is_some(), item.pose[i], m, pi) {
+                            continue;
+                        }
                         let cull = match (render.outline, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => vk::CullModeFlags::FRONT,
                             (false, true) => vk::CullModeFlags::NONE,
                             (false, false) => vk::CullModeFlags::BACK,
                         };
+                        let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
+                        // As GL: unskinned surfaces sharing all but place and color, in the frame or a
+                        // shadow map (a pick numbers each surface; many lights pick per surface).
+                        let instanced = instancing && skin.is_none() && !many && matches!(render.pick, 0 | 3);
+                        let group = instanced.then(|| InstanceKey {
+                            program: Rc::as_ptr(&program) as usize,
+                            model: Rc::as_ptr(gpu_model) as usize,
+                            mesh: m,
+                            prim: pi,
+                            cut: cut.to_bits(),
+                            rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
+                            image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
+                            // A slot's `iMaterialImage` is made from the color: there it is shared too.
+                            color: if key.is_empty() { [0; 4] } else { color.map(f32::to_bits) },
+                            mouse: item.mouse.map(f32::to_bits),
+                            field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
+                        });
+                        let row = |data: &mut Vec<f32>| {
+                            for k in 0..3 {
+                                data.extend_from_slice(&model.row(k).to_array());
+                            }
+                            data.extend_from_slice(&color);
+                            data.extend_from_slice(&item.field.w_axis.to_array());
+                            let before = match (motion && render.pick == 0 && render.map.is_none(), item.before.and_then(|b| b.get(i))) {
+                                (false, _) => Mat4::IDENTITY,
+                                (true, Some(was)) => style.before.unwrap_or(render.view_proj) * *was,
+                                (true, None) => render.view_proj * model,
+                            };
+                            data.extend_from_slice(&before.to_cols_array());
+                        };
+                        if let Some((_, data)) = group.as_ref().and_then(|g| groups.get_mut(g)) {
+                            row(data);
+                            continue;
+                        }
                         let key = (Rc::as_ptr(&program) as usize, r);
                         let (mut vs, mut fs) = templates.entry(key).or_insert_with(|| template(&program, render)).clone();
                         let mut set = |name: &str, v: &[f32]| put(&program, &mut vs, &mut fs, name, v);
-                        let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
+                        set("u_instanced", &[instanced as i32 as f32]);
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => view_of(image),
                             None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)).and_then(Option::as_ref).map(|t| t.view),
@@ -2273,6 +2361,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         set("u_textured", &[texture.is_some() as i32 as f32]);
                         set("iMouse", &item.mouse);
                         set("u_field", &item.field.to_cols_array());
+                        set("u_field_one", &item.field.to_cols_array());
                         set("iMaterialIndex", &[prim.material.map_or(-1.0, |m| m as f32)]);
                         let material_image_size = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => (image.0.1, image.0.2),
@@ -2337,9 +2426,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             (None, p) => (Pass::Pick, p),
                         };
                         let blend = blend && pick == 0;
-                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0 });
+                        if let Some(g) = group {
+                            let mut data = Vec::new();
+                            row(&mut data);
+                            groups.insert(g, (draws.len(), data));
+                        }
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1) });
                     }
                 }
+            }
+            for (d, data) in groups.into_values() {
+                draws[d].instances = (push(&mut staging, bytes(&data), 16), (data.len() / 36) as u32);
             }
         }
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
@@ -2362,7 +2459,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1) });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -2381,7 +2478,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.sampler));
             }
-            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners });
+            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1) });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).

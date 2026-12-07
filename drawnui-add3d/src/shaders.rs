@@ -51,11 +51,6 @@ impl Slots {
         Slots(self.0.clone(), self.1, on, self.3, self.4)
     }
 
-    /// These slots in the program for skinned meshes (`DUI_SKINNED`), or for meshes without joints.
-    pub(super) fn skinned(&self, on: bool) -> Slots {
-        Slots(self.0.clone(), self.1, self.2, on, self.4)
-    }
-
     /// These slots in the program variant for skinned meshes or not, reading `shadows` maps.
     pub(super) fn variant(&self, skinned: bool, shadows: u8) -> Slots {
         Slots(self.0.clone(), self.1, self.2, skinned, shadows)

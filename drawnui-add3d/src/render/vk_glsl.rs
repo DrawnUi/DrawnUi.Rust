@@ -148,7 +148,12 @@ pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String>
 
 /// Both stages' texts for Vulkan (`metal`: for Metal) and the program's textures.
 fn texts(vs: &str, fs: &str, metal: bool) -> (String, String, Vec<Tex>) {
-    let (vs, fs) = (preprocess(vs), preprocess(fs));
+    // Vulkan draws equal surfaces of many objects in one call, as GL (`DUI_INSTANCING`).
+    let instancing = |s: &str| if metal { s.to_string() } else { s.replacen("#version 300 es
+", "#version 300 es
+#define DUI_INSTANCING
+", 1) };
+    let (vs, fs) = (preprocess(&instancing(vs)), preprocess(&instancing(fs)));
     let varyings = varyings(&vs, &fs);
     let mut textures: Vec<Tex> = Vec::new();
     for (name, shadow) in samplers(&vs).into_iter().chain(samplers(&fs)) {
@@ -283,12 +288,17 @@ fn samplers(src: &str) -> Vec<(String, bool)> {
 
 /// Locations of the varyings: the vertex outputs and fragment inputs, by sorted name.
 fn varyings(vs: &str, fs: &str) -> BTreeMap<String, u32> {
-    let names = |src: &str, q: &str| -> Vec<String> { src.lines().filter_map(|l| declaration(l.trim(), q)).map(|(_, n)| n.to_string()).collect() };
+    let names = |src: &str, q: &str| -> Vec<String> { src.lines().filter_map(|l| declaration(unflat(l.trim()), q)).map(|(_, n)| n.to_string()).collect() };
     let mut all = names(vs, "out ");
     all.extend(names(fs, "in "));
     all.sort();
     all.dedup();
     all.into_iter().enumerate().map(|(i, n)| (n, i as u32)).collect()
+}
+
+/// A declaration without its `flat` qualifier (kept in the text, read past here).
+fn unflat(t: &str) -> &str {
+    t.strip_prefix("flat ").unwrap_or(t)
 }
 
 /// `line` with whole words replaced by `map`.
@@ -314,6 +324,16 @@ fn words(line: &str, map: &HashMap<String, String>) -> String {
 }
 
 /// One stage's text for Vulkan (see the module).
+/// A uniform the translation renames: also in the macros defined before it (GLSL expands a macro
+/// where it is used, so `#define u_field (u_instanced ? ...)` may come before `uniform bool u_instanced`).
+fn renamed(macros: &mut HashMap<String, String>, name: &str, value: String) {
+    let one = HashMap::from([(name.to_string(), value.clone())]);
+    for v in macros.values_mut() {
+        *v = words(v, &one);
+    }
+    macros.insert(name.to_string(), value);
+}
+
 fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures: &[Tex], metal: bool) -> String {
     let mut macros: HashMap<String, String> = ["highp", "mediump", "lowp"].iter().map(|w| (w.to_string(), String::new())).collect();
     let (mut block, mut joints, mut body) = (String::new(), String::new(), String::new());
@@ -342,11 +362,11 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
                     let b = textures.iter().find(|x| x.name == name).map_or(0, |x| x.binding);
                     let sampler = if ty == "sampler2D" { "sampler" } else { "samplerShadow" };
                     body.push_str(&format!("layout(set = 1, binding = {b}) uniform texture2D {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
-                    macros.insert(name.to_string(), format!("{ty}({name}_t, {name}_s)"));
+                    renamed(&mut macros, name, format!("{ty}({name}_t, {name}_s)"));
                 }
                 "bool" => {
                     block.push_str(&format!("    int {name}_b;\n"));
-                    macros.insert(name.to_string(), format!("({name}_b != 0)"));
+                    renamed(&mut macros, name, format!("({name}_b != 0)"));
                 }
                 _ if name == "u_joints" => joints.push_str(&format!("    {decl}\n")),
                 _ => block.push_str(&format!("    {decl}\n")),
@@ -379,7 +399,7 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
         }
         let t = line.trim();
         let located = |q: &str| -> Option<String> {
-            let (_, name) = declaration(t, q)?;
+            let (_, name) = declaration(unflat(t), q)?;
             Some(format!("layout(location = {}) {t}\n", varyings.get(name)?))
         };
         if let Some(l) = located(if vertex { "out " } else { "in " }) {

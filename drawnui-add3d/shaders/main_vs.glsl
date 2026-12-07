@@ -34,7 +34,11 @@ layout(location=7) in vec4 a_i_row0;
 layout(location=8) in vec4 a_i_row1;
 layout(location=9) in vec4 a_i_row2;
 layout(location=10) in vec4 a_i_color;
-layout(location=11) in mat4 a_i_before;
+// Its matrix the frame before, by columns (one mat4 input is four locations; Vulkan takes vec4s).
+layout(location=11) in vec4 a_i_before0;
+layout(location=12) in vec4 a_i_before1;
+layout(location=13) in vec4 a_i_before2;
+layout(location=14) in vec4 a_i_before3;
 layout(location=15) in vec3 a_i_field;
 flat out vec3 v_ifield;
 uniform bool u_instanced;
@@ -64,7 +68,7 @@ void main() {
 #ifdef DUI_INSTANCING
     v_icolor = vec4(1.0);
     v_ifield = a_i_field;
-    if (u_instanced) { model = transpose(mat4(a_i_row0, a_i_row1, a_i_row2, vec4(0.0, 0.0, 0.0, 1.0))); before = a_i_before; v_icolor = a_i_color; }
+    if (u_instanced) { model = transpose(mat4(a_i_row0, a_i_row1, a_i_row2, vec4(0.0, 0.0, 0.0, 1.0))); before = mat4(a_i_before0, a_i_before1, a_i_before2, a_i_before3); v_icolor = a_i_color; }
 #endif
     mat4 skin = mat4(1.0);
 #ifdef DUI_SKINNED

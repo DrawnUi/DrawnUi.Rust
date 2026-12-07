@@ -3778,8 +3778,8 @@ mod vk_tests {
             slots(&[(Slot::Color, color), (Slot::Alpha, alpha)], true),
             slots(&[(Slot::Color, image)], false),
             slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true),
-            slots(&[], false).skinned(true),
-            slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true).skinned(true),
+            slots(&[], false).variant(true, 0),
+            slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true).variant(true, 0),
             slots(&[], false).variant(false, 1),
             slots(&[(Slot::Glow, glow)], true).variant(true, 2),
         ];
@@ -3792,9 +3792,12 @@ mod vk_tests {
             if s.1 {
                 assert!(t.blocks[FS_BLOCK].members.keys().any(|k| k.starts_with("iLight")), "lights read their uniforms");
             }
-            // Metal: the same layout, at most 16 samplers a stage.
+            // Metal: the same textures (Vulkan's instanced draws add the joint rows), at most 16
+            // samplers a stage.
             let m = translate_msl(&vs, &fs).unwrap_or_else(|e| panic!("metal {s:?}: {e}"));
-            assert_eq!((m.textures, m.blocks[FS_BLOCK].size), (t.textures.clone(), t.blocks[FS_BLOCK].size), "{s:?}");
+            let names = |x: &[super::vk_glsl::Tex]| x.iter().filter(|x| x.name != "u_joint_rows").map(|x| (x.name.clone(), x.shadow)).collect::<Vec<_>>();
+            assert_eq!((names(&m.textures), m.blocks[FS_BLOCK].size), (names(&t.textures), t.blocks[FS_BLOCK].size), "{s:?}");
+            assert!(t.textures.iter().any(|x| x.name == "u_joint_rows") && t.blocks[VS_BLOCK].get("u_instanced_b").is_some(), "{s:?}: Vulkan draws instanced");
             assert!(t.textures.len() <= 16, "{s:?}: {} textures", t.textures.len());
             assert!(m.vs.contains(&m.vs_entry) && m.fs.contains("sample_compare"), "{s:?}");
             if let Ok(dir) = std::env::var("DUI_MSL_DUMP") {
