@@ -1092,7 +1092,7 @@ uniform float u_ground;
 layout(location=0) out vec4 o_color;
 // With motion blur: nothing (alpha 0 under its blending), the floor keeps what is under it.
 layout(location=1) out vec4 o_velocity;
-", shadow_glsl!(), "
+", include_str!("../shaders/shadow.glsl"), "
 void main() {
     o_velocity = vec4(0.0);
     float k = 1.0;
@@ -1856,7 +1856,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         material_image: i32,
         material_image_resolution: i32,
         mouse: i32,
-        /// The shadow maps a surface reads (`shadow_glsl!`).
+        /// The shadow maps a surface reads (`shaders/shadow.glsl`).
         shadow_count: i32,
         shadow_vp: i32,
         shadow_light: i32,

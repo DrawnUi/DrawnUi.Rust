@@ -21,7 +21,9 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("main_vs", "main_fs"),
 ];
 
-/// A shader's text with every `//!include <file>` line replaced by that file, exactly.
+/// A shader's text with every `//!include <file>` line replaced by that file, exactly, with LF
+/// line ends whatever the checkout has (render.rs finds markers such as `//DUI_SLOTS` with their
+/// line end in it).
 fn compose(dir: &Path, name: &str) -> String {
     let text = std::fs::read_to_string(dir.join(format!("{name}.glsl"))).unwrap_or_else(|e| panic!("shaders/{name}.glsl: {e}"));
     let mut out = String::new();
@@ -31,7 +33,7 @@ fn compose(dir: &Path, name: &str) -> String {
             None => out.push_str(line),
         }
     }
-    out
+    out.replace("\r\n", "\n")
 }
 
 fn main() {

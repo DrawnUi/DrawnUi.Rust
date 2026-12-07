@@ -26,6 +26,8 @@ pub(super) const FS_BLOCK: usize = 1;
 pub(super) const JOINTS: usize = 2;
 /// Metal: the buffer index of the vertex block, the fragment block and the joints, in both stages.
 #[allow(dead_code)]
+// Metal only: build.rs and the tests (the Android binary has no MSL writer).
+#[cfg(not(target_os = "android"))]
 pub(super) const MSL_BUFFERS: [u8; 3] = [8, 9, 10];
 
 /// Where a uniform sits in its block and how its values are written: `rows` x `columns` values per
@@ -73,6 +75,8 @@ pub(super) struct Translated {
 
 /// A program for Metal: both stages' MSL and the names of their functions; the blocks and textures
 /// as for Vulkan (see the module for where Metal binds them).
+// Metal only: build.rs and the tests (the Android binary has no MSL writer).
+#[cfg(not(target_os = "android"))]
 #[allow(dead_code)]
 pub(super) struct TranslatedMsl {
     pub(super) vs: String,
@@ -108,6 +112,8 @@ pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
 }
 
 /// The GL program `vs` + `fs` for Metal; `Err` = the compiler's message.
+// Metal only: build.rs and the tests (the Android binary has no MSL writer).
+#[cfg(not(target_os = "android"))]
 #[allow(dead_code)]
 pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String> {
     use naga::back::msl;
@@ -467,6 +473,8 @@ impl Translated {
 }
 
 #[allow(dead_code)]
+// Metal only: build.rs and the tests (the Android binary has no MSL writer).
+#[cfg(not(target_os = "android"))]
 impl TranslatedMsl {
     const MAGIC: u32 = 0x4d49_5544; // "DUIM"
 
@@ -491,6 +499,8 @@ impl TranslatedMsl {
     }
 }
 
+// Metal only: build.rs and the tests (the Android binary has no MSL writer).
+#[cfg(not(target_os = "android"))]
 /// `translate_msl`, kept in `dir` as `translate_cached` keeps the Vulkan program.
 #[allow(dead_code)]
 pub(super) fn translate_msl_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<TranslatedMsl, String> {
