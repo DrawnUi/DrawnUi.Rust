@@ -92,6 +92,9 @@ struct Frame {
     int tone;
     /// 0 = none, 1 = linear, 2 = exp2.
     int fog;
+    /// 1 = the frame is the half-float one: light out linear, no tone mapping and no gamma, and
+    /// the fog mixed in linear. The last pass tone maps instead, as three.js OutputPass does.
+    int hdr;
 };
 
 struct Object {
@@ -382,7 +385,7 @@ fragment float4 fs(VOut in [[stage_in]],
         lit += dui_reflect(mix(float3(0.16), float3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
     }
 #endif
-    lit = dui_tone(f, lit + glow);
+    lit = f.hdr != 0 ? lit + glow : dui_tone(f, lit + glow);
     if (f.fog != 0 && f.eye.w > 0.5) {
         // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).
         float d = length(f.eye.xyz - in.pos);
@@ -392,8 +395,12 @@ fragment float4 fs(VOut in [[stage_in]],
     }
 #ifdef DUI_GLOW
     float4 dui_g = dui.dui_glow(in.uv * f.shader_size);
+    // In the half-float frame the glow slot's color is linear too, and nothing is clamped to one:
+    // light brighter than white is what the bloom chain looks for.
+    if (f.hdr != 0) { return float4((lit + pow(max(dui_g.rgb, 0.0), float3(2.2))) * c.a, c.a); }
     return float4(min(pow(lit, float3(1.0 / 2.2)) + dui_g.rgb, float3(1.0)) * c.a, c.a);
 #else
+    if (f.hdr != 0) { return float4(lit * c.a, c.a); }
     return float4(pow(lit, float3(1.0 / 2.2)) * c.a, c.a);
 #endif
 }
@@ -586,8 +593,9 @@ struct Frame {
     pick: i32,
     tone: i32,
     fog: i32,
+    hdr: i32,
     /// MSL rounds the struct up to its 16-byte alignment: `setBytes` gives it all.
-    _pad: [i32; 3],
+    _pad: [i32; 2],
 }
 
 /// `Object` of the shaders: one primitive's place and material.
@@ -987,6 +995,11 @@ struct Context {
     shadow_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// A 1 x 1 depth map at the far plane, bound where no shadow map is read: everything lit.
     blank_depth: Texture,
+    /// The post passes, built the first frame that draws with bloom; `None` = one of them would
+    /// not compile, and the control then draws without glow rather than not at all.
+    post: std::cell::OnceCell<Option<Post>>,
+    /// The sampler the post passes read through: linear, clamped, no mipmaps.
+    post_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     slotted: HashMap<Slots, Result<SlotProgram, String>>,
     /// Programs the worker is still compiling, by the number it will answer with.
@@ -1163,6 +1176,8 @@ impl Context {
         let shadow_sampler = device.newSamplerStateWithDescriptor(&z)?;
         let blank_depth = render_texture(&device, DEPTH_FORMAT, ISize::new(1, 1), 1, true)?;
         clear_depth(&queue, &blank_depth);
+        // The post passes read their inputs the way the GL path does: linear, clamped, no mipmaps.
+        let post_sampler = device.newSamplerStateWithDescriptor(&c)?;
         Some(Self {
             epoch,
             queue,
@@ -1174,6 +1189,8 @@ impl Context {
             blank_child,
             shadow_sampler,
             blank_depth,
+            post: std::cell::OnceCell::new(),
+            post_sampler,
             slotted: HashMap::new(),
             building: HashMap::new(),
             next_job: 0,
@@ -1460,6 +1477,13 @@ fn bind_slots<'a>(
             bind(false, VERTEX_SLOT_UNIFORMS);
         }
     }
+}
+
+/// A post pass's uniform block, whose size the translated shader decides rather than a Rust type.
+fn set_fragment_bytes(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, bytes: &[u8], index: usize) {
+    let Some(ptr) = NonNull::new(bytes.as_ptr() as *mut c_void) else { return };
+    // SAFETY: `bytes` lives through the call, which copies it.
+    unsafe { encoder.setFragmentBytes_length_atIndex(ptr, bytes.len(), index) };
 }
 
 fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T, index: usize, fragment: bool) {
@@ -1785,10 +1809,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let context = &*context;
         let samples = super::msaa_level(style.samples.0, context.program.max as i32) as usize;
         context.target(target, size, samples)?;
+        // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
+        // frame cannot be made the control still draws, without the glow.
+        let hdr = style.bloom.is_some() && context.hdr(target.as_mut()?, size, samples.max(1)).is_some();
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {
             let t = target.as_ref()?;
             (t.color.clone(), t.depth.clone(), t.msaa.clone())
+        };
+        // With bloom the surfaces draw into the half-float frame instead, and the last pass puts
+        // the result into `color_texture` for Skia.
+        let scene = match hdr {
+            true => target.as_ref().and_then(|t| t.hdr.as_ref()).map(|h| (h.scene.clone(), h.depth.clone(), h.msaa.clone())),
+            false => None,
+        };
+        let (scene_color, scene_depth, scene_msaa) = match &scene {
+            Some((c, d, m)) => (c, d, m),
+            None => (&color_texture, &depth_texture, &msaa_pair),
         };
         let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
         let base = slotted(&slots);
@@ -1831,8 +1868,6 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
             base.into_iter().chain(programs.iter().filter_map(|p| p.0)).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        // Bloom and motion blur are not drawn by Metal yet: the frame is the plain 8-bit one.
-        let hdr = false;
         let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, waiting, casting: casting as i32 };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
@@ -1862,7 +1897,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             pick: 0,
             tone: (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32,
             fog,
-            _pad: [0; 3],
+            hdr: hdr as i32,
+            _pad: [0; 2],
         };
         let commands = context.queue.commandBuffer()?;
         // The shadow maps first, each a depth-only pass seen from its light.
@@ -1880,7 +1916,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 encoder.endEncoding();
             }
         }
-        let descriptor = render_pass(&color_texture, &depth_texture, msaa_pair.as_ref());
+        let descriptor = render_pass(scene_color, scene_depth, scene_msaa.as_ref());
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
         pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)]);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
@@ -1908,6 +1944,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             }
         }
         encoder.endEncoding();
+        // The glow, then the scene and its glow tone mapped into the texture Skia takes. FXAA runs
+        // only where the scene was drawn without multisampling.
+        if hdr && let Some(h) = target.as_ref().and_then(|t| t.hdr.as_ref()) {
+            context.bloom(&commands, h, &color_texture, style.bloom, style.tone, samples <= 1);
+        }
         commands.commit();
 
         let target = target.as_mut().expect("made above");
@@ -2117,5 +2158,234 @@ mod tests {
         // The way the worker builds one: the MSL first, then the compile.
         let error = Pipelines::new(&device, &slot_sources(&slots).0).err().expect("the slot does not compile");
         assert!(error.contains("nonsense"), "{error}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The post passes: bloom's chain and its last pass, from the shared GLSL translated while the
+// crate built. Their MSL, entry points, uniform offsets and texture slots all come out of
+// build.rs, so nothing here repeats what the shader says.
+
+/// Where a translated program's fragment uniform block is bound: `vk_glsl::MSL_BUFFERS[1]`, which
+/// that module declares and the generated MSL shows as `[[buffer(9)]]`. It is written here because
+/// vk_glsl is not compiled on Apple -- the translation happened while the crate built.
+const POST_BLOCK_BUFFER: usize = 9;
+
+/// One uniform of a post program, where the translator put it in the block.
+struct PostUniform {
+    name: &'static str,
+    block: usize,
+    offset: u32,
+    int: bool,
+    rows: u32,
+    columns: u32,
+    count: u32,
+    stride: u32,
+}
+
+/// One texture a post program reads, at the slot the Metal path binds it to.
+struct PostTexture {
+    name: &'static str,
+    slot: usize,
+}
+
+/// A post pass: its two stages, the pipelines it has been asked for (one per target format), and
+/// what its uniform block holds.
+struct PostProgram {
+    vs: Retained<ProtocolObject<dyn MTLFunction>>,
+    fs: Retained<ProtocolObject<dyn MTLFunction>>,
+    pipelines: RefCell<HashMap<usize, Option<Pipeline>>>,
+    uniforms: &'static [PostUniform],
+    textures: &'static [PostTexture],
+    /// The fragment block's size in bytes, rounded up as MSL wants it.
+    block: usize,
+}
+
+/// The post passes a control draws with, built once for the context.
+struct Post {
+    down: PostProgram,
+    up: PostProgram,
+    last: PostProgram,
+}
+
+impl Post {
+    /// The three bloom passes from what build.rs translated. `None` = one of them would not
+    /// compile, which is reported once and leaves the control drawing without glow.
+    fn new(device: &Device) -> Option<Post> {
+        macro_rules! program {
+            ($name:literal) => {
+                PostProgram::new(
+                    device,
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, ".vs.metal")),
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, ".fs.metal")),
+                    include!(concat!(env!("OUT_DIR"), "/", $name, ".layout.rs")),
+                    include!(concat!(env!("OUT_DIR"), "/", $name, ".textures.rs")),
+                )
+            };
+        }
+        Some(Post { down: program!("post_down_fs")?, up: program!("post_up_fs")?, last: program!("post_last_fs")? })
+    }
+}
+
+impl PostProgram {
+    fn new(device: &Device, vs_src: &str, fs_src: &str, uniforms: &'static [PostUniform], textures: &'static [PostTexture]) -> Option<PostProgram> {
+        let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| eprintln!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
+        let (vs_lib, fs_lib) = (library(vs_src)?, library(fs_src)?);
+        // Both stages are called `main_`: naga names every entry point that way.
+        let name = NSString::from_str("main_");
+        let (vs, fs) = (vs_lib.newFunctionWithName(&name)?, fs_lib.newFunctionWithName(&name)?);
+        // The block is the fragment one (index 1 of the three the translator keeps).
+        let block = uniforms.iter().filter(|u| u.block == 1).map(|u| u.offset as usize + 4 * (u.rows * u.columns * u.count.max(1)) as usize).max().unwrap_or(0);
+        Some(PostProgram { vs, fs, pipelines: RefCell::new(HashMap::new()), uniforms, textures, block: block.div_ceil(16) * 16 })
+    }
+
+    /// The pipeline writing into `format`, made the first time it is asked for. A post pass never
+    /// blends, never writes depth and never multisamples: it covers the target once.
+    fn pipeline(&self, device: &Device, format: MTLPixelFormat) -> Option<Pipeline> {
+        let key = format.0 as usize;
+        if let Some(p) = self.pipelines.borrow().get(&key) {
+            return p.clone();
+        }
+        let made = (|| {
+            let d = MTLRenderPipelineDescriptor::new();
+            d.setVertexFunction(Some(&self.vs));
+            d.setFragmentFunction(Some(&self.fs));
+            // SAFETY: index 0 always exists.
+            unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+            d.setRasterSampleCount(1);
+            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
+        })();
+        self.pipelines.borrow_mut().insert(key, made.clone());
+        made
+    }
+
+    /// `values` into the block bytes, by the uniform's name; an unknown name is ignored, as a GL
+    /// uniform the compiler dropped would be.
+    fn set(&self, out: &mut [u8], name: &str, values: &[f32]) {
+        let Some(u) = self.uniforms.iter().find(|u| u.name == name && u.block == 1) else { return };
+        let at = u.offset as usize;
+        let per = (u.rows * u.columns) as usize;
+        for (c, chunk) in values.chunks(per.max(1)).enumerate().take(u.count.max(1) as usize) {
+            let start = at + c * if u.count > 1 { u.stride as usize } else { 0 };
+            for (i, v) in chunk.iter().enumerate() {
+                let bytes = if u.int { (*v as i32).to_le_bytes() } else { v.to_le_bytes() };
+                let to = start + 4 * i;
+                if let Some(dst) = out.get_mut(to..to + 4) {
+                    dst.copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
+}
+
+impl Context {
+    /// After the scene is in `hdr.scene` (resolved): the glow's chain down and back up, then the
+    /// scene plus its glow, tone mapped and in sRGB, into `output`. The same passes and the same
+    /// gains as the GL path, from the same shader text.
+    ///
+    /// `aa`: smooth the edges in the last pass, for a scene drawn without multisampling.
+    fn bloom(
+        &self,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        hdr: &Hdr,
+        output: &Texture,
+        bloom: Option<crate::Bloom>,
+        tone: (crate::ToneMapping, f32),
+        aa: bool,
+    ) -> Option<()> {
+        let post = self.post.get_or_init(|| Post::new(self.device())).as_ref()?;
+        let device = self.device();
+        // Without bloom the chain is skipped and the last pass adds no glow: motion blur rides on
+        // the same half-float frame.
+        let n = if bloom.is_some() { hdr.down.len() } else { 0 };
+        let bloom = bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
+        let radius = bloom.radius.clamp(0.0, 1.0);
+        let factor = |i: usize| {
+            let f = super::BLOOM_FACTORS[i];
+            f + (1.2 - 2.0 * f) * radius
+        };
+        let texel = |s: ISize| [1.0 / s.width as f32, 1.0 / s.height as f32];
+
+        /// One pass: clear nothing, draw the three vertices that cover the target, end.
+        fn pass(
+            commands: &ProtocolObject<dyn MTLCommandBuffer>,
+            device: &Device,
+            program: &PostProgram,
+            sampler: &ProtocolObject<dyn MTLSamplerState>,
+            into: (&Texture, ISize),
+            format: MTLPixelFormat,
+            textures: &[(&str, &Texture)],
+            set: impl FnOnce(&PostProgram, &mut [u8]),
+        ) -> Option<()> {
+            let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
+            // SAFETY: index 0 always exists.
+            let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setTexture(Some(into.0));
+            // The pass covers every pixel, so what was there does not matter.
+            color.setLoadAction(MTLLoadAction::DontCare);
+            color.setStoreAction(MTLStoreAction::Store);
+            let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
+            let pipeline = program.pipeline(device, format)?;
+            encoder.setRenderPipelineState(&pipeline);
+            for (name, texture) in textures {
+                let Some(t) = program.textures.iter().find(|t| t.name == *name) else { continue };
+                // SAFETY: the slot is the one the translated shader declares.
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(texture), t.slot);
+                    encoder.setFragmentSamplerState_atIndex(Some(sampler), t.slot);
+                }
+            }
+            let mut block = vec![0u8; program.block.max(16)];
+            set(program, &mut block);
+            set_fragment_bytes(&encoder, &block, POST_BLOCK_BUFFER);
+            // SAFETY: three vertices, built from the vertex id; no vertex buffer is read.
+            unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+            encoder.endEncoding();
+            Some(())
+        }
+
+        if n >= 2 {
+            for i in 0..n {
+                let (from, size) = if i == 0 { (&hdr.scene, hdr.size) } else { (&hdr.down[i - 1].0, hdr.down[i - 1].1) };
+                let threshold = if i == 0 { bloom.threshold.max(0.0) } else { -1.0 };
+                let t = texel(size);
+                pass(commands, device, &post.down, &self.post_sampler, (&hdr.down[i].0, hdr.down[i].1), HDR_FORMAT, &[("u_src", from)], |p, b| {
+                    p.set(b, "u_texel", &t);
+                    p.set(b, "u_threshold", &[threshold]);
+                })?;
+            }
+            for i in (0..n - 1).rev() {
+                // The smallest level's own bright parts, or the glow gathered below this level.
+                let (from, gain) = if i == n - 2 { (&hdr.down[n - 1], factor(n - 1)) } else { (&hdr.up[i + 1], 1.0) };
+                let t = texel(from.1);
+                let level_gain = factor(i);
+                pass(commands, device, &post.up, &self.post_sampler, (&hdr.up[i].0, hdr.up[i].1), HDR_FORMAT, &[("u_small", &from.0), ("u_level", &hdr.down[i].0)], |p, b| {
+                    p.set(b, "u_texel", &t);
+                    p.set(b, "u_small_gain", &[gain]);
+                    p.set(b, "u_level_gain", &[level_gain]);
+                })?;
+            }
+        }
+        // The glow the last pass adds: the top of the chain, or nothing when there is no chain.
+        let glow = if n >= 2 { &hdr.up[0].0 } else { &self.blank_child };
+        let strength = if n >= 2 { bloom.strength } else { 0.0 };
+        let (tone_kind, exposure) = (tone.0 as i32 as f32, tone.1);
+        pass(
+            commands,
+            device,
+            &post.last,
+            &self.post_sampler,
+            (output, hdr.size),
+            COLOR_FORMAT,
+            &[("u_scene", &hdr.scene), ("u_bloom", glow), ("u_blurred", &hdr.scene), ("u_near", &self.blank_child)],
+            |p, b| {
+                p.set(b, "u_strength", &[strength]);
+                p.set(b, "u_tone", &[tone_kind]);
+                p.set(b, "u_exposure", &[exposure]);
+                p.set(b, "u_blur", &[0.0]);
+                p.set(b, "u_aa", &[aa as i32 as f32]);
+            },
+        )?;
+        Some(())
     }
 }

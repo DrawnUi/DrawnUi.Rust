@@ -70,9 +70,45 @@ fn main() {
                 std::fs::write(out.join(format!("{fs}.vs.metal")), &t.vs).expect("write vs msl");
                 std::fs::write(out.join(format!("{fs}.fs.metal")), &t.fs).expect("write fs msl");
                 std::fs::write(out.join(format!("{fs}.entries")), format!("{}\n{}\n", t.vs_entry, t.fs_entry)).expect("write entries");
+                std::fs::write(out.join(format!("{fs}.layout.rs")), layout(&t)).expect("write layout");
+                std::fs::write(out.join(format!("{fs}.textures.rs")), textures(&t)).expect("write textures");
             }
             Err(e) => panic!("{vs} + {fs} will not translate to MSL: {e}"),
         }
     }
 }
 
+/// The program's uniform block and textures as Rust the Metal path includes: one entry per uniform
+/// the shader kept, so writing a value by name needs no lookup table written by hand.
+///
+/// Every post uniform is a scalar, a vec2 or a vec4; none is a vec3 and none is an array, so
+/// naga's declared offsets are also the offsets its Metal backend writes. A vec3 or an array here
+/// would need the layout simulating instead, because the backend pads to the declared offset but
+/// counts those two differently from what it writes.
+fn layout(t: &vk_glsl::TranslatedMsl) -> String {
+    let mut out = String::from("&[");
+    for (i, block) in t.blocks.iter().enumerate() {
+        let mut members: Vec<(&String, &vk_glsl::Member)> = block.members.iter().collect();
+        members.sort_by_key(|(_, m)| m.offset);
+        out.push_str(&format!("\n    // block {i}, {} bytes\n", block.size));
+        for (name, m) in members {
+            out.push_str(&format!(
+                "    PostUniform {{ name: {name:?}, block: {i}, offset: {}, int: {}, rows: {}, columns: {}, count: {}, stride: {} }},\n",
+                m.offset, m.int, m.rows, m.columns, m.count, m.stride
+            ));
+        }
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// The program's textures in the order the Metal path binds them: the slot is the GL sampler's
+/// place, so a name is enough to set the right texture and sampler.
+fn textures(t: &vk_glsl::TranslatedMsl) -> String {
+    let mut out = String::from("&[");
+    for tex in &t.textures {
+        out.push_str(&format!("\n    PostTexture {{ name: {:?}, slot: {} }},", tex.name, tex.binding / 2));
+    }
+    out.push_str("\n]\n");
+    out
+}
