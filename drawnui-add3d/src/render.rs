@@ -578,7 +578,7 @@ pub(super) fn gpu_times_on() -> bool {
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
 /// multisampling, `msaa4` = 4x even in HDR (Vulkan), `noaa` = no FXAA in the last pass, `noshadow` =
-/// no shadows, `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
+/// no shadows, `taps4` = 4 shadow taps instead of 16, `mediump` = surface fragments at GL ES mediump (GL only), `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1232,7 +1232,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 decls.push(d);
             }
         }
-        base.replacen("precision mediump float;", "precision highp float;", 1).replacen("//DUI_SLOTS\n", &insert, 1)
+        // `mediump` flag: the surface text's own default precision stays (GL ES; Vulkan drops precision).
+        let base = if super::debug_flag("mediump") { base.to_string() } else { base.replacen("precision mediump float;", "precision highp float;", 1) };
+        base.replacen("//DUI_SLOTS\n", &insert, 1)
     }
 
     /// The GL functions: linked in on the web, loaded from the context elsewhere
@@ -2251,7 +2253,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             0 => fs,
             n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
         };
-        (vs, fs, decls)
+        (vs, shadow_taps(&fs), decls)
+    }
+
+    /// The shadow floor's fragment text (`GROUND_FS`), with the `taps4` flag's define.
+    pub(super) fn ground_fs() -> String {
+        shadow_taps(GROUND_FS)
+    }
+
+    /// `fs` reading 4 shadow taps instead of 16 under the `taps4` flag (measurement only).
+    fn shadow_taps(fs: &str) -> String {
+        if super::debug_flag("taps4") { fs.replacen("#version 300 es\n", "#version 300 es\n#define DUI_SHADOW_TAPS4\n", 1) } else { fs.to_string() }
     }
 
     /// The program of these slots, built on the frame's context now.
@@ -2672,7 +2684,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn ground_program() -> Ground {
         // SAFETY: as `compile`; the vertex array is unbound again before returning.
         unsafe {
-            let (vs, fs) = (check(compile(0x8B31, GROUND_VS)), check(compile(0x8B30, GROUND_FS)));
+            let (vs, fs) = (check(compile(0x8B31, GROUND_VS)), check(compile(0x8B30, &ground_fs())));
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);

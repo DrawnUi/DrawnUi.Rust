@@ -1550,7 +1550,7 @@ impl Prepared {
             let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| eprintln!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
-            let ground = built(super::gl::GROUND_VS, super::gl::GROUND_FS, true)?;
+            let ground = built(super::gl::GROUND_VS, &super::gl::ground_fs(), true)?;
             save_pipelines(&dev);
             Some(Self {
                 device_handle: handles.device,
