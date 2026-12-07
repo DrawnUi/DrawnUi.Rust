@@ -632,6 +632,197 @@ mod gl {
     /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
     const MAX_JOINTS: usize = 64;
 
+    /// Floats per object in the instance buffer: its matrix's 3 rows, its color, its field space's
+    /// place (`u_field`, and one unused), its matrix the frame before.
+    const INSTANCE_FLOATS: usize = 36;
+    /// The texture unit of the joint rows, read by the vertex shader (above the shadow maps).
+    const JOINT_UNIT: u32 = 16;
+    /// Texels a row of the joint texture holds (a joint matrix is 4 of them).
+    const JOINT_ROW: usize = 1024;
+    /// Rows the joint texture may have: the least every GL ES 3 device has.
+    const JOINT_ROWS: usize = 2048;
+
+    /// The skinned objects' joint matrices of the frame for instanced draws: where each (item,
+    /// skin) starts (in joints), the matrices, and how many floats the texture already holds.
+    #[derive(Default)]
+    struct JointRows {
+        at: HashMap<(usize, usize), usize>,
+        data: Vec<f32>,
+        sent: usize,
+    }
+
+
+    /// What surfaces drawn in one instanced call share (all but their place and color).
+    #[derive(Hash, PartialEq, Eq)]
+    struct BatchKey {
+        scene: usize,
+        mesh: usize,
+        prim: usize,
+        program: usize,
+        cut: u32,
+        rough: u32,
+        image: usize,
+        /// A slot's `iMaterialImage` is made from the color: there the color is shared too.
+        color: [u32; 4],
+        skin: Option<usize>,
+        lights: usize,
+        mouse: [u32; 4],
+        /// The field space's turn (its place goes per copy).
+        field: [u32; 12],
+    }
+
+    fn surface_color(material: Option<&crate::scene::Material>, changed: Option<&MaterialOverride>) -> [f32; 4] {
+        changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color))
+    }
+
+    /// The surfaces of one opaque pass drawn instanced: per leading surface (item, node, primitive)
+    /// its objects' place in the instance buffer (first, count), the others `None` (their leader
+    /// draws them). Surfaces alone in their group are not listed. Fills the instance buffer and the
+    /// joint rows texture (bound on `JOINT_UNIT`). Same skips as the draw loop; `lights` gives a
+    /// surface's many-lights values (0 = none).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn batch(
+        context: &Context,
+        items: &[Item],
+        models: &[Rc<Model>],
+        waiting: &[bool],
+        starts: Option<&Vec<usize>>,
+        programs: &[(Option<&SlotProgram>, f32)],
+        base: Option<&SlotProgram>,
+        pass_blend: bool,
+        pick: i32,
+        motion: bool,
+        vp: Mat4,
+        camera_before: Option<Mat4>,
+        rows: &RefCell<JointRows>,
+        lights: &mut dyn FnMut(&Item, usize, usize, usize) -> usize,
+    ) -> HashMap<(usize, usize, usize), Option<(usize, usize)>> {
+        let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        let mut by_key: HashMap<BatchKey, usize> = HashMap::new();
+        for (n, (item, gl)) in items.iter().zip(models).enumerate() {
+            if waiting[n] || (pick > 0 && item.key == crate::PARTICLES) {
+                continue;
+            }
+            let first = starts.map_or(0, |s| s[n]);
+            let scene = item.scene;
+            for (i, node) in scene.nodes.iter().enumerate() {
+                let Some(m) = node.mesh.filter(|&m| gl.meshes.get(m).is_some()) else { continue };
+                if item.hidden.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                for (pi, p) in scene.meshes[m].iter().enumerate() {
+                    let material = p.material.and_then(|i| scene.materials.get(i));
+                    let changed = p.material.and_then(|i| item.materials.get(i));
+                    let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
+                    let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
+                    if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                        continue;
+                    }
+                    let key = BatchKey {
+                        scene: Rc::as_ptr(scene) as usize,
+                        mesh: m,
+                        prim: pi,
+                        program: program.map_or(0, |p| p as *const SlotProgram as usize),
+                        cut: cut.to_bits(),
+                        rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
+                        image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
+                        color: if program.is_some() { surface_color(material, changed).map(f32::to_bits) } else { [0; 4] },
+                        skin: node.skin,
+                        lights: lights(item, i, m, pi),
+                        mouse: item.mouse.map(f32::to_bits),
+                        field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
+                    };
+                    let g = *by_key.entry(key).or_insert_with(|| {
+                        groups.push(Vec::new());
+                        groups.len() - 1
+                    });
+                    groups[g].push((n, i, pi));
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        let mut data: Vec<f32> = Vec::new();
+        let mut rows = rows.borrow_mut();
+        let JointRows { at, data: joints, sent } = &mut *rows;
+        for group in groups.iter().filter(|g| g.len() >= 2) {
+            let start = data.len() / INSTANCE_FLOATS;
+            for (k, &(n, i, pi)) in group.iter().enumerate() {
+                let item = &items[n];
+                let scene = item.scene;
+                let node = &scene.nodes[i];
+                let Some(p) = node.mesh.and_then(|m| scene.meshes[m].get(pi)) else { continue };
+                let skin = node.skin.and_then(|s| scene.skins.get(s).map(|k| (s, k)));
+                // As the draw loop: a skinned mesh is placed by its joints, its blur is the camera's.
+                let mut model = if skin.is_some() { Mat4::IDENTITY } else { item.pose[i] };
+                let earlier = match (motion && pick == 0, skin.is_some()) {
+                    (false, _) => Mat4::IDENTITY,
+                    (true, true) => camera_before.unwrap_or(vp),
+                    (true, false) => item.before.and_then(|b| b.get(i)).map_or(vp * model, |&was| camera_before.unwrap_or(vp) * was),
+                };
+                if let (Some((s, skin)), false) = (skin, p.joints.is_empty()) {
+                    let row = *at.entry((n, s)).or_insert_with(|| {
+                        let row = joints.len() / 16;
+                        for (joint, ibm) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS) {
+                            joints.extend_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
+                        }
+                        row
+                    });
+                    // The first value of an identity matrix carries where its joints start.
+                    model.x_axis.x = row as f32;
+                }
+                out.insert((n, i, pi), (k == 0).then_some((start, group.len())));
+                let material = p.material.and_then(|i| scene.materials.get(i));
+                let changed = p.material.and_then(|i| item.materials.get(i));
+                for r in 0..3 {
+                    data.extend_from_slice(&model.row(r).to_array());
+                }
+                data.extend_from_slice(&surface_color(material, changed));
+                data.extend_from_slice(&item.field.w_axis.to_array());
+                data.extend_from_slice(&earlier.to_cols_array());
+            }
+        }
+        // ponytail: more joints than one texture of JOINT_ROWS rows holds draws one at a time.
+        if out.is_empty() || joints.len() / 4 > JOINT_ROW * JOINT_ROWS {
+            return HashMap::new();
+        }
+        // SAFETY: GL calls on the current context, with valid pointers and sizes.
+        unsafe {
+            let (mut buffer, mut texture, mut height) = context.instancing.get();
+            if buffer == 0 {
+                glGenBuffers(1, &mut buffer);
+            }
+            glBindBuffer(ARRAY_BUFFER, buffer);
+            glBufferData(ARRAY_BUFFER, (data.len() * 4) as isize, data.as_ptr().cast(), 0x88E0); // STREAM_DRAW
+            glBindBuffer(ARRAY_BUFFER, 0);
+            if *sent < joints.len() {
+                let need = (joints.len() / 4).div_ceil(JOINT_ROW);
+                let mut up = joints.clone();
+                up.resize(need * JOINT_ROW * 4, 0.0);
+                if texture == 0 {
+                    glGenTextures(1, &mut texture);
+                }
+                glActiveTexture(TEXTURE0 + JOINT_UNIT);
+                glBindTexture(TEXTURE_2D, texture);
+                if need as i32 > height {
+                    height = (need.next_power_of_two().min(JOINT_ROWS)) as i32;
+                    glTexImage2D(TEXTURE_2D, 0, 0x8814, JOINT_ROW as i32, height, 0, RGBA, FLOAT, std::ptr::null()); // RGBA32F
+                    glTexParameteri(TEXTURE_2D, 0x2801, NEAREST as i32);
+                    glTexParameteri(TEXTURE_2D, 0x2800, NEAREST as i32);
+                }
+                glTexSubImage2D(TEXTURE_2D, 0, 0, 0, JOINT_ROW as i32, need as i32, RGBA, FLOAT, up.as_ptr().cast());
+                *sent = joints.len();
+            }
+            if texture != 0 {
+                glActiveTexture(TEXTURE0 + JOINT_UNIT);
+                unbind_sampler(JOINT_UNIT);
+                glBindTexture(TEXTURE_2D, texture);
+            }
+            glActiveTexture(TEXTURE0);
+            context.instancing.set((buffer, texture, height));
+        }
+        out
+    }
+
     /// A control's frame: the texture it draws into, with its depth buffer.
     pub(in super::super) struct Target {
         /// A pick read back without waiting: its request, fence and surfaces (`Picking`), and the
@@ -865,7 +1056,13 @@ uniform bool u_skinned;
 uniform float u_outline;
 uniform vec2 u_viewport;
 uniform highp int u_pick;
+#ifdef DUI_INSTANCING
+// An object's field space: the same turn for all, its own place (per copy when instanced).
+uniform highp mat4 u_field_one;
+#define u_field (u_instanced ? mat4(u_field_one[0], u_field_one[1], u_field_one[2], vec4(a_i_field, 1.0)) : u_field_one)
+#else
 uniform highp mat4 u_field;
+#endif
 // Motion blur: the frame before's camera times the node's matrix then (skinned meshes: its camera).
 uniform highp mat4 u_before;
 out vec3 v_nrm;
@@ -874,6 +1071,26 @@ out vec2 v_uv;
 out vec4 v_tan;
 out highp vec4 v_clip;
 out highp vec4 v_before;
+#ifdef DUI_INSTANCING
+// Instanced draw: per object its matrix, its matrix the frame before and its color; a skinned
+// object's joints are rows of `u_joint_rows` from the index in its matrix's first value.
+layout(location=7) in vec4 a_i_row0;
+layout(location=8) in vec4 a_i_row1;
+layout(location=9) in vec4 a_i_row2;
+layout(location=10) in vec4 a_i_color;
+layout(location=11) in mat4 a_i_before;
+layout(location=15) in vec3 a_i_field;
+flat out vec3 v_ifield;
+uniform bool u_instanced;
+uniform highp sampler2D u_joint_rows;
+flat out vec4 v_icolor;
+mat4 dui_row(int i) {
+    int t = i * 4;
+    ivec2 at = ivec2(t % 1024, t / 1024);
+    return mat4(texelFetch(u_joint_rows, at, 0), texelFetch(u_joint_rows, at + ivec2(1, 0), 0),
+                texelFetch(u_joint_rows, at + ivec2(2, 0), 0), texelFetch(u_joint_rows, at + ivec2(3, 0), 0));
+}
+#endif
 //DUI_SLOTS
 void main() {
     vec3 dui_p = a_pos;
@@ -886,12 +1103,27 @@ void main() {
 #ifdef DUI_MOVEMENT
     dui_p += dui_movement(a_uv * u_shader_size).xyz;
 #endif
+    mat4 model = u_model;
+    mat4 before = u_before;
+#ifdef DUI_INSTANCING
+    v_icolor = vec4(1.0);
+    v_ifield = a_i_field;
+    if (u_instanced) { model = transpose(mat4(a_i_row0, a_i_row1, a_i_row2, vec4(0.0, 0.0, 0.0, 1.0))); before = a_i_before; v_icolor = a_i_color; }
+#endif
     mat4 skin = mat4(1.0);
     if (u_skinned) {
+#ifdef DUI_INSTANCING
+        if (u_instanced) {
+            int row = int(model[0].x);
+            model = mat4(1.0);
+            skin = a_weights.x * dui_row(row + int(a_joints.x)) + a_weights.y * dui_row(row + int(a_joints.y))
+                 + a_weights.z * dui_row(row + int(a_joints.z)) + a_weights.w * dui_row(row + int(a_joints.w));
+        } else
+#endif
         skin = a_weights.x * u_joints[int(a_joints.x)] + a_weights.y * u_joints[int(a_joints.y)]
              + a_weights.z * u_joints[int(a_joints.z)] + a_weights.w * u_joints[int(a_joints.w)];
     }
-    mat4 m = u_model * skin;
+    mat4 m = model * skin;
     v_nrm = mat3(m) * a_nrm;
     v_tan = vec4(mat3(m) * a_tangent.xyz, a_tangent.w);
     v_uv = a_uv;
@@ -900,7 +1132,7 @@ void main() {
     gl_Position = u_view_proj * world;
     v_clip = gl_Position;
     // ponytail: a skinned mesh's limbs are placed where they are now; its blur is the camera's only.
-    v_before = u_before * (u_skinned ? world : vec4(dui_p, 1.0));
+    v_before = before * (u_skinned ? world : vec4(dui_p, 1.0));
     // A shadow map: the point in field space, seen from the light (`u_view_proj` there).
     if (u_pick == 3) { gl_Position = u_view_proj * (u_field * world); return; }
     if (u_outline > 0.0) {
@@ -1018,6 +1250,11 @@ in vec3 v_pos;
 in vec2 v_uv;
 in vec4 v_tan;
 uniform vec4 u_color;
+#ifdef DUI_INSTANCING
+uniform bool u_instanced;
+flat in vec4 v_icolor;
+flat in vec3 v_ifield;
+#endif
 uniform float u_rough;
 uniform float u_cut;
 // The material's maps (`scene::Maps`): which are on (1 normal, 2 metallic-roughness, 4 emissive,
@@ -1045,7 +1282,12 @@ uniform vec3 u_fog_color;
 uniform vec2 u_fog_range;
 uniform bool u_outline_pass;
 uniform vec4 u_outline_color;
+#ifdef DUI_INSTANCING
+uniform highp mat4 u_field_one;
+#define u_field (u_instanced ? mat4(u_field_one[0], u_field_one[1], u_field_one[2], vec4(v_ifield, 1.0)) : u_field_one)
+#else
 uniform highp mat4 u_field;
+#endif
 uniform highp int u_pick;
 uniform float u_pick_id;
 // Motion blur: 1 = write how far this point moved on screen since the frame before (half the
@@ -1157,6 +1399,9 @@ void main() {
     vec4 c = vec4(pow(dui_c.rgb / max(dui_c.a, 1e-5), vec3(2.2)), dui_c.a);
 #else
     vec4 c = u_color;
+#ifdef DUI_INSTANCING
+    if (u_instanced) c = v_icolor;
+#endif
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (u_textured) { vec4 t = texture(u_texture, v_uv); c *= vec4(pow(t.rgb, vec3(2.2)), t.a); }
 #endif
@@ -1838,6 +2083,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         fn glUniformMatrix2fv(location: i32, count: i32, transpose: u8, value: *const f32);
         fn glUniformMatrix3fv(location: i32, count: i32, transpose: u8, value: *const f32);
         fn glDrawElements(mode: u32, count: i32, kind: u32, offset: usize);
+        fn glDrawElementsInstanced(mode: u32, count: i32, kind: u32, offset: usize, instances: i32);
+        fn glVertexAttribDivisor(index: u32, divisor: u32);
+        fn glTexSubImage2D(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, data: *const u8);
         fn glPixelStorei(name: u32, value: i32);
     }
 
@@ -1888,10 +2136,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let version = glGetString(0x1F02);
             version.is_null() || std::ffi::CStr::from_ptr(version.cast()).to_string_lossy().starts_with("OpenGL ES")
         };
-        match es {
-            true => source.into(),
-            false => source.replacen("#version 300 es", "#version 330", 1).into(),
-        }
+        // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
+        let version = if es { "#version 300 es
+#define DUI_INSTANCING" } else { "#version 330
+#define DUI_INSTANCING" };
+        source.replacen("#version 300 es", version, 1).into()
     }
 
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
@@ -1960,6 +2209,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     struct Uniforms {
+        instanced: i32,
+        joint_rows: i32,
         model: i32,
         view_proj: i32,
         joints: i32,
@@ -2074,6 +2325,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         pick_target: std::cell::Cell<Option<u32>>,
         /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
         color_textures: HashMap<[u8; 4], u32>,
+        /// Instanced draws: the per-object buffer, the joint rows texture and its height.
+        instancing: std::cell::Cell<(u32, u32, i32)>,
         /// Programs being built on the GL worker, off the UI thread.
         building: HashMap<Slots, Building>,
         /// The worker could not make its context current: programs are built in the frame.
@@ -2226,6 +2479,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let loc = |name: &str| location(program, name);
         {
             Uniforms {
+                instanced: loc("u_instanced"),
+                joint_rows: loc("u_joint_rows"),
                 model: loc("u_model"),
                 view_proj: loc("u_view_proj"),
                 joints: loc("u_joints"),
@@ -2255,7 +2510,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 viewport: loc("u_viewport"),
                 outline_pass: loc("u_outline_pass"),
                 outline_color: loc("u_outline_color"),
-                field: loc("u_field"),
+                // GL builds take its place per copy when instanced (`DUI_INSTANCING`).
+                field: loc("u_field_one"),
                 pick: loc("u_pick"),
                 pick_id: loc("u_pick_id"),
                 material: loc("iMaterialIndex"),
@@ -2987,7 +3243,7 @@ void main() {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new() }
+            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)) }
         })
     }
 
@@ -3432,6 +3688,9 @@ void main() {
                 // keeps its uniforms), the pass's own values each time.
                 // One draw of every item: `pick` 0 = the frame; 1-2 = a pick pass (see the FS)
                 // through `vp`, ids appended to `ids` in pass 1.
+                // Instancing: the skinned objects' joint matrices, once per frame, by (item, skin).
+                let instancing = !super::debug_flag("noinst");
+                let rows = std::cell::RefCell::new(JointRows::default());
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>| {
                 let mut primed: Vec<u32> = Vec::new();
                 let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
@@ -3444,6 +3703,7 @@ void main() {
                         return;
                     }
                     primed.push(id);
+                    glUniform1i(u.joint_rows, JOINT_UNIT as i32);
                     glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
                     glUniform3fv(u.light, 1, light.to_array().as_ptr());
                     glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
@@ -3497,6 +3757,15 @@ void main() {
                         glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
                         glDepthMask(0);
                     }
+                    // Equal surfaces of several objects (same model, primitive, program and material
+                    // values but the color): one instanced draw, led by the first of them.
+                    let batched = if instancing && !pass_blend && (pick == 0 || pick == 3) {
+                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &mut |item, i, m, pi| {
+                            (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
+                        })
+                    } else {
+                        HashMap::new()
+                    };
                     for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
                         if waiting[n] {
                             continue;
@@ -3528,6 +3797,10 @@ void main() {
                                 let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
                                 let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                                    continue;
+                                }
+                                let lead = batched.get(&(n, i, pi)).copied();
+                                if lead == Some(None) {
                                     continue;
                                 }
                                 let id = program.map_or(context.program, |p| p.program);
@@ -3645,7 +3918,29 @@ void main() {
                                     glVertexAttrib4f(3, 0.0, 0.0, 0.0, 0.0);
                                     glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
                                 }
-                                glDrawElements(TRIANGLES, *count, UNSIGNED_INT, 0);
+                                match lead {
+                                    Some(Some((start, copies))) => {
+                                        glUniform1i(u.instanced, 1);
+                                        glBindBuffer(ARRAY_BUFFER, context.instancing.get().0);
+                                        // Per copy: its matrix's 3 rows, its color, and (motion blur only) its
+                                        // matrix the frame before; each attribute is fetched per vertex.
+                                        // (location, float in the copy): rows 7-9, color 10, field place 15, before 11-14.
+                                        let before = [(11, 20), (12, 24), (13, 28), (14, 32)];
+                                        let used = [(7u32, 0usize), (8, 4), (9, 8), (10, 12), (15, 16)].into_iter().chain(before.into_iter().filter(|_| motion && pick == 0));
+                                        for (at, offset) in used {
+                                            glEnableVertexAttribArray(at);
+                                            glVertexAttribPointer(at, 4, FLOAT, 0, INSTANCE_FLOATS as i32 * 4, (start * INSTANCE_FLOATS + offset) * 4);
+                                            glVertexAttribDivisor(at, 1);
+                                        }
+                                        glDrawElementsInstanced(TRIANGLES, *count, UNSIGNED_INT, 0, copies as i32);
+                                        for at in 7..16u32 {
+                                            glDisableVertexAttribArray(at);
+                                        }
+                                        glBindBuffer(ARRAY_BUFFER, 0);
+                                        glUniform1i(u.instanced, 0);
+                                    }
+                                    _ => glDrawElements(TRIANGLES, *count, UNSIGNED_INT, 0),
+                                }
                             }
                         }
                     }
@@ -3799,7 +4094,7 @@ void main() {
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);
                 }
-                for unit in (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32) {
+                for unit in (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32).chain([JOINT_UNIT]) {
                     glActiveTexture(TEXTURE0 + unit);
                     glBindTexture(TEXTURE_2D, 0);
                 }

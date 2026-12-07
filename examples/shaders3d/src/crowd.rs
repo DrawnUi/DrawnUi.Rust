@@ -1,0 +1,128 @@
+//! A crowd: hundreds to thousands of copies of one model on a field, the way a game fills a yard,
+//! a forest or an army. The yard pans slowly, so every barrel moves every frame. Copies that share
+//! a model and its materials are drawn together in one call each, whatever their place and tint.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use drawnui::prelude::*;
+use drawnui_add3d::prelude::*;
+
+use crate::{ACCENT, App, QUIET, caption, fitted};
+
+/// The field, points.
+const FIELD: (f32, f32) = (1000.0, 520.0);
+/// How many barrels the buttons offer.
+const COUNTS: [usize; 3] = [500, 2000, 5000];
+/// How fast the yard pans, points per second.
+const PAN: f32 = 24.0;
+/// Barrel tints over the file's blue paint: as painted, faded, darker, rusty, sun-bleached.
+const TINTS: [Color; 5] = [
+    Color::WHITE,
+    Color::from_rgb(226, 230, 236),
+    Color::from_rgb(170, 176, 190),
+    Color::from_rgb(236, 206, 180),
+    Color::from_rgb(214, 234, 255),
+];
+
+/// How many barrels are asked for, shared by the buttons and the frame action.
+#[derive(Default)]
+pub(crate) struct Crowd {
+    pub(crate) count: Cell<usize>,
+}
+
+pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
+    SkiaLayout::column().fill_x().spacing(14).padding(20).children((
+        SkiaLabel::new("Crowd").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
+        fitted(
+            FIELD.0,
+            FIELD.1,
+            (SkiaScene3D::new()
+                .model_url("barrel", "assets/barrel.glb")
+                .tilt(52.0)
+                .shadows(true)
+                .tone_mapping(ToneMapping::AcesFilmic)
+                .fill()
+                .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(72, 74, 78), Color::from_rgb(112, 114, 116)]).angle(0.0))
+                .accessibility_role(Aria::IMG)
+                .accessibility_label("A yard full of steel barrels, panning slowly")
+                .assign(&mut app.crowd),),
+        ),
+        SkiaLayout::row()
+            .spacing(8)
+            .horizontal_options(LayoutOptions::Center)
+            .accessibility_role(Aria::RADIO_GROUP)
+            .accessibility_label("Barrels in the yard")
+            .children(COUNTS.into_iter().map(count_button).collect::<Vec<_>>()),
+        caption("Steel barrel, Poly Haven (CC0). Copies of one model are drawn together, one call for all of them."),
+    ))
+}
+
+/// One choice of how many barrels: filled while it is on.
+fn count_button(count: usize) -> Build<SkiaButton> {
+    SkiaButton::new(&format!("{count} barrels"))
+        .width_request(150)
+        .accessibility_role(Aria::RADIO)
+        .observe(move |me, app: &App| {
+            me.set_background_color(if app.crowd_count.count.get() == count { ACCENT } else { QUIET });
+            me.set_accessibility_is_pressed(Some(app.crowd_count.count.get() == count));
+        })
+        .on_tapped(move |_me, app: &mut App, _cx| app.crowd_count.count.set(count))
+}
+
+/// The grid that fills the field with `count` barrels: barrels across, a cell's side (a barrel's
+/// height), and the width they pan over: the field plus one cell, so a barrel goes back to the left
+/// only once it is out of sight on the right, and comes in from out of sight.
+fn grid(count: usize) -> (usize, f32, f32) {
+    let across = ((count as f32 * FIELD.0 / FIELD.1).sqrt().ceil() as usize).max(1);
+    let cell = FIELD.0 / across as f32;
+    (across, cell, FIELD.0 + cell)
+}
+
+/// Fills the yard with barrels once their model is here, then pans it every frame.
+pub(crate) fn start(cx: &mut Cx, crowd: Handle<SkiaScene3D>, asked: Rc<Crowd>) {
+    let mut placed: Vec<(String, f32, f32)> = Vec::new();
+    let mut shown = 0;
+    let mut last = None::<f64>;
+    let mut seed = 0x9E37_79B9u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32
+    };
+    let _ = cx.action_on_tick(crowd, move |time_ms, cx| {
+        let dt = last.map_or(0.0, |l| ((time_ms - l) / 1000.0) as f32).min(0.1);
+        last = Some(time_ms);
+        let Some(mut field) = cx.get_mut(crowd) else { return };
+        let count = asked.count.get();
+        if shown != count {
+            field.clear();
+            placed.clear();
+            let (across, cell, span) = grid(count);
+            let step = span / across as f32;
+            for i in 0..count {
+                let name = format!("b{i}");
+                let (x, y) = ((i % across) as f32 * step + step * ((random() - 0.5) * 0.3) - cell * 0.5, (i / across) as f32 * cell + cell * (0.7 + (random() - 0.5) * 0.3));
+                // The model is still loading: placed in a later frame.
+                if !field.add(&name, "barrel", x, y, cell * 0.95) {
+                    field.clear();
+                    placed.clear();
+                    return;
+                }
+                field.set_facing(&name, random() * 360.0);
+                field.set_material_color(&name, "barrel_03", Some(TINTS[(random() * TINTS.len() as f32) as usize % TINTS.len()]));
+                placed.push((name, x, y));
+            }
+            shown = count;
+        }
+        let (_, cell, span) = grid(count);
+        for (name, x, y) in placed.iter_mut() {
+            *x += PAN * dt;
+            if *x > FIELD.0 + cell * 0.5 {
+                *x -= span;
+            }
+            field.set_position(name, *x, *y);
+        }
+    });
+}

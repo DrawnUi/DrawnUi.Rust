@@ -6,6 +6,7 @@
 use drawnui::prelude::*;
 
 mod city;
+mod crowd;
 mod glow;
 mod lights;
 mod motion;
@@ -57,6 +58,9 @@ pub(crate) struct App {
     studio_vase: Handle<SkiaModel3D>,
     /// The Studio screen's panorama: 0 none, 1 studio, 2 sky.
     studio_env: usize,
+    crowd: Handle<SkiaScene3D>,
+    /// How many barrels the Crowd screen shows.
+    crowd_count: std::rc::Rc<crowd::Crowd>,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -66,8 +70,10 @@ pub(crate) fn caption(text: &str) -> Build<SkiaLabel> {
     SkiaLabel::new(text).font_size(12).text_color(MUTED).horizontal_options(LayoutOptions::Center)
 }
 
-/// Below this canvas width (points) the header shows only the tabs.
-const NARROW: f32 = 560.0;
+/// Below this canvas width (points) the tabs scroll sideways (a phone).
+const NARROW: f32 = 1000.0;
+/// Below this canvas width (points) the title gives the tabs its room.
+const WIDE: f32 = 1220.0;
 /// The screens' side padding, both sides together.
 const PADDING: f32 = 40.0;
 
@@ -112,8 +118,8 @@ fn tab(caption: &str, index: usize) -> Build<SkiaButton> {
 }
 
 /// The screens' tabs, in the order they are shown.
-fn tabs() -> (Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>) {
-    (tab("Slots", 0), tab("Lights", 1), tab("Studio", 6), tab("Street", 4), tab("City", 2), tab("Glow", 3), tab("Motion", 5))
+fn tabs() -> (Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>, Build<SkiaButton>) {
+    (tab("Slots", 0), tab("Lights", 1), tab("Studio", 6), tab("Street", 4), tab("City", 2), tab("Glow", 3), tab("Motion", 5), tab("Crowd", 7))
 }
 
 /// A screen in its own vertical scroll, shown while its tab is on.
@@ -125,7 +131,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::new().fill().background_color(PAGE).children((
         SkiaGrid::new().fill().row_spacing(0).row_definitions("Auto,*").children((
             SkiaLayout::new().fill_x().height_request(60).padding((24, 0)).background_color(HEADER).use_cache(CacheType::Image).row(0).children((
-                SkiaLayout::column().spacing(0).vertical_options(LayoutOptions::Center).observe(|me, app: &App| me.set_is_visible(app.width <= 0.0 || app.width >= NARROW)).children((
+                SkiaLayout::column().spacing(0).vertical_options(LayoutOptions::Center).observe(|me, app: &App| me.set_is_visible(app.width <= 0.0 || app.width >= WIDE)).children((
                     SkiaLabel::new("DrawnUI 3D Shaders").font_size(17).font_family("Semibold").text_color(Color::WHITE).accessibility_role(Aria::HEADING),
                     SkiaLabel::new("SkSL slots and lights, 2D and 3D").font_size(12).text_color(MUTED),
                 )),
@@ -147,7 +153,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                     .observe(|me, app: &App| me.set_is_visible(app.width > 0.0 && app.width < NARROW))
                     .content(SkiaLayout::row().spacing(8).vertical_options(LayoutOptions::Center).accessibility_role(Aria::TAB_LIST).accessibility_label("Screens").children(tabs())),
             )),
-            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(street::page(app), 4), screen(city::page(app), 2), screen(glow::page(app), 3), screen(motion::page(app), 5), screen(studio::page(app), 6))),
+            SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(street::page(app), 4), screen(city::page(app), 2), screen(glow::page(app), 3), screen(motion::page(app), 5), screen(studio::page(app), 6), screen(crowd::page(app), 7))),
         )),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
@@ -161,14 +167,15 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 
 impl App {
     /// The screen the example opens on, and the City's weather, from the environment: S3D_TAB
-    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio), S3D_WEATHER (0 clear, 1 snow, 2 rain),
+    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio, 7 Crowd), S3D_WEATHER (0 clear, 1 snow, 2 rain),
     /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only),
-    /// S3D_BLUR (0 = motion blur off), S3D_ENV (the Studio's panorama: 0 none, 1 studio, 2 sky).
+    /// S3D_BLUR (0 = motion blur off), S3D_ENV (the Studio's panorama: 0 none, 1 studio, 2 sky),
+    /// S3D_COUNT (the Crowd's barrels, 2000 unset).
     /// Unset: the first screen, clear, a tight glow, as a hand starts the
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
         let n = |key: &str, unset: usize| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
-        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), ..Self::default() }
+        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), ..Self::default() }
     }
 }
 
@@ -177,10 +184,10 @@ pub fn run() {
         let mut built = None;
         let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);
-            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.glow_square, app.street, app.motion, app.studio_spheres, app.studio_vase));
+            built = Some((app.effects.clone(), app.parts, app.slots_field, app.lights_proof, app.lights_field, app.lights_stones.clone(), app.lights_bulb, app.city, app.glow_square, app.street, app.motion, app.studio_spheres, app.studio_vase, app.crowd, app.crowd_count.clone()));
             root
         });
-        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase) = built.expect("built");
+        let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase, crowd, crowd_count) = built.expect("built");
         let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
@@ -190,6 +197,7 @@ pub fn run() {
         street::start(cx, &handles);
         motion::start(cx, &handles);
         studio::start(cx, &handles);
+        crowd::start(cx, crowd, crowd_count);
         // The bloom passes built after the first frames, before the Glow screen asks for them.
         drawnui_add3d::prepare_shaders(cx, &[drawnui_add3d::ShaderSet::new().bloom(true)]);
         Box::new(

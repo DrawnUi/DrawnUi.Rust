@@ -67,6 +67,8 @@ pub struct SkiaScene3D {
     id: ControlId,
     models: Vec<Model>,
     objects: Vec<Object>,
+    /// Where each object is in `objects`, by name: rebuilt when a lookup finds it stale.
+    places: std::cell::RefCell<std::collections::HashMap<String, usize>>,
     target: RefCell<Option<render::Target>>,
     /// It rendered once (on screen or ahead): its models and images are on the GPU.
     gpu_ready: Cell<bool>,
@@ -140,6 +142,7 @@ impl SkiaScene3D {
             id: ControlId::from_bits(0),
             models: Vec::new(),
             objects: Vec::new(),
+            places: Default::default(),
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
@@ -198,9 +201,23 @@ impl SkiaScene3D {
         self.shaders.error()
     }
 
+    /// Where object `name` is in `objects`: by its name's place, checked (an add, remove or
+    /// clear since leaves it stale; it is then made again), so a frame that moves thousands of
+    /// objects by name does not search the list for each.
+    fn place(&self, name: &str) -> Option<usize> {
+        let at = |places: &std::collections::HashMap<String, usize>| places.get(name).copied().filter(|&i| self.objects.get(i).is_some_and(|o| o.name == name));
+        if let Some(i) = at(&self.places.borrow()) {
+            return Some(i);
+        }
+        // ponytail: an unknown name rebuilds the places each time (a search, as before).
+        let mut places = self.places.borrow_mut();
+        *places = self.objects.iter().enumerate().map(|(i, o)| (o.name.clone(), i)).collect();
+        at(&places)
+    }
+
     /// The main animation of an object, by name.
     pub fn current_animation(&self, object: &str) -> Option<&str> {
-        let o = self.objects.iter().find(|o| o.name == object)?;
+        let o = &self.objects[self.place(object)?];
         Some(self.models[o.model].scene.animations.get(o.player.main?.animation)?.name.as_str())
     }
 
@@ -409,21 +426,21 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
             match (kind, hit, at) {
                 (PickKind::Tap, Some(hit), _) => layer.events.push(Event::Tapped(hit)),
                 (PickKind::Press, _, Some(([x, y], name))) => {
-                    if let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) {
-                        o.mouse = [x, y, x, y];
+                    if let Some(i) = layer.place(&name) {
+                        layer.objects[i].mouse = [x, y, x, y];
                         layer.pressed = Some(name);
                     }
                 }
                 (PickKind::Move, _, Some(([x, y], name))) if layer.pressed.as_ref() == Some(&name) => {
-                    if let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) {
-                        o.mouse[..2].copy_from_slice(&[x, y]);
+                    if let Some(i) = layer.place(&name) {
+                        layer.objects[i].mouse[..2].copy_from_slice(&[x, y]);
                     }
                 }
                 (PickKind::Release, ..) => {
                     if let Some(name) = layer.pressed.take()
-                        && let Some(o) = layer.objects.iter_mut().find(|o| o.name == name)
+                        && let Some(i) = layer.place(&name)
                     {
-                        o.mouse[2..].copy_from_slice(&[0.0, 0.0]);
+                        layer.objects[i].mouse[2..].copy_from_slice(&[0.0, 0.0]);
                     }
                 }
                 _ => {}
@@ -1069,9 +1086,12 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             mouse: [0.0; 4],
             materials: vec![MaterialOverride::default(); scene.materials.len()],
         };
-        match layer.objects.iter_mut().find(|o| o.name == name) {
-            Some(old) => *old = object,
-            None => layer.objects.push(object),
+        match layer.place(name) {
+            Some(i) => layer.objects[i] = object,
+            None => {
+                layer.places.get_mut().insert(name.to_owned(), layer.objects.len());
+                layer.objects.push(object);
+            }
         }
         redraw(self, Dirty::DRAW_APPLY);
         true
@@ -1256,7 +1276,8 @@ fn set_material_slot(me: &mut Mut<'_, SkiaScene3D>, name: &str, material: &str, 
 
 fn with_object(me: &mut Mut<'_, SkiaScene3D>, name: &str, dirty: Dirty, f: impl FnOnce(&mut Object, &Scene) -> bool) -> bool {
     let layer = me.control_mut();
-    let Some(o) = layer.objects.iter_mut().find(|o| o.name == name) else { return false };
+    let Some(i) = layer.place(name) else { return false };
+    let o = &mut layer.objects[i];
     let done = f(o, &layer.models[o.model].scene);
     redraw(me, dirty);
     done
