@@ -478,6 +478,13 @@ fn show(cx: &mut LayoutCx, id: ControlId, index: Option<usize>) {
 }
 
 impl Items {
+    /// A list of recycled rows that measures them as they come (MeasureVisible) binds rows ahead
+    /// of its viewport and makes their caches before they show: DrawnUI UsePreparedViews, on for
+    /// MeasureVisible lists.
+    pub(crate) fn prepares_ahead(&self) -> bool {
+        self.list && !self.slotted && self.key.is_some_and(|k| k.2 == MeasuringStrategy::MeasureVisible)
+    }
+
     fn recycles(&self) -> bool {
         self.key.is_none_or(|k| k.3 == RecyclingTemplate::Enabled)
     }
@@ -890,8 +897,15 @@ impl Items {
         let mut shift = std::mem::take(&mut self.shift);
         if let Some((top, bottom)) = window {
             let (mut first, mut last) = self.sizes.range(top, bottom, gap);
-            // By the estimate first, so the rows that enter find cells in the pool.
-            self.release_outside(cx, first, last);
+            // By the estimate first, so the rows that enter find cells in the pool. A list that
+            // prepares rows ahead keeps the ones up to a screen away (see below).
+            match self.prepares_ahead() {
+                true => {
+                    let (keep_first, keep_last) = self.sizes.range(top - (bottom - top), bottom + (bottom - top), gap);
+                    self.release_outside(cx, keep_first, keep_last);
+                }
+                false => self.release_outside(cx, first, last),
+            }
             let anchor = (first..=last).find(|i| self.sizes.known(*i)).unwrap_or(first);
             let before = self.sizes.offset(anchor, gap);
             if self.cells_dirty || !(first..=last).all(|i| self.sizes.known(i)) {
@@ -910,7 +924,36 @@ impl Items {
                     self.ensure(cx, last);
                 }
             }
+            let (seen_first, seen_last) = (first, last);
+            // Rows ahead keep a cell too, laid out where they will show, so a row comes on screen
+            // already bound, laid out and (when the frame has time, `paint::prepare_ahead`) with
+            // its cache made (Flutter cacheExtent, RecyclerView prefetch): a screen ahead in the
+            // way the content moved last, a quarter of one on the other side, PRELOAD_BINDS_PER_FRAME
+            // new rows a frame inside the frame's budget, as the slotted rows (`show_slots`).
+            // Only rows already measured (`measure_near`) are bound ahead; a cell is kept until
+            // its row is past a screen away, so a scroll that turns back binds nothing again.
+            if let Some((t, _)) = self.shown
+                && (top - t).abs() >= 0.5
+            {
+                self.preload_dir = (0.0, (top - t).signum());
+            }
+            let ahead = self.prepares_ahead();
+            let view = bottom - top;
+            let reach = |d: f32| if self.preload_dir.1 == d { view } else { view * 0.25 };
+            let (below, above) = (bottom + reach(1.0), top - reach(-1.0));
+            let ends = |i: usize, sizes: &Sizes| (sizes.offset(i, gap), sizes.offset(i + 1, gap));
+            if ahead && !self.cells.is_empty() {
+                let (have_first, have_last) = (self.first, self.first + self.cells.len() - 1);
+                // Only rows that still have their cell, next to the window: never a gap filled.
+                while last < have_last && last + 1 >= have_first && ends(last + 1, &self.sizes).0 < bottom + view {
+                    last += 1;
+                }
+                while first > have_first && first - 1 <= have_last && ends(first - 1, &self.sizes).1 > top - view {
+                    first -= 1;
+                }
+            }
             self.realize(cx, first, last);
+            self.seen_range = Some((seen_first, seen_last));
             debug_assert!(self.fresh.is_empty(), "every row met on the way is in the window");
             self.trim_pool(cx, self.cells.len(), p.item_template_pool_size);
             // Rows next to the screen first, on the side it moves to (the list's own shift, rows
@@ -918,9 +961,38 @@ impl Items {
             // compared), so the rows about to come on screen are measured before they are needed
             // and no frame measures several of them at once. Far rows only at rest.
             let moved = self.shown.map(|(t, _)| top - t).filter(|d| d.abs() >= 0.5);
-            self.measure_near(cx, first, last, moved.is_none_or(|d| d > 0.0), bottom - top);
+            self.measure_near(cx, seen_first, seen_last, moved.is_none_or(|d| d > 0.0), bottom - top);
             if moved.is_none() {
                 self.measure_ahead(cx);
+            }
+            // Then, with what the frame's budget has left, new rows ahead get a cell.
+            let mut binds = PRELOAD_BINDS_PER_FRAME;
+            let mut waiting = false;
+            let fits = |work: &mut Work, cx: &LayoutCx| work.fits(cx.tree.synthetic_clock, cx.tree.frame_deadline);
+            while ahead && last + 1 < len && self.sizes.known(last + 1) && ends(last + 1, &self.sizes).0 < below {
+                if binds == 0 || !fits(&mut self.work, cx) {
+                    waiting = true;
+                    break;
+                }
+                last += 1;
+                binds -= 1;
+                self.work.rows += 1;
+            }
+            while ahead && first > 0 && self.sizes.known(first - 1) && ends(first - 1, &self.sizes).1 > above {
+                if binds == 0 || !fits(&mut self.work, cx) {
+                    waiting = true;
+                    break;
+                }
+                first -= 1;
+                binds -= 1;
+                self.work.rows += 1;
+            }
+            if binds < PRELOAD_BINDS_PER_FRAME {
+                self.realize(cx, first, last);
+            }
+            // Rows ahead still to bind: this arrange runs again on the next frame.
+            if waiting {
+                cx.tree.needs_frame = true;
             }
             shift += self.sizes.offset(anchor, gap) - before;
             self.shown = (shift == 0.0).then_some((top, bottom));
@@ -1641,7 +1713,8 @@ impl SkiaLayout {
         if items.slotted {
             return items.seen_range;
         }
-        (!items.cells.is_empty()).then(|| (items.first, items.first + items.cells.len() - 1))
+        // The rows on screen, not the ones bound ahead.
+        (!items.cells.is_empty()).then(|| items.seen_range.unwrap_or((items.first, items.first + items.cells.len() - 1)))
     }
 }
 

@@ -87,8 +87,11 @@ fn a_recycled_cell_never_shows_the_picture_of_its_last_item() {
         // nobody waits for any more leaves the queue.
         assert!(asked.len() <= 8 + drawnui::Images::MAX_IN_FLIGHT, "{what}: {} loads", asked.len());
         if on_first_draw {
-            // Only rows that were placed asked at all.
-            assert_eq!(asked.len(), 8, "{what}: {asked:?}");
+            // Only rows that were placed asked at all: the 8 on screen and the rows bound ahead
+            // of the viewport, whose caches are made before they show.
+            let list = host.ui.state.list;
+            let placed = host.ui.tree.children(list).iter().filter(|c| host.ui.tree.base(**c).is_some_and(|b| b.p.is_visible)).count();
+            assert_eq!(asked.len(), placed, "{what}: {asked:?}");
         }
 
         // Far away: every cell on screen shows another item now. In the very next frame the old
@@ -111,6 +114,11 @@ fn a_recycled_cell_never_shows_the_picture_of_its_last_item() {
         assert_eq!(assert_rows(&mut host, &what), [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(host.pixel(10, 225), color(4), "{what}");
         host.settle();
-        assert!(host.ui.tree.images.take_requests().is_empty(), "{what}");
+        // Only rows bound ahead of the viewport ask for theirs, none on screen.
+        let list = host.ui.state.list;
+        let ahead: Vec<String> = host.ui.tree.children(list).iter().filter_map(|c| host.ui.tree.base(*c)).filter(|b| b.p.is_visible).filter_map(|b| b.context_index).filter(|i| *i >= 8).map(|i| format!("item/{i}.png")).collect();
+        for request in host.ui.tree.images.take_requests() {
+            assert!(ahead.iter().any(|a| request.source.ends_with(a.as_str())), "{what}: {} asked, rows ahead {ahead:?}", request.source);
+        }
     }
 }

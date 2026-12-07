@@ -293,6 +293,7 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
     // (DrawnUI Virtualisation: by the control's own rect, whatever its children overflow by).
     let painted = grow(base.rect, &effects_margin(cx, id)).with_offset(offset);
     if canvas.quick_reject(&matrix.map_or(painted, |m| m.map_rect(painted).0)) {
+        prepare_ahead(cx, id);
         return;
     }
 
@@ -331,6 +332,74 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
     if saved {
         canvas.restore();
     }
+}
+
+/// Caches the frame may still make ahead (`allow_ahead`).
+static AHEAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A row bound ahead still waits for its cache: another frame makes it (`ahead_waiting`).
+static AHEAD_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether rows bound ahead were left without their cache in the frame just painted.
+pub(crate) fn ahead_waiting() -> bool {
+    AHEAD_WAITING.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many caches of rows bound ahead of a list's viewport this frame may make: set by the
+/// frame before it paints, 0 when it has no time left.
+pub(crate) fn allow_ahead(count: u32) {
+    AHEAD.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A list row bound ahead of the viewport (`Items::arrange`) is out of view: its cache is made
+/// now, when the frame has time for it (`allow_ahead`), on a pixel of scratch surface, so the row
+/// comes on screen with its cache ready instead of recording it in the frame it enters (Flutter
+/// cacheExtent, RecyclerView prefetch). A row bound to another item since is made again.
+fn prepare_ahead(cx: &mut PaintCx, id: ControlId) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if cx.offthread || cx.target.is_some() {
+        return;
+    }
+    let node_of = |id: ControlId| cx.nodes.get(id.index as usize).and_then(|n| n.as_ref()).filter(|n| n.id == id);
+    let Some(node) = node_of(id) else { return };
+    let base = &node.base;
+    // A row of a list that prepares its rows ahead (`Items::prepares_ahead`).
+    let list = node.parent.and_then(node_of).and_then(|p| crate::control::part::<crate::controls::layout::SkiaLayout>(p.kind.as_deref()?));
+    if !list.and_then(|l| l.items.as_deref()).is_some_and(|items| items.prepares_ahead()) {
+        return;
+    }
+    let cached = matches!(base.p.use_cache.resolved(), CacheType::Image | CacheType::ImageComposite | CacheType::Operations);
+    let slot = &cx.render[id.index as usize];
+    let fresh = slot.cache.is_some() && slot.cache_epoch == base.content_epoch;
+    if base.context_index.is_none() || !cached || fresh {
+        return;
+    }
+    if AHEAD.load(Relaxed) == 0 {
+        AHEAD_WAITING.store(true, Relaxed);
+        return;
+    }
+    AHEAD.fetch_sub(1, Relaxed);
+    let rect = base.rect;
+    let Some(mut scratch) = cx.gpu.offscreen(1, 1) else { return };
+    let canvas = scratch.canvas();
+    canvas.translate((-rect.left, -rect.top));
+    let mut own = PaintCx {
+        canvas,
+        rect,
+        scale: cx.scale,
+        id,
+        fonts: cx.fonts,
+        nodes: cx.nodes,
+        animators: cx.animators,
+        render: &mut *cx.render,
+        drops: &mut *cx.drops,
+        gpu: &mut *cx.gpu,
+        bakes: &mut *cx.bakes,
+        offthread: false,
+        target: None,
+        playback_distorted: false,
+        image_blits: cx.image_blits,
+    };
+    render(&mut own, id);
 }
 
 /// Cache blit or live paint, then the post renderer effects: the part a transform or an opacity

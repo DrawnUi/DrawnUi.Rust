@@ -2758,6 +2758,7 @@ impl<S: 'static> Ui<S> {
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
         let full = content;
+        let synthetic = self.tree.synthetic_clock;
 
         let Tree { nodes, render, drops, animators, bakes, popups, .. } = &mut self.tree;
         let fonts = &self.fonts;
@@ -2779,13 +2780,22 @@ impl<S: 'static> Ui<S> {
             playback_distorted: false,
             image_blits: &image_blits,
         };
+        // Caches of list rows bound ahead (`paint::prepare_ahead`): one, while the frame is in
+        // the first half of its time (always under a synthetic clock, as the measuring budget).
+        let period = std::time::Duration::from_secs_f32(1.0 / crate::display_refresh_rate().max(1.0));
+        paint::allow_ahead(u32::from(synthetic || started.elapsed() < period / 2));
         paint::render(&mut cx, root);
+        paint::allow_ahead(0);
         // Popup windows drawn on the canvas, over everything.
         {
             for p in popups.iter().filter(|p| !p.in_window(self.popup_windows_on)) {
                 (cx.id, cx.rect) = (p.root, p.rect);
                 paint::render(&mut cx, p.root);
             }
+        }
+        // Rows bound ahead still without their cache: the next frame makes the next one.
+        if paint::ahead_waiting() {
+            self.tree.needs_frame = true;
         }
         // Shader files and textures paint found missing are fetched; arrived ones reach their effects.
         crate::effects::after_paint(&mut self.tree);

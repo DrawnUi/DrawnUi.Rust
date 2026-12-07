@@ -130,12 +130,15 @@ fn scrolled(host: &Headless<App>) -> f32 {
 fn rows(host: &Headless<App>) -> Vec<(usize, f32, f32)> {
     let tree = &host.ui.tree;
     let offset = tree.base(host.ui.state.scroll).unwrap().content_offset.y;
+    let shown = tree.find::<SkiaLayout>(host.ui.state.list).and_then(|l| l.visible_items());
+    // The rows on screen: rows bound ahead of the viewport have a cell too.
     let mut rows: Vec<(usize, f32, f32)> = tree
         .children(host.ui.state.list)
         .iter()
         .filter_map(|cell| tree.base(*cell))
         .filter(|base| base.p.is_visible)
         .filter_map(|base| Some((base.context_index?, base.rect.top + offset, base.rect.height())))
+        .filter(|(index, _, _)| shown.is_none_or(|(first, last)| (first..=last).contains(index)))
         .collect();
     rows.sort_by_key(|row| row.0);
     rows

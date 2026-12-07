@@ -112,18 +112,20 @@ pub fn scrolled<S>(host: &Headless<S>, viewport: Handle<Viewport>) -> f32 {
     -host.ui.tree.base(viewport).unwrap().content_offset.y
 }
 
-/// The rows that have a visible cell: (item index, top on screen relative to the viewport,
-/// height), top to bottom.
+/// The rows on screen: (item index, top on screen relative to the viewport, height), top to
+/// bottom. Rows bound ahead of the viewport have a cell too and are left out.
 pub fn rows<S>(host: &Headless<S>, viewport: Handle<Viewport>, list: Handle<SkiaLayout>) -> Vec<(usize, f32, f32)> {
     let tree = &host.ui.tree;
     let view = tree.base(viewport).unwrap();
     let offset = view.content_offset.y - view.rect.top;
+    let shown = tree.find::<SkiaLayout>(list).and_then(|l| l.visible_items());
     let mut rows: Vec<(usize, f32, f32)> = tree
         .children(list)
         .iter()
         .filter_map(|cell| tree.base(*cell))
         .filter(|base| base.p.is_visible)
         .filter_map(|base| Some((base.context_index?, base.rect.top + offset, base.rect.height())))
+        .filter(|(index, _, _)| shown.is_none_or(|(first, last)| (first..=last).contains(index)))
         .collect();
     rows.sort_by_key(|row| row.0);
     rows
