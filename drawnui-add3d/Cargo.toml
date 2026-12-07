@@ -31,6 +31,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
     "MTLDepthStencil", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass",
     "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes", "MTLArgument",
+    "MTLFunctionConstantValues", "MTLDataType",
 ] }
 
 # Vulkan on Android (its default GPU API): the device and queue Skia draws with, through ash.
