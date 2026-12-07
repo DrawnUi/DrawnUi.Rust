@@ -322,7 +322,8 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
             true => base.rect,
             false => grow(base.rect, &effects_margin(cx, id)),
         };
-        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, true);
+        // On whole pixels, as C# ClipSmart (ShouldClipAntialiased false for a rectangle).
+        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, false);
     }
 
     render_content(cx, id, base, offset);

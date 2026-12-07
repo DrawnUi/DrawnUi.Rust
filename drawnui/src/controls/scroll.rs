@@ -1775,7 +1775,10 @@ impl Control for SkiaScroll {
         let (content, header, footer) = (child(self.slots.content), child(self.slots.header), child(self.slots.footer));
         let order = if self.p.header_behind { [header, content, footer] } else { [content, footer, header] };
         cx.canvas.save();
-        cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, true);
+        // On whole pixels (C# ClipSmart, ShouldClipAntialiased false): content moving under an
+        // antialiased edge takes another GPU program for every kind of draw crossing it, compiled
+        // in the frame it first crosses (Mali: 11-17 ms in the first fling).
+        cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, false);
         for child in order.into_iter().flatten() {
             cx.paint_child(child);
         }
