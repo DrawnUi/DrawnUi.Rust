@@ -1983,18 +1983,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.free_retired(completed);
         context.poll();
         let shaders = &style.shaders;
-        context.request(shaders.slots);
         // Per material: its program's slots and cut, when not every surface takes the control's.
         let own = super::material_programs(items, shaders.slots);
-        for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-            context.request(key);
-        }
-        // Skinned meshes draw through the skinned variant of each program.
+        // Each program in the variants drawn (plain, skinned), reading the shadow maps drawn.
+        let maps = style.shadows.as_ref().filter(|s| !super::debug_flag("noshadow")).map_or(0, |s| s.casters.len().min(MAX_CASTERS) as u8);
         let any_skins = items.iter().any(|i| !i.scene.skins.is_empty());
-        if any_skins {
-            context.request(&shaders.slots.skinned(true));
-            for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-                context.request(&key.skinned(true));
+        let base_keys = [shaders.slots.variant(false, maps), shaders.slots.variant(true, maps)];
+        let own_keys: Vec<[Slots; 2]> = own.iter().flat_map(|(keys, _)| keys).map(|(k, _)| [k.variant(false, maps), k.variant(true, maps)]).collect();
+        for keys in std::iter::once(&base_keys).chain(&own_keys) {
+            context.request(&keys[0]);
+            if any_skins {
+                context.request(&keys[1]);
             }
         }
         for image in shaders.images.iter().map(|(_, i)| i).chain(items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref()))) {
@@ -2074,8 +2073,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
 
         // Objects whose programs are still being built are left out until they are.
         let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
-        let all_wait = building(shaders.slots);
-        let skin_wait = building(&shaders.slots.skinned(true));
+        let all_wait = building(&base_keys[0]);
+        let skin_wait = building(&base_keys[1]);
         let waiting: Vec<bool> = items
             .iter()
             .enumerate()
@@ -2083,7 +2082,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 let skins = !item.scene.skins.is_empty();
                 all_wait
                     || (skins && skin_wait)
-                    || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(k) || (skins && building(&k.skinned(true)))))
+                    || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
             })
             .collect();
         WAITING.set(waiting.contains(&true));
@@ -2234,18 +2233,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let Some(gpu_p) = gpu_p else { continue };
                         let material = prim.material.and_then(|i| scene.materials.get(i));
                         let changed = prim.material.and_then(|i| item.materials.get(i));
-                        let (key, cut) = match (&own, prim.material) {
-                            (Some((keys, starts)), Some(i)) => keys.get(starts[n] + i).map_or((shaders.slots, 0.0), |(k, c)| (k, *c)),
-                            _ => (shaders.slots, 0.0),
+                        let (keys, cut) = match (&own, prim.material) {
+                            (Some((keys, starts)), Some(i)) => keys.get(starts[n] + i).map_or((&base_keys, 0.0), |(_, c)| (&own_keys[starts[n] + i], *c)),
+                            _ => (&base_keys, 0.0),
                         };
+                        let key = &keys[(skin.is_some() && !prim.joints.is_empty()) as usize];
                         // A cutting program that did not compile: the surface draws uncut.
-                        let skinned_key;
-                        let key = if skin.is_some() && !prim.joints.is_empty() {
-                            skinned_key = key.skinned(true);
-                            &skinned_key
-                        } else {
-                            key
-                        };
                         let Some(program) = program_of(key).or_else(|| program_of(&key.cut(false))) else { continue };
                         let blend = material.is_some_and(|m| m.blend) || program.blend;
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {

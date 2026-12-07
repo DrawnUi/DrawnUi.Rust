@@ -1,5 +1,15 @@
 
+// How many shadow maps a surface reads: fixed per program (`DUI_SHADOWS`, 0 when not defined), so
+// a program reading none or one keeps the registers the second would take; a uniform where the
+// program is shared by every count (the shadow floor).
+#ifdef DUI_SHADOW_COUNT_UNIFORM
 uniform int u_shadow_count;
+#else
+#ifndef DUI_SHADOWS
+#define DUI_SHADOWS 0
+#endif
+const int u_shadow_count = DUI_SHADOWS;
+#endif
 uniform highp mat4 u_shadow_vp[2];
 uniform int u_shadow_light[2];
 uniform highp float u_shadow_bias[2];

@@ -255,6 +255,15 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
     }
 }
 
+/// How many shadow maps `shadows` makes for these lights: the program variant surfaces read.
+pub(super) fn shadow_maps(lights: &[drawnui::lights::Light]) -> u8 {
+    use drawnui::lights::Light;
+    if lights.is_empty() {
+        return 1;
+    }
+    lights.iter().any(|l| matches!(l, Light::Directional { .. })) as u8 + lights.iter().any(|l| matches!(l, Light::Spot { .. })) as u8
+}
+
 /// The look's own key light, toward it, in world space (the GL program's `u_light`).
 pub(super) const OWN_LIGHT: [f32; 3] = [0.4, 0.8, 0.6];
 
@@ -1093,6 +1102,7 @@ uniform float u_ground;
 layout(location=0) out vec4 o_color;
 // With motion blur: nothing (alpha 0 under its blending), the floor keeps what is under it.
 layout(location=1) out vec4 o_velocity;
+#define DUI_SHADOW_COUNT_UNIFORM
 ", include_str!("../shaders/shadow.glsl"), "
 void main() {
     o_velocity = vec4(0.0);
@@ -2162,6 +2172,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let mut decls = Vec::new();
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
+        // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
+        let fs = match slots.4 {
+            0 => fs,
+            n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
+        };
         (vs, fs, decls)
     }
 
@@ -2993,19 +3008,18 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let epoch = gpu.epoch();
         // Per material: its program's slots and cut, when not every surface takes the control's.
         let own = super::material_programs(items, style.shaders.slots);
+        // The shadow maps surfaces read: their programs' variant (`shaders/shadow.glsl`).
+        let maps = style.shadows.as_ref().map_or(0, |s| s.casters.len().min(2) as u8);
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
             poll_building(context, epoch);
             let slots = style.shaders.slots;
-            request_slots(gpu, context, slots);
-            for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-                request_slots(gpu, context, key);
-            }
-            // Skinned meshes draw through the skinned variant of each program.
-            if items.iter().any(|i| !i.scene.skins.is_empty()) {
-                request_slots(gpu, context, &slots.skinned(true));
+            // Each program in the variants drawn: skinned meshes, the shadow maps read.
+            let skins: &[bool] = if items.iter().any(|i| !i.scene.skins.is_empty()) { &[false, true] } else { &[false] };
+            for &skinned in skins {
+                request_slots(gpu, context, &slots.variant(skinned, maps));
                 for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-                    request_slots(gpu, context, &key.skinned(true));
+                    request_slots(gpu, context, &key.variant(skinned, maps));
                 }
             }
             for (_, image) in style.shaders.images {
@@ -3053,12 +3067,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let picks = std::cell::RefCell::new(super::LightPicks::default());
             let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
-            let skinned_base = shaders.slots.skinned(true);
-            let base = (slotted(shaders.slots), slotted(&skinned_base));
+            let base = (slotted(&shaders.slots.variant(false, maps)), slotted(&shaders.slots.variant(true, maps)));
             // Objects whose programs the worker is still building are left out until they are.
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
-            let all_wait = building(shaders.slots);
-            let skin_wait = building(&skinned_base);
+            let all_wait = building(&shaders.slots.variant(false, maps));
+            let skin_wait = building(&shaders.slots.variant(true, maps));
             let waiting: Vec<bool> = items
                 .iter()
                 .enumerate()
@@ -3067,7 +3080,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     all_wait
                         || (skins && skin_wait)
                         || own.as_ref().is_some_and(|(keys, starts)| {
-                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| (!k.is_empty() && building(k)) || (skins && building(&k.skinned(true))))
+                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(&k.variant(false, maps)) || (skins && building(&k.variant(true, maps))))
                         })
                 })
                 .collect();
@@ -3079,14 +3092,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let programs: Vec<(Option<&SlotProgram>, Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
                 keys.iter()
                     .map(|(k, cut)| {
-                        let plain = if k.is_empty() { None } else if k == shaders.slots { base.0 } else { slotted(k) };
-                        (plain, if any_skins { slotted(&k.skinned(true)) } else { None }, *cut)
+                        (slotted(&k.variant(false, maps)), if any_skins { slotted(&k.variant(true, maps)) } else { None }, *cut)
                     })
                     .collect()
             });
             let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
-            let slotted_draw = base.0.is_some() || programs.iter().any(|p| p.0.is_some());
+            let slotted_draw = !shaders.slots.is_empty() || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| !k.is_empty()));
             // The children's images on units 1..; a child without one reads the unit after them (empty).
             let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
             // SAFETY: as `shader`. Skia's GL state is reset below.
@@ -3768,6 +3780,8 @@ mod vk_tests {
             slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true),
             slots(&[], false).skinned(true),
             slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true).skinned(true),
+            slots(&[], false).variant(false, 1),
+            slots(&[(Slot::Glow, glow)], true).variant(true, 2),
         ];
         for s in &sets {
             let (vs, fs, _) = super::gl::slot_texts(s);

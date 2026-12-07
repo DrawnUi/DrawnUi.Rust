@@ -34,7 +34,7 @@ pub(super) struct MaterialOverride {
 impl MaterialOverride {
     /// The slots this material draws with: its own over the control's, or its own alone.
     pub(super) fn slots_over(&self, control: &super::shaders::Slots) -> super::shaders::Slots {
-        if self.own_slots { super::shaders::Slots(self.shaders.0.clone(), control.1, control.2, control.3) } else { control.with(&self.shaders) }
+        if self.own_slots { super::shaders::Slots(self.shaders.0.clone(), control.1, control.2, control.3, control.4) } else { control.with(&self.shaders) }
     }
 }
 

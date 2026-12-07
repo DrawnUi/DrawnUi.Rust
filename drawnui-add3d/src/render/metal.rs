@@ -2018,7 +2018,7 @@ mod tests {
         let alpha = "uniform float iTime;\nuniform float2 iResolution;\n\
              half4 main(float2 fragCoord) { return half4(fract(fragCoord.y / iResolution.y * 8.0 + iTime) < 0.35 ? 0.0 : 1.0); }";
         // Glow, Color, Normal, Movement, Alpha, and the app's lights on.
-        Slots([Some(glow.into()), Some(color.into()), Some(normal.into()), Some(movement.into()), Some(alpha.into())], true, false, false)
+        Slots([Some(glow.into()), Some(color.into()), Some(normal.into()), Some(movement.into()), Some(alpha.into())], true, false, false, 0)
     }
 
     /// The MSL the slots make compiles on this machine's device, which is the only real check that
@@ -2036,7 +2036,7 @@ mod tests {
                 panic!("{what} did not compile as MSL:\n{log}\n{listing}");
             }
         }
-        for (what, slots) in [("every slot and the lights", demo_slots()), ("the lights alone", Slots(Default::default(), true, false, false))] {
+        for (what, slots) in [("every slot and the lights", demo_slots()), ("the lights alone", Slots(Default::default(), true, false, false, 0))] {
             let (source, layout) = slot_sources(&slots);
             if let Err(log) = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None).map_err(|e| e.localizedDescription().to_string()) {
                 // The numbered source makes the compiler's line numbers readable.
@@ -2113,7 +2113,7 @@ mod tests {
     #[test]
     fn a_broken_slot_reports_the_compiler() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
-        let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false, false, false);
+        let slots = Slots([Some("half4 main(float2 p) { return nonsense(p); }".into()), None, None, None, None], false, false, false, 0);
         // The way the worker builds one: the MSL first, then the compile.
         let error = Pipelines::new(&device, &slot_sources(&slots).0).err().expect("the slot does not compile");
         assert!(error.contains("nonsense"), "{error}");

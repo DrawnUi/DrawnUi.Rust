@@ -501,7 +501,8 @@ impl Control for SkiaScene3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        self.shaders.set_skinned(self.models.iter().any(|m| !m.scene.skins.is_empty()));
+        let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
+        self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps);
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();

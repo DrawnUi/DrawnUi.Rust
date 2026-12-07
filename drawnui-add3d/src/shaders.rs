@@ -31,9 +31,10 @@ impl Slot {
 
 /// The SkSL text of each slot (`None` = the plain surface for that slot), whether the surfaces
 /// are lit by the app's lights (`set_lights`), whether they cut (`cut`) and whether their meshes
-/// are skinned (`skinned`: its own program, so meshes without joints never pay for them).
+/// are skinned (`skinned`: its own program, so meshes without joints never pay for them) and how
+/// many shadow maps they read (`shadows`, 0 to 2, fixed per program for the same reason).
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool, pub(super) bool);
+pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool, pub(super) bool, pub(super) u8);
 
 impl Slots {
     pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
@@ -41,18 +42,23 @@ impl Slots {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none) && !self.1 && !self.2 && !self.3
+        self.0.iter().all(Option::is_none) && !self.1 && !self.2 && !self.3 && self.4 == 0
     }
 
     /// These slots in the program that cuts surfaces away (`discard` under `u_cut`), or the one
     /// that never does (see `render::cut_of`).
     pub(super) fn cut(&self, on: bool) -> Slots {
-        Slots(self.0.clone(), self.1, on, self.3)
+        Slots(self.0.clone(), self.1, on, self.3, self.4)
     }
 
     /// These slots in the program for skinned meshes (`DUI_SKINNED`), or for meshes without joints.
     pub(super) fn skinned(&self, on: bool) -> Slots {
-        Slots(self.0.clone(), self.1, self.2, on)
+        Slots(self.0.clone(), self.1, self.2, on, self.4)
+    }
+
+    /// These slots in the program variant for skinned meshes or not, reading `shadows` maps.
+    pub(super) fn variant(&self, skinned: bool, shadows: u8) -> Slots {
+        Slots(self.0.clone(), self.1, self.2, skinned, shadows)
     }
 
     /// These slots with the ones `over` sets in their place (a material's over its model's).
@@ -60,7 +66,7 @@ impl Slots {
         if over.is_empty() {
             return self.clone();
         }
-        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2, self.3)
+        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2, self.3, self.4)
     }
 
     /// A slot reads `iTime`: the surface moves with time.
@@ -87,8 +93,10 @@ pub(super) struct ShaderState {
     error: OnceCell<String>,
     /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
     ready: Cell<bool>,
-    /// A model drawn has skinned meshes: their programs (`Slots::skinned`) are built ahead too.
+    /// A model drawn has skinned meshes, and the shadow maps surfaces read: the program variants
+    /// they need (`Slots::variant`) are built ahead with the others.
     skinned: bool,
+    shadow_maps: u8,
 }
 
 impl Default for ShaderState {
@@ -103,6 +111,7 @@ impl Default for ShaderState {
             error: OnceCell::new(),
             ready: Cell::new(false),
             skinned: false,
+            shadow_maps: 0,
         }
     }
 }
@@ -119,10 +128,11 @@ impl ShaderState {
         self.ready.set(false);
     }
 
-    /// Whether a model drawn has skinned meshes; their programs are built ahead once it has.
-    pub(super) fn set_skinned(&mut self, on: bool) {
-        if on != self.skinned {
-            self.skinned = on;
+    /// Whether a model drawn has skinned meshes, and how many shadow maps its surfaces read
+    /// (`render::shadow_maps`): the program variants they need are built ahead.
+    pub(super) fn set_variants(&mut self, skinned: bool, shadow_maps: u8) {
+        if (skinned, shadow_maps) != (self.skinned, self.shadow_maps) {
+            (self.skinned, self.shadow_maps) = (skinned, shadow_maps);
             self.changed();
         }
     }
@@ -177,12 +187,18 @@ impl ShaderState {
                 all.push((slots, Some(label)));
             }
         }
-        // Skinned meshes draw through their own variant of each program (the plain one included).
-        if self.skinned {
-            let skinned: Vec<_> = std::iter::once((Slots::default(), None)).chain(all.iter().cloned()).map(|(s, l)| (s.skinned(true), l)).collect();
-            all.extend(skinned);
+        // Each in the variants drawn: skinned meshes, the shadow maps read (the plain program too).
+        let skins: &[bool] = if self.skinned { &[false, true] } else { &[false] };
+        let mut variants: Vec<(Slots, Option<String>)> = Vec::new();
+        for (s, label) in std::iter::once((Slots::default(), None)).chain(all) {
+            for &skinned in skins {
+                let v = s.variant(skinned, self.shadow_maps);
+                if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
+                    variants.push((v, label.clone()));
+                }
+            }
         }
-        all
+        variants
     }
 
     pub(super) fn animates<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
@@ -206,7 +222,7 @@ impl ShaderState {
 
     /// Slots or lights on the control or a material: its programs are watched for after frames.
     pub(super) fn in_use<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
-        !self.slots.is_empty() || (self.skinned && !self.ready.get()) || materials.any(|m| !m.shaders.is_empty())
+        !self.slots.is_empty() || ((self.skinned || self.shadow_maps > 0) && !self.ready.get()) || materials.any(|m| !m.shaders.is_empty())
     }
 
     /// Every program not built yet is built now; true when one was.
