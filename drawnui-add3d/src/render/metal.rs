@@ -263,6 +263,37 @@ fragment FsOut ground_fs(GroundOut in [[stage_in]],
     return out;
 }
 
+/// Blob shadows (`Blobs`): each corner places itself on the ground and gives its disc's darkness.
+struct BlobOut {
+    float4 position [[position]];
+    float2 d;
+    float dark;
+};
+
+vertex BlobOut blob_vs(uint vid [[vertex_id]],
+                       const device packed_float3* corners [[buffer(0)]],
+                       constant float& z [[buffer(5)]],
+                       constant Frame& f [[buffer(6)]],
+                       constant float4x4& to_world [[buffer(7)]]) {
+    float3 a = float3(corners[vid]);
+    float c = floor(a.z);
+    BlobOut out;
+    out.d = float2(fmod(c, 2.0) * 2.0 - 1.0, step(1.5, c) * 2.0 - 1.0);
+    out.dark = fract(a.z) / 0.999;
+    float4 p = f.view_proj * (to_world * float4(a.xy, z, 1.0));
+    p.z = 0.5 * (p.z + p.w);
+    out.position = p;
+    return out;
+}
+
+fragment FsOut blob_fs(BlobOut in [[stage_in]]) {
+    float k = 1.0 - smoothstep(0.4, 1.0, length(in.d));
+    FsOut out;
+    out.color = float4(0.0, 0.0, 0.0, k * in.dark);
+    if (dui_velocity) { out.velocity = float4(0.0); }
+    return out;
+}
+
 //DUI_SLOTS
 
 vertex VOut vs(uint vid [[vertex_id]],
@@ -701,8 +732,9 @@ struct Program {
     /// The most samples a pixel this device has (1 = no multisampling).
     max: usize,
     pipelines: Pipelines,
-    /// The shadow floor's pipeline (blended, no depth writes) per sample count.
+    /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count.
     ground: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
+    blob: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -823,22 +855,32 @@ impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| eprintln!("SkiaModel3D shader: {e}")).ok()?;
-        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()) })
+        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()) })
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
     fn ground(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        if let Some(p) = self.ground.borrow().get(&(samples, hdr, velocity)) {
+        self.floor(&self.ground, "ground", samples, hdr, velocity)
+    }
+
+    /// The blob shadows' pipeline, as the floor's.
+    fn blob(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
+        self.floor(&self.blob, "blob", samples, hdr, velocity)
+    }
+
+    /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
+    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
+        if let Some(p) = made_ones.borrow().get(&(samples, hdr, velocity)) {
             return p.clone();
         }
         let library = &self.pipelines.library;
         let made = (|| {
-            let vs = library.newFunctionWithName(&NSString::from_str("ground_vs"))?;
+            let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
             let constants = MTLFunctionConstantValues::new();
             let on = velocity;
             // SAFETY: one bool at index 0, as the shader declares it.
             unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&on).cast(), MTLDataType::Bool, 0) };
-            let fs = library.newFunctionWithName_constantValues_error(&NSString::from_str("ground_fs"), &constants).ok()?;
+            let fs = library.newFunctionWithName_constantValues_error(&NSString::from_str(&format!("{name}_fs")), &constants).ok()?;
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             d.setFragmentFunction(Some(&fs));
@@ -856,9 +898,9 @@ impl Program {
             color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
-            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D ground: {}", e.localizedDescription())).ok()
+            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
         })();
-        self.ground.borrow_mut().insert((samples, hdr, velocity), made.clone());
+        made_ones.borrow_mut().insert((samples, hdr, velocity), made.clone());
         made
     }
 }
@@ -1732,8 +1774,8 @@ impl<'a> Pass<'a> {
                 if self.waiting.get(n).copied().unwrap_or(false) {
                     continue;
                 }
-                // Snow and rain are never picked: a tap goes through them.
-                if pick > 0 && item.key == crate::PARTICLES {
+                // Snow and rain are never picked: a tap goes through them. A blob caster draws no map.
+                if (pick > 0 && item.key == crate::PARTICLES) || (pick == 3 && !item.casts) {
                     continue;
                 }
                 let scene = item.scene;
@@ -2105,6 +2147,25 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 encoder.setFragmentTexture_atIndex(Some(map_or_blank(1)), SHADOW_TEXTURE + 1);
                 encoder.setFragmentSamplerState_atIndex(Some(&context.shadow_sampler), SHADOW_SAMPLER);
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+            }
+        }
+        // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
+        // ponytail: a new buffer per frame (a few KB per hundred blobs); a reused ring if it shows in profiles.
+        if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty())
+            && let Some(pipeline) = context.program.blob(samples.max(1), hdr, velocity)
+            && let Some(strip) = buffer(&context.program.device, bytes(&b.strip))
+        {
+            encoder.setRenderPipelineState(&pipeline);
+            encoder.setDepthStencilState(Some(&context.depth[1]));
+            encoder.setCullMode(MTLCullMode::None);
+            let to_world = b.ground_to_world.to_cols_array();
+            set_bytes(&encoder, &b.z, 5, false);
+            set_bytes(&encoder, &frame, 6, false);
+            set_bytes(&encoder, &to_world, 7, false);
+            // SAFETY: the buffer outlives the encoder (the command buffer keeps it); indices match `blob_vs`.
+            unsafe {
+                encoder.setVertexBuffer_offset_atIndex(Some(&strip), 0, 0);
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, b.strip.len() / 3);
             }
         }
         encoder.endEncoding();
