@@ -348,6 +348,14 @@ pub enum SystemTheme {
     Dark,
 }
 
+/// The GPU warm-up of the first screen (`Ui::draw`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Warm {
+    Waiting,
+    Due,
+    Done,
+}
+
 pub struct Ui<S: 'static> {
     pub tree: Tree,
     pub state: S,
@@ -377,6 +385,8 @@ pub struct Ui<S: 'static> {
     font_urls: Vec<(String, String, i32, bool, bool)>,
     /// Registered fonts the host has not delivered yet. Nothing is laid out before they arrive.
     fonts_pending: usize,
+    /// The GPU warm-up of the first screen (see `draw`).
+    warm: Warm,
     scale: f32,
     fps: Fps,
     /// DrawnUI `Super.InsetsChanged`: the host reported another safe area.
@@ -588,6 +598,7 @@ impl<S: 'static> Ui<S> {
             state_dirty: true,
             font_urls: Vec::new(),
             fonts_pending: 0,
+            warm: Warm::Waiting,
             scale: 1.0,
             fps: Fps::default(),
             insets_handler: None,
@@ -2705,6 +2716,45 @@ impl<S: 'static> Ui<S> {
             self.tree.gpu_epoch = gpu.epoch();
             paint::gpu_changed(&mut self.tree);
         }
+        // GPU warm-up (games compile their shaders while loading): the screen at rest is drawn
+        // where it was recorded, and a shader draw (a gradient, an image) moved for the first time,
+        // by a scroll, needs another GPU program, which the driver compiles in that frame (Mali:
+        // 8 to 12 ms, a dropped frame on the first fling). Once, when the first screen settled, it
+        // is drawn moved by a pixel under this frame and submitted, so the programs exist before
+        // the first scroll; the frame drawn over it covers every pixel.
+        if self.warm == Warm::Due
+            && laid_out
+            && let Some(root) = self.tree.root
+        {
+            self.warm = Warm::Done;
+            let Tree { nodes, render, drops, animators, bakes, .. } = &mut self.tree;
+            let image_blits = std::cell::Cell::new(0);
+            canvas.save();
+            canvas.translate((0.0, 1.0));
+            let mut cx = PaintCx {
+                canvas,
+                rect: content,
+                scale,
+                id: root,
+                fonts: &self.fonts,
+                nodes,
+                animators,
+                render,
+                drops,
+                gpu,
+                bakes,
+                offthread: false,
+                target: None,
+                playback_distorted: false,
+                image_blits: &image_blits,
+            };
+            paint::render(&mut cx, root);
+            canvas.restore();
+            // Submitted now: the full clear below drops the draws queued before it.
+            if let Some(mut context) = canvas.direct_context() {
+                context.flush_and_submit();
+            }
+        }
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
         let full = content;
@@ -4501,7 +4551,13 @@ impl<S: 'static> App for Ui<S> {
             frame.host.popup_windows.extend(self.popup_window_requests(frame.scale));
         }
         frame.host.wake_ms = self.wake_at();
-        self.needs_frame()
+        let more = self.needs_frame();
+        // The first screen settled: one more frame, with the GPU warm-up (`draw`). GPU canvases only.
+        if !more && self.warm == Warm::Waiting && self.fonts_pending == 0 && self.tree.root.is_some() {
+            self.warm = if frame.gpu.backend().is_some() { Warm::Due } else { Warm::Done };
+            return self.warm == Warm::Due;
+        }
+        more
     }
 
     fn popup_window_placed(&mut self, id: u32, width: f32, height: f32, scale: f32, offset: Point) {
