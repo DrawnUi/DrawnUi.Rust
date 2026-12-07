@@ -208,7 +208,9 @@ impl Program {
 
     /// The GL program `vs` + `fs` on the device, its pipelines made as they are asked for.
     fn compile(dev: &Dev, vs: &str, fs: &str, blend: bool) -> Result<Program, String> {
-        let t = vk_glsl::translate_cached(vs, fs, cache_dir())?;
+        // `mediump` flag: fragments GL ES declares mediump run at RelaxedPrecision, as on GL.
+        let relaxed = super::debug_flag("mediump") && fs.contains("precision mediump float;");
+        let t = vk_glsl::translate_cached(vs, fs, cache_dir(), relaxed)?;
         if t.blocks[VS_BLOCK].size as u64 > BLOCK_RANGE || t.blocks[FS_BLOCK].size as u64 > BLOCK_RANGE {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
         }

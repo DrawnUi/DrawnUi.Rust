@@ -437,16 +437,67 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
 
 /// `translate`, kept in `dir` by a hash of the texts and of this translator: a second launch reads
 /// the program instead of compiling it. `None` = no cache. A file that does not read back is
-/// compiled again and written over.
-pub(super) fn translate_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<Translated, String> {
-    let Some(dir) = dir else { return translate(vs, fs) };
-    let path = dir.join(format!("{}.spv", cache_name(vs, fs)));
+/// compiled again and written over. `relaxed`: the fragment stage's floats at `RelaxedPrecision`
+/// (GL ES mediump, which naga drops: see `relax`).
+pub(super) fn translate_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>, relaxed: bool) -> Result<Translated, String> {
+    let built = || {
+        translate(vs, fs).map(|mut t| {
+            if relaxed {
+                t.fs = relax(&t.fs);
+            }
+            t
+        })
+    };
+    let Some(dir) = dir else { return built() };
+    let path = dir.join(format!("{}{}.spv", cache_name(vs, fs), if relaxed { "r" } else { "" }));
     if let Some(t) = std::fs::read(&path).ok().and_then(|b| Translated::decode(&b)) {
         return Ok(t);
     }
-    let t = translate(vs, fs)?;
+    let t = built()?;
     write_file(&path, &t.encode());
     Ok(t)
+}
+
+/// SPIR-V `spv` with every 32-bit float value its functions compute (loads, arithmetic, built-ins,
+/// texture reads, composites) decorated `RelaxedPrecision`: GPUs with half-float ALUs (Mali, Adreno)
+/// may then compute them at 16 bits, as GL ES mediump. The decorations go before the first type.
+pub(super) fn relax(spv: &[u32]) -> Vec<u32> {
+    // Opcodes whose words are (result type, result id, ...) and that compute a value.
+    const VALUES: &[u32] = &[
+        12, 57, 61, 79, 80, 81, 84, 87, 88, 111, 112, 127, 129, 131, 133, 136, 140, 141, 142, 143, 144, 145, 146, 148, 169, 207, 208, 209, 245,
+    ];
+    let mut floats = HashSet::new();
+    let (mut at, mut first_type, mut ids) = (5, None, Vec::new());
+    while at < spv.len() {
+        let (count, op) = ((spv[at] >> 16) as usize, spv[at] & 0xffff);
+        if count == 0 || at + count > spv.len() {
+            return spv.to_vec();
+        }
+        let w = &spv[at..at + count];
+        if (19..=39).contains(&op) && first_type.is_none() {
+            first_type = Some(at);
+        }
+        match op {
+            22 if w[2] == 32 => {
+                floats.insert(w[1]);
+            }
+            23 | 24 if floats.contains(&w[2]) => {
+                floats.insert(w[1]);
+            }
+            _ if count >= 3 && VALUES.contains(&op) && floats.contains(&w[1]) => ids.push(w[2]),
+            _ => {}
+        }
+        at += count;
+    }
+    let Some(first_type) = first_type else { return spv.to_vec() };
+    let mut out = Vec::with_capacity(spv.len() + ids.len() * 3);
+    out.extend_from_slice(&spv[..first_type]);
+    for id in ids {
+        // OpDecorate %id RelaxedPrecision
+        out.extend([3 << 16 | 71, id, 0]);
+    }
+    out.extend_from_slice(&spv[first_type..]);
+    out
 }
 
 /// A cached program's file name: a hash of the texts and of whatever changes the output (this file,
@@ -625,10 +676,10 @@ const int n = DUI_SHADOWS;
     fn a_cached_program_reads_back_as_compiled() {
         let (vs, fs, _) = super::super::gl::slot_texts(&Default::default());
         let dir = std::env::temp_dir().join(format!("add3d-vk-test-{}", std::process::id()));
-        let first = translate_cached(&vs, &fs, Some(&dir)).expect("compiles");
+        let first = translate_cached(&vs, &fs, Some(&dir), false).expect("compiles");
         let files: Vec<_> = std::fs::read_dir(&dir).expect("written").collect();
         assert_eq!(files.len(), 1);
-        let second = translate_cached(&vs, &fs, Some(&dir)).expect("reads back");
+        let second = translate_cached(&vs, &fs, Some(&dir), false).expect("reads back");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((first.vs, first.fs, first.textures), (second.vs, second.fs, second.textures));
         for (a, b) in first.blocks.iter().zip(&second.blocks) {
@@ -668,6 +719,19 @@ const int n = DUI_SHADOWS;
         let fs = "#version 300 es\nprecision mediump float;\nin vec3 v_a;\nin vec2 v_b;\nuniform highp sampler2D u_tex;\nuniform vec4 u_color[2];\nout vec4 o_color;\nvoid main() { o_color = texture(u_tex, v_b) * u_color[1] + vec4(v_a, 0.0); }";
         let t = translate(vs, fs).expect("compiles");
         assert!(t.vs.len() > 10 && t.fs.len() > 10);
+        // mediump: the fragment values decorated RelaxedPrecision, every instruction still whole.
+        let r = relax(&t.fs);
+        let decorations = (r.len() - t.fs.len()) / 3;
+        assert!(decorations >= 4, "{decorations}");
+        let (mut at, mut relaxed) = (5, 0);
+        while at < r.len() {
+            let (count, op) = ((r[at] >> 16) as usize, r[at] & 0xffff);
+            assert!(count > 0 && at + count <= r.len());
+            relaxed += usize::from(op == 71 && count == 3 && r[at + 2] == 0);
+            at += count;
+        }
+        assert_eq!(at, r.len());
+        assert_eq!(relaxed, decorations);
         assert_eq!(t.textures, vec![Tex { name: "u_tex".into(), binding: 0, shadow: false }]);
         assert_eq!(t.blocks[VS_BLOCK].get("u_m").map(|m| (m.offset, m.columns)), Some((0, 4)));
         assert!(t.blocks[VS_BLOCK].get("u_on").is_some_and(|m| m.int && m.offset == 64));

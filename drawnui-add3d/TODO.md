@@ -13,8 +13,8 @@ Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step
    only if GL stays a phone path.
 4. Shadow taps: flag `taps4` (4 compared taps over the 16-tap footprint). Blob shadows for small
    casters: per-object option, after the numbers.
-5. Precision: flag `mediump` works on GL ES only. Vulkan drops precision qualifiers (vk_glsl), so
-   mediump on Vulkan needs RelaxedPrecision decorations in the SPIR-V (or f16 types). Light cap
+5. Precision: flag `mediump`: GL ES keeps the surfaces' mediump; Vulkan decorates the fragment
+   values RelaxedPrecision (`vk_glsl::relax`, spirv-val clean on every surface variant). Light cap
    and a far-object cheap variant after the numbers.
 6. Post off or cheap on the tier (bloom, motion blur).
 
