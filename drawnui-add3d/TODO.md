@@ -23,4 +23,7 @@ before/after captures. Names into drawnui-cross.
 
 ## Other
 
-- GL has no `noshadow` flag (Vulkan only): a GL measurement with it is void.
+- Shadow map size follows the control's pixels (max side x 1.5, next power of two, 512 to 2048):
+  the phone's Crowd view takes 2048. Arm advises 512 to 1024 on phones; pixel_ratio lowers it too.
+- R11G11B10F has no alpha: the 3D frame is composited over the app's 2D background, so it fits
+  only scenes that cover the whole frame (sky or environment behind). Not a general tier step.

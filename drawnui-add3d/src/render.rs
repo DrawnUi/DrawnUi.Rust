@@ -207,7 +207,7 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
     let (lo, hi) = bounds;
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-4);
-    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, 2048);
+    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, if debug_flag("map1024") { 1024 } else { 2048 });
     let bias = |extent: f32| extent / map as f32 * 1.5;
     let up = |d: Vec3| if d.z.abs() < 0.95 { Vec3::Z } else { Vec3::Y };
     let sun = |to_light: Vec3, light: i32| {
@@ -578,7 +578,7 @@ pub(super) fn gpu_times_on() -> bool {
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
 /// multisampling, `msaa4` = 4x even in HDR (Vulkan), `noaa` = no FXAA in the last pass, `noshadow` =
-/// no shadows, `taps4` = 4 shadow taps instead of 16, `mediump` = surface fragments at GL ES mediump (GL only), `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
+/// no shadows, `taps4` = 4 shadow taps instead of 16, `map1024` = shadow maps at most 1024 px, `mediump` = surface fragments at GL ES mediump (GL only), `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();

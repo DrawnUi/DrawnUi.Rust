@@ -1174,7 +1174,7 @@ impl SkiaModel3D {
         let pick = self.picks.next((w, h));
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
-        let shadows = self.shadows.on.then(|| {
+        let shadows = (self.shadows.on && !render::debug_flag("noshadow")).then(|| {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
         });

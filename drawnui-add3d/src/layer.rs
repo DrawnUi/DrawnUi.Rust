@@ -352,6 +352,9 @@ impl SkiaScene3D {
     /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`
     /// without objects.
     fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
+        if render::debug_flag("noshadow") {
+            return None;
+        }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (_, o) in objects {
             let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
