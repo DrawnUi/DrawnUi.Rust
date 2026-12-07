@@ -28,9 +28,9 @@ written for the version before it. Commits in parentheses.
   direction of the scroll, so their pictures are ready when the rows come into view.
 - Smoother first scroll: once the first screen is ready, the GPU programs a scroll needs are made
   ahead of time (3c1644a).
-- A scroll's viewport and controls clipped to their bounds cut on whole pixels, as in DrawnUI for
-  .NET, which keeps the GPU work for content moving under them the same from the first frame
-  (fb0cba7).
+- A scroll's viewport and controls clipped to their bounds cut on whole pixels on a screen that
+  moves or scales, which keeps the GPU work for content moving under them the same from the first
+  frame; turned, skewed or in perspective they keep a smooth edge.
 - During a fast fling, pictures already on the device (app files, the disk cache) load at once;
   only web downloads wait until the fling slows.
 - Less memory on phones: picture and GPU caches sized to the device (Android: decoded pictures in
