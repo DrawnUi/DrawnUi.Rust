@@ -15,8 +15,12 @@ Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step
    casters: per-object option, after the numbers.
 5. Precision: flag `mediump`: GL ES keeps the surfaces' mediump; Vulkan decorates the fragment
    values RelaxedPrecision (`vk_glsl::relax`, spirv-val clean on every surface variant). Light cap
-   and a far-object cheap variant after the numbers.
-6. Post off or cheap on the tier (bloom, motion blur).
+   and a far-object cheap variant: not built. Crowd sets no lights (the default light only) and
+   its barrels sit at one distance from the camera, so neither changes Crowd's frame; build them
+   when a scene with many lights or a deep view (City) is the target.
+6. Post off or cheap on the tier (bloom, motion blur): Crowd has no post; same as above, for City.
+7. Blob shadows (47b055d, abe403a, Metal ac0bcaf): `blob_shadows` / `set_blob_shadow`; measured
+   with flags `blob13` (1.3x discs) against 1.6x in `phone_lod.sh tier`.
 
 Then: one `quality` switch with the steps that pay, default on phones only after Nick sees the
 before/after captures. Names into drawnui-cross.
