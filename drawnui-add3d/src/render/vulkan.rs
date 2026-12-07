@@ -108,6 +108,9 @@ struct Primitive {
     vertices: [Buffer; STREAMS],
     indices: Buffer,
     count: u32,
+    /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
+    /// the first time one is drawn (`None`: could not be).
+    lods: std::cell::OnceCell<Option<(Buffer, Vec<(u32, u32)>)>>,
 }
 
 /// One model on the GPU: per mesh its primitives; its textures (index = the scene's image).
@@ -830,7 +833,7 @@ impl Context {
                             self.buffer_with(vertex, bytes(&outline))?,
                             self.buffer_with(vertex, &tangents)?,
                         ];
-                        Some(Primitive { vertices, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32 })
+                        Some(Primitive { vertices, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
                     })
                     .collect()
             })
@@ -1660,6 +1663,9 @@ impl Drop for Context {
                         self.free_buffer(b);
                     }
                     self.free_buffer(&p.indices);
+                    if let Some(Some((b, _))) = p.lods.get() {
+                        self.free_buffer(b);
+                    }
                 }
                 for t in model.textures.iter().flatten() {
                     self.free_image(t);
@@ -1789,6 +1795,8 @@ struct InstanceKey {
     mouse: [u32; 4],
     /// The field space's turn (its place goes per object).
     field: [u32; 12],
+    /// Its level of detail's first index.
+    lod: u32,
 }
 
 /// One pass of a draw: into the frame (`map` = None) or into the shadow map of caster `map`.
@@ -1819,6 +1827,8 @@ struct Draw<'a> {
     corners: u32,
     /// Its objects' rows (`INSTANCE_STRIDE` each): their offset in the slot's buffer and count.
     instances: (u32, u32),
+    /// The indices it draws (its level of detail's): buffer, first index, count.
+    indices: (vk::Buffer, u32, u32),
 }
 
 /// One bloom pass: its program, what it draws into (a half-float level, or the control's image),
@@ -1922,8 +1932,9 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
                         let mut offsets = [0u64; STREAMS + 1];
                         offsets[STREAMS] = d.instances.0 as u64;
                         device.cmd_bind_vertex_buffers(commands, 0, &buffers, &offsets);
-                        device.cmd_bind_index_buffer(commands, p.indices.buffer, 0, vk::IndexType::UINT32);
-                        device.cmd_draw_indexed(commands, p.count, d.instances.1, 0, 0, 0);
+                        let (indices, first, count) = d.indices;
+                        device.cmd_bind_index_buffer(commands, indices, 0, vk::IndexType::UINT32);
+                        device.cmd_draw_indexed(commands, count, d.instances.1, first, 0, 0);
                     }
                     None => {
                         device.cmd_bind_vertex_buffers(commands, 0, &[slot.uniforms.buffer], &[d.corners as u64]);
@@ -2256,6 +2267,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // A draw of one object reads this row (never used: `u_instanced` is off there).
         let one_row = push(&mut staging, &[0u8; INSTANCE_STRIDE as usize], 16);
         let instancing = !super::debug_flag("noinst");
+        let lod_on = style.lod && !super::debug_flag("nolod");
         // As GL: surfaces outside a pass's frustum are not drawn, but for objects whose slots move
         // vertices (their bounds at rest do not hold) and snow or rain.
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
@@ -2307,6 +2319,28 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
                         // shadow map (a pick numbers each surface; many lights pick per surface).
                         let instanced = instancing && skin.is_none() && !many && matches!(render.pick, 0 | 3);
+                        // Its level of detail: the same indices for every object it is drawn with.
+                        let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.is_some());
+                        let levels = scene.lods.of(m, pi);
+                        let lod_buffer = (level > 0).then(|| {
+                            gpu_p.lods.get_or_init(|| {
+                                let all: Vec<u32> = levels.iter().flat_map(|l| l.indices.iter().copied()).collect();
+                                let mut first = 0;
+                                let ranges = levels
+                                    .iter()
+                                    .map(|l| {
+                                        let count = l.indices.len() as u32;
+                                        first += count;
+                                        (first - count, count)
+                                    })
+                                    .collect();
+                                context.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&all)).map(|b| (b, ranges))
+                            })
+                        });
+                        let indices = match lod_buffer.and_then(Option::as_ref) {
+                            Some((b, ranges)) => (b.buffer, ranges[level as usize - 1].0, ranges[level as usize - 1].1),
+                            None => (gpu_p.indices.buffer, 0, gpu_p.count),
+                        };
                         let group = instanced.then(|| InstanceKey {
                             program: Rc::as_ptr(&program) as usize,
                             model: Rc::as_ptr(gpu_model) as usize,
@@ -2319,6 +2353,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             color: if key.is_empty() { [0; 4] } else { color.map(f32::to_bits) },
                             mouse: item.mouse.map(f32::to_bits),
                             field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
+                            lod: indices.1,
                         });
                         let row = |data: &mut Vec<f32>| {
                             for k in 0..3 {
@@ -2431,7 +2466,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             row(&mut data);
                             groups.insert(g, (draws.len(), data));
                         }
-                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1) });
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices });
                     }
                 }
             }
@@ -2459,7 +2494,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1) });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1), indices: (vk::Buffer::null(), 0, 0) });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -2478,7 +2513,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.sampler));
             }
-            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1) });
+            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1), indices: (vk::Buffer::null(), 0, 0) });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).

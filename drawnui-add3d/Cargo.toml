@@ -19,6 +19,8 @@ drawnui = { path = "../drawnui", version = "1.0.1" }
 # The glTF reader without its image decoders (Skia decodes), and the vector math for poses and cameras.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 glam = "0.30"
+# Levels of detail: meshoptimizer's simplifier, ported to pure Rust (no C++ toolchain on any target).
+meshopt-pure = "1.3"
 
 # Metal on macOS and iOS: the shaders, buffers, textures and passes, on the device and queue Skia
 # draws with.

@@ -15,6 +15,7 @@
 
 mod env;
 mod layer;
+mod lod;
 mod particles;
 mod pick;
 mod player;
@@ -485,6 +486,7 @@ pub struct SkiaModel3D {
     /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
     antialias: Option<bool>,
     shadows: ShadowSettings,
+    lod: bool,
     /// The app's own camera (`camera`): in place of the framed view, drags and zoom.
     app_camera: Option<Camera3D>,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
@@ -610,6 +612,7 @@ impl SkiaModel3D {
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: ShadowSettings::default(),
+            lod: true,
             app_camera: None,
             home: (20.0, 10.0, 1.0),
             glide: None,
@@ -1174,7 +1177,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1266,7 +1269,7 @@ impl Control for SkiaModel3D {
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
         let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
         self.shaders.set_variants(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()), maps);
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.scene.as_ref().is_some_and(|s| s.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -1275,6 +1278,10 @@ impl Control for SkiaModel3D {
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
         // An environment read between frames (the browser): a step in the time left of this one.
         if self.environment.as_ref().is_some_and(|e| e.image.step((drawnui::FRAME_BUDGET_MS - cx.frame_ms).max(2.0))) {
+            return IdleGpu::Later;
+        }
+        // Levels of detail made between frames (the browser): a primitive at a time.
+        if self.scene.as_ref().is_some_and(|s| s.lods.step()) {
             return IdleGpu::Later;
         }
         // The slots' programs are built after the first frames, wherever the model is, as games
@@ -1509,6 +1516,11 @@ pub trait Model3DBuild: Sized {
     /// it, from the look's own light or, lit by the app (`lights`, `app_lights`), from the first
     /// directional light and the first spot. Costs a depth pass per casting light each frame.
     fn shadows(self, on: bool) -> Self;
+
+    /// Levels of detail (on by default): far from the camera a surface draws a simpler version of
+    /// itself, made when the model loads, whose difference stays under a pixel on screen; shadows
+    /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
+    fn lod(self, on: bool) -> Self;
 
     /// How dark the shadow on the floor under the model is where it is full, 0 (no floor) to 1;
     /// 0.35 by default. The floor shows nothing but shadows: whatever is behind the control stays.
@@ -1745,6 +1757,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn lod(mut self, on: bool) -> Self {
+        self.control_mut().lod = on;
+        self
+    }
+
     fn ground_shadow(mut self, darkness: f32) -> Self {
         self.control_mut().shadows.ground = darkness.clamp(0.0, 1.0);
         self
@@ -1916,6 +1933,9 @@ pub trait Model3DSet {
     /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
 
+    /// Levels of detail on or off from now on (see `Model3DBuild::lod`).
+    fn set_lod(&mut self, on: bool);
+
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<Bloom>);
 
@@ -2086,6 +2106,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_lod(&mut self, on: bool) {
+        self.control_mut().lod = on;
         redraw(self, Dirty::DRAW);
     }
 

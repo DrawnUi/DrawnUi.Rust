@@ -110,6 +110,8 @@ pub(super) struct Style<'a> {
     pub(super) pick: Option<PickRequest>,
     /// Shadows cast by the lights (`shadows(true)`), with the floor that shows them.
     pub(super) shadows: Option<Shadows>,
+    /// Far surfaces draw simpler versions of themselves (`lod`).
+    pub(super) lod: bool,
 }
 
 /// An environment ready to draw with (`crate::Environment` whose panorama is read).
@@ -494,6 +496,36 @@ fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
 }
 
 /// Whether primitive `prim` of mesh `mesh`, placed by `pose`, may show inside `planes` (its
+/// The level of detail a surface draws in a pass (0 = in full, see `lod::choose`), measured with
+/// the frame's camera (`camera`: its view-projection and size in pixels) in every pass; a shadow
+/// map takes one level simpler. `on` = the control's `lod` and no `nolod` flag.
+pub(super) fn lod_level(on: bool, item: &Item, node: usize, mesh: usize, prim: usize, camera: (Mat4, ISize), shadow: bool) -> u8 {
+    let levels = item.scene.lods.of(mesh, prim);
+    if !on || levels.is_empty() || item.scene.nodes[node].skin.is_some() {
+        return 0;
+    }
+    let (vp, size) = camera;
+    let pose = item.pose[node];
+    let at = vp * pose.transform_point3(item.scene.sphere(mesh, prim).0).extend(1.0);
+    let scale = pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
+    let per_unit = 0.5 * (size.width as f32 * vp.row(0).truncate().length()).max(size.height as f32 * vp.row(1).truncate().length()) / at.w.abs().max(1e-6);
+    // ponytail: levels held by (scene, object key, node, primitive), never pruned: a few bytes per surface ever drawn.
+    let key = (Rc::as_ptr(item.scene) as usize, item.key, node, prim);
+    let level = LOD_HELD.with_borrow_mut(|held| {
+        let level = crate::lod::choose(levels, per_unit * scale, held.get(&key).copied().unwrap_or(0));
+        if !shadow {
+            held.insert(key, level);
+        }
+        level
+    });
+    if shadow { (level + 1).min(levels.len() as u8) } else { level }
+}
+
+thread_local! {
+    /// The level of detail each surface drew last (`lod::choose` keeps it near a boundary).
+    static LOD_HELD: std::cell::RefCell<std::collections::HashMap<(usize, u32, usize, usize), u8>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// sphere at rest against the frustum). A skinned mesh is placed by its joints: always kept.
 fn may_show(planes: &[glam::Vec4; 6], scene: &Scene, skinned: bool, pose: Mat4, mesh: usize, prim: usize) -> bool {
     if skinned {
@@ -714,6 +746,8 @@ mod gl {
         mouse: [u32; 4],
         /// The field space's turn (its place goes per copy).
         field: [u32; 12],
+        /// Its level of detail: the same indices for all.
+        lod: u8,
     }
 
     fn surface_color(material: Option<&crate::scene::Material>, changed: Option<&MaterialOverride>) -> [f32; 4] {
@@ -742,9 +776,10 @@ mod gl {
         rows: &RefCell<JointRows>,
         planes: &[glam::Vec4; 6],
         kept: &[bool],
+        lod: (bool, Mat4, ISize),
         lights: &mut dyn FnMut(&Item, usize, usize, usize) -> usize,
-    ) -> HashMap<(usize, usize, usize), Option<(usize, usize)>> {
-        let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    ) -> HashMap<(usize, usize, usize), Option<(usize, usize, u8)>> {
+        let mut groups: Vec<(u8, Vec<(usize, usize, usize)>)> = Vec::new();
         let mut by_key: HashMap<BatchKey, usize> = HashMap::new();
         for (n, (item, gl)) in items.iter().zip(models).enumerate() {
             if waiting[n] || (pick > 0 && item.key == crate::PARTICLES) {
@@ -782,12 +817,14 @@ mod gl {
                         lights: lights(item, i, m, pi),
                         mouse: item.mouse.map(f32::to_bits),
                         field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
+                        lod: super::lod_level(lod.0, item, i, m, pi, (lod.1, lod.2), pick == 3),
                     };
+                    let level = key.lod;
                     let g = *by_key.entry(key).or_insert_with(|| {
-                        groups.push(Vec::new());
+                        groups.push((level, Vec::new()));
                         groups.len() - 1
                     });
-                    groups[g].push((n, i, pi));
+                    groups[g].1.push((n, i, pi));
                 }
             }
         }
@@ -795,7 +832,7 @@ mod gl {
         let mut data: Vec<f32> = Vec::new();
         let mut rows = rows.borrow_mut();
         let JointRows { at, data: joints, sent } = &mut *rows;
-        for group in groups.iter().filter(|g| g.len() >= 2) {
+        for (level, group) in groups.iter().filter(|g| g.1.len() >= 2) {
             let start = data.len() / INSTANCE_FLOATS;
             for (k, &(n, i, pi)) in group.iter().enumerate() {
                 let item = &items[n];
@@ -821,7 +858,7 @@ mod gl {
                     // The first value of an identity matrix carries where its joints start.
                     model.x_axis.x = row as f32;
                 }
-                out.insert((n, i, pi), (k == 0).then_some((start, group.len())));
+                out.insert((n, i, pi), (k == 0).then_some((start, group.len(), *level)));
                 let material = p.material.and_then(|i| scene.materials.get(i));
                 let changed = p.material.and_then(|i| item.materials.get(i));
                 for r in 0..3 {
@@ -1897,10 +1934,44 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const ENV_UNIT: u32 = 9;
     const ENV_ROUGH_UNIT: u32 = 8;
 
-    /// One model on the GPU: per mesh, per primitive its vertex array and index count; its textures.
+    /// One model on the GPU: per mesh, per primitive its vertex array, index count and buffer, and
+    /// its levels of detail (`lod`: one index buffer, per level its byte offset and count), uploaded
+    /// the first time one is drawn; its textures.
     struct Model {
-        meshes: Vec<Vec<(u32, i32)>>,
+        meshes: Vec<Vec<(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>)>>,
         textures: Vec<u32>,
+    }
+
+    /// Binds the index buffer of a primitive's level (its vertex array bound) and gives the
+    /// level's byte offset and index count. A primitive with levels binds its buffer every draw:
+    /// the vertex array keeps the last one bound.
+    unsafe fn level_indices(scene: &Scene, mesh: usize, prim: usize, gl: &(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>), level: u8) -> (usize, i32) {
+        let levels = scene.lods.of(mesh, prim);
+        if levels.is_empty() {
+            return (0, gl.1);
+        }
+        let (buffer, ranges) = gl.3.get_or_init(|| {
+            let mut all: Vec<u32> = Vec::new();
+            let mut ranges = Vec::new();
+            for l in levels {
+                ranges.push((all.len() * 4, l.indices.len() as i32));
+                all.extend_from_slice(&l.indices);
+            }
+            (buffer(ELEMENT_ARRAY_BUFFER, bytes(&all)), ranges)
+        });
+        // SAFETY: GL calls on the current context.
+        unsafe {
+            match ranges.get((level as usize).wrapping_sub(1)) {
+                Some(&range) => {
+                    glBindBuffer(ELEMENT_ARRAY_BUFFER, *buffer);
+                    range
+                }
+                None => {
+                    glBindBuffer(ELEMENT_ARRAY_BUFFER, gl.2);
+                    (0, gl.1)
+                }
+            }
+        }
     }
 
     /// A program with SkSL slots, and where its SkSL's inputs are (-1: not declared).
@@ -2804,9 +2875,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             attribute(4, bytes(&p.weights), 4);
                             attribute(5, bytes(&super::outline_normals(p)), 3);
                             attribute(6, bytes(&p.tangents), 4);
-                            buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
+                            let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
                             glBindVertexArray(0);
-                            (vao, p.indices.len() as i32)
+                            (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
                         })
                         .collect()
                 })
@@ -3148,6 +3219,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // through `vp`, ids appended to `ids` in pass 1.
                 // Instancing: the skinned objects' joint matrices, once per frame, by (item, skin).
                 let instancing = !super::debug_flag("noinst");
+                let lod_on = style.lod && !super::debug_flag("nolod");
                 let rows = std::cell::RefCell::new(JointRows::default());
                 // Surfaces outside the pass's frustum are not drawn, but for objects whose slots
                 // move vertices or cut surfaces (their bounds at rest do not hold) and snow or rain.
@@ -3226,7 +3298,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     // Equal surfaces of several objects (same model, primitive, program and material
                     // values but the color): one instanced draw, led by the first of them.
                     let batched = if instancing && !pass_blend && (pick == 0 || pick == 3) {
-                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &planes, &kept, &mut |item, i, m, pi| {
+                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &planes, &kept, (lod_on, view_proj, size), &mut |item, i, m, pi| {
                             (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
                         })
                     } else {
@@ -3257,7 +3329,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             // The node's matrices go to the program of its first surface (again
                             // when a surface after it takes another program).
                             let mut node_set = false;
-                            for (pi, (p, (vao, count))) in scene.meshes[m].iter().zip(vaos).enumerate() {
+                            for (pi, (p, prim_gl)) in scene.meshes[m].iter().zip(vaos).enumerate() {
+                                let vao = &prim_gl.0;
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
                                 let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
@@ -3378,6 +3451,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 glUniform1i(u.textured, texture.is_some() as i32);
                                 glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
                                 glBindVertexArray(*vao);
+                                let level = match lead {
+                                    Some(Some((_, _, level))) => level,
+                                    _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), pick == 3),
+                                };
+                                let (offset, count) = level_indices(scene, m, pi, prim_gl, level);
                                 if p.tangents.is_empty() {
                                     glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
                                 }
@@ -3388,7 +3466,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
                                 }
                                 match lead {
-                                    Some(Some((start, copies))) => {
+                                    Some(Some((start, copies, _))) => {
                                         glUniform1i(u.instanced, 1);
                                         glBindBuffer(ARRAY_BUFFER, context.instancing.get().0);
                                         // Per copy: its matrix's 3 rows, its color, and (motion blur only) its
@@ -3401,14 +3479,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                             glVertexAttribPointer(at, 4, FLOAT, 0, INSTANCE_FLOATS as i32 * 4, (start * INSTANCE_FLOATS + offset) * 4);
                                             glVertexAttribDivisor(at, 1);
                                         }
-                                        glDrawElementsInstanced(TRIANGLES, *count, UNSIGNED_INT, 0, copies as i32);
+                                        glDrawElementsInstanced(TRIANGLES, count, UNSIGNED_INT, offset, copies as i32);
                                         for at in 7..16u32 {
                                             glDisableVertexAttribArray(at);
                                         }
                                         glBindBuffer(ARRAY_BUFFER, 0);
                                         glUniform1i(u.instanced, 0);
                                     }
-                                    _ => glDrawElements(TRIANGLES, *count, UNSIGNED_INT, 0),
+                                    _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, offset),
                                 }
                             }
                         }

@@ -117,6 +117,7 @@ pub struct SkiaScene3D {
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
     antialias: Option<bool>,
     shadows: super::ShadowSettings,
+    lod: bool,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
     /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
@@ -173,6 +174,7 @@ impl SkiaScene3D {
             outline: (0.0, Color::BLACK),
             antialias: None,
             shadows: super::ShadowSettings::default(),
+            lod: true,
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
@@ -503,7 +505,7 @@ impl Control for SkiaScene3D {
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
         let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
         self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps);
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.models.iter().any(|m| m.scene.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -512,6 +514,10 @@ impl Control for SkiaScene3D {
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
         // An environment read between frames (the browser): a step in the time left of this one.
         if self.environment.as_ref().is_some_and(|e| e.image.step((drawnui::FRAME_BUDGET_MS - cx.frame_ms).max(2.0))) {
+            return IdleGpu::Later;
+        }
+        // Levels of detail made between frames (the browser): a primitive at a time.
+        if self.models.iter().any(|m| m.scene.lods.step()) {
             return IdleGpu::Later;
         }
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).
@@ -645,7 +651,7 @@ impl SkiaScene3D {
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -731,6 +737,11 @@ pub trait Scene3DBuild: Sized {
     /// they stand on, from the look's own light or the app's first directional light and first
     /// spot (see `Model3DBuild::shadows`).
     fn shadows(self, on: bool) -> Self;
+
+    /// Levels of detail (on by default): far from the camera a surface draws a simpler version of
+    /// itself, made when its model loads, whose difference stays under a pixel on screen; shadows
+    /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
+    fn lod(self, on: bool) -> Self;
 
     /// Snow or rain over the field: see `Particles3D` (units: points; x across, y the height
     /// over the ground, z down the field).
@@ -825,6 +836,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn shadows(mut self, on: bool) -> Self {
         self.control_mut().shadows.on = on;
+        self
+    }
+
+    fn lod(mut self, on: bool) -> Self {
+        self.control_mut().lod = on;
         self
     }
 
@@ -945,6 +961,9 @@ pub trait Scene3DSet {
     /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
 
+    /// Levels of detail on or off from now on (see `Scene3DBuild::lod`).
+    fn set_lod(&mut self, on: bool);
+
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<super::Bloom>);
 
@@ -1042,6 +1061,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_lod(&mut self, on: bool) {
+        self.control_mut().lod = on;
         redraw(self, Dirty::DRAW);
     }
 

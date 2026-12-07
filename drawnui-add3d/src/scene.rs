@@ -258,6 +258,8 @@ pub(super) struct Scene {
     extents: Vec<std::cell::OnceCell<Extent>>,
     /// Per mesh, per primitive: the middle and radius of its box at rest (`sphere`).
     spheres: std::cell::OnceCell<Vec<Vec<(Vec3, f32)>>>,
+    /// Per primitive its simpler versions for far away, made off the frame (`lod`).
+    pub(super) lods: crate::lod::Lods,
 }
 
 /// The box around a model at rest or through one animation, and its outline turned around the vertical.
@@ -379,7 +381,7 @@ impl Scene {
             })
             .collect();
 
-        let meshes = gltf
+        let meshes: Vec<Vec<Primitive>> = gltf
             .meshes()
             .map(|mesh| {
                 mesh.primitives()
@@ -470,7 +472,8 @@ impl Scene {
             .collect();
 
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default() };
+        let lods = crate::lod::Lods::start(&meshes);
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
@@ -478,7 +481,8 @@ impl Scene {
     /// A scene from parts made in code (`Model3D`): no skins, no animations, no images.
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default() };
+        let lods = crate::lod::Lods::start(&meshes);
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods };
         scene.bounds = scene.rest_bounds();
         scene
     }
