@@ -3584,6 +3584,44 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 mod metal;
 
 #[cfg(test)]
+mod shader_text_tests {
+    /// A Windows checkout with core.autocrlf=true hands the files in `shaders/` CRLF line ends, so
+    /// the composed text keeps `\r\n`. Nothing then fails: `replacen("//DUI_SLOTS\n", ...)` simply
+    /// stops matching and every slotted surface quietly draws as its plain material -- black slot
+    /// cubes, plain balls, a Glow floor with no colored lights. Caught once on Windows; this is
+    /// what stops it coming back.
+    #[test]
+    fn the_composed_shaders_have_no_carriage_returns() {
+        for (name, text) in [
+            ("main_vs", include_str!(concat!(env!("OUT_DIR"), "/main_vs.glsl"))),
+            ("main_fs", include_str!(concat!(env!("OUT_DIR"), "/main_fs.glsl"))),
+            ("post_vs", include_str!(concat!(env!("OUT_DIR"), "/post_vs.glsl"))),
+            ("post_down_fs", include_str!(concat!(env!("OUT_DIR"), "/post_down_fs.glsl"))),
+            ("post_up_fs", include_str!(concat!(env!("OUT_DIR"), "/post_up_fs.glsl"))),
+            ("post_last_fs", include_str!(concat!(env!("OUT_DIR"), "/post_last_fs.glsl"))),
+            ("post_tiles_fs", include_str!(concat!(env!("OUT_DIR"), "/post_tiles_fs.glsl"))),
+            ("post_near_fs", include_str!(concat!(env!("OUT_DIR"), "/post_near_fs.glsl"))),
+            ("post_blur_fs", include_str!(concat!(env!("OUT_DIR"), "/post_blur_fs.glsl"))),
+            ("env_background_vs", include_str!(concat!(env!("OUT_DIR"), "/env_background_vs.glsl"))),
+            ("env_background_fs", include_str!(concat!(env!("OUT_DIR"), "/env_background_fs.glsl"))),
+        ] {
+            assert!(!text.contains('\r'), "{name} kept a carriage return: the slot markers will not match and surfaces will draw plain");
+        }
+    }
+
+    /// The pieces that were macros are still pulled in: a missing include would leave a program
+    /// without `dui_tone` or the shadow lookup, which only the shader compiler would notice.
+    #[test]
+    fn the_shared_pieces_are_included() {
+        let last = include_str!(concat!(env!("OUT_DIR"), "/post_last_fs.glsl"));
+        assert!(last.contains("vec3 dui_tone(vec3 c)"), "the last pass carries the tone mapping");
+        let main = include_str!(concat!(env!("OUT_DIR"), "/main_fs.glsl"));
+        assert!(main.contains("vec3 dui_tone(vec3 c)") && main.contains("dui_env_dir"), "the surface shader carries the tone mapping and the environment helpers");
+        assert!(!main.contains("//!include"), "every include is resolved");
+    }
+}
+
+#[cfg(test)]
 mod cut_tests {
     use super::*;
     use crate::scene::{Maps, Material};
