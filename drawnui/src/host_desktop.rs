@@ -1603,7 +1603,41 @@ mod android {
         fn AChoreographer_postFrameCallback(choreographer: *mut AChoreographer, callback: unsafe extern "C" fn(c_long, *mut c_void), data: *mut c_void);
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+
+    #[repr(C)]
+    struct DlInfo {
+        file: *const c_char,
+        base: *mut c_void,
+        symbol: *const c_char,
+        address: *mut c_void,
+    }
+
+    /// When the touch being handled happened (`crate::gestures::event_time_ms`), from the motion
+    /// event's time the DrawnUI winit fork exports (`winit_android_motion_event_time_ns`, the
+    /// `System.nanoTime()` base). Other winit builds have no such symbol: `handled_ms` then.
+    pub(super) fn touch_time_ms(handled_ms: f64) -> f64 {
+        type EventTime = extern "C" fn() -> i64;
+        static EVENT_TIME: OnceLock<Option<EventTime>> = OnceLock::new();
+        // SAFETY: this library's own file, opened again only to look a symbol up in it (no load);
+        // the symbol, when there, is the fork's `extern "C" fn() -> i64`.
+        let event_time = *EVENT_TIME.get_or_init(|| unsafe {
+            let mut info = DlInfo { file: std::ptr::null(), base: std::ptr::null_mut(), symbol: std::ptr::null(), address: std::ptr::null_mut() };
+            if dladdr(touch_time_ms as *const c_void, &mut info) == 0 || info.file.is_null() {
+                return None;
+            }
+            // RTLD_NOW | RTLD_NOLOAD: the library is loaded already.
+            let library = dlopen(info.file, 2 | 4);
+            let symbol = if library.is_null() { std::ptr::null_mut() } else { dlsym(library, c"winit_android_motion_event_time_ns".as_ptr()) };
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, EventTime>(symbol))
+        });
+        let Some(event_time) = event_time else { return handled_ms };
+        let mut now = Timespec { seconds: 0, nanoseconds: 0 };
+        // SAFETY: CLOCK_MONOTONIC (1), System.nanoTime()'s clock, into a local.
+        unsafe { clock_gettime(1, &mut now) };
+        crate::gestures::event_time_ms(handled_ms, now.seconds as i64 * 1_000_000_000 + now.nanoseconds as i64, event_time())
     }
 
     thread_local! {
@@ -2813,6 +2847,10 @@ impl ApplicationHandler<Arrived> for Desktop {
             #[cfg(any(target_os = "ios", target_os = "android"))]
             WindowEvent::Touch(touch) => {
                 use winit::event::TouchPhase;
+                // On Android the time the touch happened, not when the loop got to it (fling velocity).
+                #[cfg(target_os = "android")]
+                let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, android::touch_time_ms(self.now_ms()));
+                #[cfg(not(target_os = "android"))]
                 let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, self.now_ms());
                 let kind = match touch.phase {
                     TouchPhase::Started if self.touch.is_none() => {
