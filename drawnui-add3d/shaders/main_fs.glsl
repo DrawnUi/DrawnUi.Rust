@@ -1,0 +1,257 @@
+#version 300 es
+precision mediump float;
+in vec3 v_nrm;
+in vec3 v_pos;
+in vec2 v_uv;
+in vec4 v_tan;
+uniform vec4 u_color;
+#ifdef DUI_INSTANCING
+uniform bool u_instanced;
+flat in vec4 v_icolor;
+flat in vec3 v_ifield;
+#endif
+uniform float u_rough;
+uniform float u_cut;
+// The material's maps (`scene::Maps`): which are on (1 normal, 2 metallic-roughness, 4 emissive,
+// 8 occlusion), their textures and factors.
+uniform int u_maps;
+uniform sampler2D u_normal_map;
+uniform float u_normal_scale;
+uniform sampler2D u_mr_map;
+uniform float u_metal;
+uniform vec3 u_emissive;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform float u_occlusion_strength;
+uniform vec4 u_eye;
+uniform bool u_textured;
+uniform sampler2D u_texture;
+uniform vec3 u_light;
+uniform int u_look;
+uniform int u_tone;
+uniform float u_exposure;
+// 1 with bloom: light out as it is (linear, brighter than white kept), the last pass tone maps it.
+uniform int u_hdr;
+uniform int u_fog;
+uniform vec3 u_fog_color;
+uniform vec2 u_fog_range;
+uniform bool u_outline_pass;
+uniform vec4 u_outline_color;
+#ifdef DUI_INSTANCING
+uniform highp mat4 u_field_one;
+#define u_field (u_instanced ? mat4(u_field_one[0], u_field_one[1], u_field_one[2], vec4(v_ifield, 1.0)) : u_field_one)
+#else
+uniform highp mat4 u_field;
+#endif
+uniform highp int u_pick;
+uniform float u_pick_id;
+// Motion blur: 1 = write how far this point moved on screen since the frame before (half the
+// clip-space move: uv units) into o_velocity; 0 = nothing (a blended surface leaves what is under it).
+uniform int u_velocity;
+in highp vec4 v_clip;
+in highp vec4 v_before;
+layout(location=0) out vec4 o_color;
+layout(location=1) out vec4 o_velocity;
+//!include shadow.glsl
+
+// A tangent-space normal map's color (rgb = n * 0.5 + 0.5, green up, as glTF normal textures) on
+// normal `n`, its frame from the surface's texture coordinates on screen.
+vec3 dui_perturb(vec3 n, vec3 rgb) {
+    vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
+    vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
+    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float scale = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+    vec3 m = rgb * 2.0 - 1.0;
+    // v runs down the image, the map's green up.
+    return normalize(mat3(t * scale, -b * scale, n) * m);
+}
+// The material's normal map on `n`: along the file's tangents (w = the bitangent's sign, 0 = none),
+// else as `dui_perturb`.
+vec3 dui_normal_map(vec3 n) {
+    vec3 m = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
+    m.xy *= u_normal_scale;
+    if (v_tan.w == 0.0) return dui_perturb(n, m * 0.5 + 0.5);
+    vec3 t = normalize(v_tan.xyz - n * dot(n, v_tan.xyz));
+    vec3 b = cross(n, t) * sign(v_tan.w);
+    return normalize(mat3(t, b, n) * m);
+}
+// The environment (`crate::Environment`): an equirectangular panorama with its levels, each half
+// the one before, and its diffuse light as 9 spherical harmonics (env.rs).
+uniform sampler2D u_env;
+// The rougher surfaces' bands, 64 x 32 each, roughness ROUGH_64 to 1 (env.rs).
+uniform sampler2D u_env_rough;
+uniform int u_env_on;
+uniform vec4 u_env_sh[9];
+// Intensity, the turn's cosine and sine, the level 64 wide.
+uniform vec4 u_env_look;
+//!include env.glsl
+
+// The light a surface facing `n` gets from all around (white, linear).
+vec3 dui_env_diffuse(vec3 n) {
+    vec3 d = dui_env_dir(n);
+    vec3 e = u_env_sh[0].rgb * 0.282095 + u_env_sh[1].rgb * (0.488603 * d.y) + u_env_sh[2].rgb * (0.488603 * d.z)
+        + u_env_sh[3].rgb * (0.488603 * d.x) + u_env_sh[4].rgb * (1.092548 * d.x * d.y) + u_env_sh[5].rgb * (1.092548 * d.y * d.z)
+        + u_env_sh[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0)) + u_env_sh[7].rgb * (1.092548 * d.x * d.z)
+        + u_env_sh[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+    return max(e, 0.0) * u_env_look.x;
+}
+// The environment's light on a surface (`albedo`, glTF `metal` and `rough`) seen from `v`, as
+// three.js' MeshStandardMaterial takes it: what it mirrors along the reflected ray from a level as
+// blurred as it is rough, weighted by Karis' analytic environment BRDF (UE4 mobile), the light
+// bounced more than once inside rough metal (Fdez-Aguera 2019), and the diffuse light under what
+// the surface mirrors.
+vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
+    vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + k.zw;
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    vec3 favg = f0 + (1.0 - f0) * 0.047619;
+    vec3 multi = single * favg / (1.0 - ems * favg) * ems;
+    vec3 diffuse = dui_env_diffuse(n);
+    // What it mirrors, blurred with GGX for its roughness when the panorama was read (env.rs):
+    // the levels down to 64 wide at three.js' roughness for their size, then the bands.
+    vec2 uv = dui_env_uv(dui_env_dir(reflect(-v, n)));
+    vec3 mirrored;
+    if (rough <= 0.21552) {
+        mirrored = textureLod(u_env, uv, clamp(u_env_look.w + 4.0 + 2.0 * log2(max(1.16 * rough, 1e-4)), 0.0, u_env_look.w)).rgb;
+    } else {
+        float t = (rough - 0.21552) / (1.0 - 0.21552) * 6.0;
+        float b = min(floor(t), 5.0);
+        float y = clamp(uv.y * 32.0, 0.5, 31.5);
+        vec3 lo = textureLod(u_env_rough, vec2(uv.x, (b * 32.0 + y) / 224.0), 0.0).rgb;
+        vec3 hi = textureLod(u_env_rough, vec2(uv.x, (b * 32.0 + 32.0 + y) / 224.0), 0.0).rgb;
+        mirrored = mix(lo, hi, t - b);
+    }
+    mirrored *= u_env_look.x;
+    vec3 all_ = single + multi;
+    return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
+}
+// What a surface mirrors of `env` (the sky in the reflected direction, linear): glass and lacquer
+// at grazing angles (Schlick, 4% head-on), metal in its own color; rough surfaces mirror nothing.
+vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough) {
+    float gloss = 1.0 - clamp(rough, 0.0, 1.0);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - clamp(n_dot_v, 0.0, 1.0), 5.0);
+    return env * f * gloss * gloss;
+}
+//!include tone.glsl
+
+//DUI_SLOTS
+void main() {
+    o_velocity = u_velocity == 1 ? vec4((v_clip.xy / v_clip.w - v_before.xy / v_before.w) * 0.5, 0.0, 1.0) : vec4(0.0);
+    if (u_outline_pass) { o_color = vec4((u_hdr != 0 ? pow(u_outline_color.rgb, vec3(2.2)) : u_outline_color.rgb) * u_outline_color.a, u_outline_color.a); return; }
+#ifdef DUI_INPUTS
+    // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
+    // normal facing the viewer and the direction toward the viewer.
+    iPosition = (u_field * vec4(v_pos, 1.0)).xyz;
+    iNormal = normalize(mat3(u_field) * (gl_FrontFacing ? v_nrm : -v_nrm));
+    iViewDirection = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - iPosition : mat3(u_field) * u_eye.xyz);
+#endif
+#ifdef DUI_COLOR
+    // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
+    vec4 dui_c = dui_color(v_uv * u_shader_size);
+    vec4 c = vec4(pow(dui_c.rgb / max(dui_c.a, 1e-5), vec3(2.2)), dui_c.a);
+#else
+    vec4 c = u_color;
+#ifdef DUI_INSTANCING
+    if (u_instanced) c = v_icolor;
+#endif
+    // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
+    if (u_textured) { vec4 t = texture(u_texture, v_uv); c *= vec4(pow(t.rgb, vec3(2.2)), t.a); }
+#endif
+#ifdef DUI_ALPHA
+    c.a *= dui_alpha(v_uv * u_shader_size).a;
+#endif
+#ifdef DUI_CUT
+    if (c.a < u_cut) discard;
+#endif
+    if (u_pick == 3) { o_color = vec4(0.0); return; }
+    // A pick (one pixel under a tap), two passes: the surface (its id, signed as the normal's z),
+    // the texture coordinate and the normal's x; then the point and the normal's y.
+    if (u_pick > 0) {
+        vec3 dui_n = normalize(gl_FrontFacing ? v_nrm : -v_nrm);
+        o_color = u_pick == 1 ? vec4(dui_n.z < 0.0 ? -u_pick_id : u_pick_id, v_uv, dui_n.x) : vec4(v_pos, dui_n.y);
+        return;
+    }
+    vec3 n = normalize(v_nrm);
+    if (!gl_FrontFacing) n = -n;
+    float rough = u_rough;
+    float metal = u_metal;
+    float ao = 1.0;
+    vec3 glow = u_emissive;
+    if ((u_maps & 1) != 0) n = dui_normal_map(n);
+    if ((u_maps & 2) != 0) { vec4 mr = texture(u_mr_map, v_uv); rough *= mr.g; metal *= mr.b; }
+    if ((u_maps & 4) != 0) glow *= pow(texture(u_emissive_map, v_uv).rgb, vec3(2.2));
+    if ((u_maps & 8) != 0) ao = 1.0 + u_occlusion_strength * (texture(u_occlusion_map, v_uv).r - 1.0);
+#ifdef DUI_NORMAL
+    n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
+#endif
+    float sun = max(dot(n, u_light), 0.0);
+    if (u_shadow_count > 0) sun *= dui_light_shadow(-1, (u_field * vec4(v_pos, 1.0)).xyz, normalize(mat3(u_field) * n));
+    float sky = 0.5 + 0.5 * n.y;
+    vec3 lit;
+#ifdef DUI_LIGHTS
+    // The app's lights (lights::LIGHTS_SKSL), in their own space.
+    vec3 dui_fp = (u_field * vec4(v_pos, 1.0)).xyz;
+    vec3 dui_fn = normalize(mat3(u_field) * n);
+    vec3 dui_eye = normalize(u_eye.w > 0.5 ? (u_field * vec4(u_eye.xyz, 1.0)).xyz - dui_fp : mat3(u_field) * u_eye.xyz);
+    if (u_look == 2) lit = c.rgb;
+    else if (u_look == 1) lit = lightToon(dui_fp, dui_fn, c.rgb);
+    else {
+        // Metal lights little by diffuse light; smooth surfaces mirror the app's sky.
+        lit = lightSurface(dui_fp, dui_fn, dui_eye, c.rgb * (1.0 - 0.8 * metal), rough);
+        if (u_env_on != 0) {
+            // The environment in place of the sky: its light from all around, what it mirrors.
+            vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+            lit += dui_env_light(n, v, c.rgb, metal, rough) * ao;
+        } else {
+            vec3 dui_r = reflect(-dui_eye, dui_fn);
+            lit += dui_reflect(mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+        }
+    }
+#else
+    if (u_look == 2) lit = c.rgb;                                  // flat: the color as it is
+    else if (u_look == 1) lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);  // toon: lit and shade, two tones
+    else if (u_env_on != 0) {
+        // The environment alone lights it, as three.js with `scene.environment` and no lights.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        lit = dui_env_light(n, v, c.rgb, metal, rough) * ao;
+    }
+    else {
+        // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
+        // material is smooth (glTF roughness 1 = none).
+        // Metal (glTF metallic 1): little diffuse light, the sky and the highlight in its own color.
+        float fill = max(dot(n, normalize(vec3(-u_light.x, 0.3, -u_light.z))), 0.0);
+        lit = c.rgb * ((0.24 + 0.20 * sky) * ao + mix(0.68 * sun + 0.22 * fill, 0.2 * sun, metal));
+        float gloss = 1.0 - clamp(rough, 0.0, 1.0);
+        if (gloss > 0.01 && sun > 0.0) {
+            vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+            float s = pow(max(dot(n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, gloss * gloss));
+            lit += mix(vec3(1.0), c.rgb, metal) * ((0.55 + 0.45 * metal) * gloss * gloss * s);
+        }
+        // Smooth surfaces mirror a neutral sky: ground below, light above.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        vec3 r = reflect(-v, n);
+        lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
+    }
+#endif
+    lit = u_hdr != 0 ? lit + glow : dui_tone(lit + glow);
+    if (u_fog != 0 && u_eye.w > 0.5) {
+        // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).
+        float d = length(u_eye.xyz - v_pos);
+        float f = u_fog == 1 ? clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-4), 0.0, 1.0)
+                             : 1.0 - exp(-u_fog_range.x * u_fog_range.x * d * d);
+        lit = mix(lit, u_fog_color, f);
+    }
+#ifdef DUI_GLOW
+    vec4 dui_g = dui_glow(v_uv * u_shader_size);
+    if (u_hdr != 0) { o_color = vec4((lit + pow(max(dui_g.rgb, 0.0), vec3(2.2))) * c.a, c.a); return; }
+    o_color = vec4(min(pow(lit, vec3(1.0 / 2.2)) + dui_g.rgb, vec3(1.0)) * c.a, c.a);
+#else
+    o_color = u_hdr != 0 ? vec4(lit * c.a, c.a) : vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
+#endif
+}

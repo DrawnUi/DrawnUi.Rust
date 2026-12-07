@@ -37,6 +37,15 @@ ash = "0.38"
 # The GL shaders (with the app's SkSL slots) compiled to SPIR-V while the app runs: pure Rust.
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
 
+# The post passes' GLSL turned into MSL while the crate builds, for Apple targets only (build.rs
+# checks CARGO_CFG_TARGET_OS): the Apple binary carries no translator and pays nothing at start-up.
+# Kept out of [target.'cfg(...)'.build-dependencies] on purpose: that key is read against the HOST,
+# so cross-compiling to Apple from another machine would silently lose the step.
+[build-dependencies]
+# spv-out as well: the included translator carries the Vulkan path too, and splitting the file to
+# avoid that would mean two copies of the preprocessing.
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }
+
 [dev-dependencies]
 # Tests translate every GL program for Vulkan and Metal on any machine.
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }

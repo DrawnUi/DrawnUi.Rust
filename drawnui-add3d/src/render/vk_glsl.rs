@@ -25,7 +25,7 @@ pub(super) const VS_BLOCK: usize = 0;
 pub(super) const FS_BLOCK: usize = 1;
 pub(super) const JOINTS: usize = 2;
 /// Metal: the buffer index of the vertex block, the fragment block and the joints, in both stages.
-#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
 pub(super) const MSL_BUFFERS: [u8; 3] = [8, 9, 10];
 
 /// Where a uniform sits in its block and how its values are written: `rows` x `columns` values per
@@ -73,7 +73,7 @@ pub(super) struct Translated {
 
 /// A program for Metal: both stages' MSL and the names of their functions; the blocks and textures
 /// as for Vulkan (see the module for where Metal binds them).
-#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
 pub(super) struct TranslatedMsl {
     pub(super) vs: String,
     pub(super) fs: String,
@@ -108,7 +108,7 @@ pub(super) fn translate(vs: &str, fs: &str) -> Result<Translated, String> {
 }
 
 /// The GL program `vs` + `fs` for Metal; `Err` = the compiler's message.
-#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
 pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String> {
     use naga::back::msl;
     let (vs, fs, textures) = texts(vs, fs, true);
@@ -466,7 +466,7 @@ impl Translated {
     }
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
 impl TranslatedMsl {
     const MAGIC: u32 = 0x4d49_5544; // "DUIM"
 
@@ -492,7 +492,7 @@ impl TranslatedMsl {
 }
 
 /// `translate_msl`, kept in `dir` as `translate_cached` keeps the Vulkan program.
-#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
 pub(super) fn translate_msl_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<TranslatedMsl, String> {
     let Some(dir) = dir else { return translate_msl(vs, fs) };
     let path = dir.join(format!("{}.msl", cache_name(vs, fs)));

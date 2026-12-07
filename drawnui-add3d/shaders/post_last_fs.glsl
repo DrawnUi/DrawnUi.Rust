@@ -1,0 +1,46 @@
+#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform int u_blur;
+uniform sampler2D u_blurred;
+uniform sampler2D u_near;
+uniform float u_strength;
+uniform int u_tone;
+uniform float u_exposure;
+// Smooth edges here (FXAA) when the scene was drawn without multisampling but smoothing was asked.
+uniform int u_aa;
+out vec4 o_color;
+//!include tone.glsl
+
+float dui_luma(vec4 c) { return dot(c.rgb / (1.0 + c.rgb), vec3(0.299, 0.587, 0.114)) + c.a * 0.25; }
+// FXAA (Lottes), the light variant: 4 corner reads find the edge, 2 to 4 reads along it.
+vec4 dui_fxaa(vec2 uv) {
+    vec2 px = 1.0 / vec2(textureSize(u_scene, 0));
+    vec4 m = texture(u_scene, uv);
+    float nw = dui_luma(texture(u_scene, uv + vec2(-0.5, -0.5) * px));
+    float ne = dui_luma(texture(u_scene, uv + vec2(0.5, -0.5) * px));
+    float sw = dui_luma(texture(u_scene, uv + vec2(-0.5, 0.5) * px));
+    float se = dui_luma(texture(u_scene, uv + vec2(0.5, 0.5) * px));
+    float lm = dui_luma(m);
+    float lo = min(lm, min(min(nw, ne), min(sw, se)));
+    float hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.0312, hi * 0.125)) return m;
+    vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float reduce = max((nw + ne + sw + se) * 0.03125, 1.0 / 128.0);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0) * px;
+    vec4 a = 0.5 * (texture(u_scene, uv - dir / 6.0) + texture(u_scene, uv + dir / 6.0));
+    vec4 b = 0.5 * a + 0.25 * (texture(u_scene, uv - dir * 0.5) + texture(u_scene, uv + dir * 0.5));
+    float lb = dui_luma(b);
+    return lb < lo || lb > hi ? a : b;
+}
+void main() {
+    vec2 far = u_blur != 0 ? texture(u_near, v_uv).xy : vec2(0.0);
+    vec4 s = dot(far, far) >= 0.25 ? texture(u_blurred, v_uv) : u_aa != 0 ? dui_fxaa(v_uv) : texture(u_scene, v_uv);
+    vec3 b = texture(u_bloom, v_uv).rgb * u_strength;
+    vec3 c = s.rgb + b;
+    float a = clamp(max(s.a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
+    if (a <= 0.0) { o_color = vec4(0.0); return; }
+    o_color = vec4(pow(dui_tone(c / a), vec3(1.0 / 2.2)) * a, a);
+}

@@ -1,0 +1,73 @@
+//! The post passes' GLSL lives in `shaders/` as one text for every backend. This composes each
+//! program (resolving `//!include`) into OUT_DIR, and on Apple targets translates it to MSL with
+//! naga while the crate builds: the Metal path then embeds ready MSL, so the app carries no
+//! translator and pays nothing at start-up, as a game prepares its shaders before it runs.
+use std::path::{Path, PathBuf};
+
+/// The same translator the Vulkan path uses, included rather than copied: one implementation of
+/// the GL preprocessing, the binding map and the uniform block layout, for both.
+#[path = "src/render/vk_glsl.rs"]
+mod vk_glsl;
+
+/// Every post program: its file, and the entry points the Metal path asks for.
+const PROGRAMS: &[(&str, &str)] = &[
+    ("post_vs", "post_down_fs"),
+    ("post_vs", "post_up_fs"),
+    ("post_vs", "post_last_fs"),
+    ("post_vs", "post_tiles_fs"),
+    ("post_vs", "post_near_fs"),
+    ("post_vs", "post_blur_fs"),
+    ("env_background_vs", "env_background_fs"),
+    ("main_vs", "main_fs"),
+];
+
+/// A shader's text with every `//!include <file>` line replaced by that file, exactly.
+fn compose(dir: &Path, name: &str) -> String {
+    let text = std::fs::read_to_string(dir.join(format!("{name}.glsl"))).unwrap_or_else(|e| panic!("shaders/{name}.glsl: {e}"));
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        match line.strip_prefix("//!include ") {
+            Some(rest) => out.push_str(&std::fs::read_to_string(dir.join(rest.trim())).unwrap_or_else(|e| panic!("shaders/{}: {e}", rest.trim()))),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+fn main() {
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir")).join("shaders");
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("out dir"));
+    // Naming any path turns off cargo's default "rerun when a source changes", so the script's
+    // own inputs have to be named as well: the shaders, this file, and the included translator.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/render/vk_glsl.rs");
+    // Naming the folder would watch only the folder entry, not the files in it: cargo would miss
+    // every edit to a shader. Each file is named instead.
+    for entry in std::fs::read_dir(&dir).expect("shaders folder").flatten() {
+        println!("cargo:rerun-if-changed={}", entry.path().display());
+    }
+    let mut names: Vec<&str> = PROGRAMS.iter().flat_map(|(vs, fs)| [*vs, *fs]).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in &names {
+        std::fs::write(out.join(format!("{name}.glsl")), compose(&dir, name)).expect("write glsl");
+    }
+    // Only Apple needs MSL, and only Apple pays for making it.
+    if !matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("macos") | Ok("ios")) {
+        return;
+    }
+    for (vs, fs) in PROGRAMS {
+        let (vs_text, fs_text) = (compose(&dir, vs), compose(&dir, fs));
+        match vk_glsl::translate_msl(&vs_text, &fs_text) {
+            // One file per stage: naga calls both entry points "main" and gives each its own
+            // `main_Input` struct, so the two texts cannot share one Metal library.
+            Ok(t) => {
+                std::fs::write(out.join(format!("{fs}.vs.metal")), &t.vs).expect("write vs msl");
+                std::fs::write(out.join(format!("{fs}.fs.metal")), &t.fs).expect("write fs msl");
+                std::fs::write(out.join(format!("{fs}.entries")), format!("{}\n{}\n", t.vs_entry, t.fs_entry)).expect("write entries");
+            }
+            Err(e) => panic!("{vs} + {fs} will not translate to MSL: {e}"),
+        }
+    }
+}
+

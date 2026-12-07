@@ -1,0 +1,32 @@
+
+uniform int u_shadow_count;
+uniform highp mat4 u_shadow_vp[2];
+uniform int u_shadow_light[2];
+uniform highp float u_shadow_bias[2];
+uniform float u_shadow_soft;
+uniform highp sampler2DShadow u_shadow0;
+uniform highp sampler2DShadow u_shadow1;
+float dui_shadow_map(int s, highp vec3 fp, vec3 fn) {
+    highp vec4 c = u_shadow_vp[s] * vec4(fp + fn * u_shadow_bias[s], 1.0);
+    if (c.w <= 0.0) return 1.0;
+    highp vec3 p = c.xyz / c.w * 0.5 + 0.5;
+    if (p.z >= 1.0 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) return 1.0;
+    highp vec2 step = u_shadow_soft / vec2(textureSize(u_shadow0, 0));
+    float sum = 0.0;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            highp vec3 q = vec3(p.xy + (vec2(float(x), float(y)) - 1.5) * step, p.z);
+            sum += s == 0 ? texture(u_shadow0, q) : texture(u_shadow1, q);
+        }
+    }
+    return sum / 16.0;
+}
+// How much of light `light` (-1 = the look's own) reaches field point `fp` with normal `fn`.
+float dui_light_shadow(int light, highp vec3 fp, vec3 fn) {
+    float k = 1.0;
+    for (int s = 0; s < 2; s++) {
+        if (s >= u_shadow_count) break;
+        if (u_shadow_light[s] == light) k = dui_shadow_map(s, fp, fn);
+    }
+    return k;
+}
