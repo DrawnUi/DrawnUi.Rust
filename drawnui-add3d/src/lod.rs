@@ -21,19 +21,31 @@ const MIN_TRIANGLES: usize = 256;
 /// How much the shading inputs count against moving the surface: normals, texture coordinates.
 const WEIGHTS: [f32; 5] = [0.5, 0.5, 0.5, 1.0, 1.0];
 
-/// What a primitive's levels are made from (a copy: the scene stays on its thread).
-struct Input {
+/// A primitive's levels being made (a copy of what they are made from: the scene stays on its
+/// thread). Each level is simplified from the one before, so a step costs less each time.
+struct Job {
     mesh: usize,
     prim: usize,
     positions: Vec<f32>,
     attributes: Vec<f32>,
-    indices: Vec<u32>,
+    /// What the next level is made from: the original's indices, then the last level's.
+    from: Vec<u32>,
+    /// The levels made so far and the error of the last, in the mesh's units.
+    made: Vec<Level>,
+    /// The mesh's size, what the simplifier's errors are relative to.
+    scale: f32,
+}
+
+struct Queue {
+    jobs: Vec<Job>,
+    /// What a level costs per triangle simplified, ms, as last measured (where steps fit frames).
+    ms_per_triangle: f64,
 }
 
 struct Shared {
-    /// Per mesh, per primitive: its levels, set once made.
+    /// Per mesh, per primitive: its levels, set once all are made.
     levels: Vec<Vec<OnceLock<Vec<Level>>>>,
-    jobs: Mutex<Vec<Input>>,
+    queue: Mutex<Queue>,
     /// A thread makes the levels; `step` does nothing.
     threaded: bool,
     started: std::time::Instant,
@@ -55,16 +67,20 @@ impl Lods {
                 }
                 let uv = |i: usize| p.uvs.get(i).copied().unwrap_or_default();
                 let attributes = p.normals.iter().enumerate().flat_map(|(i, n)| [n[0], n[1], n[2], uv(i)[0], uv(i)[1]]).collect();
-                jobs.push(Input { mesh, prim, positions: p.positions.concat(), attributes, indices: p.indices.clone() });
+                let positions = p.positions.concat();
+                let scale = meshoptimizer::simplify_scale(&positions, p.positions.len(), 12).unwrap_or(1.0);
+                jobs.push(Job { mesh, prim, positions, attributes, from: p.indices.clone(), made: Vec::new(), scale });
             }
         }
         let busy = !jobs.is_empty();
-        let shared = Shared { levels, jobs: Mutex::new(jobs), threaded: false, started: std::time::Instant::now() };
+        // Desktop wasm measures about 0.0005 ms; a phone's browser several times that.
+        let queue = Mutex::new(Queue { jobs, ms_per_triangle: 0.002 });
+        let shared = Shared { levels, queue, threaded: false, started: std::time::Instant::now() };
         #[cfg(not(target_os = "emscripten"))]
         if busy {
             let shared = Arc::new(Shared { threaded: true, ..shared });
             let worker = shared.clone();
-            if std::thread::Builder::new().name("add3d levels of detail".into()).spawn(move || while worker.make_one() {}).is_ok() {
+            if std::thread::Builder::new().name("add3d levels of detail".into()).spawn(move || while worker.make_one(f64::INFINITY) {}).is_ok() {
                 return Lods(shared);
             }
             // No thread: made between frames, as on the web.
@@ -83,25 +99,46 @@ impl Lods {
 
     /// Levels are made between frames (`step`) and some are left.
     pub(crate) fn stepping(&self) -> bool {
-        !self.0.threaded && !self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.0.threaded && !self.0.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.is_empty()
     }
 
-    /// Makes the levels of one more primitive where no thread does (the web), between frames;
-    /// true while more are left.
-    pub(crate) fn step(&self) -> bool {
-        !self.0.threaded && self.0.make_one()
+    /// Where no thread makes the levels (the web): makes one more level if it fits in `budget_ms`
+    /// (the time this frame leaves), as its cost is estimated. True while more are left: a level
+    /// that does not fit waits for a frame with more room, never making one late.
+    pub(crate) fn step(&self, budget_ms: f32) -> bool {
+        !self.0.threaded && self.0.make_one(budget_ms as f64)
     }
 }
 
 impl Shared {
-    /// Makes the levels of the next primitive waiting; true while more are left.
-    fn make_one(&self) -> bool {
-        let Some(input) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return false };
-        let levels = make(&input);
-        if let Some(slot) = self.levels.get(input.mesh).and_then(|m| m.get(input.prim)) {
-            let _ = slot.set(levels);
+    /// Makes the next level waiting if its estimated cost fits `budget_ms`; true while more are left.
+    fn make_one(&self, budget_ms: f64) -> bool {
+        let mut job = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.jobs.is_empty() {
+                return false;
+            }
+            // The last waiting level that fits (a big one waiting does not hold up small ones).
+            let rate = queue.ms_per_triangle;
+            let Some(at) = queue.jobs.iter().rposition(|j| (j.from.len() / 3) as f64 * rate <= budget_ms) else { return true };
+            queue.jobs.remove(at)
+        };
+        let started = std::time::Instant::now();
+        let triangles = job.from.len() / 3;
+        let done = !next_level(&mut job);
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if budget_ms.is_finite() {
+            let measured = started.elapsed().as_secs_f64() * 1000.0 / triangles.max(1) as f64;
+            queue.ms_per_triangle = 0.5 * (queue.ms_per_triangle + measured);
         }
-        let more = !self.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if done {
+            if let Some(slot) = self.levels.get(job.mesh).and_then(|m| m.get(job.prim)) {
+                let _ = slot.set(std::mem::take(&mut job.made));
+            }
+        } else {
+            queue.jobs.push(job);
+        }
+        let more = !queue.jobs.is_empty();
         // How long a model's levels took: `DRAWNUI_3D_DEBUG=lodlog` (Android: debug.drawnui.3d).
         if !more && crate::render::debug_flag("lodlog") {
             let made: usize = self.levels.iter().flatten().filter_map(OnceLock::get).map(Vec::len).sum();
@@ -111,47 +148,46 @@ impl Shared {
     }
 }
 
-/// A primitive's levels: each simplified from the original to about half the triangles of the
-/// one before, until it stops getting much smaller.
-fn make(input: &Input) -> Vec<Level> {
-    let count = input.positions.len() / 3;
-    let scale = meshoptimizer::simplify_scale(&input.positions, count, 12).unwrap_or(1.0);
-    let mut levels: Vec<Level> = Vec::new();
-    let mut last = input.indices.len();
-    for _ in 0..LEVELS {
-        let target = last / 2 / 3 * 3;
-        if target / 3 < MIN_TRIANGLES / 2 {
-            break;
-        }
-        let mut indices = vec![0u32; input.indices.len()];
-        let mut error = 0.0;
-        let simplified = meshoptimizer::simplify_with_attributes(
-            &mut indices,
-            &input.indices,
-            input.indices.len(),
-            &input.positions,
-            count,
-            12,
-            &input.attributes,
-            20,
-            &WEIGHTS,
-            WEIGHTS.len(),
-            None,
-            target,
-            1.0,
-            0,
-            Some(&mut error),
-        );
-        // Borders and seams can stop it early: a level hardly smaller than the last is not kept.
-        let Ok(n) = simplified else { break };
-        if n * 4 > last * 3 {
-            break;
-        }
-        indices.truncate(n);
-        levels.push(Level { indices, error: error * scale });
-        last = n;
+/// Makes a primitive's next level: about half the triangles of the one before, simplified from
+/// it (its error adds to that one's). False when there is none: enough levels, too few triangles
+/// left, or the simplifier stopped early (borders, seams: under a quarter fewer triangles).
+fn next_level(job: &mut Job) -> bool {
+    if job.made.len() == LEVELS {
+        return false;
     }
-    levels
+    let last = job.from.len();
+    let target = last / 2 / 3 * 3;
+    if target / 3 < MIN_TRIANGLES / 2 {
+        return false;
+    }
+    let mut indices = vec![0u32; last];
+    let mut error = 0.0;
+    let simplified = meshoptimizer::simplify_with_attributes(
+        &mut indices,
+        &job.from,
+        last,
+        &job.positions,
+        job.positions.len() / 3,
+        12,
+        &job.attributes,
+        20,
+        &WEIGHTS,
+        WEIGHTS.len(),
+        None,
+        target,
+        1.0,
+        0,
+        Some(&mut error),
+    );
+    let Ok(n) = simplified else { return false };
+    if n * 4 > last * 3 {
+        return false;
+    }
+    indices.truncate(n);
+    let error = job.made.last().map_or(0.0, |l| l.error) + error * job.scale;
+    job.made.push(Level { indices: indices.clone(), error });
+    job.from = indices;
+    true
 }
 
 /// Which of `levels` a surface draws (0 = the original, k = levels[k - 1]): the simplest whose

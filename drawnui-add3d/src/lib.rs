@@ -1281,7 +1281,7 @@ impl Control for SkiaModel3D {
             return IdleGpu::Later;
         }
         // Levels of detail made between frames (the browser): a primitive at a time.
-        if self.scene.as_ref().is_some_and(|s| s.lods.step()) {
+        if self.scene.as_ref().is_some_and(|s| s.lods.step(drawnui::FRAME_BUDGET_MS - cx.frame_ms)) {
             return IdleGpu::Later;
         }
         // The slots' programs are built after the first frames, wherever the model is, as games

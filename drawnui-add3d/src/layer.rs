@@ -517,7 +517,7 @@ impl Control for SkiaScene3D {
             return IdleGpu::Later;
         }
         // Levels of detail made between frames (the browser): a primitive at a time.
-        if self.models.iter().any(|m| m.scene.lods.step()) {
+        if self.models.iter().any(|m| m.scene.lods.step(drawnui::FRAME_BUDGET_MS - cx.frame_ms)) {
             return IdleGpu::Later;
         }
         // The slots' programs first, after the first frames (see `SkiaModel3D::idle_gpu`).

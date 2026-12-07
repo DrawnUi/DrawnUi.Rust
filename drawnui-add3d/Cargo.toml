@@ -20,7 +20,7 @@ drawnui = { path = "../drawnui", version = "1.0.1" }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 glam = "0.30"
 # Levels of detail: meshoptimizer's simplifier, ported to pure Rust (no C++ toolchain on any target).
-meshopt-pure = "1.3"
+meshopt-pure = "=1.3.0"
 
 # Metal on macOS and iOS: the shaders, buffers, textures and passes, on the device and queue Skia
 # draws with.
