@@ -26,6 +26,8 @@ written for the version before it. Commits in parentheses.
 
 - Recycled grids, wraps and split columns under a scroll prepare the rows a screen ahead in the
   direction of the scroll, so their pictures are ready when the rows come into view.
+- Translucent text, shapes and cached rows draw without an extra layer: faster scrolling and fades
+  (0b34795).
 - Smoother first scroll: once the first screen is ready, the GPU programs a scroll needs are made
   ahead of time (3c1644a).
 - A scroll's viewport and controls clipped to their bounds cut on whole pixels on a screen that
