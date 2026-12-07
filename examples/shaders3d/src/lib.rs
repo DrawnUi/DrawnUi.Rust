@@ -170,13 +170,32 @@ impl App {
     /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio, 7 Crowd), S3D_WEATHER (0 clear, 1 snow, 2 rain),
     /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only),
     /// S3D_BLUR (0 = motion blur off), S3D_ENV (the Studio's panorama: 0 none, 1 studio, 2 sky),
-    /// S3D_COUNT (the Crowd's barrels, 2000 unset).
+    /// S3D_COUNT (the Crowd's barrels, 2000 unset). On Android, where an app has no environment,
+    /// the same from system properties: `adb shell setprop debug.s3d.tab 7` (`debug.s3d.count`...).
     /// Unset: the first screen, clear, a tight glow, as a hand starts the
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
-        let n = |key: &str, unset: usize| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
+        let n = |key: &str, unset: usize| setting(key).and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
         Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), ..Self::default() }
     }
+}
+
+/// A start setting: the environment variable, or on Android the system property
+/// `debug.s3d.<name after S3D_, lower case>`.
+fn setting(key: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+        }
+        let name = std::ffi::CString::new(format!("debug.s3d.{}", key.trim_start_matches("S3D_").to_lowercase())).ok()?;
+        let mut value = [0u8; 92];
+        // SAFETY: a NUL-terminated name and a buffer of PROP_VALUE_MAX (92) bytes.
+        let n = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
+        return (n > 0).then(|| String::from_utf8_lossy(&value[..n as usize]).into_owned());
+    }
+    #[allow(unreachable_code)]
+    std::env::var(key).ok()
 }
 
 pub fn run() {
