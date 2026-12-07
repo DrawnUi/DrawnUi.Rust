@@ -477,6 +477,25 @@ fn outline_normals(p: &super::scene::Primitive) -> Vec<[f32; 3]> {
     p.positions.iter().map(|v| sums[&key(v)].normalize_or_zero().to_array()).collect()
 }
 
+/// The six planes of a view-projection's frustum, each scaled so its normal has length 1 (a point
+/// inside is on the positive side of all of them).
+fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
+    let (x, y, z, w) = (vp.row(0), vp.row(1), vp.row(2), vp.row(3));
+    [w + x, w - x, w + y, w - y, w + z, w - z].map(|p| p / p.truncate().length().max(1e-12))
+}
+
+/// Whether primitive `prim` of mesh `mesh`, placed by `pose`, may show inside `planes` (its
+/// sphere at rest against the frustum). A skinned mesh is placed by its joints: always kept.
+fn may_show(planes: &[glam::Vec4; 6], scene: &Scene, skinned: bool, pose: Mat4, mesh: usize, prim: usize) -> bool {
+    if skinned {
+        return true;
+    }
+    let (center, radius) = scene.sphere(mesh, prim);
+    let at = pose.transform_point3(center);
+    let r = radius * pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
+    planes.iter().all(|p| p.truncate().dot(at) + p.w >= -r)
+}
+
 /// Where the camera is (w 1), or the way it looks for a camera without a place (w 0).
 fn eye(view_proj: Mat4) -> glam::Vec4 {
     let toward = view_proj.inverse() * glam::Vec4::new(0.0, 0.0, 1.0, 0.0);
@@ -712,6 +731,8 @@ mod gl {
         vp: Mat4,
         camera_before: Option<Mat4>,
         rows: &RefCell<JointRows>,
+        planes: &[glam::Vec4; 6],
+        kept: &[bool],
         lights: &mut dyn FnMut(&Item, usize, usize, usize) -> usize,
     ) -> HashMap<(usize, usize, usize), Option<(usize, usize)>> {
         let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
@@ -733,6 +754,9 @@ mod gl {
                     let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
                     let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                     if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                        continue;
+                    }
+                    if !kept[n] && !super::may_show(planes, scene, node.skin.is_some(), item.pose[i], m, pi) {
                         continue;
                     }
                     let key = BatchKey {
@@ -3091,7 +3115,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // Instancing: the skinned objects' joint matrices, once per frame, by (item, skin).
                 let instancing = !super::debug_flag("noinst");
                 let rows = std::cell::RefCell::new(JointRows::default());
+                // Surfaces outside the pass's frustum are not drawn, but for objects whose slots
+                // move vertices or cut surfaces (their bounds at rest do not hold) and snow or rain.
+                let moving = |s: &Slots| s.get(crate::shaders::Slot::Movement).is_some();
+                let kept: Vec<bool> = items
+                    .iter()
+                    .map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(shaders.slots) || i.materials.iter().any(|m| moving(&m.shaders)))
+                    .collect();
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>| {
+                let planes = super::frustum(vp);
                 let mut primed: Vec<u32> = Vec::new();
                 let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
                     let id = p.map_or(context.program, |p| p.program);
@@ -3160,7 +3192,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     // Equal surfaces of several objects (same model, primitive, program and material
                     // values but the color): one instanced draw, led by the first of them.
                     let batched = if instancing && !pass_blend && (pick == 0 || pick == 3) {
-                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &mut |item, i, m, pi| {
+                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &planes, &kept, &mut |item, i, m, pi| {
                             (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
                         })
                     } else {
@@ -3197,6 +3229,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
                                 let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                                    continue;
+                                }
+                                if !kept[n] && !super::may_show(&planes, scene, skin.is_some(), item.pose[i], m, pi) {
                                     continue;
                                 }
                                 let lead = batched.get(&(n, i, pi)).copied();
