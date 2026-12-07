@@ -1863,6 +1863,16 @@ fn fire_span_tap(id: ControlId, _time_ms: f64, state: &mut dyn Any, cx: &mut Cx<
 }
 
 impl Control for SkiaLabel {
+    /// Text alone: no background, stroke, drop shadow, span backgrounds, underline, strikeout or
+    /// selection (`paint::fold_opacity`).
+    fn folds_opacity(&self, base: &crate::tree::Base) -> bool {
+        !base.p.background_color.is_some_and(|c| c.a() > 0)
+            && !self.has_stroke()
+            && !self.has_shadow()
+            && self.selection.length == 0
+            && self.spans.iter().all(|s| s.background_color.is_none() && !s.underline && !s.strikeout)
+    }
+
     fn measure(&mut self, cx: &mut LayoutCx, width: f32, height: f32) -> Size {
         let scale = cx.scale;
         let padding = cx.base().p.padding;
@@ -2207,6 +2217,10 @@ impl Control for SkiaLabel {
                         canvas.draw_text_blob(blob, (x, baseline), &stroke);
                     }
                     fill.set_color(color);
+                    // A folded opacity (`paint::fold_opacity`): a text-only label takes it here.
+                    if cx.alpha < 1.0 {
+                        fill.set_alpha_f(fill.alpha_f() * cx.alpha);
+                    }
                     canvas.draw_text_blob(blob, (x, baseline), &fill);
                 }
                 if let Some(span) = span {

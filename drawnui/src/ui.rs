@@ -2373,6 +2373,7 @@ impl<S: 'static> Ui<S> {
             target: None,
             playback_distorted: false,
             image_blits: &image_blits,
+            alpha: 1.0,
         };
         paint::render(&mut cx, root);
         self.draw_focus_ring(canvas, scale, Some(root));
@@ -2747,6 +2748,7 @@ impl<S: 'static> Ui<S> {
                 target: None,
                 playback_distorted: false,
                 image_blits: &image_blits,
+                alpha: 1.0,
             };
             paint::render(&mut cx, root);
             canvas.restore();
@@ -2778,6 +2780,7 @@ impl<S: 'static> Ui<S> {
             target: None,
             playback_distorted: false,
             image_blits: &image_blits,
+            alpha: 1.0,
         };
         paint::render(&mut cx, root);
         // Popup windows drawn on the canvas, over everything.

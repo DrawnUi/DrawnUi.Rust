@@ -527,6 +527,13 @@ impl Has<LayoutProps> for SkiaShape {
 impl Container for SkiaShape {}
 
 impl Control for SkiaShape {
+    /// A fill alone: no shadows, stroke or bevel (`paint::fold_opacity`; it has no children).
+    fn folds_opacity(&self, _base: &crate::tree::Base) -> bool {
+        self.p.shadows.is_empty()
+            && !(self.p.stroke_width > 0.0 && self.p.stroke_color.a() > 0)
+            && self.p.bevel.is_none_or(|_| self.p.bevel_type == BevelType::None)
+    }
+
     fn inner(&self) -> Option<&dyn Control> {
         Some(&self.layout)
     }

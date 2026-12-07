@@ -44,6 +44,9 @@ pub(crate) struct CachedObject {
     /// A picture drawn into an image for the shader effects drawn in its place (DrawnUI
     /// CachedObject.GetPictureImage): made at their first draw, kept while the cache lives.
     picture_image: Option<Image>,
+    /// The folded opacity a picture was recorded with (`fold_opacity`); 1 for an image, whose
+    /// blit takes the opacity instead.
+    alpha: f32,
 }
 
 pub(crate) enum CachedContent {
@@ -68,7 +71,7 @@ impl CachedObject {
     fn double_buffered(image: Image, bounds: Rect, margin: Thickness, scale: f32) -> Self {
         let (playback_distorted, image_blits) = (false, false);
         let picture_image = None;
-        Self { content: CachedContent::Image(image), bounds, margin, scale, kind: CacheType::ImageDoubleBuffered, playback_distorted, image_blits, picture_image }
+        Self { content: CachedContent::Image(image), bounds, margin, scale, kind: CacheType::ImageDoubleBuffered, playback_distorted, image_blits, picture_image, alpha: 1.0 }
     }
 
     /// The bitmap of an Image cache and the canvas rect it was recorded for.
@@ -116,7 +119,7 @@ impl CachedObject {
 
     /// Replays the cache with its top-left moved to (left, top). `distorted`: the canvas does more
     /// than move it (`will_draw_distorted`).
-    fn draw(&self, canvas: &skia_safe::Canvas, left: f32, top: f32, distorted: bool) {
+    fn draw(&self, canvas: &skia_safe::Canvas, left: f32, top: f32, distorted: bool, alpha: f32) {
         match &self.content {
             // Nearest keeps a bitmap that is only moved sharp, pixel for pixel; scaled, turned or
             // projected it takes linear sampling and mipmaps (DrawnUI LinearLinear), else stair
@@ -129,7 +132,7 @@ impl CachedObject {
                 // The bitmap's own edges antialiased, dithered when distorted (DrawnUI
                 // PaintRenderObject): a turned bitmap has no stair steps along its border either.
                 let mut paint = Paint::default();
-                paint.set_anti_alias(true).set_dither(distorted);
+                paint.set_anti_alias(true).set_dither(distorted).set_alpha_f(alpha);
                 canvas.draw_image_with_sampling_options(image, (left, top), sampling, Some(&paint));
             }
             CachedContent::Picture(picture) => {
@@ -297,7 +300,9 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
     }
 
     let mut saved = false;
-    if p.opacity < 1.0 {
+    // Opacity goes into the draws when they cannot overlap (`fold_opacity`), else into a layer.
+    let fold = p.opacity < 1.0 && fold_opacity(cx, id, node);
+    if p.opacity < 1.0 && !fold {
         let mut layer = Paint::default();
         layer.set_alpha_f(p.opacity.clamp(0.0, 1.0));
         canvas.save_layer(&SaveLayerRec::default().paint(&layer));
@@ -325,11 +330,36 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
         canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, clip_antialiased(canvas));
     }
 
+    let alpha = cx.alpha;
+    if fold {
+        cx.alpha *= p.opacity.clamp(0.0, 1.0);
+    }
     render_content(cx, id, base, offset);
     paint_overlays(cx, id, base.rect.with_offset(offset));
+    cx.alpha = alpha;
 
     if saved {
         canvas.restore();
+    }
+}
+
+/// Opacity without a layer (Flutter's opacity peephole): a layer per translucent control is an
+/// offscreen pass on the GPU (a render target switch and a draw back), the largest cost of a list
+/// whose rows show translucent text. It is folded into the draws when they cannot overlap each
+/// other: an Image cache (its blit takes the alpha; its content is recorded at full opacity), or
+/// a control without children that draws text alone or a fill alone (`Control::folds_opacity`;
+/// its picture cache is recorded with the alpha and recorded again when it changes). Anything
+/// else keeps the layer: children that may overlap, post renderers and overlay effects (drawn in
+/// the layer), a picture being recorded for a worker.
+fn fold_opacity(cx: &PaintCx, id: ControlId, node: &crate::tree::Node) -> bool {
+    let base = &node.base;
+    if cx.offthread || effects::has_post_renderer(base) || cx.animators.iter().any(|a| a.control == id && a.overlay.is_some()) {
+        return false;
+    }
+    match base.p.use_cache.resolved() {
+        CacheType::Image => true,
+        CacheType::None | CacheType::Operations => node.children.is_empty() && node.kind.as_deref().is_some_and(|k| k.folds_opacity(base)),
+        _ => false,
     }
 }
 
@@ -367,8 +397,11 @@ fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
         CacheType::OperationsFull => cx.canvas.local_clip_bounds().unwrap_or(base.rect).with_offset((-offset.x, -offset.y)),
         _ => cache_rect(base.rect, &margin, cache_type),
     };
+    // A picture holds the opacity folded into it (`fold_opacity`); an image takes it at its blit.
+    let alpha = if matches!(cache_type, CacheType::Operations | CacheType::OperationsFull) { cx.alpha } else { 1.0 };
     let mut stale = cx.render[slot].cache.as_ref().is_none_or(|c| {
-        cx.render[slot].cache_epoch != base.content_epoch
+        c.alpha != alpha
+            || cx.render[slot].cache_epoch != base.content_epoch
             || c.cache_type() != cache_type
             || c.scale != cx.scale
             || c.bounds.width().round() != r.width().round()
@@ -470,7 +503,7 @@ fn draw_cache(cx: &mut PaintCx, id: ControlId, base: &Base, rect: Rect, r: Rect,
             if cache.blits_images() {
                 cx.image_blits.set(cx.image_blits.get() + 1);
             }
-            cache.draw(cx.canvas, left, top, distorted);
+            cache.draw(cx.canvas, left, top, distorted, cx.alpha);
         }
         None => match missing {
             // No surface for the cache: draw live.
@@ -580,10 +613,11 @@ fn record_offthread(cx: &mut PaintCx, id: ControlId, base: &Base, r: Rect) -> Op
     let canvas = recorder.begin_recording(r, false);
     let was = std::mem::replace(&mut cx.offthread, true);
     let outer = cx.target.take();
-    // A worker draws it 1:1 into a bitmap.
+    // A worker draws it 1:1 into a bitmap, at full opacity.
     let playback = std::mem::replace(&mut cx.playback_distorted, false);
+    let alpha = std::mem::replace(&mut cx.alpha, 1.0);
     paint_content(cx, id, canvas, base.rect);
-    cx.playback_distorted = playback;
+    (cx.playback_distorted, cx.alpha) = (playback, alpha);
     cx.target = outer;
     cx.offthread = was;
     recorder.finish_recording_as_picture(None)
@@ -677,7 +711,7 @@ fn record(
             cx.target = outer;
             let picture = recorder.finish_recording_as_picture(None)?;
             let content = CachedContent::Picture(picture);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, alpha: cx.alpha })
         }
         CacheType::Image | CacheType::ImageDoubleBuffered => {
             let (w, h) = ((r.width().round() as i32).max(1), (r.height().round() as i32).max(1));
@@ -685,14 +719,16 @@ fn record(
             let canvas = offscreen.canvas();
             canvas.clear(Color::TRANSPARENT);
             canvas.translate((-r.left, -r.top));
-            // Drawn 1:1 into the bitmap, whatever the bitmap is drawn with later.
+            // Drawn 1:1 into the bitmap, whatever the bitmap is drawn with later; at full opacity,
+            // which its blit takes (`fold_opacity`).
             let playback = std::mem::replace(&mut cx.playback_distorted, false);
+            let alpha = std::mem::replace(&mut cx.alpha, 1.0);
             paint_content(cx, id, canvas, base.rect);
-            cx.playback_distorted = playback;
+            (cx.playback_distorted, cx.alpha) = (playback, alpha);
             let image = offscreen.image_snapshot();
             let (playback_distorted, image_blits) = (false, false);
             let content = CachedContent::Image(image);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, alpha: 1.0 })
         }
         CacheType::ImageComposite => {
             let playback = std::mem::replace(&mut cx.playback_distorted, false);
@@ -700,7 +736,7 @@ fn record(
             cx.playback_distorted = playback;
             let (playback_distorted, image_blits) = (false, false);
             let content = CachedContent::Image(image?);
-            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None })
+            Some(CachedObject { content, bounds: r, margin, scale, kind: cache_type, playback_distorted, image_blits, picture_image: None, alpha: 1.0 })
         }
         // `resolved` turned the GPU names into the caches above.
         CacheType::None | CacheType::GPU | CacheType::ImageCompositeGPU => None,
@@ -1014,6 +1050,7 @@ fn record_composite(cx: &mut PaintCx, id: ControlId, base: &Base, r: Rect, margi
             target: cx.target,
             playback_distorted: cx.playback_distorted,
             image_blits: cx.image_blits,
+            alpha: cx.alpha,
         };
         kind.paint_background(&mut own);
         canvas.translate(offset);
@@ -1060,6 +1097,7 @@ fn paint_content(cx: &mut PaintCx, id: ControlId, canvas: &skia_safe::Canvas, re
         target: cx.target,
         playback_distorted: cx.playback_distorted,
         image_blits: cx.image_blits,
+        alpha: cx.alpha,
     };
     kind.paint_background(&mut own);
     kind.paint(&mut own);
@@ -1096,6 +1134,7 @@ fn paint_overlays(cx: &mut PaintCx, id: ControlId, rect: Rect) {
         target: cx.target,
         playback_distorted: cx.playback_distorted,
         image_blits: cx.image_blits,
+        alpha: cx.alpha,
     };
     for a in animators.iter().filter(|a| a.control == id) {
         if let Some(draw) = &a.overlay {
@@ -1236,10 +1275,17 @@ pub(crate) fn background_paint(cx: &mut PaintCx, rect: Rect, angles: (f32, f32))
         if let Some(shader) = gradient_shader(&mut paints.fill, gradient, rect, angles) {
             paint.set_shader(shader);
             paint.set_blend_mode(gradient.blend_mode);
+            if cx.alpha < 1.0 {
+                paint.set_alpha_f(cx.alpha);
+            }
             return Some(paint);
         }
     }
     paint.set_color(p.background_color.filter(|color| color.a() > 0)?);
+    // A folded opacity (`fold_opacity`): a fill-only shape takes it here.
+    if cx.alpha < 1.0 {
+        paint.set_alpha_f(paint.alpha_f() * cx.alpha);
+    }
     Some(paint)
 }
 

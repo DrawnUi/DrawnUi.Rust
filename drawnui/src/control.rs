@@ -72,6 +72,13 @@ pub trait Control: Any {
         }
     }
 
+    /// Whether the control, without children, draws only content that cannot overlap itself (text
+    /// alone, a fill alone), so its opacity can go into its paints instead of a layer
+    /// (`paint::fold_opacity`). Such a control multiplies `PaintCx::alpha` into its paints.
+    fn folds_opacity(&self, _base: &crate::tree::Base) -> bool {
+        false
+    }
+
     /// Fills the background. Default: `background_color` over the drawing rect.
     fn paint_background(&self, cx: &mut PaintCx) {
         match self.inner() {
@@ -584,6 +591,9 @@ pub struct PaintCx<'a> {
     /// Image caches blitted in this frame, pictures holding them included: a picture recorded
     /// while it grows holds image blits (DrawnUI HasImageBlits).
     pub(crate) image_blits: &'a std::cell::Cell<u32>,
+    /// Opacity folded into the draws instead of a layer (`paint::fold_opacity`): the controls that
+    /// take it multiply it into their paints; 1 everywhere else.
+    pub(crate) alpha: f32,
 }
 
 /// The surface a picture being recorded lands on (DrawnUI `DrawingContext.Surface` while an
@@ -632,6 +642,7 @@ impl<'a> PaintCx<'a> {
             target: None,
             playback_distorted: false,
             image_blits: self.image_blits,
+            alpha: self.alpha,
         };
         paint::render(&mut own, child);
         recorder.finish_recording_as_picture(None)
