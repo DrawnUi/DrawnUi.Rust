@@ -2307,7 +2307,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
                         }
-                        if !kept[n] && !super::may_show(&planes, scene, skin.is_some(), item.pose[i], m, pi) {
+                        if !kept[n] && !super::may_show(&planes, item, i, m, pi, render.pick == 3) {
                             continue;
                         }
                         let cull = match (render.outline, material.is_some_and(|m| m.double_sided)) {

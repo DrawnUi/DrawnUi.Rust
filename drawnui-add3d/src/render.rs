@@ -495,7 +495,6 @@ fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
     [w + x, w - x, w + y, w - y, w + z, w - z].map(|p| p / p.truncate().length().max(1e-12))
 }
 
-/// Whether primitive `prim` of mesh `mesh`, placed by `pose`, may show inside `planes` (its
 /// The level of detail a surface draws in a pass (0 = in full, see `lod::choose`), measured with
 /// the frame's camera (`camera`: its view-projection and size in pixels) in every pass; a shadow
 /// map takes one level simpler. `on` = the control's `lod` and no `nolod` flag.
@@ -526,12 +525,16 @@ thread_local! {
     static LOD_HELD: std::cell::RefCell<std::collections::HashMap<(usize, u32, usize, usize), u8>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// Whether primitive `prim` of mesh `mesh` on `item`'s node `node` may show inside `planes` (its
 /// sphere at rest against the frustum). A skinned mesh is placed by its joints: always kept.
-fn may_show(planes: &[glam::Vec4; 6], scene: &Scene, skinned: bool, pose: Mat4, mesh: usize, prim: usize) -> bool {
-    if skinned {
+/// A shadow map's pass places objects in the lights' space (`Item::field`, as the vertex shader
+/// does): its planes are tested there.
+fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
+    if item.scene.nodes[node].skin.is_some() {
         return true;
     }
-    let (center, radius) = scene.sphere(mesh, prim);
+    let pose = if shadow { item.field * item.pose[node] } else { item.pose[node] };
+    let (center, radius) = item.scene.sphere(mesh, prim);
     let at = pose.transform_point3(center);
     let r = radius * pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
     planes.iter().all(|p| p.truncate().dot(at) + p.w >= -r)
@@ -801,7 +804,7 @@ mod gl {
                     if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                         continue;
                     }
-                    if !kept[n] && !super::may_show(planes, scene, node.skin.is_some(), item.pose[i], m, pi) {
+                    if !kept[n] && !super::may_show(planes, item, i, m, pi, pick == 3) {
                         continue;
                     }
                     let key = BatchKey {
@@ -3339,7 +3342,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                                     continue;
                                 }
-                                if !kept[n] && !super::may_show(&planes, scene, skin.is_some(), item.pose[i], m, pi) {
+                                if !kept[n] && !super::may_show(&planes, item, i, m, pi, pick == 3) {
                                     continue;
                                 }
                                 let lead = batched.get(&(n, i, pi)).copied();
