@@ -382,26 +382,31 @@ impl SkiaScene3D {
         if !self.shadows.on || self.shadows.ground <= 0.0 || render::debug_flag("noshadow") || !objects.iter().any(|(_, o)| o.blob) {
             return None;
         }
-        let bounds: Vec<(Vec3, Vec3, bool)> = objects
+        let bounds: Vec<(Vec3, Vec3, &Object)> = objects
             .iter()
             .map(|(_, o)| {
                 let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
-                (a, b, o.blob)
+                (a, b, *o)
             })
             .collect();
         let z = bounds.iter().map(|b| b.0.z).fold(f32::MAX, f32::min);
         let ground_to_world = self.ground_to_world();
         let planes = render::frustum(view_proj);
         let mut strip = Vec::new();
-        for (lo, hi, _) in bounds.iter().filter(|b| b.2) {
-            let r = (hi.x - lo.x).max(hi.y - lo.y) * 0.5;
+        // `blob13` flag: discs at 1.3 x the footprint in place of 1.6 (measurement, dense crowds).
+        let wide = if render::debug_flag("blob13") { 1.3 } else { 1.6 };
+        for (lo, hi, o) in bounds.iter().filter(|b| b.2.blob) {
+            // The footprint's width across (field y also holds the height an object leans toward the viewer).
+            // ponytail: x extent only; a long model turned sideways gets a round disc of its depth.
+            let r = (hi.x - lo.x) * 0.5;
             if r <= 0.0 {
                 continue;
             }
             // Height over the ground, in disc radii: at two the shadow is gone.
             let up = ((lo.z - z) / (2.0 * r)).clamp(0.0, 1.0);
-            let (x, y) = ((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5);
-            let radius = r * 1.6 * (1.0 - 0.4 * up);
+            // Under its foot: the field point it stands on (`field_space`).
+            let (x, y) = (o.x, o.y);
+            let radius = r * wide * (1.0 - 0.4 * up);
             let at = ground_to_world.transform_point3(Vec3::new(x, y, z));
             if planes.iter().any(|p| p.truncate().dot(at) + p.w < -radius * 1.5) {
                 continue;
