@@ -1101,7 +1101,10 @@ fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, 
     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
     // SAFETY: `rgba` holds w x h RGBA pixels, rows of 4 x w bytes.
     unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(rgba.as_ptr() as *mut c_void)?, 4 * w) };
-    if let Some(commands) = queue.commandBuffer()
+    // A 1 x 1 image has one level, and asking for mipmaps of a single-level texture is an error
+    // Metal only reports with the validation layer on.
+    if t.mipmapLevelCount() > 1
+        && let Some(commands) = queue.commandBuffer()
         && let Some(blit) = commands.blitCommandEncoder()
     {
         blit.generateMipmapsForTexture(&t);
