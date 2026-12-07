@@ -958,17 +958,17 @@ impl Context {
         let mut down = Vec::new();
         // The chain starts at a quarter of the size: the bright pass's 4 reads cover 4 x 4.
         let mut s = ISize::new(size.width / 2, size.height / 2);
-        while down.len() < super::gl::BLOOM_LEVELS && s.width >= 4 && s.height >= 4 {
+        while down.len() < super::BLOOM_LEVELS && s.width >= 4 && s.height >= 4 {
             s = ISize::new(s.width / 2, s.height / 2);
             down.push(level(s)?);
         }
         let up = down.iter().take(down.len().saturating_sub(1)).map(|l| level(l.size)).collect::<Option<Vec<_>>>()?;
         let motion = match velocity {
             Some(v) => {
-                let tile = super::gl::BLUR_TILE;
+                let tile = super::BLUR_TILE;
                 let tiles = ISize::new((size.width + tile - 1) / tile, (size.height + tile - 1) / tile);
                 let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
-                Some((v, [level(half)?, level(super::gl::blocks(size, super::gl::BLUR_BLOCK))?, level(tiles)?, level(tiles)?]))
+                Some((v, [level(half)?, level(super::blocks(size, super::BLUR_BLOCK))?, level(tiles)?, level(tiles)?]))
             }
             None => None,
         };
@@ -2417,7 +2417,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             if let (Some(blur), Some([tiles, near, gather]), Some((velocity, [blurred, block_max, tile_max, near_max]))) = (style.motion_blur, motion_programs.as_ref(), p.motion.as_ref()) {
                 let shutter = blur.shutter.clamp(0.0, 2.0);
                 let full = [size.width as f32, size.height as f32];
-                let (tile, block) = (super::gl::BLUR_TILE, super::gl::BLUR_BLOCK);
+                let (tile, block) = (super::BLUR_TILE, super::BLUR_BLOCK);
                 let max = [tile as f32];
                 let px = |s: ISize| [s.width as f32, s.height as f32];
                 let scale = [full[0] * shutter, full[1] * shutter];
@@ -2439,7 +2439,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let bloom = style.bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
             let radius = bloom.radius.clamp(0.0, 1.0);
             let factor = |i: usize| {
-                let f = super::gl::BLOOM_FACTORS[i];
+                let f = super::BLOOM_FACTORS[i];
                 f + (1.2 - 2.0 * f) * radius
             };
             let texel = |s: ISize| [1.0 / s.width as f32, 1.0 / s.height as f32];
