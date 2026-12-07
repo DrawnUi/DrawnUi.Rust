@@ -639,7 +639,7 @@ struct Program {
     max: usize,
     pipelines: Pipelines,
     /// The shadow floor's pipeline (blended, no depth writes) per sample count.
-    ground: RefCell<HashMap<usize, Option<Pipeline>>>,
+    ground: RefCell<HashMap<(usize, bool), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -648,8 +648,8 @@ struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
     fs: Retained<ProtocolObject<dyn MTLFunction>>,
-    /// Per sample count: [opaque, blended, pick, shadow map].
-    sets: RefCell<HashMap<usize, [Option<Pipeline>; 4]>>,
+    /// Per sample count and whether the frame is half-float: [opaque, blended, pick, shadow map].
+    sets: RefCell<HashMap<(usize, bool), [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -664,6 +664,11 @@ const SHADOW_PIPELINE: usize = 3;
 const DEPTH_FORMAT: MTLPixelFormat = MTLPixelFormat::Depth32Float;
 /// The pick target's format: the point and the normal as they are, not as 8-bit color.
 const PICK_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA32Float;
+/// The frame a control draws into with bloom or motion blur: light brighter than white is kept,
+/// the last pass tone maps it down to `COLOR_FORMAT`.
+const HDR_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
+/// What a control hands to Skia.
+const COLOR_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
 
 impl Pipelines {
     /// The source compiled, with the single-sampled pipelines ready; `Err` = what the compiler
@@ -674,15 +679,15 @@ impl Pipelines {
             return Err("the shaders have no vs or fs".to_string());
         };
         let me = Pipelines { library, vs, fs, sets: RefCell::new(HashMap::new()) };
-        match me.make(device, 1) {
+        match me.make(device, 1, false) {
             Some(set) if set[0].is_some() => Ok(me),
             _ => Err("the shaders made no pipeline".to_string()),
         }
     }
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
-    fn make(&self, device: &Device, samples: usize) -> Option<[Option<Pipeline>; 4]> {
-        if let Some(set) = self.sets.borrow().get(&samples) {
+    fn make(&self, device: &Device, samples: usize, hdr: bool) -> Option<[Option<Pipeline>; 4]> {
+        if let Some(set) = self.sets.borrow().get(&(samples, hdr)) {
             return Some(set.clone());
         }
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
@@ -697,8 +702,10 @@ impl Pipelines {
                 MTLPixelFormat::Invalid
             } else if pick {
                 PICK_FORMAT
+            } else if hdr {
+                HDR_FORMAT
             } else {
-                MTLPixelFormat::RGBA8Unorm
+                COLOR_FORMAT
             });
             if blend {
                 color.setBlendingEnabled(true);
@@ -716,21 +723,21 @@ impl Pipelines {
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
         let set = [one(false, false, false), one(true, false, false), (samples == 1).then(|| one(false, true, false)).flatten(), (samples == 1).then(|| one(false, false, true)).flatten()];
-        self.sets.borrow_mut().insert(samples, set.clone());
+        self.sets.borrow_mut().insert((samples, hdr), set.clone());
         Some(set)
     }
 
     /// The pipeline for this pass, at this sample count.
-    fn get(&self, device: &Device, blend: bool, samples: usize) -> Option<Pipeline> {
-        self.make(device, samples)?[pipeline_index(blend)].clone()
+    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool) -> Option<Pipeline> {
+        self.make(device, samples, hdr)?[pipeline_index(blend)].clone()
     }
 
     fn pick(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1)?[PICK_PIPELINE].clone()
+        self.make(device, 1, false)?[PICK_PIPELINE].clone()
     }
 
     fn shadow(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1)?[SHADOW_PIPELINE].clone()
+        self.make(device, 1, false)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -742,8 +749,8 @@ impl Program {
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
-    fn ground(&self, samples: usize) -> Option<Pipeline> {
-        if let Some(p) = self.ground.borrow().get(&samples) {
+    fn ground(&self, samples: usize, hdr: bool) -> Option<Pipeline> {
+        if let Some(p) = self.ground.borrow().get(&(samples, hdr)) {
             return p.clone();
         }
         let library = &self.pipelines.library;
@@ -755,7 +762,7 @@ impl Program {
             d.setFragmentFunction(Some(&fs));
             // SAFETY: index 0 always exists.
             let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            color.setPixelFormat(if hdr { HDR_FORMAT } else { COLOR_FORMAT });
             color.setBlendingEnabled(true);
             color.setSourceRGBBlendFactor(MTLBlendFactor::One);
             color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
@@ -765,7 +772,7 @@ impl Program {
             d.setRasterSampleCount(samples);
             self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D ground: {}", e.localizedDescription())).ok()
         })();
-        self.ground.borrow_mut().insert(samples, made.clone());
+        self.ground.borrow_mut().insert((samples, hdr), made.clone());
         made
     }
 }
@@ -1013,11 +1020,28 @@ pub(in super::super) struct Target {
     pick: Option<(Texture, Texture, Buffer)>,
     /// A pick whose pixels the GPU is still writing: nothing waits for it.
     pending: Option<Picking>,
+    /// With bloom or motion blur: the half-float frame and its chain, made the first frame that
+    /// asks for them and kept while the size and the sample count hold.
+    hdr: Option<Hdr>,
     /// With shadows: per casting light a depth map of `shadow_size` texels a side.
     shadow_maps: Vec<Texture>,
     shadow_size: i32,
     /// What the depth maps show (`super::shadow_key`); `None` = to draw.
     shadow_key: Option<u64>,
+}
+
+/// With bloom: the half-float frame the scene draws into (its own depth, and the multisampled
+/// pair where the control smooths edges), then the chain the glow is gathered through. `down[0]`
+/// is a quarter of the frame's size, as the GL path does it; `up` has one level fewer, and `up[0]`
+/// is the glow the last pass adds.
+struct Hdr {
+    size: ISize,
+    samples: usize,
+    scene: Texture,
+    depth: Texture,
+    msaa: Option<(Texture, Texture)>,
+    down: Vec<(Texture, ISize)>,
+    up: Vec<(Texture, ISize)>,
 }
 
 /// A pick on its way back: what it asked, the surfaces its first pass numbered, and the command
@@ -1076,6 +1100,14 @@ fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, 
 
 /// A texture the control draws into, `samples` > 1 multisampled; GPU memory only.
 fn render_texture(device: &Device, format: MTLPixelFormat, size: ISize, samples: usize, read: bool) -> Option<Texture> {
+    render_texture_in(device, format, size, samples, read, samples > 1)
+}
+
+/// `memoryless`: the texture lives only in tile memory and is never written out. The multisampled
+/// attachments are drawn into and resolved inside one pass, so they want nothing else: with the
+/// half-float frame plus the velocity image and depth, 2x fills Apple's 32 KB tile exactly, and
+/// anything that spills it halves the tile (measured on an M1: 32x32 at 2x, 32x16 at 4x).
+fn render_texture_in(device: &Device, format: MTLPixelFormat, size: ISize, samples: usize, read: bool, memoryless: bool) -> Option<Texture> {
     // SAFETY: a valid format and a size above zero.
     let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, size.width as usize, size.height as usize, false) };
     if samples > 1 {
@@ -1084,7 +1116,7 @@ fn render_texture(device: &Device, format: MTLPixelFormat, size: ISize, samples:
         unsafe { d.setSampleCount(samples) };
     }
     d.setUsage(if read { MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead } else { MTLTextureUsage::RenderTarget });
-    d.setStorageMode(MTLStorageMode::Private);
+    d.setStorageMode(if memoryless { MTLStorageMode::Memoryless } else { MTLStorageMode::Private });
     device.newTextureWithDescriptor(&d)
 }
 
@@ -1298,6 +1330,7 @@ impl Context {
                 color: render_texture(device, MTLPixelFormat::RGBA8Unorm, size, 1, true)?,
                 depth: render_texture(device, DEPTH_FORMAT, size, 1, false)?,
                 msaa,
+                hdr: None,
                 pick,
                 pending: None,
                 shadow_maps: Vec::new(),
@@ -1306,6 +1339,43 @@ impl Context {
             });
         }
         slot.as_ref()
+    }
+
+    /// The target's half-float frame and bloom chain, made again when the size or the sample count
+    /// changed. `None` only when a texture could not be made: every Metal device draws into
+    /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
+    fn hdr(&self, t: &mut Target, size: ISize, samples: usize) -> Option<()> {
+        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples) {
+            return Some(());
+        }
+        let device = self.device();
+        let msaa = match samples > 1 {
+            true => Some((render_texture(device, HDR_FORMAT, size, samples, false)?, render_texture(device, DEPTH_FORMAT, size, samples, false)?)),
+            false => None,
+        };
+        // The chain starts at a quarter of the frame and halves until a level would be too small
+        // to filter: at most BLOOM_LEVELS of them.
+        let mut down: Vec<(Texture, ISize)> = Vec::new();
+        let mut at = ISize::new((size.width / 4).max(1), (size.height / 4).max(1));
+        while down.len() < super::BLOOM_LEVELS && at.width >= 4 && at.height >= 4 {
+            down.push((render_texture(device, HDR_FORMAT, at, 1, true)?, at));
+            at = ISize::new((at.width / 2).max(1), (at.height / 2).max(1));
+        }
+        let up: Vec<(Texture, ISize)> = down
+            .iter()
+            .take(down.len().saturating_sub(1))
+            .map(|(_, s)| render_texture(device, HDR_FORMAT, *s, 1, true).map(|t| (t, *s)))
+            .collect::<Option<_>>()?;
+        t.hdr = Some(Hdr {
+            size,
+            samples,
+            scene: render_texture(device, HDR_FORMAT, size, 1, true)?,
+            depth: render_texture(device, DEPTH_FORMAT, size, 1, false)?,
+            msaa,
+            down,
+            up,
+        });
+        Some(())
     }
 }
 
@@ -1430,6 +1500,9 @@ struct Pass<'a> {
     style: &'a Style<'a>,
     /// The samples a pixel the frame draws with (1 = none); a pick always draws with one.
     samples: usize,
+    /// The frame is the half-float one bloom or motion blur draws into: the surfaces light it
+    /// linearly and the last pass tone maps, so their pipelines write `HDR_FORMAT`.
+    hdr: bool,
     /// Per item: its program is still being built, so it is not drawn this frame.
     waiting: Vec<bool>,
     /// The shadow maps the frame reads (0 = no shadows).
@@ -1492,7 +1565,7 @@ impl<'a> Pass<'a> {
         let pipeline_of = |set: &Pipelines, blend: bool| match pick {
             3 => set.shadow(device),
             1 | 2 => set.pick(device),
-            _ => set.get(device, blend, samples),
+            _ => set.get(device, blend, samples, self.hdr),
         };
         for &(outline_pass, pass_blend) in passes {
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
@@ -1758,7 +1831,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
             base.into_iter().chain(programs.iter().filter_map(|p| p.0)).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), waiting, casting: casting as i32 };
+        // Bloom and motion blur are not drawn by Metal yet: the frame is the plain 8-bit one.
+        let hdr = false;
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, waiting, casting: casting as i32 };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
@@ -1810,7 +1885,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)]);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
-            && let Some(pipeline) = context.program.ground(samples.max(1))
+            && let Some(pipeline) = context.program.ground(samples.max(1), hdr)
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -1996,14 +2071,17 @@ mod tests {
                 continue;
             }
             for blend in [false, true] {
-                assert!(pipelines.get(&device, blend, samples).is_some(), "{samples} samples, blend {blend}");
+                assert!(pipelines.get(&device, blend, samples, false).is_some(), "{samples} samples, blend {blend}");
             }
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
         assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
-        pipelines.get(&device, false, 2);
+        pipelines.get(&device, false, 2, false);
         assert_eq!(pipelines.sets.borrow().len(), made);
+        // The half-float frame draws through its own pipelines: the same count again, side by side.
+        assert!(pipelines.get(&device, false, 1, true).is_some(), "a half-float pipeline");
+        assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
     }
 
     /// The worker compiles a program off the thread that draws and hands it back by its number.

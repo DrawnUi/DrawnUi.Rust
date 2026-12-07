@@ -574,6 +574,23 @@ impl GpuTimes {
     }
 }
 
+/// How the post passes cut the frame up, shared by every backend.
+///
+/// Levels of the bloom chain at most (from a quarter of the size), and how much each adds
+/// (three.js UnrealBloomPass): with `radius` 0 the large levels count most (a tight glow), with 1
+/// the small ones (a wide haze).
+pub(super) const BLOOM_LEVELS: usize = 4;
+pub(super) const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4];
+/// Tile side, pixels: the longest smear motion blur draws.
+pub(super) const BLUR_TILE: i32 = 32;
+/// The first step of the tiles' moves: blocks of this side.
+pub(super) const BLUR_BLOCK: i32 = 8;
+
+/// The size of `size` cut in blocks of `side`.
+pub(super) fn blocks(size: ISize, side: i32) -> ISize {
+    ISize::new((size.width + side - 1) / side, (size.height + side - 1) / side)
+}
+
 #[cfg(any(target_os = "android", test))]
 mod vk_glsl;
 
@@ -888,15 +905,6 @@ mod gl {
         near: Level,
     }
 
-    /// Tile side, pixels: the longest smear motion blur draws.
-    pub(super) const BLUR_TILE: i32 = 32;
-    /// The first step of the tiles' moves: blocks of this side.
-    pub(super) const BLUR_BLOCK: i32 = 8;
-
-    /// The size of `size` cut in blocks of `side`.
-    pub(super) fn blocks(size: ISize, side: i32) -> ISize {
-        ISize::new((size.width + side - 1) / side, (size.height + side - 1) / side)
-    }
 
     #[derive(Clone, Copy)]
     struct Level {
@@ -905,11 +913,6 @@ mod gl {
         size: ISize,
     }
 
-    /// Levels of the bloom chain at most (from a quarter of the size), and how much each adds
-    /// (three.js UnrealBloomPass): with `radius` 0 the large levels count most (a tight glow), with
-    /// 1 the small ones (a wide haze).
-    pub(super) const BLOOM_LEVELS: usize = 4;
-    pub(super) const BLOOM_FACTORS: [f32; BLOOM_LEVELS] = [1.0, 0.8, 0.6, 0.4];
 
     /// A half-float texture of `size`, filtered linearly, clamped, and a frame drawing into it.
     fn half_float_level(size: ISize) -> Level {
