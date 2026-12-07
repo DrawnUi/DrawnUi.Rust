@@ -1180,7 +1180,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1190,7 +1190,7 @@ impl SkiaModel3D {
         let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
         let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
         style.before = before.as_ref().map(|b| b.0);
-        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0 };
+        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
@@ -1200,7 +1200,7 @@ impl SkiaModel3D {
                 let b = built.insert(p.build(scene.bounds, old));
                 b.face(view_proj);
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-                let falling = render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES };
+                let falling = render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true };
                 render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)
             }
             None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
@@ -1271,7 +1271,7 @@ impl Control for SkiaModel3D {
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
         let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
-        self.shaders.set_variants(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()), maps);
+        self.shaders.set_variants(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()), maps, false);
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.scene.as_ref().is_some_and(|s| s.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();

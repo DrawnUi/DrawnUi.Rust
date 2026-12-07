@@ -78,6 +78,8 @@ pub(super) struct Item<'a> {
     pub(super) mouse: [f32; 4],
     /// The control's own key for it, given back in `Picked::item`.
     pub(super) key: u32,
+    /// It draws into the shadow maps (false: a blob shadow under it instead, `Blobs`).
+    pub(super) casts: bool,
 }
 
 /// How a control draws its objects: the look, and an outline around every shape.
@@ -112,6 +114,59 @@ pub(super) struct Style<'a> {
     pub(super) shadows: Option<Shadows>,
     /// Far surfaces draw simpler versions of themselves (`lod`).
     pub(super) lod: bool,
+    /// Soft dark discs on the ground under objects that cast no map shadow (`blob_shadows`).
+    pub(super) blobs: Option<Blobs>,
+}
+
+/// Blob shadows: one triangle strip of every disc on the ground, in field space (x, y, then the
+/// disc's corner and darkness packed as `corner + darkness * 0.999`), the ground's height in field
+/// space and field space to the world (as the shadow floor's).
+pub(super) struct Blobs {
+    pub(super) strip: Vec<f32>,
+    pub(super) z: f32,
+    pub(super) ground_to_world: Mat4,
+}
+
+#[cfg(test)]
+mod blob_tests {
+    /// What `BLOB_VS` reads from a corner: its corner offset and its disc's darkness.
+    fn decode(z: f32) -> ([f32; 2], f32) {
+        let c = z.floor();
+        ([(c % 2.0) * 2.0 - 1.0, if c >= 1.5 { 1.0 } else { -1.0 }], z.fract() / 0.999)
+    }
+
+    #[test]
+    fn blobs_join_in_one_strip_and_each_corner_says_where_it_is() {
+        let mut strip = Vec::new();
+        super::push_blob(&mut strip, 10.0, 20.0, 2.0, 0.5);
+        super::push_blob(&mut strip, -5.0, 0.0, 1.0, 1.0);
+        // 4 corners, 2 joining (repeated) vertices, 4 corners.
+        assert_eq!(strip.len(), 10 * 3);
+        let v = |i: usize| (strip[i * 3], strip[i * 3 + 1], decode(strip[i * 3 + 2]));
+        for (i, (x, y, r, dark)) in [(0, (10.0, 20.0, 2.0, 0.5)), (6, (-5.0, 0.0, 1.0, 1.0))] .iter().flat_map(|(s, b)| (0..4).map(move |c| (s + c, *b))) {
+            let (vx, vy, (d, k)) = v(i);
+            assert!((vx - (x + d[0] * r)).abs() < 1e-4 && (vy - (y + d[1] * r)).abs() < 1e-4, "corner {i}");
+            assert!((k - dark).abs() < 2e-3, "darkness {i}: {k}");
+        }
+        // The joining vertices repeat the first disc's last corner and the second's first.
+        assert_eq!((v(4).0, v(4).1), (v(3).0, v(3).1));
+        assert_eq!((v(5).0, v(5).1), (v(6).0, v(6).1));
+    }
+}
+
+/// Adds a blob shadow to `strip` (see `Blobs`): a disc of `radius` around field point (`x`, `y`),
+/// `darkness` at its middle; discs join through two repeated vertices.
+pub(super) fn push_blob(strip: &mut Vec<f32>, x: f32, y: f32, radius: f32, darkness: f32) {
+    let dark = darkness.clamp(0.0, 1.0) * 0.999;
+    let corner = |c: usize| [x + if c % 2 == 1 { radius } else { -radius }, y + if c >= 2 { radius } else { -radius }, c as f32 + dark];
+    if strip.len() >= 3 {
+        let last = [strip[strip.len() - 3], strip[strip.len() - 2], strip[strip.len() - 1]];
+        strip.extend(last);
+        strip.extend(corner(0));
+    }
+    for c in 0..4 {
+        strip.extend(corner(c));
+    }
 }
 
 /// An environment ready to draw with (`crate::Environment` whose panorama is read).
@@ -178,7 +233,7 @@ pub(super) fn shadow_key(casters: &[Caster], items: &[Item], waiting: &[bool]) -
         matrix(&mut h, &c.view_proj);
     }
     for (item, wait) in items.iter().zip(waiting) {
-        (Rc::as_ptr(item.scene) as usize, wait, item.hidden).hash(&mut h);
+        (Rc::as_ptr(item.scene) as usize, wait, item.hidden, item.casts).hash(&mut h);
         item.pose.iter().for_each(|m| matrix(&mut h, m));
         item.materials.iter().for_each(|m| m.hidden.hash(&mut h));
     }
@@ -490,7 +545,7 @@ fn outline_normals(p: &super::scene::Primitive) -> Vec<[f32; 3]> {
 
 /// The six planes of a view-projection's frustum, each scaled so its normal has length 1 (a point
 /// inside is on the positive side of all of them).
-fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
+pub(super) fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
     let (x, y, z, w) = (vp.row(0), vp.row(1), vp.row(2), vp.row(3));
     [w + x, w - x, w + y, w - y, w + z, w - z].map(|p| p / p.truncate().length().max(1e-12))
 }
@@ -785,7 +840,7 @@ mod gl {
         let mut groups: Vec<(u8, Vec<(usize, usize, usize)>)> = Vec::new();
         let mut by_key: HashMap<BatchKey, usize> = HashMap::new();
         for (n, (item, gl)) in items.iter().zip(models).enumerate() {
-            if waiting[n] || (pick > 0 && item.key == crate::PARTICLES) {
+            if waiting[n] || (pick > 0 && item.key == crate::PARTICLES) || (pick == 3 && !item.casts) {
                 continue;
             }
             let first = starts.map_or(0, |s| s[n]);
@@ -1153,6 +1208,34 @@ void main() {
     }
     o_color = vec4(0.0, 0.0, 0.0, (1.0 - k) * u_ground);
 }");
+
+    /// Blob shadows (`Blobs`): each corner places itself on the ground and gives its disc's darkness.
+    pub(super) const BLOB_VS: &str = "#version 300 es
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_view_proj;
+uniform mat4 u_ground_to_world;
+uniform float u_blob_z;
+out vec2 v_d;
+out float v_dark;
+void main() {
+    float c = floor(a_pos.z);
+    v_d = vec2(mod(c, 2.0) * 2.0 - 1.0, step(1.5, c) * 2.0 - 1.0);
+    v_dark = fract(a_pos.z) / 0.999;
+    gl_Position = u_view_proj * (u_ground_to_world * vec4(a_pos.xy, u_blob_z, 1.0));
+}";
+
+    pub(super) const BLOB_FS: &str = "#version 300 es
+precision mediump float;
+in vec2 v_d;
+in float v_dark;
+layout(location=0) out vec4 o_color;
+// With motion blur: nothing (alpha 0 under its blending), as the shadow floor.
+layout(location=1) out vec4 o_velocity;
+void main() {
+    o_velocity = vec4(0.0);
+    float k = 1.0 - smoothstep(0.4, 1.0, length(v_d));
+    o_color = vec4(0.0, 0.0, 0.0, k * v_dark);
+}";
 
     const FS: &str = include_str!(concat!(env!("OUT_DIR"), "/main_fs.glsl"));
 
@@ -2004,6 +2087,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         uniforms: Uniforms,
         /// The shadow floor's program, made the first time a control asks for one.
         ground: Option<Ground>,
+        /// Blob shadows' program (`Blobs`), made the first time a frame has blobs.
+        blob: Option<Ground>,
         /// A 1 x 1 compared depth texture on the shadow units when no map is there: a shadow sampler
         /// must always find a depth texture (WebGL refuses the draw otherwise, read or not).
         no_shadow: u32,
@@ -2682,9 +2767,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     fn ground_program() -> Ground {
+        floor_program(GROUND_VS, &ground_fs(), "u_ground")
+    }
+
+    /// A program drawing points of the ground (`a_pos`, 3 floats): the shadow floor's, the blobs'
+    /// (`darkness` names its float uniform).
+    fn floor_program(vs: &str, fs: &str, darkness: &str) -> Ground {
         // SAFETY: as `compile`; the vertex array is unbound again before returning.
         unsafe {
-            let (vs, fs) = (check(compile(0x8B31, GROUND_VS)), check(compile(0x8B30, &ground_fs())));
+            let (vs, fs) = (check(compile(0x8B31, vs)), check(compile(0x8B30, fs)));
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);
@@ -2698,7 +2789,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glVertexAttribPointer(0, 3, FLOAT, 0, 12, 0);
             glBindVertexArray(0);
             glBindBuffer(ARRAY_BUFFER, 0);
-            Ground { program, uniforms: uniforms(program), to_world: location(program, "u_ground_to_world"), darkness: location(program, "u_ground"), vao, vbo }
+            Ground { program, uniforms: uniforms(program), to_world: location(program, "u_ground_to_world"), darkness: location(program, darkness), vao, vbo }
         }
     }
 
@@ -2770,7 +2861,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)) }
+            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)) }
         })
     }
 
@@ -3125,6 +3216,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                 }
             }
+            if style.blobs.is_some() && context.blob.is_none() {
+                context.blob = Some(floor_program(BLOB_VS, BLOB_FS, "u_blob_z"));
+            }
             if style.shadows.as_ref().is_some_and(|s| s.ground > 0.0) && context.ground.is_none() {
                 context.ground = Some(ground_program());
             }
@@ -3323,8 +3417,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         if waiting[n] {
                             continue;
                         }
-                        // Snow and rain are never picked: a tap goes through them.
-                        if pick > 0 && item.key == crate::PARTICLES {
+                        // Snow and rain are never picked: a tap goes through them. A blob caster draws no map.
+                        if (pick > 0 && item.key == crate::PARTICLES) || (pick == 3 && !item.casts) {
                             continue;
                         }
                         let first = starts.map_or(0, |s| s[n]);
@@ -3599,6 +3693,23 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glDepthMask(1);
                     glDisable(BLEND);
                 }
+                // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
+                if let (Some(b), Some(g)) = (style.blobs.as_ref().filter(|b| !b.strip.is_empty()), context.blob.as_ref()) {
+                    glUseProgram(g.program);
+                    glUniformMatrix4fv(g.uniforms.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
+                    glUniformMatrix4fv(g.to_world, 1, 0, b.ground_to_world.to_cols_array().as_ptr());
+                    glUniform1f(g.darkness, b.z);
+                    glBindVertexArray(g.vao);
+                    glBindBuffer(ARRAY_BUFFER, g.vbo);
+                    glBufferData(ARRAY_BUFFER, (b.strip.len() * 4) as isize, b.strip.as_ptr().cast(), 0x88E8); // DYNAMIC_DRAW
+                    glEnable(BLEND);
+                    glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+                    glDepthMask(0);
+                    glDisable(CULL_FACE);
+                    glDrawArrays(0x0005, 0, (b.strip.len() / 3) as i32); // TRIANGLE_STRIP
+                    glDepthMask(1);
+                    glDisable(BLEND);
+                }
                 let target = target.as_mut().expect("made above");
                 // A pick read earlier: answered once the GPU has its pixels (never waited for).
                 if let Some(p) = &target.pending
@@ -3845,7 +3956,7 @@ mod shadow_tests {
             let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
             let poses = vec![pose; scene.nodes.len()];
             let hidden = vec![false; scene.nodes.len()];
-            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0 };
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true };
             let to_clip = vp * if shadow { field * pose } else { pose };
             let drawn = scene.meshes[mesh][0].positions.iter().any(|p| {
                 let c = to_clip * Vec3::from(*p).extend(1.0);

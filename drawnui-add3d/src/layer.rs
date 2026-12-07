@@ -55,6 +55,8 @@ struct Object {
     materials: Vec<MaterialOverride>,
     /// `iMouse` of its slots (`fragCoord` units).
     mouse: [f32; 4],
+    /// A blob shadow under it in place of its shadow in the maps (`set_blob_shadow`).
+    blob: bool,
 }
 
 enum Event {
@@ -120,6 +122,8 @@ pub struct SkiaScene3D {
     lod: bool,
     /// Pixels per point the frame is drawn at (`pixel_ratio`), `None` = the device density.
     pixel_ratio: Option<f32>,
+    /// Objects added from now on get a blob shadow (`blob_shadows`).
+    blob_shadows: bool,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
     /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
@@ -178,6 +182,7 @@ impl SkiaScene3D {
             shadows: super::ShadowSettings::default(),
             lod: true,
             pixel_ratio: None,
+            blob_shadows: false,
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
@@ -352,7 +357,8 @@ impl SkiaScene3D {
     /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`
     /// without objects.
     fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
-        if render::debug_flag("noshadow") {
+        // Blob objects draw nothing into the maps: without any other caster there are none.
+        if render::debug_flag("noshadow") || objects.iter().all(|(_, o)| o.blob) {
             return None;
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -367,6 +373,42 @@ impl SkiaScene3D {
         // (x, -y, y); height goes along an object's tilted up.
         let ground_to_world = self.ground_to_world();
         Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size))
+    }
+
+    /// The blob shadows of these objects' blob casters (`set_blob_shadow`), on the ground the
+    /// lowest object stands on: a disc as wide as an object's footprint, smaller and lighter as the
+    /// object rises above it. Discs outside the view (`view_proj`) are left out.
+    fn blobs_of(&self, objects: &[(u32, &Object)], view_proj: Mat4) -> Option<render::Blobs> {
+        if !self.shadows.on || self.shadows.ground <= 0.0 || render::debug_flag("noshadow") || !objects.iter().any(|(_, o)| o.blob) {
+            return None;
+        }
+        let bounds: Vec<(Vec3, Vec3, bool)> = objects
+            .iter()
+            .map(|(_, o)| {
+                let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
+                (a, b, o.blob)
+            })
+            .collect();
+        let z = bounds.iter().map(|b| b.0.z).fold(f32::MAX, f32::min);
+        let ground_to_world = self.ground_to_world();
+        let planes = render::frustum(view_proj);
+        let mut strip = Vec::new();
+        for (lo, hi, _) in bounds.iter().filter(|b| b.2) {
+            let r = (hi.x - lo.x).max(hi.y - lo.y) * 0.5;
+            if r <= 0.0 {
+                continue;
+            }
+            // Height over the ground, in disc radii: at two the shadow is gone.
+            let up = ((lo.z - z) / (2.0 * r)).clamp(0.0, 1.0);
+            let (x, y) = ((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5);
+            let radius = r * 1.6 * (1.0 - 0.4 * up);
+            let at = ground_to_world.transform_point3(Vec3::new(x, y, z));
+            if planes.iter().any(|p| p.truncate().dot(at) + p.w < -radius * 1.5) {
+                continue;
+            }
+            render::push_blob(&mut strip, x, y, radius, self.shadows.ground * 1.6 * (1.0 - up));
+        }
+        Some(render::Blobs { strip, z, ground_to_world })
     }
 
     /// Every node's world matrix of an object, its place included.
@@ -510,7 +552,7 @@ impl Control for SkiaScene3D {
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
         let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
-        self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps);
+        self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps, self.objects.iter().any(|o| o.blob));
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.models.iter().any(|m| m.scene.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
@@ -652,7 +694,7 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !o.blob })
             .collect();
         let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
@@ -660,7 +702,7 @@ impl SkiaScene3D {
         let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -683,7 +725,7 @@ impl SkiaScene3D {
             b.pose.iter_mut().for_each(|m| *m = ground * swap);
             b.face(view_proj);
             style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-            items.push(render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES });
+            items.push(render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES, casts: true });
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -758,6 +800,9 @@ pub trait Scene3DBuild: Sized {
     /// a bilinear filter. Below the density it draws fewer pixels, the main cost of 3D on phones:
     /// cap it as three.js apps do, `Some(density.min(1.5))`.
     fn pixel_ratio(self, ratio: Option<f32>) -> Self;
+
+    /// Objects added get a blob shadow (off by default): see `Scene3DSet::set_blob_shadow`.
+    fn blob_shadows(self, on: bool) -> Self;
 
     /// Snow or rain over the field: see `Particles3D` (units: points; x across, y the height
     /// over the ground, z down the field).
@@ -862,6 +907,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn pixel_ratio(mut self, ratio: Option<f32>) -> Self {
         self.control_mut().pixel_ratio = ratio;
+        self
+    }
+
+    fn blob_shadows(mut self, on: bool) -> Self {
+        self.control_mut().blob_shadows = on;
         self
     }
 
@@ -1017,6 +1067,11 @@ pub trait Scene3DSet {
     /// Turns an object around its vertical axis, degrees (0 = facing the player, 90 = to the right).
     fn set_facing(&mut self, name: &str, degrees: f32) -> bool;
 
+    /// A blob shadow for an object (with `shadows` on): a soft dark disc on the ground under it,
+    /// smaller and lighter as it rises, in place of its shadow from the lights. Much cheaper for
+    /// many small mobs: when no object casts a light's shadow, no shadow maps are drawn at all.
+    fn set_blob_shadow(&mut self, name: &str, on: bool) -> bool;
+
     /// An object's height in points.
     fn set_size(&mut self, name: &str, size: f32) -> bool;
 
@@ -1140,6 +1195,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             player: Player::new(Some(scene)),
             mouse: [0.0; 4],
             materials: vec![MaterialOverride::default(); scene.materials.len()],
+            blob: layer.blob_shadows,
         };
         match layer.place(name) {
             Some(i) => layer.objects[i] = object,
@@ -1176,6 +1232,13 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn set_facing(&mut self, name: &str, degrees: f32) -> bool {
         with_object(self, name, Dirty::DRAW, |o, _| {
             o.facing = degrees;
+            true
+        })
+    }
+
+    fn set_blob_shadow(&mut self, name: &str, on: bool) -> bool {
+        with_object(self, name, Dirty::DRAW, |o, _| {
+            o.blob = on;
             true
         })
     }

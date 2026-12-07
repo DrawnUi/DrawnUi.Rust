@@ -92,6 +92,8 @@ pub(super) struct ShaderState {
     /// they need (`Slots::variant`) are built ahead with the others.
     skinned: bool,
     shadow_maps: u8,
+    /// Objects with blob shadows: the variant reading no map is built too (`set_variants`).
+    blobs: bool,
 }
 
 impl Default for ShaderState {
@@ -107,6 +109,7 @@ impl Default for ShaderState {
             ready: Cell::new(false),
             skinned: false,
             shadow_maps: 0,
+            blobs: false,
         }
     }
 }
@@ -125,9 +128,11 @@ impl ShaderState {
 
     /// Whether a model drawn has skinned meshes, and how many shadow maps its surfaces read
     /// (`render::shadow_maps`): the program variants they need are built ahead.
-    pub(super) fn set_variants(&mut self, skinned: bool, shadow_maps: u8) {
-        if (skinned, shadow_maps) != (self.skinned, self.shadow_maps) {
-            (self.skinned, self.shadow_maps) = (skinned, shadow_maps);
+    /// With `blobs` (objects with blob shadows) both counts are built: the last light caster
+    /// turning into a blob switches the surfaces to the program reading no map, never compiled then.
+    pub(super) fn set_variants(&mut self, skinned: bool, shadow_maps: u8, blobs: bool) {
+        if (skinned, shadow_maps, blobs) != (self.skinned, self.shadow_maps, self.blobs) {
+            (self.skinned, self.shadow_maps, self.blobs) = (skinned, shadow_maps, blobs);
             self.changed();
         }
     }
@@ -187,9 +192,11 @@ impl ShaderState {
         let mut variants: Vec<(Slots, Option<String>)> = Vec::new();
         for (s, label) in std::iter::once((Slots::default(), None)).chain(all) {
             for &skinned in skins {
-                let v = s.variant(skinned, self.shadow_maps);
-                if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
-                    variants.push((v, label.clone()));
+                for maps in if self.blobs && self.shadow_maps > 0 { vec![self.shadow_maps, 0] } else { vec![self.shadow_maps] } {
+                    let v = s.variant(skinned, maps);
+                    if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
+                        variants.push((v, label.clone()));
+                    }
                 }
             }
         }

@@ -467,9 +467,10 @@ struct Context {
     blank_depth: Img,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     programs: HashMap<Slots, Result<Rc<Program>, String>>,
-    /// The plain program and the shadow floor's.
+    /// The plain program, the shadow floor's and the blob shadows'.
     plain: Rc<Program>,
     ground: Rc<Program>,
+    blob: Rc<Program>,
     /// Bloom's programs (down, up, last) once asked for; `Some(None)` = they cannot be built here.
     post: Option<Option<[Rc<Program>; 3]>>,
     /// Motion blur's programs (tiles, neighbourhood, gather), the same way.
@@ -508,7 +509,7 @@ impl Context {
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let handles = gpu.vulkan_handles()?;
         let mut prep = prepared(handles)?;
-        let (plain, ground) = prep.programs.take()?;
+        let (plain, ground, blob) = prep.programs.take()?;
         let pool = unsafe {
             prep.dev
                 .device
@@ -527,6 +528,7 @@ impl Context {
             programs: HashMap::new(),
             plain: Rc::new(plain),
             ground: Rc::new(ground),
+            blob: Rc::new(blob),
             post: None,
             motion: None,
             env_background: None,
@@ -1050,6 +1052,7 @@ impl Context {
                 }
             }
             self.ground.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
+            self.blob.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
         }
         save_pipelines(dev);
     }
@@ -1248,8 +1251,8 @@ struct Prepared {
     sampler: vk::Sampler,
     child_sampler: vk::Sampler,
     shadow_sampler: vk::Sampler,
-    /// The plain program and the shadow floor's, taken by the context.
-    programs: Option<(Program, Program)>,
+    /// The plain program, the shadow floor's and the blob shadows', taken by the context.
+    programs: Option<(Program, Program, Program)>,
 }
 
 /// A render pass that clears color and depth and leaves the color ready to sample; multisampled,
@@ -1551,6 +1554,7 @@ impl Prepared {
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| eprintln!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
             let ground = built(super::gl::GROUND_VS, &super::gl::ground_fs(), true)?;
+            let blob = built(super::gl::BLOB_VS, super::gl::BLOB_FS, true)?;
             save_pipelines(&dev);
             Some(Self {
                 device_handle: handles.device,
@@ -1568,7 +1572,7 @@ impl Prepared {
                 sampler: material_sampler,
                 child_sampler,
                 shadow_sampler,
-                programs: Some((plain, ground)),
+                programs: Some((plain, ground, blob)),
             })
         }
     }
@@ -1692,7 +1696,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain([&self.plain, &self.ground]).chain(self.post.iter().chain(&self.motion).flatten().flatten()) {
+            for p in self.programs.values().flatten().chain([&self.plain, &self.ground, &self.blob]).chain(self.post.iter().chain(&self.motion).flatten().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -1826,6 +1830,7 @@ struct Draw<'a> {
     /// The floor's corners: their offset in the slot's buffer.
     corners: u32,
     /// Its objects' rows (`INSTANCE_STRIDE` each): their offset in the slot's buffer and count.
+    /// Without a mesh (floor, blobs, environment): 0 and how many corners its strip has.
     instances: (u32, u32),
     /// The indices it draws (its level of detail's): buffer, first index, count.
     indices: (vk::Buffer, u32, u32),
@@ -1938,7 +1943,7 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
                     }
                     None => {
                         device.cmd_bind_vertex_buffers(commands, 0, &[slot.uniforms.buffer], &[d.corners as u64]);
-                        device.cmd_draw(commands, 4, 1, 0, 0);
+                        device.cmd_draw(commands, d.instances.1, 1, 0, 0);
                     }
                 }
             }
@@ -2278,7 +2283,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let mut groups: HashMap<InstanceKey, (usize, Vec<f32>)> = HashMap::new();
             for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
                 // Snow and rain are never picked: a tap goes through them.
-                if waiting[n] || (matches!(render.pick, 1 | 2) && item.key == crate::PARTICLES) {
+                if waiting[n] || (matches!(render.pick, 1 | 2) && item.key == crate::PARTICLES) || (render.pick == 3 && !item.casts) {
                     continue;
                 }
                 let scene = item.scene;
@@ -2494,7 +2499,20 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1), indices: (vk::Buffer::null(), 0, 0) });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
+        }
+        // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
+        if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty()) {
+            let g = context.blob.clone();
+            let mut vs = vec![0u8; g.blocks[VS_BLOCK].size as usize];
+            let mut fs = vec![0u8; g.blocks[FS_BLOCK].size as usize];
+            put(&g, &mut vs, &mut fs, "u_view_proj", &view_proj.to_cols_array());
+            put(&g, &mut vs, &mut fs, "u_ground_to_world", &b.ground_to_world.to_cols_array());
+            put(&g, &mut vs, &mut fs, "u_blob_z", &[b.z]);
+            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            let corners = push(&mut staging, bytes(&b.strip), 16);
+            let start = images.len();
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0) });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -2513,7 +2531,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.sampler));
             }
-            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 1), indices: (vk::Buffer::null(), 0, 0) });
+            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).

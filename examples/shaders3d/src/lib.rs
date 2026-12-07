@@ -170,7 +170,7 @@ impl App {
     /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio, 7 Crowd), S3D_WEATHER (0 clear, 1 snow, 2 rain),
     /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only),
     /// S3D_BLUR (0 = motion blur off), S3D_ENV (the Studio's panorama: 0 none, 1 studio, 2 sky),
-    /// S3D_COUNT (the Crowd's barrels, 2000 unset), S3D_RATIO (the Crowd's pixel ratio, unset = the density). On Android, where an app has no environment,
+    /// S3D_COUNT (the Crowd's barrels, 2000 unset), S3D_RATIO (the Crowd's pixel ratio, unset = the density), S3D_BLOB (1 = the Crowd's barrels with blob shadows). On Android, where an app has no environment,
     /// the same from system properties: `adb shell setprop debug.s3d.tab 7` (`debug.s3d.count`...).
     /// Unset: the first screen, clear, a tight glow, as a hand starts the
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
