@@ -97,6 +97,12 @@ struct Frame {
     int hdr;
     /// 1 = this pass measures the move; 0 = it writes none (a blended surface, the shadow floor).
     int velocity;
+    /// 1 = a panorama lights this frame; the lights' sky is off and the SH light replaces the fill.
+    int env_on;
+    /// `u_env_look`: intensity, the turn's cosine and sine, and the level 64 pixels wide.
+    float4 env_look;
+    /// `u_env_sh`: the diffuse light as 9 spherical harmonics.
+    float4 env_sh[9];
     /// The camera as it was last frame, for the velocity image.
     float4x4 before_vp;
 };
@@ -675,8 +681,11 @@ struct Frame {
     fog: i32,
     hdr: i32,
     velocity: i32,
-    /// MSL rounds the struct up to its 16-byte alignment: `setBytes` gives it all.
-    _pad: [i32; 1],
+    env_on: i32,
+    /// `env_look` is 16-byte aligned, and the ints before it leave the struct at 352 bytes.
+    _pad: [i32; 2],
+    env_look: [f32; 4],
+    env_sh: [[f32; 4]; 9],
     before_vp: [f32; 16],
 }
 
@@ -1115,6 +1124,9 @@ struct Context {
     shadow_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// A 1 x 1 depth map at the far plane, bound where no shadow map is read: everything lit.
     blank_depth: Texture,
+    /// The environment panoramas a control lights with, by `EnvData::id`: the levels as one
+    /// mipmapped half-float texture, and the rough bands beside it.
+    envs: HashMap<u64, (Texture, Texture)>,
     /// The post passes, built the first frame that draws with bloom; `None` = one of them would
     /// not compile, and the control then draws without glow rather than not at all.
     post: std::cell::OnceCell<Option<Post>>,
@@ -1327,6 +1339,7 @@ impl Context {
             blank_child,
             shadow_sampler,
             blank_depth,
+            envs: HashMap::new(),
             post: std::cell::OnceCell::new(),
             post_sampler,
             slotted: HashMap::new(),
@@ -1999,8 +2012,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
         }
+        // The panorama's levels and rough bands, uploaded once, while the context can still take
+        // them: `env` is None until the reader has the image, and the lights' sky draws instead.
+        let env_ready = style.environment.as_ref().is_some_and(|e| context.env_textures(&e.data).is_some());
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
+        let env = style.environment.as_ref().filter(|_| env_ready);
         let samples = super::msaa_level(style.samples.0, context.program.max as i32) as usize;
         context.target(target, size, samples)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
@@ -2099,7 +2116,14 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             // Measured only where a velocity image is drawn, and only when there was a frame
             // before to measure against.
             velocity: (velocity && style.before.is_some()) as i32,
-            _pad: [0; 1],
+            // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
+            env_on: env.is_some() as i32,
+            _pad: [0; 2],
+            env_look: env.map_or([0.0; 4], |e| {
+                let (sin, cos) = e.rotation.sin_cos();
+                [e.intensity, cos, sin, (e.data.levels.len() as f32 - 1.0 - e.data.rough_mip as f32).max(0.0)]
+            }),
+            env_sh: env.map_or([[0.0; 4]; 9], |e| e.data.sh),
             before_vp: style.before.unwrap_or(view_proj).to_cols_array(),
         };
         let commands = context.queue.commandBuffer()?;
@@ -2659,6 +2683,44 @@ impl Context {
                 p.set(b, "u_aa", &[aa as i32 as f32]);
             },
         )?;
+        Some(())
+    }
+}
+
+/// Half-float pixels as one texture of `levels` mip levels, or one level for the rough bands. The
+/// rows are given as they come: the environment shader reads them the way the GL path does.
+fn half_float_texture(device: &Device, levels: &[(u32, u32, Vec<u16>)]) -> Option<Texture> {
+    let (w, h, _) = *levels.first()?;
+    // SAFETY: a valid format and a size above zero.
+    let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(HDR_FORMAT, w.max(1) as usize, h.max(1) as usize, levels.len() > 1) };
+    // SAFETY: at least one level, and each is given below.
+    unsafe { d.setMipmapLevelCount(levels.len().max(1)) };
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    d.setStorageMode(cpu_storage());
+    let t = device.newTextureWithDescriptor(&d)?;
+    for (level, (w, h, px)) in levels.iter().enumerate() {
+        let (w, h) = ((*w).max(1) as usize, (*h).max(1) as usize);
+        if px.len() < w * h * 4 {
+            return None;
+        }
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
+        // SAFETY: `px` holds w x h RGBA half floats, rows of 8 x w bytes.
+        unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, level, NonNull::new(px.as_ptr() as *mut c_void)?, 8 * w) };
+    }
+    Some(t)
+}
+
+impl Context {
+    /// The panorama and its rough bands for this environment, uploaded the first time it is drawn
+    /// with and kept while the context lives.
+    fn env_textures(&mut self, data: &crate::env::EnvData) -> Option<()> {
+        if self.envs.contains_key(&data.id) {
+            return Some(());
+        }
+        let device = &self.device().to_owned();
+        let levels = half_float_texture(device, &data.levels)?;
+        let rough = half_float_texture(device, std::slice::from_ref(&data.rough))?;
+        self.envs.insert(data.id, (levels, rough));
         Some(())
     }
 }
