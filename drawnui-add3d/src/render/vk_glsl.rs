@@ -246,11 +246,12 @@ fn preprocess(src: &str) -> String {
         }
         if let Some(d) = t.strip_prefix("#define ") {
             let mut parts = d.split_whitespace();
-            if let (Some(name), None) = (parts.next(), parts.next())
-                && !name.contains('(')
-            {
+            if let Some(name) = parts.next().filter(|n| !n.contains('(')) {
                 defined.insert(name);
-                continue;
+                // A flag ends here; a value (`#define DUI_SHADOWS 1`) goes on to the compiler.
+                if parts.next().is_none() {
+                    continue;
+                }
             }
         }
         // GL ES names the vertex's index gl_VertexID, Vulkan GLSL gl_VertexIndex.
@@ -585,6 +586,20 @@ impl Reader<'_> {
 #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defines_with_a_value_count_as_defined() {
+        let text = preprocess("#version 300 es
+#define DUI_SHADOWS 1
+#ifndef DUI_SHADOWS
+#define DUI_SHADOWS 0
+#endif
+const int n = DUI_SHADOWS;
+");
+        assert_eq!(text, "#define DUI_SHADOWS 1
+const int n = DUI_SHADOWS;
+");
+    }
 
     #[test]
     fn a_cached_program_reads_back_as_compiled() {
