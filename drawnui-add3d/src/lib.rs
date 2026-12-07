@@ -487,6 +487,8 @@ pub struct SkiaModel3D {
     antialias: Option<bool>,
     shadows: ShadowSettings,
     lod: bool,
+    /// Pixels per point the frame is drawn at (`pixel_ratio`), `None` = the device density.
+    pixel_ratio: Option<f32>,
     /// The app's own camera (`camera`): in place of the framed view, drags and zoom.
     app_camera: Option<Camera3D>,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
@@ -613,6 +615,7 @@ impl SkiaModel3D {
             antialias: None,
             shadows: ShadowSettings::default(),
             lod: true,
+            pixel_ratio: None,
             app_camera: None,
             home: (20.0, 10.0, 1.0),
             glide: None,
@@ -1314,12 +1317,12 @@ impl Control for SkiaModel3D {
         if self.scene.is_none() || !prefetch_near(cx) {
             return IdleGpu::Wait;
         }
-        let size = ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32);
+        let (size, scale) = drawn_at(ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32), cx.scale, self.pixel_ratio);
         if !cx.fits(prefetch_cost_ms(size)) {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.image(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.image(cx.gpu, size, scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
@@ -1463,9 +1466,20 @@ impl Control for SkiaModel3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.image(gpu, size, scale) else { return };
-        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
+        let (drawn, drawn_scale) = drawn_at(size, scale, self.pixel_ratio);
+        let Some(image) = self.image(gpu, drawn, drawn_scale) else { return };
+        // At another pixel ratio the frame is scaled to the control, smoothly (as a browser scales a canvas).
+        let sampling = if drawn == size { SamplingOptions::default() } else { SamplingOptions::new(drawnui::skia::FilterMode::Linear, drawnui::skia::MipmapMode::None) };
+        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), sampling, &Paint::default());
     }
+}
+
+/// The size a 3D control's frame is drawn at and its pixels per point: the control's `size` (device
+/// pixels, `scale` per point) at `pixel_ratio` pixels per point (`None` = `scale`, the density).
+pub(crate) fn drawn_at(size: ISize, scale: f32, pixel_ratio: Option<f32>) -> (ISize, f32) {
+    let Some(ratio) = pixel_ratio.filter(|r| *r > 0.0 && (*r - scale).abs() > 1e-3) else { return (size, scale) };
+    let k = ratio / scale;
+    (ISize::new(((size.width as f32 * k).round() as i32).max(1), ((size.height as f32 * k).round() as i32).max(1)), ratio)
 }
 
 /// Building a `SkiaModel3D` (`use drawnui_add3d::prelude::*`).
@@ -1521,6 +1535,13 @@ pub trait Model3DBuild: Sized {
     /// itself, made when the model loads, whose difference stays under a pixel on screen; shadows
     /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
     fn lod(self, on: bool) -> Self;
+
+    /// Pixels per point the 3D frame is drawn at (`None`, the default: the device density, every
+    /// pixel of the screen), as three.js's `setPixelRatio`: the frame and its glow and blur passes
+    /// are drawn at the control's size in points times the ratio, then scaled to the control with
+    /// a bilinear filter. Below the density it draws fewer pixels, the main cost of 3D on phones:
+    /// cap it as three.js apps do, `Some(density.min(1.5))`.
+    fn pixel_ratio(self, ratio: Option<f32>) -> Self;
 
     /// How dark the shadow on the floor under the model is where it is full, 0 (no floor) to 1;
     /// 0.35 by default. The floor shows nothing but shadows: whatever is behind the control stays.
@@ -1762,6 +1783,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn pixel_ratio(mut self, ratio: Option<f32>) -> Self {
+        self.control_mut().pixel_ratio = ratio;
+        self
+    }
+
     fn ground_shadow(mut self, darkness: f32) -> Self {
         self.control_mut().shadows.ground = darkness.clamp(0.0, 1.0);
         self
@@ -1935,6 +1961,9 @@ pub trait Model3DSet {
 
     /// Levels of detail on or off from now on (see `Model3DBuild::lod`).
     fn set_lod(&mut self, on: bool);
+
+    /// The pixels per point the 3D frame is drawn at from now on (see `pixel_ratio`).
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>);
 
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<Bloom>);
@@ -2111,6 +2140,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_lod(&mut self, on: bool) {
         self.control_mut().lod = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>) {
+        self.control_mut().pixel_ratio = ratio;
         redraw(self, Dirty::DRAW);
     }
 

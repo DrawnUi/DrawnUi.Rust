@@ -118,6 +118,8 @@ pub struct SkiaScene3D {
     antialias: Option<bool>,
     shadows: super::ShadowSettings,
     lod: bool,
+    /// Pixels per point the frame is drawn at (`pixel_ratio`), `None` = the device density.
+    pixel_ratio: Option<f32>,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
     /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
@@ -175,6 +177,7 @@ impl SkiaScene3D {
             antialias: None,
             shadows: super::ShadowSettings::default(),
             lod: true,
+            pixel_ratio: None,
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
@@ -548,12 +551,12 @@ impl Control for SkiaScene3D {
         if self.objects.is_empty() || !super::prefetch_near(cx) {
             return IdleGpu::Wait;
         }
-        let size = ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32);
+        let (size, scale) = super::drawn_at(ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32), cx.scale, self.pixel_ratio);
         if !cx.fits(super::prefetch_cost_ms(size)) {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.image(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.image(cx.gpu, size, scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
@@ -602,8 +605,11 @@ impl Control for SkiaScene3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.image(gpu, size, scale) else { return };
-        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
+        let (drawn, drawn_scale) = super::drawn_at(size, scale, self.pixel_ratio);
+        let Some(image) = self.image(gpu, drawn, drawn_scale) else { return };
+        // At another pixel ratio the frame is scaled to the control, smoothly (as a browser scales a canvas).
+        let sampling = if drawn == size { SamplingOptions::default() } else { SamplingOptions::new(drawnui::skia::FilterMode::Linear, drawnui::skia::MipmapMode::None) };
+        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), sampling, &Paint::default());
     }
 }
 
@@ -743,6 +749,13 @@ pub trait Scene3DBuild: Sized {
     /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
     fn lod(self, on: bool) -> Self;
 
+    /// Pixels per point the 3D frame is drawn at (`None`, the default: the device density, every
+    /// pixel of the screen), as three.js's `setPixelRatio`: the frame and its glow and blur passes
+    /// are drawn at the control's size in points times the ratio, then scaled to the control with
+    /// a bilinear filter. Below the density it draws fewer pixels, the main cost of 3D on phones:
+    /// cap it as three.js apps do, `Some(density.min(1.5))`.
+    fn pixel_ratio(self, ratio: Option<f32>) -> Self;
+
     /// Snow or rain over the field: see `Particles3D` (units: points; x across, y the height
     /// over the ground, z down the field).
     fn particles(self, particles: super::Particles3D) -> Self;
@@ -841,6 +854,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn lod(mut self, on: bool) -> Self {
         self.control_mut().lod = on;
+        self
+    }
+
+    fn pixel_ratio(mut self, ratio: Option<f32>) -> Self {
+        self.control_mut().pixel_ratio = ratio;
         self
     }
 
@@ -964,6 +982,9 @@ pub trait Scene3DSet {
     /// Levels of detail on or off from now on (see `Scene3DBuild::lod`).
     fn set_lod(&mut self, on: bool);
 
+    /// The pixels per point the 3D frame is drawn at from now on (see `Scene3DBuild::pixel_ratio`).
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>);
+
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<super::Bloom>);
 
@@ -1066,6 +1087,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_lod(&mut self, on: bool) {
         self.control_mut().lod = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>) {
+        self.control_mut().pixel_ratio = ratio;
         redraw(self, Dirty::DRAW);
     }
 

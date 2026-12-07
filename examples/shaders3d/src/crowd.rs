@@ -42,6 +42,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                 .tilt(52.0)
                 .shadows(true)
                 .tone_mapping(ToneMapping::AcesFilmic)
+                .pixel_ratio(crate::setting("S3D_RATIO").and_then(|v| v.parse().ok()))
                 .fill()
                 .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(72, 74, 78), Color::from_rgb(112, 114, 116)]).angle(0.0))
                 .accessibility_role(Aria::IMG)
