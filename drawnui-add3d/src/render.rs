@@ -3805,6 +3805,48 @@ mod shadow_tests {
         }
     }
 
+    /// Culling may only drop what its pass draws nowhere: for the scene pass (the camera, `vp *
+    /// pose`) and a shadow map's pass (the light, `vp * field * pose`, as main_vs.glsl places it),
+    /// a surface with any vertex inside the pass's clip volume is kept. Random cameras, lights,
+    /// fields and poses; a culling change that tests the wrong space fails here.
+    #[test]
+    fn culling_keeps_every_surface_its_pass_draws() {
+        let scene = Rc::new(crate::shapes::Model3D::new().part("barrel", crate::shapes::Mesh3D::cylinder(0.3, 1.0), Color::WHITE).to_scene());
+        let node = scene.nodes.iter().position(|n| n.mesh.is_some()).expect("a mesh node");
+        let mesh = scene.nodes[node].mesh.expect("mesh");
+        let mut seed = 0x9E37_79B9u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        let (mut kept_draws, mut culled) = (0, 0);
+        for _ in 0..4000 {
+            let mut r = |a: f32, b: f32| a + (b - a) * random();
+            let turn = |r: &mut dyn FnMut(f32, f32) -> f32| glam::Quat::from_euler(glam::EulerRot::XYZ, r(-3.0, 3.0), r(-3.0, 3.0), r(-3.0, 3.0));
+            let place = |r: &mut dyn FnMut(f32, f32) -> f32, s: f32| Vec3::new(r(-s, s), r(-s, s), r(-s, s));
+            let field = Mat4::from_rotation_translation(turn(&mut r), place(&mut r, 6.0));
+            let pose = Mat4::from_scale_rotation_translation(Vec3::splat(r(0.5, 2.0)), turn(&mut r), place(&mut r, 6.0));
+            let shadow = r(0.0, 1.0) < 0.5;
+            let view = Mat4::look_at_rh(place(&mut r, 12.0) + Vec3::new(0.0, 0.0, 15.0), Vec3::ZERO, Vec3::Y);
+            let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
+            let poses = vec![pose; scene.nodes.len()];
+            let hidden = vec![false; scene.nodes.len()];
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0 };
+            let to_clip = vp * if shadow { field * pose } else { pose };
+            let drawn = scene.meshes[mesh][0].positions.iter().any(|p| {
+                let c = to_clip * Vec3::from(*p).extend(1.0);
+                c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w && c.z.abs() <= c.w
+            });
+            let keep = may_show(&frustum(vp), &item, node, mesh, 0, shadow);
+            assert!(!drawn || keep, "culled a surface its {} pass draws", if shadow { "shadow" } else { "scene" });
+            if drawn { kept_draws += 1 } else if !keep { culled += 1 }
+        }
+        // Both cases happen: surfaces drawn, and surfaces culled (the test sees both sides).
+        assert!(kept_draws > 200 && culled > 200, "drawn {kept_draws}, culled {culled}");
+    }
+
     #[test]
     fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
         let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900));
