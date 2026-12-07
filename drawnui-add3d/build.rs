@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 /// The same translator the Vulkan path uses, included rather than copied: one implementation of
 /// the GL preprocessing, the binding map and the uniform block layout, for both.
+// The build script needs only the MSL half of it; the SPIR-V half and the layout reader are for
+// the Vulkan path, so they are dead code here and would print a warning each.
+#[allow(dead_code)]
 #[path = "src/render/vk_glsl.rs"]
 mod vk_glsl;
 
