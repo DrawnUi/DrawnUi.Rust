@@ -2015,12 +2015,31 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     /// The first texture unit of a material's maps: normal, metallic-roughness, emissive, occlusion.
-    // ponytail: below SHADOW_UNIT, above the slots' children while a slot reads at most 6 images.
     const MAP_UNIT: u32 = 10;
     /// The environment's panorama (`u_env`) and its rough bands (`u_env_rough`), under the maps
-    /// and over the slots' children (at most 6 images on units 1..7).
+    /// and over the slots' children.
     const ENV_UNIT: u32 = 9;
-    const ENV_ROUGH_UNIT: u32 = 8;
+    pub(super) const ENV_ROUGH_UNIT: u32 = 8;
+    /// The units under the environment's, from 1, for the slots' children: their images, then an
+    /// empty unit (a child without an image), then `iMaterialImage` when a slot reads it.
+    const CHILD_UNITS: u32 = ENV_ROUGH_UNIT - 1;
+    // Every fixed unit keeps its own place within GL ES 3's 16 fragment units.
+    const _: () = assert!(CHILD_UNITS + 1 == ENV_ROUGH_UNIT && ENV_UNIT == ENV_ROUGH_UNIT + 1 && MAP_UNIT == ENV_UNIT + 1);
+    const _: () = assert!(MAP_UNIT + 4 <= SHADOW_UNIT && SHADOW_UNIT + MAX_CASTERS as u32 <= 16);
+
+    /// How many of a slot's `images` get a unit: as many as fit under the environment's units
+    /// with the empty one and, when a slot reads `iMaterialImage`, its unit (5, else 6). The
+    /// others read the empty unit, said once in the log.
+    pub(super) fn child_images(images: usize, reads_material: bool) -> u32 {
+        let fit = CHILD_UNITS - 1 - reads_material as u32;
+        if images as u32 > fit {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("SkiaModel3D: a shader slot reads {images} images; {fit} fit with OpenGL (iMaterialImage takes one), the others read nothing");
+            }
+        }
+        (images as u32).min(fit)
+    }
 
     /// One model on the GPU: per mesh, per primitive its vertex array, index count and buffer, and
     /// its levels of detail (`lod`: one index buffer, per level its byte offset and count), uploaded
@@ -3137,7 +3156,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             write_values(p, shaders.uniforms);
             for (name, at) in &p.children {
                 // `iMaterialImage`: the surface's own texture, bound per surface on the unit after the empty one.
-                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map_or(units, |k| k as u32) };
+                let unit = if name == "iMaterialImage" { units + 1 } else { shaders.images.iter().position(|(n, _)| n == name).map(|k| k as u32).filter(|k| *k < units).unwrap_or(units) };
                 glUniform1i(*at, 1 + unit as i32);
             }
         }
@@ -3187,6 +3206,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let own = super::material_programs(items, style.shaders.slots);
         // The shadow maps surfaces read: their programs' variant (`shaders/shadow.glsl`).
         let maps = style.shadows.as_ref().map_or(0, |s| s.casters.len().min(2) as u8);
+        // A program reads `iMaterialImage` (its own unit, after the children's).
+        let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
+        let reads_material = reads_image(style.shaders.slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders)));
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
             poll_building(context, epoch);
@@ -3206,8 +3228,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 image_texture(context, image);
             }
             // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
-            let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
-            if reads_image(slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders))) {
+            if reads_material {
                 for item in items {
                     let colors = item.scene.materials.iter().enumerate().map(|(i, m)| item.materials.get(i).and_then(|c| c.color).unwrap_or(m.color));
                     for color in colors.chain([[0.8, 0.8, 0.8, 1.0]]) {
@@ -3297,7 +3318,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glDepthFunc(LESS);
                 glFrontFace(CCW);
                 glCullFace(BACK);
-                let units = shaders.images.len() as u32;
+                let units = child_images(shaders.images.len(), reads_material);
                 for k in (0..=units).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     bind_sampler(1 + k, context.child_sampler);
@@ -4006,6 +4027,24 @@ mod vk_tests {
         }
         s.1 = lights;
         s
+    }
+
+    /// A slot's children, `iMaterialImage` and the environment never share a texture unit: 6
+    /// images and `iMaterialImage` put it on the environment's rough bands before.
+    #[test]
+    fn slot_children_stay_under_the_environment_units() {
+        for images in 0..10 {
+            for material in [false, true] {
+                let units = super::gl::child_images(images, material);
+                assert!(units as usize <= images);
+                // Images on 1..=units, the empty unit after them, then iMaterialImage.
+                let top = 1 + units + material as u32;
+                assert!(top < super::gl::ENV_ROUGH_UNIT, "{images} images, material {material}: unit {top}");
+            }
+        }
+        assert_eq!(super::gl::child_images(6, false), 6, "6 images without iMaterialImage keep their units");
+        assert_eq!(super::gl::child_images(6, true), 5);
+        assert_eq!(super::gl::child_images(5, true), 5);
     }
 
     #[test]
