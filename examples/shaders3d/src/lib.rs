@@ -180,7 +180,7 @@ impl App {
 }
 
 pub fn run() {
-    drawnui::run_sized("DrawnUI 3D Shaders", 1100.0, 860.0, || {
+    drawnui::run_sized("DrawnUI 3D Shaders (Rust)", 1100.0, 860.0, || {
         let mut built = None;
         let mut ui = Ui::new(App::start_state(), |app| {
             let root = build(app);

@@ -2316,7 +2316,7 @@ fn footer() -> Build<SkiaLayout> {
 pub fn run() {
     // Titles and descriptions can be selected and copied: their selection in the gallery's gold.
     SkiaLabel::set_selection_color(ACCENT.with_a(102));
-    drawnui::run("DrawnUI 3D Demo", || {
+    drawnui::run("DrawnUI 3D Demo (Rust)", || {
         Box::new(
             Ui::new(App::default(), build)
                 .font("Default", "assets/OpenSans-Regular.ttf")
