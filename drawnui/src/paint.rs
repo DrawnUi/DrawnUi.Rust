@@ -322,8 +322,7 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
             true => base.rect,
             false => grow(base.rect, &effects_margin(cx, id)),
         };
-        // On whole pixels, as C# ClipSmart (ShouldClipAntialiased false for a rectangle).
-        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, false);
+        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, clip_antialiased(canvas));
     }
 
     render_content(cx, id, base, offset);
@@ -422,6 +421,15 @@ fn record_stale(cx: &mut PaintCx, id: ControlId, base: &Base, cache_type: CacheT
             cx.render[slot].records += 1;
         }
     }
+}
+
+/// A rectangle clip (a scroll's viewport, clip to bounds) cuts on whole pixels while the canvas
+/// only moves or scales (C# ClipSmart): content moving under an antialiased edge takes another GPU
+/// program for every kind of draw crossing it, compiled in the frame it first crosses (Mali: 11-17
+/// ms in a first fling). Turned, skewed or in perspective it is antialiased, else its edge shows
+/// stair steps (C# clips those hard too).
+pub(crate) fn clip_antialiased(canvas: &skia_safe::Canvas) -> bool {
+    !canvas.local_to_device_as_3x3().rect_stays_rect()
 }
 
 /// What a control shows this frame while it has no cache.
