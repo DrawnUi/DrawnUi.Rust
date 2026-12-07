@@ -1135,8 +1135,19 @@ struct Hdr {
     /// multisampled one it resolves from.
     velocity: Option<Texture>,
     velocity_msaa: Option<Texture>,
+    /// The scene blurred along the move, at half size, and the largest move per block, per tile
+    /// and per tile's neighbourhood (McGuire 2012).
+    motion: Option<Motion>,
     down: Vec<(Texture, ISize)>,
     up: Vec<(Texture, ISize)>,
+}
+
+/// Motion blur's images, as the GL path keeps them.
+struct Motion {
+    blurred: (Texture, ISize),
+    blocks: (Texture, ISize),
+    tiles: (Texture, ISize),
+    near: (Texture, ISize),
 }
 
 /// A pick on its way back: what it asked, the surfaces its first pass numbered, and the command
@@ -1446,8 +1457,8 @@ impl Context {
     /// The target's half-float frame and bloom chain, made again when the size or the sample count
     /// changed. `None` only when a texture could not be made: every Metal device draws into
     /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
-    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion: bool) -> Option<()> {
-        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples && h.velocity.is_some() == motion) {
+    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool) -> Option<()> {
+        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples && h.velocity.is_some() == motion_on) {
             return Some(());
         }
         let device = self.device();
@@ -1468,7 +1479,7 @@ impl Context {
             .take(down.len().saturating_sub(1))
             .map(|(_, s)| render_texture(device, HDR_FORMAT, *s, 1, true).map(|t| (t, *s)))
             .collect::<Option<_>>()?;
-        let (velocity, velocity_msaa) = match motion {
+        let (velocity, velocity_msaa) = match motion_on {
             true => (
                 Some(render_texture(device, VELOCITY_FORMAT, size, 1, true)?),
                 match samples > 1 {
@@ -1478,6 +1489,18 @@ impl Context {
             ),
             false => (None, None),
         };
+        let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
+        let tiles_size = super::blocks(size, super::BLUR_TILE);
+        let level = |format: MTLPixelFormat, s: ISize| render_texture(device, format, s, 1, true).map(|t| (t, s));
+        let motion = match motion_on {
+            true => Some(Motion {
+                blurred: level(HDR_FORMAT, half)?,
+                blocks: level(VELOCITY_FORMAT, super::blocks(size, super::BLUR_BLOCK))?,
+                tiles: level(VELOCITY_FORMAT, tiles_size)?,
+                near: level(VELOCITY_FORMAT, tiles_size)?,
+            }),
+            false => None,
+        };
         t.hdr = Some(Hdr {
             size,
             samples,
@@ -1486,6 +1509,7 @@ impl Context {
             msaa,
             velocity,
             velocity_msaa,
+            motion,
             down,
             up,
         });
@@ -2087,7 +2111,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The glow, then the scene and its glow tone mapped into the texture Skia takes. FXAA runs
         // only where the scene was drawn without multisampling.
         if hdr && let Some(h) = target.as_ref().and_then(|t| t.hdr.as_ref()) {
-            context.bloom(&commands, h, &color_texture, style.bloom, style.tone, samples <= 1);
+            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), style.tone, samples <= 1);
         }
         commands.commit();
 
@@ -2349,6 +2373,9 @@ struct Post {
     down: PostProgram,
     up: PostProgram,
     last: PostProgram,
+    tiles: PostProgram,
+    near: PostProgram,
+    blur: PostProgram,
 }
 
 impl Post {
@@ -2366,7 +2393,14 @@ impl Post {
                 )
             };
         }
-        Some(Post { down: program!("post_down_fs")?, up: program!("post_up_fs")?, last: program!("post_last_fs")? })
+        Some(Post {
+            down: program!("post_down_fs")?,
+            up: program!("post_up_fs")?,
+            last: program!("post_last_fs")?,
+            tiles: program!("post_tiles_fs")?,
+            near: program!("post_near_fs")?,
+            blur: program!("post_blur_fs")?,
+        })
     }
 }
 
@@ -2433,6 +2467,7 @@ impl Context {
         hdr: &Hdr,
         output: &Texture,
         bloom: Option<crate::Bloom>,
+        blur: Option<crate::MotionBlur>,
         tone: (crate::ToneMapping, f32),
         aa: bool,
     ) -> Option<()> {
@@ -2487,6 +2522,35 @@ impl Context {
             Some(())
         }
 
+        // Motion blur: the largest move per block, then per tile, then over each tile's
+        // neighbourhood, and the scene gathered along it at half size. Exactly the GL order.
+        let blurred = match (blur, &hdr.motion, &hdr.velocity) {
+            (Some(blur), Some(m), Some(velocity)) => {
+                let shutter = blur.shutter.clamp(0.0, 2.0);
+                let full = [hdr.size.width as f32, hdr.size.height as f32];
+                for (into, from, from_px, side, every, scale) in [
+                    (&m.blocks, velocity, hdr.size, super::BLUR_BLOCK, 2, [full[0] * shutter, full[1] * shutter]),
+                    (&m.tiles, &m.blocks.0, m.blocks.1, super::BLUR_TILE / super::BLUR_BLOCK, 1, [1.0, 1.0]),
+                ] {
+                    pass(commands, device, &post.tiles, &self.post_sampler, (&into.0, into.1), VELOCITY_FORMAT, &[("u_velocity", from)], |p, b| {
+                        p.set(b, "u_scale", &scale);
+                        p.set(b, "u_size", &[from_px.width as f32, from_px.height as f32]);
+                        p.set(b, "u_tile", &[side as f32]);
+                        p.set(b, "u_step", &[every as f32]);
+                        p.set(b, "u_max", &[super::BLUR_TILE as f32]);
+                    })?;
+                }
+                pass(commands, device, &post.near, &self.post_sampler, (&m.near.0, m.near.1), VELOCITY_FORMAT, &[("u_tiles", &m.tiles.0)], |_, _| {})?;
+                let samples = blur.samples.clamp(2, 32) as f32;
+                pass(commands, device, &post.blur, &self.post_sampler, (&m.blurred.0, m.blurred.1), HDR_FORMAT, &[("u_scene", &hdr.scene), ("u_velocity", velocity), ("u_near", &m.near.0)], |p, b| {
+                    p.set(b, "u_shutter", &[shutter]);
+                    p.set(b, "u_samples", &[samples]);
+                    p.set(b, "u_size", &full);
+                })?;
+                Some((&m.blurred.0, &m.near.0))
+            }
+            _ => None,
+        };
         if n >= 2 {
             for i in 0..n {
                 let (from, size) = if i == 0 { (&hdr.scene, hdr.size) } else { (&hdr.down[i - 1].0, hdr.down[i - 1].1) };
@@ -2520,12 +2584,17 @@ impl Context {
             &self.post_sampler,
             (output, hdr.size),
             COLOR_FORMAT,
-            &[("u_scene", &hdr.scene), ("u_bloom", glow), ("u_blurred", &hdr.scene), ("u_near", &self.blank_child)],
+            &[
+                ("u_scene", &hdr.scene),
+                ("u_bloom", glow),
+                ("u_blurred", blurred.map_or(&hdr.scene, |(b, _)| b)),
+                ("u_near", blurred.map_or(&self.blank_child, |(_, n)| n)),
+            ],
             |p, b| {
                 p.set(b, "u_strength", &[strength]);
                 p.set(b, "u_tone", &[tone_kind]);
                 p.set(b, "u_exposure", &[exposure]);
-                p.set(b, "u_blur", &[0.0]);
+                p.set(b, "u_blur", &[blurred.is_some() as i32 as f32]);
                 p.set(b, "u_aa", &[aa as i32 as f32]);
             },
         )?;
