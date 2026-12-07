@@ -1264,6 +1264,7 @@ impl Control for SkiaModel3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
+        self.shaders.set_skinned(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()));
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();

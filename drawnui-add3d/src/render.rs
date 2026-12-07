@@ -723,8 +723,8 @@ mod gl {
         models: &[Rc<Model>],
         waiting: &[bool],
         starts: Option<&Vec<usize>>,
-        programs: &[(Option<&SlotProgram>, f32)],
-        base: Option<&SlotProgram>,
+        programs: &[(Option<&SlotProgram>, Option<&SlotProgram>, f32)],
+        base: (Option<&SlotProgram>, Option<&SlotProgram>),
         pass_blend: bool,
         pick: i32,
         motion: bool,
@@ -751,7 +751,8 @@ mod gl {
                 for (pi, p) in scene.meshes[m].iter().enumerate() {
                     let material = p.material.and_then(|i| scene.materials.get(i));
                     let changed = p.material.and_then(|i| item.materials.get(i));
-                    let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
+                    let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
+                    let program = if node.skin.is_some() && !p.joints.is_empty() { skinned } else { plain };
                     let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                     if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                         continue;
@@ -1150,8 +1151,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
     /// slot's function, `DUI_<SLOT>` defined for each; the uniforms it declares go into `decls`.
-    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, decls: &mut Vec<shaders::Decl>) -> String {
-        if slots.is_empty() && !lights && !cut {
+    fn with_slots(base: &str, slots: &[(Slot, &str)], lights: bool, cut: bool, skinned: bool, decls: &mut Vec<shaders::Decl>) -> String {
+        if slots.is_empty() && !lights && !cut && !skinned {
             return base.to_string();
         }
         let mut own = Vec::new();
@@ -1167,6 +1168,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
         if cut {
             insert.push_str("#define DUI_CUT\n");
+        }
+        if skinned {
+            insert.push_str("#define DUI_SKINNED\n");
         }
         insert.push_str(SKSL_PRELUDE);
         let mut seen = std::collections::HashSet::new();
@@ -1821,7 +1825,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         model: i32,
         view_proj: i32,
         joints: i32,
-        skinned: i32,
         color: i32,
         textured: i32,
         texture: i32,
@@ -2091,7 +2094,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 model: loc("u_model"),
                 view_proj: loc("u_view_proj"),
                 joints: loc("u_joints"),
-                skinned: loc("u_skinned"),
                 color: loc("u_color"),
                 textured: loc("u_textured"),
                 texture: loc("u_texture"),
@@ -2158,8 +2160,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let stage = |list: &[Slot]| list.iter().filter_map(|&s| Some((s, &**slots.get(s)?))).collect::<Vec<_>>();
         let mut decls = Vec::new();
-        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, &mut decls);
-        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, &mut decls);
+        let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
+        let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         (vs, fs, decls)
     }
 
@@ -2999,6 +3001,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
                 request_slots(gpu, context, key);
             }
+            // Skinned meshes draw through the skinned variant of each program.
+            if items.iter().any(|i| !i.scene.skins.is_empty()) {
+                request_slots(gpu, context, &slots.skinned(true));
+                for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
+                    request_slots(gpu, context, &key.skinned(true));
+                }
+            }
             for (_, image) in style.shaders.images {
                 image_texture(context, image);
             }
@@ -3044,27 +3053,40 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let picks = std::cell::RefCell::new(super::LightPicks::default());
             let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
-            let base = slotted(shaders.slots);
+            let skinned_base = shaders.slots.skinned(true);
+            let base = (slotted(shaders.slots), slotted(&skinned_base));
             // Objects whose programs the worker is still building are left out until they are.
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
             let all_wait = building(shaders.slots);
+            let skin_wait = building(&skinned_base);
             let waiting: Vec<bool> = items
                 .iter()
                 .enumerate()
                 .map(|(n, item)| {
+                    let skins = !item.scene.skins.is_empty();
                     all_wait
-                        || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k)))
+                        || (skins && skin_wait)
+                        || own.as_ref().is_some_and(|(keys, starts)| {
+                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| (!k.is_empty() && building(k)) || (skins && building(&k.skinned(true))))
+                        })
                 })
                 .collect();
             WAITING.set(waiting.contains(&true));
             // Per object, per material: the program of its slots (a material's over the control's)
             // and its cut. Empty when every surface takes the control's program.
-            let programs: Vec<(Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
-                keys.iter().map(|(k, cut)| (if k.is_empty() { None } else if k == shaders.slots { base } else { slotted(k) }, *cut)).collect()
+            // The skinned variant beside each: `None` where no object has skinned meshes.
+            let any_skins = items.iter().any(|i| !i.scene.skins.is_empty());
+            let programs: Vec<(Option<&SlotProgram>, Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
+                keys.iter()
+                    .map(|(k, cut)| {
+                        let plain = if k.is_empty() { None } else if k == shaders.slots { base.0 } else { slotted(k) };
+                        (plain, if any_skins { slotted(&k.skinned(true)) } else { None }, *cut)
+                    })
+                    .collect()
             });
             let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
-            let slotted_draw = base.is_some() || programs.iter().any(|p| p.0.is_some());
+            let slotted_draw = base.0.is_some() || programs.iter().any(|p| p.0.is_some());
             // The children's images on units 1..; a child without one reads the unit after them (empty).
             let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
             // SAFETY: as `shader`. Skia's GL state is reset below.
@@ -3226,7 +3248,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             for (pi, (p, (vao, count))) in scene.meshes[m].iter().zip(vaos).enumerate() {
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
-                                let (program, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base, 0.0));
+                                let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
+                                let program = if skin.is_some() && !p.joints.is_empty() { skinned } else { plain };
                                 let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                                     continue;
@@ -3342,7 +3365,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 glUniform1f(u.occlusion_strength, maps.occlusion.map_or(1.0, |o| o.1));
                                 glUniform1i(u.textured, texture.is_some() as i32);
                                 glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
-                                glUniform1i(u.skinned, (skin.is_some() && !p.joints.is_empty()) as i32);
                                 glBindVertexArray(*vao);
                                 if p.tangents.is_empty() {
                                     glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
@@ -3744,12 +3766,13 @@ mod vk_tests {
             slots(&[(Slot::Color, color), (Slot::Alpha, alpha)], true),
             slots(&[(Slot::Color, image)], false),
             slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true),
+            slots(&[], false).skinned(true),
+            slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true).skinned(true),
         ];
         for s in &sets {
             let (vs, fs, _) = super::gl::slot_texts(s);
             let t = translate(&vs, &fs).unwrap_or_else(|e| panic!("{s:?}: {e}"));
             assert!(t.blocks[JOINTS].get("u_joints").is_some_and(|m| m.count == 64), "{s:?}");
-            assert!(t.blocks[VS_BLOCK].get("u_skinned").is_some_and(|m| m.int));
             assert!(t.blocks[FS_BLOCK].get("u_color").is_some());
             assert!(t.textures.iter().any(|x| x.name == "u_shadow1" && x.shadow));
             if s.1 {

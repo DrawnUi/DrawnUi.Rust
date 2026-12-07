@@ -29,10 +29,11 @@ impl Slot {
     }
 }
 
-/// The SkSL text of each slot (`None` = the plain surface for that slot), and whether the
-/// surfaces are lit by the app's lights (`set_lights`).
+/// The SkSL text of each slot (`None` = the plain surface for that slot), whether the surfaces
+/// are lit by the app's lights (`set_lights`), whether they cut (`cut`) and whether their meshes
+/// are skinned (`skinned`: its own program, so meshes without joints never pay for them).
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool);
+pub(super) struct Slots(pub(super) [Option<Rc<str>>; 5], pub(super) bool, pub(super) bool, pub(super) bool);
 
 impl Slots {
     pub(super) fn get(&self, slot: Slot) -> Option<&Rc<str>> {
@@ -40,13 +41,18 @@ impl Slots {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none) && !self.1 && !self.2
+        self.0.iter().all(Option::is_none) && !self.1 && !self.2 && !self.3
     }
 
     /// These slots in the program that cuts surfaces away (`discard` under `u_cut`), or the one
     /// that never does (see `render::cut_of`).
     pub(super) fn cut(&self, on: bool) -> Slots {
-        Slots(self.0.clone(), self.1, on)
+        Slots(self.0.clone(), self.1, on, self.3)
+    }
+
+    /// These slots in the program for skinned meshes (`DUI_SKINNED`), or for meshes without joints.
+    pub(super) fn skinned(&self, on: bool) -> Slots {
+        Slots(self.0.clone(), self.1, self.2, on)
     }
 
     /// These slots with the ones `over` sets in their place (a material's over its model's).
@@ -54,7 +60,7 @@ impl Slots {
         if over.is_empty() {
             return self.clone();
         }
-        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2)
+        Slots(std::array::from_fn(|i| over.0[i].clone().or_else(|| self.0[i].clone())), self.1, self.2, self.3)
     }
 
     /// A slot reads `iTime`: the surface moves with time.
@@ -81,6 +87,8 @@ pub(super) struct ShaderState {
     error: OnceCell<String>,
     /// Every program its slots need is built (ahead in `idle_gpu`, or by a draw).
     ready: Cell<bool>,
+    /// A model drawn has skinned meshes: their programs (`Slots::skinned`) are built ahead too.
+    skinned: bool,
 }
 
 impl Default for ShaderState {
@@ -94,6 +102,7 @@ impl Default for ShaderState {
             lights: Vec::new(),
             error: OnceCell::new(),
             ready: Cell::new(false),
+            skinned: false,
         }
     }
 }
@@ -108,6 +117,14 @@ impl ShaderState {
     pub(super) fn changed(&mut self) {
         self.error = OnceCell::new();
         self.ready.set(false);
+    }
+
+    /// Whether a model drawn has skinned meshes; their programs are built ahead once it has.
+    pub(super) fn set_skinned(&mut self, on: bool) {
+        if on != self.skinned {
+            self.skinned = on;
+            self.changed();
+        }
     }
 
     /// DrawnUI SetUniform: 1 float for `float`, 2 for `float2`, n x 2 for `float2[n]`, 16 for
@@ -160,6 +177,11 @@ impl ShaderState {
                 all.push((slots, Some(label)));
             }
         }
+        // Skinned meshes draw through their own variant of each program (the plain one included).
+        if self.skinned {
+            let skinned: Vec<_> = std::iter::once((Slots::default(), None)).chain(all.iter().cloned()).map(|(s, l)| (s.skinned(true), l)).collect();
+            all.extend(skinned);
+        }
         all
     }
 
@@ -184,7 +206,7 @@ impl ShaderState {
 
     /// Slots or lights on the control or a material: its programs are watched for after frames.
     pub(super) fn in_use<'a>(&self, mut materials: impl Iterator<Item = &'a MaterialOverride>) -> bool {
-        !self.slots.is_empty() || materials.any(|m| !m.shaders.is_empty())
+        !self.slots.is_empty() || (self.skinned && !self.ready.get()) || materials.any(|m| !m.shaders.is_empty())
     }
 
     /// Every program not built yet is built now; true when one was.

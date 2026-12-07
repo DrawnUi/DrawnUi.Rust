@@ -9,7 +9,6 @@ layout(location=6) in vec4 a_tangent;
 uniform mat4 u_model;
 uniform mat4 u_view_proj;
 uniform mat4 u_joints[64];
-uniform bool u_skinned;
 uniform float u_outline;
 uniform vec2 u_viewport;
 uniform highp int u_pick;
@@ -68,7 +67,8 @@ void main() {
     if (u_instanced) { model = transpose(mat4(a_i_row0, a_i_row1, a_i_row2, vec4(0.0, 0.0, 0.0, 1.0))); before = a_i_before; v_icolor = a_i_color; }
 #endif
     mat4 skin = mat4(1.0);
-    if (u_skinned) {
+#ifdef DUI_SKINNED
+    {
 #ifdef DUI_INSTANCING
         if (u_instanced) {
             int row = int(model[0].x);
@@ -80,6 +80,7 @@ void main() {
         skin = a_weights.x * u_joints[int(a_joints.x)] + a_weights.y * u_joints[int(a_joints.y)]
              + a_weights.z * u_joints[int(a_joints.z)] + a_weights.w * u_joints[int(a_joints.w)];
     }
+#endif
     mat4 m = model * skin;
     v_nrm = mat3(m) * a_nrm;
     v_tan = vec4(mat3(m) * a_tangent.xyz, a_tangent.w);
@@ -89,7 +90,11 @@ void main() {
     gl_Position = u_view_proj * world;
     v_clip = gl_Position;
     // ponytail: a skinned mesh's limbs are placed where they are now; its blur is the camera's only.
-    v_before = before * (u_skinned ? world : vec4(dui_p, 1.0));
+#ifdef DUI_SKINNED
+    v_before = before * world;
+#else
+    v_before = before * vec4(dui_p, 1.0);
+#endif
     // A shadow map: the point in field space, seen from the light (`u_view_proj` there).
     if (u_pick == 3) { gl_Position = u_view_proj * (u_field * world); return; }
     if (u_outline > 0.0) {
