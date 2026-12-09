@@ -33,6 +33,8 @@ written for the version before it. Commits in parentheses.
 - A scroll's viewport and controls clipped to their bounds cut on whole pixels on a screen that
   moves or scales, which keeps the GPU work for content moving under them the same from the first
   frame; turned, skewed or in perspective they keep a smooth edge.
+- A picture whose source is set from an image handler (a preload's `done`, an `on_success`) shows
+  its new bitmap in that same frame, with no empty frame between the old picture and the new one.
 - During a fast fling, pictures already on the device (app files, the disk cache) load at once;
   only web downloads wait until the fling slows.
 - Less memory on phones: picture and GPU caches sized to the device (Android: decoded pictures in

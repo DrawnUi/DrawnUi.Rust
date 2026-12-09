@@ -2694,9 +2694,20 @@ impl<S: 'static> Ui<S> {
                 self.focus_opened_popup(newest.1);
             }
             self.update_tooltip(time_ms);
-            // Image handlers run before the bitmap is first painted.
-            if images::dispatch(&mut self.tree, &mut self.state) {
+            // Image handlers run before the bitmap is first painted. What they change (a source set
+            // from a preload's `done`) is laid out again before this frame's paint, so a picture
+            // never draws empty between its old and its new bitmap; a handler that one of those
+            // changes runs (a source already loaded reports success) runs too. Frames without
+            // handlers pay nothing.
+            for _ in 0..3 {
+                if !images::dispatch(&mut self.tree, &mut self.state) {
+                    break;
+                }
                 self.state_dirty = true;
+                layout::commit(&mut self.tree);
+                layout::measure(&mut self.tree, &self.fonts, &self.state, root, content.width(), content.height(), scale);
+                layout::arrange(&mut self.tree, &self.fonts, &self.state, root, content, scale);
+                self.layout_popups(content, scale);
             }
         }
         self.prepared = Some((time_ms, content, started, root.is_some()));

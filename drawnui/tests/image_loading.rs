@@ -472,3 +472,30 @@ fn a_cached_bitmap_found_on_first_draw_sizes_an_auto_image_on_the_next_frame() {
     assert_eq!(host.pixel(4, 4), color(1));
     assert!(host.ui.tree.images.take_requests().is_empty());
 }
+
+/// A source set from an image handler (a preload's `done`, an `on_success`) shows in the frame the
+/// handler runs: the picture never goes empty between the old bitmap and the new one.
+#[test]
+fn a_source_set_from_a_preload_handler_shows_in_the_same_frame() {
+    let mut host = gallery(&["1.png"], plain);
+    deliver_all(&mut host, numbered);
+    host.settle();
+    assert_eq!(shows(&mut host, 0), color(1));
+    let first = host.ui.state.images[0];
+    host.ui.tree.cx().preload_images_then(["2.png"], move |_: &mut App, cx| {
+        if let Some(mut image) = cx.get_mut(first) {
+            image.set_source("2.png");
+        }
+    });
+    host.frame();
+    // The bitmap arrives; the handler runs in the next frame, and that frame draws it.
+    for request in host.ui.tree.images.take_requests() {
+        host.ui.image(request.id, decode(&request, numbered));
+    }
+    for step in 0..4 {
+        host.frame();
+        let shown = shows(&mut host, 0);
+        assert!(shown == color(1) || shown == color(2), "frame {step}: {shown:?}");
+    }
+    assert_eq!(shows(&mut host, 0), color(2));
+}
