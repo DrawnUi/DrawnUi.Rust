@@ -179,7 +179,7 @@ Per platform:
 
   ```toml
   [patch.crates-io]
-  winit = { git = "https://github.com/DrawnUi/winit", rev = "fd3685990f74fb3e8917ee56f3a33690b9471d16" }
+  winit = { git = "https://github.com/DrawnUi/winit", rev = "9e6a4054669eda1b2e44fac6d98c968a1ed71ed7" }
   android-activity = { git = "https://github.com/DrawnUi/android-activity", rev = "d45520c015edc340c16770c2266d711327ce01f1" }
   ```
 - **iOS:** [`dev/ios`](dev/ios) builds an `.app` bundle for the simulator, or a signed one for a
