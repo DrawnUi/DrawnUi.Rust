@@ -6,7 +6,7 @@
 use std::f32::consts::TAU;
 
 use glam::{Quat, Vec2, Vec3};
-use drawnui::skia::{Color, Path, PathVerb};
+use drawnui::skia::{Color, Path, PathFillType, PathVerb};
 
 use super::scene::{Material, Node, Primitive, Scene};
 
@@ -185,66 +185,182 @@ impl Mesh3D {
         mesh
     }
 
-    /// A 2D path pushed into depth (a star, a heart, a check mark, a logo, a digit), `depth` thick,
-    /// facing the viewer, centered on the path's bounds; path units, y down as in Skia. Each closed
-    /// contour is its own solid. An image lies on the front over the path's bounds (mirrored on the
-    /// back) and runs once around the walls.
-    // ponytail: contours are filled as solids, holes (an O, a ring) are not cut; draw a ring with
-    // `torus` or `lathe` until a shape needs a hole.
+    /// A 2D path pushed into depth (a star, a heart, a check mark, a logo, a digit, text), `depth`
+    /// thick, facing the viewer, centered on the path's bounds; path units, y down as in Skia. The
+    /// path's fill type decides what is solid, as Skia fills it (nonzero or even-odd): a contour
+    /// around a hole (the inside of an O, a D, a ring) cuts it through the front and the back and
+    /// gives it its own inner walls. An image lies on the front over the path's bounds (mirrored on
+    /// the back) and runs once around each contour's walls.
     pub fn extrude(path: &Path, depth: f32) -> Mesh3D {
         let bounds = path.bounds();
         let center = Vec2::new(bounds.center_x(), bounds.center_y());
-        let mut mesh = Mesh3D::default();
-        for mut contour in contours(path) {
-            for p in &mut contour {
+        let even_odd = matches!(path.fill_type(), PathFillType::EvenOdd | PathFillType::InverseEvenOdd);
+        let mut all: Vec<Vec<Vec2>> = contours(path);
+        for contour in &mut all {
+            for p in contour.iter_mut() {
                 *p = Vec2::new(p.x - center.x, center.y - p.y);
             }
-            if signed_area(&contour) < 0.0 {
-                contour.reverse();
+        }
+        all.retain(|c| c.len() >= 3 && signed_area(c).abs() > 1e-9);
+        // Which side of each contour is filled: winding of the others at its first point, plus its
+        // own turn just inside it. Solid inside only = an outline, outside only = a hole's edge;
+        // the same on both sides = no edge at all (a contour inside another, turning the same way).
+        let filled = |w: i32| if even_odd { w % 2 != 0 } else { w != 0 };
+        let mut outlines: Vec<Vec<Vec2>> = Vec::new();
+        let mut holes: Vec<Vec<Vec2>> = Vec::new();
+        for (i, c) in all.iter().enumerate() {
+            let around: i32 = all.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| winding(c[0], o)).sum();
+            let turn = if signed_area(c) > 0.0 { 1 } else { -1 };
+            let mut c = c.clone();
+            match (filled(around + turn), filled(around)) {
+                (true, false) => {
+                    // Counter-clockwise: each wall's outward side is to its right.
+                    if signed_area(&c) < 0.0 {
+                        c.reverse();
+                    }
+                    outlines.push(c);
+                }
+                (false, true) => {
+                    // Clockwise: the hole's walls face into the hole.
+                    if signed_area(&c) > 0.0 {
+                        c.reverse();
+                    }
+                    holes.push(c);
+                }
+                _ => {}
             }
-            let n = contour.len();
-            if n < 3 {
-                continue;
+        }
+        // Each hole belongs to the smallest outline around it.
+        let mut owned: Vec<Vec<usize>> = vec![Vec::new(); outlines.len()];
+        for (h, hole) in holes.iter().enumerate() {
+            let owner = (0..outlines.len()).filter(|&o| winding(hole[0], &outlines[o]) != 0).min_by(|&a, &b| signed_area(&outlines[a]).total_cmp(&signed_area(&outlines[b])));
+            if let Some(o) = owner {
+                owned[o].push(h);
             }
-            // The outline follows the 2D shape: at each corner, between its two edges' normals.
+        }
+        let mut mesh = Mesh3D::default();
+        let (front, back) = (depth / 2.0, -depth / 2.0);
+        let size = Vec2::new(bounds.width(), bounds.height()).max(Vec2::splat(1e-6));
+        // The outline follows the 2D shape: at each corner, between its two edges' normals.
+        let corners = |c: &[Vec2]| -> Vec<[f32; 3]> {
+            let n = c.len();
             let edge_normal = |i: usize| {
-                let e = contour[(i + 1) % n] - contour[i];
+                let e = c[(i + 1) % n] - c[i];
                 Vec2::new(e.y, -e.x).normalize_or_zero()
             };
-            let corner: Vec<[f32; 3]> = (0..n).map(|i| (edge_normal((i + n - 1) % n) + edge_normal(i)).normalize_or_zero()).map(|v| [v.x, v.y, 0.0]).collect();
-            let (front, back) = (depth / 2.0, -depth / 2.0);
-            let size = Vec2::new(bounds.width(), bounds.height()).max(Vec2::splat(1e-6));
+            (0..n).map(|i| (edge_normal((i + n - 1) % n) + edge_normal(i)).normalize_or_zero()).map(|v| [v.x, v.y, 0.0]).collect()
+        };
+        for (o, outline) in outlines.iter().enumerate() {
+            let rings: Vec<&Vec<Vec2>> = std::iter::once(outline).chain(owned[o].iter().map(|&h| &holes[h])).collect();
+            let points: Vec<Vec2> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+            let order = bridged(&rings);
+            let polygon: Vec<Vec2> = order.iter().map(|&k| points[k]).collect();
+            let triangles = ear_clip(&polygon);
+            let outline_of: Vec<[f32; 3]> = rings.iter().flat_map(|r| corners(r)).collect();
             for (z, normal, flip) in [(front, Vec3::Z, false), (back, -Vec3::Z, true)] {
                 let base = mesh.positions.len() as u32;
-                for (i, p) in contour.iter().enumerate() {
+                for (k, p) in points.iter().enumerate() {
                     mesh.positions.push([p.x, p.y, z]);
                     mesh.normals.push(normal.to_array());
-                    mesh.outline.push(corner[i]);
+                    mesh.outline.push(outline_of[k]);
                     mesh.uvs.push([p.x / size.x + 0.5, 0.5 - p.y / size.y]);
                 }
-                for [a, b, c] in ear_clip(&contour) {
+                for [a, b, c] in &triangles {
+                    let [a, b, c] = [a, b, c].map(|&i| order[i as usize] as u32);
                     let (b, c) = if flip { (c, b) } else { (b, c) };
                     mesh.indices.extend([base + a, base + b, base + c]);
                 }
             }
-            let perimeter = (0..n).map(|i| contour[i].distance(contour[(i + 1) % n])).sum::<f32>().max(1e-6);
-            let mut along = 0.0;
-            for i in 0..n {
-                let (a, b) = (contour[i], contour[(i + 1) % n]);
-                let edge = b - a;
-                if edge.length_squared() < 1e-12 {
-                    continue;
+            for ring in rings {
+                let n = ring.len();
+                let corner = corners(ring);
+                let perimeter = (0..n).map(|i| ring[i].distance(ring[(i + 1) % n])).sum::<f32>().max(1e-6);
+                let mut along = 0.0;
+                for i in 0..n {
+                    let (a, b) = (ring[i], ring[(i + 1) % n]);
+                    let edge = b - a;
+                    if edge.length_squared() < 1e-12 {
+                        continue;
+                    }
+                    let normal = Vec3::new(edge.y, -edge.x, 0.0).normalize();
+                    let (u0, u1) = (along / perimeter, (along + edge.length()) / perimeter);
+                    along += edge.length();
+                    mesh.quad(Vec3::new(a.x, a.y, back), Vec3::new(b.x, b.y, back), Vec3::new(b.x, b.y, front), Vec3::new(a.x, a.y, front), normal, [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]);
+                    let (ca, cb) = (corner[i], corner[(i + 1) % n]);
+                    mesh.outline.extend([ca, cb, cb, ca]);
                 }
-                let normal = Vec3::new(edge.y, -edge.x, 0.0).normalize();
-                let (u0, u1) = (along / perimeter, (along + edge.length()) / perimeter);
-                along += edge.length();
-                mesh.quad(Vec3::new(a.x, a.y, back), Vec3::new(b.x, b.y, back), Vec3::new(b.x, b.y, front), Vec3::new(a.x, a.y, front), normal, [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]);
-                let (ca, cb) = (corner[i], corner[(i + 1) % n]);
-                mesh.outline.extend([ca, cb, cb, ca]);
             }
         }
         mesh
     }
+}
+
+/// How many times `polygon` turns around `p` (counter-clockwise positive); 0 = outside.
+fn winding(p: Vec2, polygon: &[Vec2]) -> i32 {
+    let n = polygon.len();
+    let mut w = 0;
+    for i in 0..n {
+        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+        let side = (b - a).perp_dot(p - a);
+        if a.y <= p.y {
+            if b.y > p.y && side > 0.0 {
+                w += 1;
+            }
+        } else if b.y <= p.y && side < 0.0 {
+            w -= 1;
+        }
+    }
+    w
+}
+
+/// One polygon walking `rings` (an outline, counter-clockwise, then its holes, clockwise) as
+/// indices into their points laid end to end: each hole joined to the outline by a slit from its
+/// rightmost point to the nearest point it sees, walked there and back, so ear clipping fills
+/// around it.
+fn bridged(rings: &[&Vec<Vec2>]) -> Vec<usize> {
+    let mut starts = vec![0];
+    for r in rings {
+        starts.push(starts.last().unwrap() + r.len());
+    }
+    let point = |k: usize| {
+        let r = starts.iter().rposition(|&s| s <= k).unwrap();
+        rings[r][k - starts[r]]
+    };
+    let mut order: Vec<usize> = (0..rings[0].len()).collect();
+    // Holes from the right: a later hole's slit never crosses an earlier one's walk.
+    let mut holes: Vec<usize> = (1..rings.len()).collect();
+    holes.sort_by(|&a, &b| rings[b].iter().map(|p| p.x).fold(f32::MIN, f32::max).total_cmp(&rings[a].iter().map(|p| p.x).fold(f32::MIN, f32::max)));
+    let crosses = |p: Vec2, q: Vec2, a: Vec2, b: Vec2| {
+        let d = |o: Vec2, x: Vec2, y: Vec2| (x - o).perp_dot(y - o);
+        let shared = [a, b].iter().any(|e| e.distance_squared(p) < 1e-12 || e.distance_squared(q) < 1e-12);
+        !shared && d(p, q, a) * d(p, q, b) < 0.0 && d(a, b, p) * d(a, b, q) < 0.0
+    };
+    for (done, &h) in holes.iter().enumerate() {
+        let hole = rings[h];
+        let m = (0..hole.len()).max_by(|&a, &b| hole[a].x.total_cmp(&hole[b].x)).unwrap();
+        let from = hole[m];
+        let edges_clear = |to: Vec2| {
+            let walls = |ring: &[Vec2]| (0..ring.len()).all(|i| !crosses(from, to, ring[i], ring[(i + 1) % ring.len()]));
+            let walked = (0..order.len()).all(|i| !crosses(from, to, point(order[i]), point(order[(i + 1) % order.len()])));
+            walked && holes[done..].iter().all(|&o| walls(rings[o]))
+        };
+        let mid_inside = |to: Vec2| {
+            let mid = (from + to) / 2.0;
+            winding(mid, rings[0]) != 0 && rings[1..].iter().all(|r| winding(mid, r) == 0)
+        };
+        let mut candidates: Vec<usize> = (0..order.len()).collect();
+        candidates.sort_by(|&a, &b| point(order[a]).distance_squared(from).total_cmp(&point(order[b]).distance_squared(from)));
+        let at = candidates.iter().copied().find(|&i| {
+            let to = point(order[i]);
+            edges_clear(to) && mid_inside(to)
+        });
+        // ponytail: no point seen (a degenerate path): the nearest one, which may leave a sliver.
+        let at = at.unwrap_or(candidates[0]);
+        let walk: Vec<usize> = (0..=hole.len()).map(|i| starts[h] + (m + i) % hole.len()).collect();
+        let back = order[at];
+        order.splice(at + 1..at + 1, walk.into_iter().chain(std::iter::once(back)));
+    }
+    order
 }
 
 /// A quad's texture coordinates when the image covers it whole, upright.
@@ -305,14 +421,27 @@ fn signed_area(polygon: &[Vec2]) -> f32 {
 /// Triangles of a simple counter-clockwise polygon, by clipping ears.
 fn ear_clip(polygon: &[Vec2]) -> Vec<[u32; 3]> {
     let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
-    // Strictly inside: a point on an edge (two points of the outline in a line) does not block an ear.
-    let inside = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| cross(a, b, p) > 1e-9 && cross(b, c, p) > 1e-9 && cross(c, a, p) > 1e-9;
+    // Inside, or on the cut `c` to `a` (cutting there would pinch the outline): blocks an ear. A point
+    // on the outline's own edges `a b`, `b c` does not, nor one on top of a corner (a hole's slit).
+    let inside = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| {
+        ![a, b, c].iter().any(|q| q.distance_squared(p) < 1e-12) && cross(a, b, p) > 1e-9 && cross(b, c, p) > 1e-9 && cross(c, a, p) >= -1e-9
+    };
     let mut left: Vec<usize> = (0..polygon.len()).collect();
     let mut out = Vec::new();
     let mut guard = 0;
     while left.len() > 3 && guard < polygon.len() * polygon.len() {
         guard += 1;
         let n = left.len();
+        // A point on top of its neighbour or on the straight line through both encloses nothing
+        // and is never an ear: it leaves without a triangle.
+        let flat = (0..n).find(|&i| {
+            let (a, b, c) = (polygon[left[(i + n - 1) % n]], polygon[left[i]], polygon[left[(i + 1) % n]]);
+            cross(a, b, c).abs() <= 1e-9 && (b - a).dot(c - b) >= 0.0
+        });
+        if let Some(i) = flat {
+            left.remove(i);
+            continue;
+        }
         let ear = (0..n).find(|&i| {
             let (a, b, c) = (polygon[left[(i + n - 1) % n]], polygon[left[i]], polygon[left[(i + 1) % n]]);
             cross(a, b, c) > 1e-9 && left.iter().all(|&j| [left[(i + n - 1) % n], left[i], left[(i + 1) % n]].contains(&j) || !inside(polygon[j], a, b, c))
@@ -565,6 +694,86 @@ mod tests {
         let mesh = Mesh3D::extrude(&star(), 10.0);
         // Two caps of 10 - 2 triangles, ten walls of two triangles.
         assert_eq!(mesh.indices.len() / 3, 2 * 8 + 10 * 2);
+    }
+
+    /// A polygon path: a circle of `steps` corners, turning counter-clockwise on screen or not.
+    fn ring(b: &mut drawnui::skia::PathBuilder, r: f32, ccw: bool) {
+        for i in 0..48 {
+            let a = i as f32 * TAU / 48.0 * if ccw { -1.0 } else { 1.0 };
+            let p = (50.0 + r * a.cos(), 50.0 + r * a.sin());
+            if i == 0 { b.move_to(p) } else { b.line_to(p) };
+        }
+        b.close();
+    }
+
+    /// The front face covers exactly what Skia fills: points on a grid, away from the edges,
+    /// are under a front triangle when the path contains them, and only then.
+    fn front_matches_fill(path: &Path, depth: f32) -> Result<(), String> {
+        let mesh = Mesh3D::extrude(path, depth);
+        let b = path.bounds();
+        let c = Vec2::new(b.center_x(), b.center_y());
+        let front: Vec<[Vec2; 3]> = mesh
+            .indices
+            .chunks(3)
+            .map(|t| [0, 1, 2].map(|k| mesh.positions[t[k] as usize]))
+            .filter(|t| t.iter().all(|p| (p[2] - depth / 2.0).abs() < 1e-5))
+            .map(|t| t.map(|p| Vec2::new(p[0], p[1])))
+            .collect();
+        let covered = |q: Vec2| front.iter().any(|[a, b, c]| {
+            let d = |o: Vec2, x: Vec2| (x - o).perp_dot(q - o);
+            let (s1, s2, s3) = (d(*a, *b), d(*b, *c), d(*c, *a));
+            (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
+        });
+        let (mut bad, mut solid) = (Vec::new(), 0);
+        for i in 0..120 {
+            for j in 0..120 {
+                let p = (b.left + b.width() * (i as f32 + 0.5) / 120.0, b.top + b.height() * (j as f32 + 0.5) / 120.0);
+                // Points near an edge differ by the curves' steps: skipped.
+                let e = 0.012 * b.width().max(b.height());
+                let near = [(-e, 0.0), (e, 0.0), (0.0, -e), (0.0, e)].iter().any(|(dx, dy)| path.contains((p.0 + dx, p.1 + dy)) != path.contains(p));
+                if near {
+                    continue;
+                }
+                let want = path.contains(p);
+                solid += want as usize;
+                if covered(Vec2::new(p.0 - c.x, c.y - p.1)) != want {
+                    bad.push((p, want));
+                }
+            }
+        }
+        if solid == 0 || !bad.is_empty() { Err(format!("{} of the grid points differ (first {:?}), {solid} solid", bad.len(), bad.first())) } else { Ok(()) }
+    }
+
+    #[test]
+    fn an_o_is_cut_through_by_either_fill_rule() {
+        // Nonzero: the inner circle turns the other way. Even-odd: either way.
+        for (fill, inner_ccw) in [(PathFillType::Winding, true), (PathFillType::EvenOdd, false), (PathFillType::EvenOdd, true)] {
+            let mut b = drawnui::skia::PathBuilder::new();
+            ring(&mut b, 40.0, false);
+            ring(&mut b, 22.0, inner_ccw);
+            let path = b.detach().with_fill_type(fill);
+            front_matches_fill(&path, 10.0).unwrap_or_else(|e| panic!("{fill:?}: {e}"));
+            let mesh = Mesh3D::extrude(&path, 10.0);
+            assert!(faces_outward(&mesh), "{fill:?}");
+            // Walls inside the hole face its middle.
+            let mut inner_walls = mesh.positions.iter().zip(&mesh.normals).filter(|(p, n)| n[2] == 0.0 && Vec2::new(p[0], p[1]).length() < 30.0);
+            assert!(inner_walls.clone().count() >= 48 * 4, "the hole has its walls");
+            assert!(inner_walls.all(|(p, n)| Vec2::new(p[0], p[1]).dot(Vec2::new(n[0], n[1])) < 0.0));
+        }
+        // Nonzero with both circles turning the same way: one filled disc, no inner walls.
+        let mut b = drawnui::skia::PathBuilder::new();
+        ring(&mut b, 40.0, false);
+        ring(&mut b, 22.0, false);
+        let disc = b.detach();
+        front_matches_fill(&disc, 10.0).unwrap();
+        assert_eq!(Mesh3D::extrude(&disc, 10.0).indices.len() / 3, 2 * 46 + 48 * 2);
+    }
+
+    #[test]
+    fn the_drawnui_wordmark_keeps_its_letters_open() {
+        let path = Path::from_svg(include_str!("../tests/drawnui_wordmark.svgpath").trim()).expect("the wordmark parses");
+        front_matches_fill(&path, 4.0).unwrap();
+        assert!(faces_outward(&Mesh3D::extrude(&path, 4.0)));
     }
 
     #[test]

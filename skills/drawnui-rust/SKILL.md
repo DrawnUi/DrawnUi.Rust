@@ -1019,8 +1019,8 @@ SkiaModel3D::from_model(&medal).look(Look::Flat).outline(2.5, ink).orbit(false).
 // set_material_color per part, and the control's own scale_to / rotate_to / fade_to.
 ```
 
-`Mesh3D::extrude` takes any Skia path (y down), centered; each closed contour is a solid (no holes:
-use `torus` / `lathe` for rings). `lathe(&[(radius, height)], segments)` turns a side profile.
+`Mesh3D::extrude` takes any Skia path (y down), centered, and fills it the way Skia fills the path
+(nonzero or even-odd): text, logos and rings keep their holes, each with its own inner walls. `lathe(&[(radius, height)], segments)` turns a side profile.
 
 ## Sound (the drawnui-audio add-on)
 
