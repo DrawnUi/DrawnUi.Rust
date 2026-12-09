@@ -282,6 +282,7 @@ const BURST_MS: f64 = 1.0;
 /// frame holds moves back and hands them over in a burst; stamped with when they were handled, a
 /// fling's release velocity changes with the frame's cost. An age that is negative or above a
 /// second is not a time of this event: `handled_ms` then.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn event_time_ms(handled_ms: f64, now_ns: i64, event_ns: i64) -> f64 {
     let age_ms = now_ns.saturating_sub(event_ns) as f64 / 1e6;
     if event_ns > 0 && (0.0..=1000.0).contains(&age_ms) { handled_ms - age_ms } else { handled_ms }
