@@ -336,6 +336,7 @@ enum ModalFocus {
 const POINTER_FINGER: u64 = u64::MAX;
 
 type UiKeyHandler<S> = Box<dyn FnMut(&mut S, &KeyEvent<'_>, &mut Cx<'_>) -> bool>;
+type UiFullscreenHandler<S> = Box<dyn FnMut(&mut S, bool, &mut Cx<'_>)>;
 
 /// Queued pointer input: kind, button, a finger, location, arrival time in ms, `Some(id)` for a
 /// finger other than the one that drives the pointer, the popup window it came from.
@@ -496,6 +497,8 @@ pub struct Ui<S: 'static> {
     window_focus: Option<Box<dyn FnMut(&mut S, bool, &mut Cx<'_>)>>,
     /// Runs when the system's light / dark appearance is known and when it changes.
     system_theme: Option<Box<dyn FnMut(&mut S, SystemTheme, &mut Cx<'_>)>>,
+    /// Runs when the app fills the screen or goes back to its window (`on_fullscreen_changed`).
+    fullscreen: Option<UiFullscreenHandler<S>>,
     /// Runs for each popup window that closed (`on_popup_window_closed`).
     popup_closed: Option<Box<dyn FnMut(&mut S, PopupId, &mut Cx<'_>)>>,
     /// `on_app_closing`.
@@ -656,6 +659,7 @@ impl<S: 'static> Ui<S> {
             left_all_at: None,
             window_focus: None,
             system_theme: None,
+            fullscreen: None,
             popup_closed: None,
             app_closing: None,
             #[cfg(feature = "designer")]
@@ -944,6 +948,14 @@ impl<S: 'static> Ui<S> {
     /// runs and nothing is drawn again.
     pub fn on_system_theme_changed(mut self, f: impl FnMut(&mut S, SystemTheme, &mut Cx<'_>) + 'static) -> Self {
         self.system_theme = Some(Box::new(f));
+        self
+    }
+
+    /// Runs when the app fills the screen (true) or goes back to its window (false): after
+    /// `Cx::set_fullscreen`, and when the user changes it (F11, the OS, the browser's Esc).
+    /// `Cx::is_fullscreen` reads it. Hosts: Windows, macOS, Linux, the browser.
+    pub fn on_fullscreen_changed(mut self, f: impl FnMut(&mut S, bool, &mut Cx<'_>) + 'static) -> Self {
+        self.fullscreen = Some(Box::new(f));
         self
     }
 
@@ -4414,6 +4426,19 @@ impl<S: 'static> App for Ui<S> {
         }
     }
 
+    fn fullscreen(&mut self, on: bool) {
+        if self.tree.fullscreen == on {
+            return;
+        }
+        self.tree.fullscreen = on;
+        self.tree.needs_frame = true;
+        if let Some(handler) = self.fullscreen.as_mut() {
+            handler(&mut self.state, on, &mut Cx { tree: &mut self.tree });
+            self.state_dirty = true;
+            self.apply_focus_request();
+        }
+    }
+
     fn accessibility_focused_id(&self) -> Option<u32> {
         Ui::accessibility_focused(self).map(|f| f.index)
     }
@@ -4556,6 +4581,9 @@ impl<S: 'static> App for Ui<S> {
             frame.host.open_url(&url);
         }
         frame.host.close_app |= std::mem::take(&mut self.tree.close_app);
+        if let Some(on) = self.tree.fullscreen_request.take() {
+            frame.host.fullscreen = Some(on);
+        }
         frame.host.history.append(&mut self.tree.history_ops);
         if std::mem::take(&mut self.tree.paste_requested) {
             frame.host.request_paste();

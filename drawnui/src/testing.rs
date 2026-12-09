@@ -163,6 +163,17 @@ impl<S: 'static> Headless<S> {
         self.ui.tree.clipboard.take()
     }
 
+    /// The fullscreen state the app asked for since the last call (`Cx::set_fullscreen`).
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.ui.tree.fullscreen_request.take()
+    }
+
+    /// The host reports the app filling the screen or back in its window, as after a request or
+    /// the user's F11 / Esc (`Ui::on_fullscreen_changed`).
+    pub fn fullscreen(&mut self, on: bool) {
+        crate::App::fullscreen(&mut self.ui, on);
+    }
+
     /// The app ended itself since the last call (`Cx::close_app`): the desktop host would close its
     /// window now.
     pub fn take_close_app(&mut self) -> bool {

@@ -2466,6 +2466,18 @@ impl ApplicationHandler<Arrived> for Desktop {
             event_loop.exit();
             return;
         }
+        // `Cx::set_fullscreen`: borderless over the window's monitor; winit gives the window its
+        // size and place back when it leaves. Phones have nothing to do.
+        if let Some(on) = self.host.fullscreen.take() {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                let monitor = self.window.current_monitor();
+                self.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(monitor)));
+                self.app.fullscreen(self.window.fullscreen().is_some());
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let _ = on;
+        }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             // The keyboard went to another app (not from one of our windows to another): popup
@@ -2672,6 +2684,9 @@ impl ApplicationHandler<Arrived> for Desktop {
             WindowEvent::Resized(size) => {
                 // The window may be on another monitor now (or the phone turned): the GPU budget's area.
                 report_screen(&self.window);
+                // Fullscreen changed by the user or the system (macOS' green button) comes as a resize.
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                self.app.fullscreen(self.window.fullscreen().is_some());
                 // The same size: only the safe area changed (Android hears insets as a resize),
                 // the surface stays.
                 #[cfg(target_os = "android")]

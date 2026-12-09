@@ -13,6 +13,10 @@ written for the version before it. Commits in parentheses.
   builds the tab bar (`ShellTabBarInfo`, `select_tab`) and `on_tab_selected` tells it the tab shown;
   `show_nav_bar(false)` and `show_tab_bar(false)` leave a bar out and pages keep the safe area.
   The built-in bars stay the default.
+- Fullscreen from the app: `Cx::set_fullscreen(on)` fills the screen (desktop: borderless on the
+  window's monitor, then back to the window's size; browser: the page goes fullscreen from a tap or
+  a key), `Cx::is_fullscreen()` reads it and `Ui::on_fullscreen_changed` hears every change, also
+  the user's own (the browser's Esc, the macOS green button).
 
 ### Changed
 

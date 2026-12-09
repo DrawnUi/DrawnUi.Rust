@@ -218,6 +218,8 @@ pub struct Host {
     pub(crate) window_focus_requested: bool,
     /// `Cx::close_app`: the app ends itself (the desktop host closes its window after the frame).
     pub(crate) close_app: bool,
+    /// `Cx::set_fullscreen`: the app fills the screen or goes back to its window.
+    pub(crate) fullscreen: Option<bool>,
     /// Set by a host that shows popup windows in windows of their own (the desktop, not Wayland):
     /// without it the app draws them on its canvas.
     pub(crate) popup_windows_on: bool,
@@ -406,6 +408,9 @@ pub trait App {
     /// The system's light or dark appearance: once as soon as the host knows it, then on every
     /// change (`Ui::on_system_theme_changed`). Hosts that cannot tell never call it.
     fn system_theme(&mut self, _theme: SystemTheme) {}
+    /// The app fills the screen (`true`) or is back in its window: after `Cx::set_fullscreen`, or
+    /// changed by the user (F11, the browser's Esc). Runs `Ui::on_fullscreen_changed`.
+    fn fullscreen(&mut self, _on: bool) {}
     /// A screen reader started or stopped reading the app (the desktop host: an AccessKit client
     /// connected or left); `Ui::set_screen_reader_running`.
     fn screen_reader_running(&mut self, _running: bool) {}
