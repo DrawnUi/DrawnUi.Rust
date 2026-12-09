@@ -433,6 +433,12 @@ impl Images {
                 loading.waiting.push((control, FULL));
                 if !loading.flying {
                     (loading.want, loading.frames) = (FULL, true);
+                    // A preload somebody waits for goes before the other preloads.
+                    if let Some(at) = self.queue.iter().skip(self.normal).position(|queued| queued == source) {
+                        let source = self.queue.remove(self.normal + at).expect("just found");
+                        self.queue.insert(self.normal, source);
+                        self.normal += 1;
+                    }
                 }
             }
             None => {

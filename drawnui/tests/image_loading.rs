@@ -499,3 +499,45 @@ fn a_source_set_from_a_preload_handler_shows_in_the_same_frame() {
     }
     assert_eq!(shows(&mut host, 0), color(2));
 }
+
+/// More preloads than slots, then a control asks for the last one still waiting: it takes the next
+/// free slot, not the place of a preload (upstream SharedImageLoads: a joining request raises the
+/// shared load's priority). The same for a SkiaGif's frames.
+#[test]
+fn a_waiting_preload_a_control_asks_for_takes_the_next_free_slot() {
+    #[derive(Default)]
+    struct Two {
+        image: Handle<SkiaImage>,
+        gif: Handle<SkiaGif>,
+    }
+    let ui = Ui::new(Two::default(), |app: &mut Two| {
+        SkiaLayout::row().children((
+            SkiaImage::new("").width_request(20).height_request(20).assign(&mut app.image),
+            SkiaGif::new("").width_request(20).height_request(20).assign(&mut app.gif),
+        ))
+    });
+    let mut host = Headless::new(ui.background(Color::BLACK), 100, 50, 1.0);
+    host.settle();
+    let preloads: Vec<String> = (0..9).map(|i| format!("{i}.png")).collect();
+    host.ui.tree.images.preload(&preloads);
+    host.settle();
+    let mut with_host = host.ui.tree.images.take_requests();
+    assert_eq!(with_host.len(), drawnui::Images::MAX_IN_FLIGHT);
+
+    // 5..=8 wait. The image asks for the last, the gif for the one before it.
+    host.ui.tree.get_mut(host.ui.state.image).unwrap().set_source("8.png");
+    host.ui.tree.get_mut(host.ui.state.gif).unwrap().set_source("7.png");
+    host.settle();
+    assert!(host.ui.tree.images.take_requests().is_empty(), "no slot is free yet");
+
+    let mut order = Vec::new();
+    for _ in 0..2 {
+        let request = with_host.remove(0);
+        host.ui.image(request.id, decode(&request, numbered));
+        host.settle();
+        let next = host.ui.tree.images.take_requests();
+        order.extend(next.iter().map(|r| r.source.clone()));
+        with_host.extend(next);
+    }
+    assert_eq!(order, ["8.png", "7.png"], "the controls' sources go before the preloads queued earlier");
+}
