@@ -130,8 +130,10 @@ impl<S: 'static> Headless<S> {
 
     /// The bitmap of a control's Image, ImageDoubleBuffered or ImageComposite cache, as drawn now.
     pub fn cache_image(&self, id: impl Into<ControlId>) -> Option<skia_safe::Image> {
-        match &self.ui.tree.render.get(id.into().index as usize)?.cache.as_ref()?.content {
-            crate::paint::CachedContent::Image(image) => Some(image.clone()),
+        let cache = self.ui.tree.render.get(id.into().index as usize)?.cache.as_ref()?;
+        match (&cache.content, cache.pixels()) {
+            (crate::paint::CachedContent::Image(image), None) => Some(image.clone()),
+            (crate::paint::CachedContent::Image(image), Some(size)) => image.make_subset(None, skia_safe::IRect::from_size(size), Default::default()),
             _ => None,
         }
     }
