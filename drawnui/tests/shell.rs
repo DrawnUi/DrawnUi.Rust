@@ -1043,3 +1043,30 @@ fn nav_bar_texts_are_settable() {
     host.tap(40.0, 28.0);
     assert_eq!(stack(&host), Vec::<String>::new());
 }
+
+/// Desktop UX norm: Back and Home on a page's nav bar and the tab captions show a light lift while
+/// the mouse is over them, in the nav bar's cached bitmap too, and lose it when the mouse leaves.
+#[test]
+fn nav_bar_and_tab_buttons_lift_under_the_mouse() {
+    let mut host = pages();
+    let id: ControlId = host.ui.state.shell.into();
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    let (x, y) = (14, 14); // Back's corner, off its text
+    let bar = host.pixel(x, y);
+    host.hover(x as f32, y as f32);
+    host.settle();
+    let lifted = host.pixel(x, y);
+    assert!(lifted.r() > bar.r() && lifted.g() > bar.g() && lifted.b() > bar.b(), "Back under the mouse: {bar:?} -> {lifted:?}");
+    host.hover(W / 2.0, H / 2.0);
+    host.settle();
+    assert_eq!(host.pixel(x, y), bar, "the lift goes with the mouse");
+
+    let mut host = tabs();
+    let (x, y) = (20, H as i32 - 20); // inside caption "A", off its text
+    let bar = host.pixel(x, y);
+    host.hover(x as f32, y as f32);
+    host.settle();
+    let lifted = host.pixel(x, y);
+    assert!(lifted.r() > bar.r(), "tab caption under the mouse: {bar:?} -> {lifted:?}");
+}

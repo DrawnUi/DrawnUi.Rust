@@ -665,6 +665,7 @@ impl SkiaShell {
                 .accessibility_role(Aria::BUTTON)
                 .accessibility_label(title.as_str());
             self.tab_bar.push((button, indicator_id));
+            let caption = hover_lift(caption, Color::from_argb(0x0F, 0xFF, 0xFF, 0xFF));
             cells.push(SkiaLayer::new().column(i as i32).fill().children((tapped(caption, move |cx| cx.select_tab(me, i)), indicator)));
         }
         let p = &self.p;
@@ -686,13 +687,14 @@ impl SkiaShell {
         let nav_top = p.nav_bar_height + insets.top;
         let (_, content_margin, nav_padding) = self.page_insets(insets);
         let nav_button = |text: &str| {
-            SkiaButton::new(text)
+            let button = SkiaButton::new(text)
                 .background_color(Color::TRANSPARENT)
                 .text_color(ACCENT)
                 .font_size(16)
                 .vertical_options(LayoutOptions::Center)
                 .accessibility_role(Aria::BUTTON)
-                .accessibility_label(text.trim_start_matches(['‹', ' ']))
+                .accessibility_label(text.trim_start_matches(['‹', ' ']));
+            hover_lift(button, Color::from_argb(0x1F, 0xFF, 0xFF, 0xFF))
         };
         SkiaLayer::new().fill().background_color(p.page_background_color).block_gestures_below(true).internal().children((
             SkiaLayer::new().fill().margin(content_margin).internal().children(page),
@@ -849,6 +851,16 @@ impl Build<SkiaShell> {
 }
 
 /// A stateless tapped handler for the shell's own buttons: they only ask the shell.
+/// A transparent chrome button shows `lift` (a light tint over the bar) while the mouse is over
+/// it; a touch never hovers. The bar it sits in records its cache again (the setter marks it).
+fn hover_lift(mut build: Build<SkiaButton>, lift: Color) -> Build<SkiaButton> {
+    build.base.p.receives_hover.get_or_insert(true);
+    build.handlers.input.get_or_insert_with(Default::default).hovered = Some(Box::new(move |raw, _, _, on| {
+        raw.typed::<SkiaButton>().set_background_color(if on { lift } else { Color::TRANSPARENT });
+    }));
+    build
+}
+
 fn tapped<T: Control>(mut build: Build<T>, mut run: impl FnMut(&mut Cx) + 'static) -> Build<T> {
     build.handlers.tapped = Some(Box::new(move |_, _, cx| run(cx)));
     build

@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.1 (unreleased)
+
+### Changed
+
+- SkiaShell's Back and Home buttons and its tab captions light up under the mouse on desktop and in
+  the browser.
+
 ## 1.8.0 (crates.io, 2026-12-09)
 
 ### Added
