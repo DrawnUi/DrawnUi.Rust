@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (crates.io, 2026-12-08)
+## 0.1.1 (crates.io, 2026-12-09)
 
 - Browser: on iPhone and iPad, the sound comes back with the first tap after the user returns from
   another app or tab.

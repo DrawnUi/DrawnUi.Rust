@@ -4,13 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## 1.8.0 (crates.io, 2026-12-08)
+## 1.8.0 (crates.io, 2026-12-09)
 
 ### Added
 
 - `drawnui::set_gpu_resource_cache_bytes(bytes)`: the GPU memory Skia keeps for pictures, caches
   and effects. By default 3 screens of pixels of the largest area the app can draw in (27 MB on a
-  1080 x 2186 phone, 42 MB on a 2560 x 1440 monitor); 0 keeps Skia's own default.
+  1080 x 2186 phone, 42 MB on a 2560 x 1440 monitor); in the browser and with 0, Skia's own default.
 - `drawnui::set_image_upload_budget_ms(ms)`: pictures that arrive together are handed to their
   controls a few per frame, nearest to the screen first, so a scroll stays smooth while a page of
   photos comes in (default 2 ms per frame).
