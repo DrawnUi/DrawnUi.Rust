@@ -30,6 +30,8 @@ written for the version before it. Commits in parentheses.
   (0b34795).
 - A GIF asking for a picture that waits as a preload loads it next, before the other preloads, as
   images already do.
+- Smoother scrolling of lists with rows of different heights in the browser: image caches of
+  nearby sizes share GPU textures.
 - Smoother first scroll: once the first screen is ready, the GPU programs a scroll needs are made
   ahead of time (3c1644a).
 - A scroll's viewport and controls clipped to their bounds cut on whole pixels on a screen that
