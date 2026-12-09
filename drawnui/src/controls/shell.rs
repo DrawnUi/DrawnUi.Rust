@@ -196,7 +196,36 @@ pub struct ShellNavigatedArgs {
     pub view: Option<ControlId>,
 }
 
+/// What an app's own nav bar gets for a pushed page (`SkiaShell::nav_bar_template`, C# ShellNavBarInfo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellNavBarInfo {
+    /// The shell, for the bar's buttons: `cx.go_back(info.shell, true)`, `cx.pop_to_root(info.shell)`.
+    pub shell: ControlId,
+    /// The page's route name.
+    pub route: String,
+    /// The page's title (`SkiaShell::titles`, else the route name).
+    pub title: String,
+    /// Back has a page to leave; true for every pushed page.
+    pub can_go_back: bool,
+    /// The bar belongs to the root; false for pushed pages, the only ones with a nav bar.
+    pub is_root: bool,
+}
+
+/// What an app's own tab bar gets (`SkiaShell::tab_bar_template`, C# ShellTabBarInfo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellTabBarInfo {
+    /// The shell, for the bar's buttons: `cx.select_tab(info.shell, i)`.
+    pub shell: ControlId,
+    /// (route, title) per tab.
+    pub tabs: Vec<(String, String)>,
+    /// The tab shown when the bar is built; `on_tab_selected` tells the later ones.
+    pub selected_tab: usize,
+}
+
 type Factory = Rc<dyn Fn(&mut dyn Any, &ShellArguments) -> Detached>;
+type NavBarTemplate = Rc<dyn Fn(&mut dyn Any, &ShellNavBarInfo) -> Detached>;
+type TabBarTemplate = Rc<dyn Fn(&mut dyn Any, &ShellTabBarInfo) -> Detached>;
+type TabSelectedHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, usize)>;
 type NavigatingHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &mut ShellNavigatingArgs)>;
 type NavigatedHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &ShellNavigatedArgs)>;
 type RouteChangedHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &str)>;
@@ -208,8 +237,15 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     /// Nav bar height over a pushed page, points; the top inset comes on top. Read when a page is
     /// built.
     nav_bar_height / set_nav_bar_height: f32 = 56.0, NONE;
-    /// Nav bar background.
+    /// Nav bar background; with `nav_bar_template` it fills the strip under the status bar.
     nav_bar_color / set_nav_bar_color: Color = PAGE, NONE;
+    /// Pushed pages get a nav bar (C# ShowNavBar); false = none, the page starts at the top of the
+    /// safe area. Read when a page is built.
+    show_nav_bar / set_show_nav_bar: bool = true, NONE;
+    /// A shell with tabs shows a tab bar (C# ShowTabBar); false = none, the tab roots reach the
+    /// bottom of the safe area and the app switches tabs with `Cx::select_tab`. Read when the shell
+    /// is mounted.
+    show_tab_bar / set_show_tab_bar: bool = true, NONE;
     /// The nav bar's Back button text; screen readers get it without the leading arrow. Read when
     /// a page is built: set it in another language and pages pushed after show it.
     back_text / set_back_text: String = String::from("‹  Back"), NONE;
@@ -358,6 +394,9 @@ pub struct SkiaShell {
     /// The safe area the bars were built or moved for.
     applied_insets: Option<Thickness>,
     tab_bar_id: Option<ControlId>,
+    nav_bar_template: Option<NavBarTemplate>,
+    tab_bar_template: Option<TabBarTemplate>,
+    on_tab_selected: Option<TabSelectedHandler>,
     on_navigating: Option<NavigatingHandler>,
     on_navigated: Option<NavigatedHandler>,
     on_route_changed: Option<RouteChangedHandler>,
@@ -486,6 +525,9 @@ impl SkiaShell {
             history: Vec::new(),
             applied_insets: None,
             tab_bar_id: None,
+            nav_bar_template: None,
+            tab_bar_template: None,
+            on_tab_selected: None,
             on_navigating: None,
             on_navigated: None,
             on_route_changed: None,
@@ -553,8 +595,9 @@ impl SkiaShell {
         let insets = self.p.insets.unwrap_or(cx.content_insets());
         self.applied_insets = Some(insets);
         let pages = cx.add_child(me, SkiaLayer::new().fill().internal());
-        if !self.tabs.is_empty() {
-            let bar = self.tab_bar_build(insets);
+        if self.tab_bar_shown() {
+            // An app's own bar is built on the first frame, with the app state.
+            let bar = if self.tab_bar_template.is_some() { self.tab_bar_host(insets) } else { self.tab_bar_build(insets) };
             self.tab_bar_id = Some(cx.add_child(me, bar.internal_tree()));
         }
         // Modals, popups and toasts keep out of the safe area on every side.
@@ -577,7 +620,12 @@ impl SkiaShell {
 
     /// For a shell with tabs: the room left for the tab bar and the background of a tab's root.
     fn tab_look(&self, insets: Thickness) -> Option<(f32, Color)> {
-        (!self.tabs.is_empty()).then(|| (self.p.tab_bar_height + insets.bottom, self.p.page_background_color))
+        let bar = if self.tab_bar_shown() { self.p.tab_bar_height + insets.bottom } else { 0.0 };
+        (!self.tabs.is_empty()).then_some((bar, self.p.page_background_color))
+    }
+
+    fn tab_bar_shown(&self) -> bool {
+        !self.tabs.is_empty() && self.p.show_tab_bar
     }
 
     /// The bars follow a new safe area.
@@ -592,7 +640,7 @@ impl SkiaShell {
             tab_bar.set_height_request(bar);
             tab_bar.set_padding((0.0, 0.0, 0.0, insets.bottom));
         }
-        let tabs = !self.tabs.is_empty();
+        let tabs = self.tab_bar_shown();
         let (root_margin, content_margin, nav_padding) = self.page_insets(insets);
         for stack in self.stacks.iter().flatten() {
             if tabs && let Some(mut layer) = cx.any_mut(stack.layer) {
@@ -602,11 +650,16 @@ impl SkiaShell {
                 root.set_margin(root_margin);
             }
             for page in &stack.pages {
-                let [content, nav, ..] = *cx.tree.children(page.host) else { continue };
+                // Without a nav bar the page is its only child.
+                let (content, nav) = match *cx.tree.children(page.host) {
+                    [content, nav, ..] => (content, Some(nav)),
+                    [content] => (content, None),
+                    [] => continue,
+                };
                 if let Some(mut content) = cx.any_mut(content) {
-                    content.set_margin(content_margin);
+                    content.set_margin(if nav.is_some() { content_margin } else { root_margin });
                 }
-                if let Some(mut nav) = cx.any_mut(nav) {
+                if let Some(mut nav) = nav.and_then(|nav| cx.any_mut(nav)) {
                     nav.set_height_request(nav_top);
                     nav.set_padding(nav_padding);
                 }
@@ -626,7 +679,7 @@ impl SkiaShell {
     /// bar and to the sides, its buttons do not). The bottom one belongs to the tab bar when there
     /// is one.
     fn page_insets(&self, insets: Thickness) -> (Thickness, Thickness, Thickness) {
-        let bottom = if self.tabs.is_empty() { insets.bottom } else { 0.0 };
+        let bottom = if self.tab_bar_shown() { 0.0 } else { insets.bottom };
         let nav_top = self.p.nav_bar_height + insets.top;
         (
             Thickness::new(insets.left, insets.top, insets.right, bottom),
@@ -668,6 +721,14 @@ impl SkiaShell {
             let caption = hover_lift(caption, Color::from_argb(0x0F, 0xFF, 0xFF, 0xFF));
             cells.push(SkiaLayer::new().column(i as i32).fill().children((tapped(caption, move |cx| cx.select_tab(me, i)), indicator)));
         }
+        self.tab_bar_host(insets).children((
+            SkiaLayer::new().height_request(1).background_color(LINE),
+            SkiaGrid::new().column_definitions(vec![GridLength::STAR; self.tabs.len()]).fill().children(cells),
+        ))
+    }
+
+    /// The tab bar's place: bottom, its height and color, the bottom inset under it.
+    fn tab_bar_host(&self, insets: Thickness) -> Build<SkiaLayout> {
         let p = &self.p;
         SkiaLayer::new()
             .height_request(p.tab_bar_height + insets.bottom)
@@ -675,17 +736,24 @@ impl SkiaShell {
             .background_color(p.tab_bar_color)
             .block_gestures_below(true)
             .padding((0.0, 0.0, 0.0, insets.bottom))
-            .children((
-                SkiaLayer::new().height_request(1).background_color(LINE),
-                SkiaGrid::new().column_definitions(vec![GridLength::STAR; self.tabs.len()]).fill().children(cells),
-            ))
     }
 
     /// A pushed page: the content under a nav bar with Back, the title and Home (React PageHost).
-    fn page_host(&self, title: &str, page: Detached, insets: Thickness) -> Build<SkiaLayout> {
+    /// `nav`: the app's own nav bar (`nav_bar_template`), None = the built-in one.
+    fn page_host(&self, title: &str, page: Detached, nav: Option<Detached>, insets: Thickness) -> Build<SkiaLayout> {
         let (me, p) = (self.me, &self.p);
         let nav_top = p.nav_bar_height + insets.top;
-        let (_, content_margin, nav_padding) = self.page_insets(insets);
+        let (root_margin, content_margin, nav_padding) = self.page_insets(insets);
+        let host = SkiaLayer::new().fill().background_color(p.page_background_color).block_gestures_below(true).internal();
+        if !p.show_nav_bar {
+            return host.children(SkiaLayer::new().fill().margin(root_margin).internal().children(page));
+        }
+        if let Some(nav) = nav {
+            return host.children((
+                SkiaLayer::new().fill().margin(content_margin).internal().children(page),
+                SkiaLayer::new().height_request(nav_top).background_color(p.nav_bar_color).padding(nav_padding).internal().children(nav),
+            ));
+        }
         let nav_button = |text: &str| {
             let button = SkiaButton::new(text)
                 .background_color(Color::TRANSPARENT)
@@ -696,7 +764,7 @@ impl SkiaShell {
                 .accessibility_label(text.trim_start_matches(['‹', ' ']));
             hover_lift(button, Color::from_argb(0x1F, 0xFF, 0xFF, 0xFF))
         };
-        SkiaLayer::new().fill().background_color(p.page_background_color).block_gestures_below(true).internal().children((
+        host.children((
             SkiaLayer::new().fill().margin(content_margin).internal().children(page),
             // Static chrome: one bitmap; the ripple of a button is drawn over it.
             SkiaLayer::new()
@@ -790,6 +858,38 @@ impl Build<SkiaShell> {
     pub fn tabs<'a>(mut self, tabs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let own = &mut self.control_mut().tabs;
         own.extend(tabs.into_iter().map(|(r, t)| (r.to_owned(), t.to_owned())));
+        self
+    }
+
+    /// The app's own nav bar over every pushed page, in place of the built-in one (C#
+    /// NavBarTemplate): built for each page with its title and the shell to call; it sits in the
+    /// `nav_bar_height` strip under the top inset. Its buttons call `cx.go_back(info.shell, true)`
+    /// or `cx.pop_to_root(info.shell)`.
+    pub fn nav_bar_template<S: Any, B: Into<Detached>>(mut self, template: impl Fn(&mut S, &ShellNavBarInfo) -> B + 'static) -> Self {
+        self.control_mut().nav_bar_template = Some(Rc::new(move |state, info| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
+            template(state, info).into()
+        }));
+        self
+    }
+
+    /// The app's own tab bar, in place of the built-in one (C# TabBarTemplate): built once, on the
+    /// shell's first frame, in the `tab_bar_height` strip over the bottom inset. Its buttons call
+    /// `cx.select_tab(info.shell, i)`; `on_tab_selected` tells it which tab shows.
+    pub fn tab_bar_template<S: Any, B: Into<Detached>>(mut self, template: impl Fn(&mut S, &ShellTabBarInfo) -> B + 'static) -> Self {
+        self.control_mut().tab_bar_template = Some(Rc::new(move |state, info| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
+            template(state, info).into()
+        }));
+        self
+    }
+
+    /// Another tab is shown, its index (C# TabSelected): an app's own tab bar marks it.
+    pub fn on_tab_selected<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>, usize) + 'static) -> Self {
+        self.control_mut().on_tab_selected = Some(Box::new(move |me, state, cx, index| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
+            f(&mut me.typed(), state, cx, index)
+        }));
         self
     }
 
@@ -1154,7 +1254,7 @@ fn set_visible(tree: &mut Tree, id: ControlId, visible: bool) {
 /// room left for the tab bar and the root's background, for a shell with tabs.
 fn mount_stack(cx: &mut Cx, pages: ControlId, content: Vec<Detached>, visible: bool, tab: Option<(f32, Color)>, insets: Thickness) -> Stack {
     // The root page keeps out of the safe area; the tab bar takes the bottom one when there is one.
-    let bottom_inset = if tab.is_some() { 0.0 } else { insets.bottom };
+    let bottom_inset = if tab.is_some_and(|(bar, _)| bar > 0.0) { 0.0 } else { insets.bottom };
     let mut root = SkiaLayer::new().fill().margin((insets.left, insets.top, insets.right, bottom_inset)).internal().children(content);
     if let Some((_, background)) = tab {
         root = root.background_color(background);
@@ -1202,6 +1302,13 @@ fn slide(cx: &mut Cx, id: ControlId, host: ControlId, from: f32, to: f32, ms: f3
 
 fn start(cx: &mut Cx, id: ControlId, state: &mut dyn Any) {
     let hash = cx.location_hash().to_owned();
+    if let Some(s) = shell(cx.tree, id)
+        && let (Some(template), Some(bar)) = (s.tab_bar_template.clone(), s.tab_bar_id)
+    {
+        let info = ShellTabBarInfo { shell: id, tabs: s.tabs.clone(), selected_tab: s.selected };
+        let content = template(state, &info);
+        cx.add_child(bar, content);
+    }
     let Some(s) = shell(cx.tree, id) else { return };
     if let (Some((route, _)), Some(root)) = (s.tabs.first(), s.stack().map(|st| st.root))
         && let Some(factory) = s.factory(route)
@@ -1237,11 +1344,17 @@ fn push_page(
 ) -> Option<(ControlId, bool)> {
     let factory = shell(cx.tree, id)?.factory(name)?;
     let page = factory(state, &arguments);
+    let s = shell(cx.tree, id)?;
+    let (title, template) = (s.title(name), s.nav_bar_template.clone().filter(|_| s.p.show_nav_bar));
+    let nav = template.map(|t| {
+        let info = ShellNavBarInfo { shell: id, route: name.to_owned(), title: title.clone(), can_go_back: true, is_root: false };
+        t(state, &info)
+    });
     let distance = if animated { width(cx.tree, id) } else { 0.0 };
     let s = shell(cx.tree, id)?;
     let (tab, speed, insets) = (s.selected, s.p.pages_animation_speed, s.applied_insets.unwrap_or(Thickness::ZERO));
     let layer = s.stack()?.layer;
-    let build = s.page_host(&s.title(name), page, insets).translation_x(distance);
+    let build = s.page_host(&title, page, nav, insets).translation_x(distance);
     let host = cx.add_child(layer, build);
     let slide = (distance > 0.0).then(|| slide(cx, id, host, distance, 0.0, speed, Done::Pushed(host)));
     shell(cx.tree, id)?.stacks.get_mut(tab)?.as_mut()?.pages.push(Page { route, arguments, host, slide, popping: false });
@@ -1568,6 +1681,7 @@ fn select_tab(cx: &mut Cx, id: ControlId, state: &mut dyn Any, index: usize) {
             s.tab_switch = Some((animation, from));
         }
     }
+    fire(cx, id, |s| &mut s.on_tab_selected, |h, me, cx| h(me, state, cx, to));
     route_changed(cx, id, state);
 }
 

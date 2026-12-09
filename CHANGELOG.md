@@ -6,6 +6,14 @@ written for the version before it. Commits in parentheses.
 
 ## 1.8.1 (unreleased)
 
+### Added
+
+- SkiaShell takes the app's own navigation: `nav_bar_template` builds the nav bar of every pushed
+  page (`ShellNavBarInfo`: title, route, the shell for `go_back` / `pop_to_root`), `tab_bar_template`
+  builds the tab bar (`ShellTabBarInfo`, `select_tab`) and `on_tab_selected` tells it the tab shown;
+  `show_nav_bar(false)` and `show_tab_bar(false)` leave a bar out and pages keep the safe area.
+  The built-in bars stay the default.
+
 ### Changed
 
 - SkiaShell's Back and Home buttons and its tab captions light up under the mouse on desktop and in

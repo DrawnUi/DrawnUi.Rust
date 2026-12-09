@@ -99,7 +99,7 @@ pub mod prelude {
     pub use crate::controls::snapping_layout::{SnappingBuild, SnappingSet};
     pub use crate::controls::shape::{BevelType, ShapeBuild, ShapeSet, ShapeType, SkiaBevel, SkiaShape};
     pub use crate::controls::shell::{
-        ModalOptions, NavigationSource, PopupOptions, ShellArguments, ShellBuild, ShellNavigatedArgs, ShellNavigatingArgs,
+        ModalOptions, NavigationSource, PopupOptions, ShellArguments, ShellBuild, ShellNavBarInfo, ShellNavigatedArgs, ShellNavigatingArgs, ShellTabBarInfo,
         ShellDefaults, ShellSet, SkiaShell, build_route, split_route,
     };
     pub use crate::controls::sprite::{SkiaSprite, SkiaSpriteSet, SpriteBuild, SpriteSet, SpriteSetBuild, SpriteSetSet};
