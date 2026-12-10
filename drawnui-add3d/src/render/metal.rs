@@ -45,6 +45,10 @@ const MAX_SET_BYTES: usize = 4096;
 const MAP_TEXTURE: usize = 24;
 const SHADOW_TEXTURE: usize = 28;
 const SHADOW_SAMPLER: usize = 2;
+/// The environment panorama and its rough bands in the fragment stage (the slots' children stay
+/// below), read through `ENV_SAMPLER`: around repeats, top and bottom clamp, as on GL.
+const ENV_TEXTURE: usize = 22;
+const ENV_SAMPLER: usize = 3;
 /// Where the vertex stage takes the tangents (after the slots' uniform buffer).
 const TANGENTS: usize = 10;
 /// Where the vertex stage takes its objects' rows (`Row` in the shaders), and the floats in one.
@@ -248,6 +252,51 @@ static float3 dui_tone(constant Frame& f, float3 c) {
     return clamp(float3x3(float3(1.60475, -0.10208, -0.00327), float3(-0.53108, 1.10813, -0.07276), float3(-0.07367, -0.00605, 1.07602)) * c, 0.0, 1.0);
 }
 
+/// The environment (`crate::Environment`), as env.glsl and main_fs.glsl on GL: a direction turned
+/// by the panorama's rotation, and where it falls on the equirectangular image.
+static float3 dui_env_dir(constant Frame& f, float3 d) { return float3(f.env_look.y * d.x - f.env_look.z * d.z, d.y, f.env_look.z * d.x + f.env_look.y * d.z); }
+static float2 dui_env_uv(float3 d) { return float2(atan2(d.z, d.x) * 0.15915494 + 0.5, acos(clamp(d.y, -1.0, 1.0)) * 0.31830989); }
+
+/// The light a surface facing `n` gets from all around (white, linear): the 9 harmonics.
+static float3 dui_env_diffuse(constant Frame& f, float3 n) {
+    float3 d = dui_env_dir(f, n);
+    float3 e = f.env_sh[0].rgb * 0.282095 + f.env_sh[1].rgb * (0.488603 * d.y) + f.env_sh[2].rgb * (0.488603 * d.z)
+        + f.env_sh[3].rgb * (0.488603 * d.x) + f.env_sh[4].rgb * (1.092548 * d.x * d.y) + f.env_sh[5].rgb * (1.092548 * d.y * d.z)
+        + f.env_sh[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0)) + f.env_sh[7].rgb * (1.092548 * d.x * d.z)
+        + f.env_sh[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+    return max(e, 0.0) * f.env_look.x;
+}
+
+/// The environment's light on a surface seen from `v`, as GL's `dui_env_light` (three.js'
+/// MeshStandardMaterial): what it mirrors from a level as blurred as it is rough, Karis' analytic
+/// environment BRDF, the light bounced inside rough metal, and the diffuse light.
+static float3 dui_env_light(constant Frame& f, texture2d<float> env, texture2d<float> env_rough, sampler s, float3 n, float3 v, float3 albedo, float metal, float rough) {
+    float4 k = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + k.zw;
+    float3 f0 = mix(float3(0.04), albedo, metal);
+    float3 single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    float3 favg = f0 + (1.0 - f0) * 0.047619;
+    float3 multi = single * favg / (1.0 - ems * favg) * ems;
+    float3 diffuse = dui_env_diffuse(f, n);
+    float2 uv = dui_env_uv(dui_env_dir(f, reflect(-v, n)));
+    float3 mirrored;
+    if (rough <= 0.21552) {
+        mirrored = env.sample(s, uv, level(clamp(f.env_look.w + 4.0 + 2.0 * log2(max(1.16 * rough, 1e-4)), 0.0, f.env_look.w))).rgb;
+    } else {
+        float t = (rough - 0.21552) / (1.0 - 0.21552) * 6.0;
+        float b = min(floor(t), 5.0);
+        float y = clamp(uv.y * 32.0, 0.5, 31.5);
+        float3 lo = env_rough.sample(s, float2(uv.x, (b * 32.0 + y) / 224.0), level(0.0)).rgb;
+        float3 hi = env_rough.sample(s, float2(uv.x, (b * 32.0 + 32.0 + y) / 224.0), level(0.0)).rgb;
+        mirrored = mix(lo, hi, t - b);
+    }
+    mirrored *= f.env_look.x;
+    float3 all_ = single + multi;
+    return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
+}
+
 /// The floor under a control's objects that shows only their shadows: field-space corners in.
 struct GroundOut {
     float4 position [[position]];
@@ -311,6 +360,36 @@ fragment FsOut blob_fs(BlobOut in [[stage_in]]) {
     float k = 1.0 - smoothstep(0.4, 1.0, length(in.d));
     FsOut out;
     out.color = float4(0.0, 0.0, 0.0, k * in.dark);
+    if (dui_velocity) { out.velocity = float4(0.0); }
+    return out;
+}
+
+/// The environment behind everything (GL's env_background): drawn first, at the far end of the
+/// depth range, one strip over the whole target.
+struct EnvOut {
+    float4 position [[position]];
+    float2 ndc;
+};
+
+vertex EnvOut env_vs(uint vid [[vertex_id]]) {
+    EnvOut out;
+    out.ndc = float2((vid & 1) != 0 ? 1.0 : -1.0, (vid & 2) != 0 ? 1.0 : -1.0);
+    // GL's depth 0.9999 in Metal's 0..1.
+    out.position = float4(out.ndc, 0.99995, 1.0);
+    return out;
+}
+
+fragment FsOut env_fs(EnvOut in [[stage_in]],
+                      constant Frame& f [[buffer(0)]],
+                      constant float4x4& inverse [[buffer(1)]],
+                      texture2d<float> env [[texture(22)]],
+                      sampler env_smp [[sampler(3)]]) {
+    float4 a = inverse * float4(in.ndc, -1.0, 1.0);
+    float4 b = inverse * float4(in.ndc, 1.0, 1.0);
+    float3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+    float3 c = env.sample(env_smp, dui_env_uv(dui_env_dir(f, d)), level(0.0)).rgb * f.env_look.x;
+    FsOut out;
+    out.color = f.hdr != 0 ? float4(c, 1.0) : float4(pow(dui_tone(f, c), float3(1.0 / 2.2)), 1.0);
     if (dui_velocity) { out.velocity = float4(0.0); }
     return out;
 }
@@ -408,7 +487,10 @@ fragment FsOut fs(VOut in [[stage_in]],
                    texture2d<float> occlusion_map [[texture(27)]],
                    depth2d<float> shadow0 [[texture(28)]],
                    depth2d<float> shadow1 [[texture(29)]],
-                   sampler shadow_smp [[sampler(2)]]
+                   sampler shadow_smp [[sampler(2)]],
+                   texture2d<float> env [[texture(22)]],
+                   texture2d<float> env_rough [[texture(23)]],
+                   sampler env_smp [[sampler(3)]]
                    DUI_FS_ARGS) {
     if (f.outline_pass != 0) { return dui_out(f, in, float4(f.outline_color.rgb * f.outline_color.a, f.outline_color.a)); }
     float3 n = normalize(front ? in.nrm : -in.nrm);
@@ -472,14 +554,24 @@ fragment FsOut fs(VOut in [[stage_in]],
     else {
         // Metal lights little by diffuse light; smooth surfaces mirror the app's sky.
         lit = dui.lightSurface(dui_fp, dui_fn, dui_eye, c.rgb * (1.0 - 0.8 * metal), rough);
-        float3 dui_r = reflect(-dui_eye, dui_fn);
-        lit += dui_reflect(mix(float3(dui.u.iSkyBottom), float3(dui.u.iSkyTop), 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+        if (f.env_on != 0) {
+            // The environment in place of the sky: its light from all around, what it mirrors.
+            float3 v = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
+            lit += dui_env_light(f, env, env_rough, env_smp, n, v, c.rgb, metal, rough) * ao;
+        } else {
+            float3 dui_r = reflect(-dui_eye, dui_fn);
+            lit += dui_reflect(mix(float3(dui.u.iSkyBottom), float3(dui.u.iSkyTop), 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
+        }
     }
 #else
     if (f.look == 2) {
         lit = c.rgb;
     } else if (f.look == 1) {
         lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);
+    } else if (f.env_on != 0) {
+        // The environment alone lights it, as three.js with `scene.environment` and no lights.
+        float3 v = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
+        lit = dui_env_light(f, env, env_rough, env_smp, n, v, c.rgb, metal, rough) * ao;
     } else {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
         // material is smooth. Metal: little diffuse light, the sky and the highlight in its own color.
@@ -769,6 +861,7 @@ struct Program {
     /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count.
     ground: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
     blob: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
+    env: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -889,7 +982,7 @@ impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| log!("SkiaModel3D shader: {e}")).ok()?;
-        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()) })
+        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()) })
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
@@ -900,6 +993,11 @@ impl Program {
     /// The blob shadows' pipeline, as the floor's.
     fn blob(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
         self.floor(&self.blob, "blob", samples, hdr, velocity)
+    }
+
+    /// The environment behind the scene, as the floor's (it covers what is there).
+    fn env(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
+        self.floor(&self.env, "env", samples, hdr, velocity)
     }
 
     /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
@@ -1160,6 +1258,8 @@ struct Context {
     post: std::cell::OnceCell<Option<Post>>,
     /// The sampler the post passes read through: linear, clamped, no mipmaps.
     post_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    /// The environment panorama's sampler: around repeats, top and bottom clamp, mipmaps linear.
+    env_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     slotted: HashMap<Slots, Result<SlotProgram, String>>,
     /// Programs the worker is still compiling, by the number it will answer with.
@@ -1356,6 +1456,13 @@ impl Context {
         clear_depth(&queue, &blank_depth);
         // The post passes read their inputs the way the GL path does: linear, clamped, no mipmaps.
         let post_sampler = device.newSamplerStateWithDescriptor(&c)?;
+        let e = MTLSamplerDescriptor::new();
+        e.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        e.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        e.setMipFilter(MTLSamplerMipFilter::Linear);
+        e.setSAddressMode(MTLSamplerAddressMode::Repeat);
+        e.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let env_sampler = device.newSamplerStateWithDescriptor(&e)?;
         Some(Self {
             epoch,
             queue,
@@ -1370,6 +1477,7 @@ impl Context {
             envs: HashMap::new(),
             post: std::cell::OnceCell::new(),
             post_sampler,
+            env_sampler,
             slotted: HashMap::new(),
             building: HashMap::new(),
             next_job: 0,
@@ -1791,6 +1899,8 @@ struct Pass<'a> {
     many: bool,
     casters: &'a [super::Caster],
     picks: RefCell<super::LightPicks>,
+    /// The environment's panorama and rough bands, when it lights the frame.
+    env: Option<(&'a Texture, &'a Texture)>,
 }
 
 impl<'a> Pass<'a> {
@@ -1859,6 +1969,10 @@ impl<'a> Pass<'a> {
             encoder.setFragmentTexture_atIndex(Some(maps[0]), SHADOW_TEXTURE);
             encoder.setFragmentTexture_atIndex(Some(maps[1]), SHADOW_TEXTURE + 1);
             encoder.setFragmentSamplerState_atIndex(Some(&context.shadow_sampler), SHADOW_SAMPLER);
+            let (env, rough) = self.env.unwrap_or((&context.blank, &context.blank));
+            encoder.setFragmentTexture_atIndex(Some(env), ENV_TEXTURE);
+            encoder.setFragmentTexture_atIndex(Some(rough), ENV_TEXTURE + 1);
+            encoder.setFragmentSamplerState_atIndex(Some(&context.env_sampler), ENV_SAMPLER);
         }
         if pick == 3 {
             // A shadow map keeps the surfaces' depth a little behind (GL's glPolygonOffset(1.5, 4)).
@@ -2300,7 +2414,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
         let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(&slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
         let lod = (style.lod && !super::debug_flag("nolod"), view_proj, size);
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, velocity, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default() };
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, velocity, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
@@ -2336,10 +2450,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
             env_on: env.is_some() as i32,
             _pad: [0; 2],
-            env_look: env.map_or([0.0; 4], |e| {
-                let (sin, cos) = e.rotation.sin_cos();
-                [e.intensity, cos, sin, (e.data.levels.len() as f32 - 1.0 - e.data.rough_mip as f32).max(0.0)]
-            }),
+            env_look: env.map_or([0.0; 4], |e| e.look()),
             env_sh: env.map_or([[0.0; 4]; 9], |e| e.data.sh),
             before_vp: style.before.unwrap_or(view_proj).to_cols_array(),
         };
@@ -2365,6 +2476,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         };
         let descriptor = render_pass(scene_color, scene_depth, scene_msaa.as_ref(), velocity_pair);
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
+        // The environment behind everything: first in the frame, no depth written.
+        if let (true, Some((panorama, _))) = (env.is_some_and(|e| e.background), pass.env)
+            && let Some(pipeline) = context.program.env(samples.max(1), hdr, velocity)
+        {
+            encoder.setRenderPipelineState(&pipeline);
+            encoder.setDepthStencilState(Some(&context.depth[1]));
+            encoder.setCullMode(MTLCullMode::None);
+            let inverse = view_proj.inverse().to_cols_array();
+            set_bytes(&encoder, &frame, 0, true);
+            set_bytes(&encoder, &inverse, 1, true);
+            // SAFETY: the bound objects outlive the encoder; indices match `env_fs`.
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(panorama), ENV_TEXTURE);
+                encoder.setFragmentSamplerState_atIndex(Some(&context.env_sampler), ENV_SAMPLER);
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+            }
+        }
         pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)]);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
