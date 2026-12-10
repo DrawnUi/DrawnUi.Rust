@@ -80,6 +80,9 @@ struct Web {
     /// When the browser last finished playing a buffer (ms): a clock that stopped moving while
     /// the output is not paused means the browser suspended the audio.
     played_at: f64,
+    /// The context was resumed outside a gesture (the page shown again, the output unpaused):
+    /// iOS may keep it muted while it runs, so the next gesture starts a sound on it.
+    unlock_next: bool,
 }
 
 /// How long the audio clock may stand still before a tap restarts it: well over a buffer.
@@ -104,7 +107,7 @@ pub(crate) fn open(output: Arc<Output>, mixer: Mixer) -> Result<(), AudioError> 
         emscripten_set_visibilitychange_callback_on_thread(std::ptr::null_mut(), true, Some(visible), CALLING_THREAD);
         emscripten_set_interval(pump, 10.0, std::ptr::null_mut())
     };
-    let web = Web { output, mixer, timer, device: std::ptr::null_mut(), context: std::ptr::null_mut(), source: 0, free: Vec::new(), all: Vec::new(), chunk: vec![0.0; FRAMES * CHANNELS], played_at: 0.0 };
+    let web = Web { output, mixer, timer, device: std::ptr::null_mut(), context: std::ptr::null_mut(), source: 0, free: Vec::new(), all: Vec::new(), chunk: vec![0.0; FRAMES * CHANNELS], played_at: 0.0, unlock_next: false };
     WEB.set(Some(web));
     Ok(())
 }
@@ -121,7 +124,13 @@ extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> 
         // SAFETY: OpenAL calls and scripts on the page's thread with the ids it handed out.
         unsafe {
             if !w.device.is_null() {
-                if w.output.paused.load(Ordering::Acquire) || emscripten_get_now() - w.played_at <= STALLED_MS {
+                if w.output.paused.load(Ordering::Acquire) {
+                    return;
+                }
+                if std::mem::take(&mut w.unlock_next) {
+                    emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
+                }
+                if emscripten_get_now() - w.played_at <= STALLED_MS {
                     return;
                 }
                 if emscripten_run_script_int(CONTEXT_RUNNING.as_ptr()) == 1 {
@@ -156,6 +165,7 @@ extern "C" fn visible(_kind: i32, event: *const c_void, _user: *mut c_void) -> b
             unsafe {
                 emscripten_run_script(CONTEXT_RESUME.as_ptr());
                 w.played_at = emscripten_get_now();
+                w.unlock_next = true;
             }
         }
     });
@@ -263,6 +273,7 @@ pub(crate) fn set_paused(paused: bool) {
                 // The clock starts again from here: a tap soon after restarts a resume the browser
                 // refused outside a gesture.
                 w.played_at = emscripten_get_now();
+                w.unlock_next = true;
             }
         }
     });
