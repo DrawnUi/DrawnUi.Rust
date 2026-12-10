@@ -30,6 +30,10 @@ type KeyOrMouse = extern "C" fn(i32, *const c_void, *mut c_void) -> bool;
 const CONTEXT_RUNNING: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;return c&&c.state==='running'?1:0})()";
 /// Its context resumed without a gesture: Safari allows it once an interruption ended.
 const CONTEXT_RESUME: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{})})()";
+/// Inside a user gesture: its context resumed and a one-sample silent buffer started on it. iOS
+/// Safari keeps a context's output muted, even while it reports "running", until a sound is
+/// started inside a gesture; the output's own buffers start later, on the pump's timer.
+const CONTEXT_UNLOCK: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(!c||c.state==='closed')return;if(c.state!=='running')c.resume().catch(()=>{});var s=c.createBufferSource();s.buffer=c.createBuffer(1,1,c.sampleRate);s.connect(c.destination);s.start(0)})()";
 /// Its context closed: emscripten's alcDestroyContext leaves it open, and iOS allows a page only
 /// a few.
 const CONTEXT_CLOSE: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='closed')c.close().catch(()=>{})})()";
@@ -122,12 +126,18 @@ extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> 
                 }
                 if emscripten_run_script_int(CONTEXT_RUNNING.as_ptr()) == 1 {
                     // Running, only behind (a throttled timer): its clock moves on by itself.
+                    emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
                     w.played_at = emscripten_get_now();
                     return;
                 }
                 w.release();
             }
             w.start();
+            if !w.device.is_null() {
+                // A sound and the output's first buffers start inside this gesture.
+                emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
+                w.queue();
+            }
         }
     });
     // The page and the app get the event as usual.
@@ -153,6 +163,35 @@ extern "C" fn visible(_kind: i32, event: *const c_void, _user: *mut c_void) -> b
 }
 
 impl Web {
+    /// The buffers that played are mixed again and queued; the source plays.
+    fn queue(&mut self) {
+        self.output.feed();
+        // SAFETY: OpenAL calls on the page's thread with the ids `start` made; the chunk outlives
+        // the alBufferData call, which copies it.
+        unsafe {
+            let mut processed = 0;
+            alGetSourcei(self.source, AL_BUFFERS_PROCESSED, &mut processed);
+            if processed > 0 {
+                self.played_at = emscripten_get_now();
+            }
+            for _ in 0..processed.max(0) {
+                let mut buffer = 0;
+                alSourceUnqueueBuffers(self.source, 1, &mut buffer);
+                self.free.push(buffer);
+            }
+            while let Some(buffer) = self.free.pop() {
+                self.mixer.render(&mut self.chunk, CHANNELS, RATE);
+                alBufferData(buffer, AL_FORMAT_STEREO_FLOAT32, self.chunk.as_ptr().cast(), (self.chunk.len() * 4) as i32, RATE as i32);
+                alSourceQueueBuffers(self.source, 1, &buffer);
+            }
+            let mut state = 0;
+            alGetSourcei(self.source, AL_SOURCE_STATE, &mut state);
+            if state != AL_PLAYING {
+                alSourcePlay(self.source);
+            }
+        }
+    }
+
     /// Opens the device and its context with one source and its buffers; the output runs.
     unsafe fn start(&mut self) {
         // SAFETY: OpenAL calls on the page's thread.
@@ -205,30 +244,7 @@ extern "C" fn pump(_user: *mut c_void) {
         if w.device.is_null() || w.output.paused.load(Ordering::Acquire) {
             return;
         }
-        w.output.feed();
-        // SAFETY: as in `gesture`; the chunk outlives the alBufferData call, which copies it.
-        unsafe {
-            let mut processed = 0;
-            alGetSourcei(w.source, AL_BUFFERS_PROCESSED, &mut processed);
-            if processed > 0 {
-                w.played_at = emscripten_get_now();
-            }
-            for _ in 0..processed.max(0) {
-                let mut buffer = 0;
-                alSourceUnqueueBuffers(w.source, 1, &mut buffer);
-                w.free.push(buffer);
-            }
-            while let Some(buffer) = w.free.pop() {
-                w.mixer.render(&mut w.chunk, CHANNELS, RATE);
-                alBufferData(buffer, AL_FORMAT_STEREO_FLOAT32, w.chunk.as_ptr().cast(), (w.chunk.len() * 4) as i32, RATE as i32);
-                alSourceQueueBuffers(w.source, 1, &buffer);
-            }
-            let mut state = 0;
-            alGetSourcei(w.source, AL_SOURCE_STATE, &mut state);
-            if state != AL_PLAYING {
-                alSourcePlay(w.source);
-            }
-        }
+        w.queue();
     });
 }
 
