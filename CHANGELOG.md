@@ -4,6 +4,11 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## drawnui-audio 0.1.2 (crates.io, 2026-12-10)
+
+- In the browser, sound comes back after switching apps or tabs on iPhone and iPad: it resumes
+  when the page shows again, or at the next tap.
+
 ## 1.8.2 (crates.io, 2026-12-10)
 
 ### Changed

@@ -26,6 +26,14 @@ const CALLING_THREAD: usize = 2;
 
 type KeyOrMouse = extern "C" fn(i32, *const c_void, *mut c_void) -> bool;
 
+/// The page's AudioContext under emscripten's OpenAL, read in its module scope.
+const CONTEXT_RUNNING: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;return c&&c.state==='running'?1:0})()";
+/// Its context resumed without a gesture: Safari allows it once an interruption ended.
+const CONTEXT_RESUME: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{})})()";
+/// Its context closed: emscripten's alcDestroyContext leaves it open, and iOS allows a page only
+/// a few.
+const CONTEXT_CLOSE: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='closed')c.close().catch(()=>{})})()";
+
 unsafe extern "C" {
     fn alcOpenDevice(name: *const i8) -> *mut c_void;
     fn alcCreateContext(device: *mut c_void, attributes: *const i32) -> *mut c_void;
@@ -50,6 +58,9 @@ unsafe extern "C" {
     fn emscripten_set_keydown_callback_on_thread(target: *const i8, user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
     fn emscripten_set_mousedown_callback_on_thread(target: *const i8, user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
     fn emscripten_set_touchend_callback_on_thread(target: *const i8, user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
+    fn emscripten_set_visibilitychange_callback_on_thread(user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
+    fn emscripten_run_script(script: *const i8);
+    fn emscripten_run_script_int(script: *const i8) -> i32;
 }
 
 struct Web {
@@ -86,6 +97,7 @@ pub(crate) fn open(output: Arc<Output>, mixer: Mixer) -> Result<(), AudioError> 
         emscripten_set_keydown_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, Some(gesture), CALLING_THREAD);
         emscripten_set_mousedown_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, Some(gesture), CALLING_THREAD);
         emscripten_set_touchend_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, Some(gesture), CALLING_THREAD);
+        emscripten_set_visibilitychange_callback_on_thread(std::ptr::null_mut(), true, Some(visible), CALLING_THREAD);
         emscripten_set_interval(pump, 10.0, std::ptr::null_mut())
     };
     let web = Web { output, mixer, timer, device: std::ptr::null_mut(), context: std::ptr::null_mut(), source: 0, free: Vec::new(), all: Vec::new(), chunk: vec![0.0; FRAMES * CHANNELS], played_at: 0.0 };
@@ -94,46 +106,96 @@ pub(crate) fn open(output: Arc<Output>, mixer: Mixer) -> Result<(), AudioError> 
 }
 
 /// A click, tap or key on the page: the first one makes the audio context (allowed to play now);
-/// later ones bring it back when the browser stopped it. iOS Safari suspends or interrupts the
-/// context on an app switch and refuses a resume outside a gesture, and emscripten's
-/// alcDeviceResumeSOFT resumes only a device it paused itself: so a tap while the audio clock
-/// stands still pauses and resumes the device, which calls the context's resume() inside the
-/// gesture. A context that plays is left alone.
+/// later ones bring the sound back when the browser stopped it. iOS Safari interrupts the context
+/// on an app or tab switch and may never let it run again, whatever resume() is asked inside a
+/// gesture: so a tap while the audio clock stands still and the context is not running closes it
+/// and makes a new one, which starts running inside the gesture. The mixer and its streams stay;
+/// only the 80 ms queued in the old context are gone. A context that plays is left alone.
 extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> bool {
     WEB.with_borrow_mut(|w| {
         let Some(w) = w else { return };
-        // SAFETY: OpenAL calls on the page's thread with the ids it handed out.
+        // SAFETY: OpenAL calls and scripts on the page's thread with the ids it handed out.
         unsafe {
-            if w.device.is_null() {
-                let device = alcOpenDevice(std::ptr::null());
-                if device.is_null() {
+            if !w.device.is_null() {
+                if w.output.paused.load(Ordering::Acquire) || emscripten_get_now() - w.played_at <= STALLED_MS {
                     return;
                 }
-                let attributes = [ALC_FREQUENCY, RATE as i32, 0];
-                let context = alcCreateContext(device, attributes.as_ptr());
-                if context.is_null() {
-                    alcCloseDevice(device);
+                if emscripten_run_script_int(CONTEXT_RUNNING.as_ptr()) == 1 {
+                    // Running, only behind (a throttled timer): its clock moves on by itself.
+                    w.played_at = emscripten_get_now();
                     return;
                 }
-                alcMakeContextCurrent(context);
-                let mut source = 0;
-                alGenSources(1, &mut source);
-                let mut buffers = [0u32; BUFFERS];
-                alGenBuffers(BUFFERS as i32, buffers.as_mut_ptr());
-                (w.device, w.context, w.source) = (device, context, source);
-                w.free = buffers.to_vec();
-                w.all = buffers.to_vec();
-                w.output.running.store(true, Ordering::Release);
-                w.played_at = emscripten_get_now();
-            } else if !w.output.paused.load(Ordering::Acquire) && emscripten_get_now() - w.played_at > STALLED_MS {
-                emscripten_alcDevicePauseSOFT(w.device);
-                emscripten_alcDeviceResumeSOFT(w.device);
-                w.played_at = emscripten_get_now();
+                w.release();
             }
+            w.start();
         }
     });
     // The page and the app get the event as usual.
     false
+}
+
+/// The page is shown again: Safari may let a context whose interruption ended run without a
+/// gesture. If it does not, the next tap makes a new one.
+extern "C" fn visible(_kind: i32, event: *const c_void, _user: *mut c_void) -> bool {
+    // SAFETY: emscripten's EmscriptenVisibilityChangeEvent starts with `bool hidden` (one byte).
+    let hidden = unsafe { *(event as *const u8) } != 0;
+    WEB.with_borrow_mut(|w| {
+        let Some(w) = w else { return };
+        if !hidden && !w.device.is_null() && !w.output.paused.load(Ordering::Acquire) {
+            // SAFETY: a script and the clock on the page's thread.
+            unsafe {
+                emscripten_run_script(CONTEXT_RESUME.as_ptr());
+                w.played_at = emscripten_get_now();
+            }
+        }
+    });
+    false
+}
+
+impl Web {
+    /// Opens the device and its context with one source and its buffers; the output runs.
+    unsafe fn start(&mut self) {
+        // SAFETY: OpenAL calls on the page's thread.
+        unsafe {
+            let device = alcOpenDevice(std::ptr::null());
+            if device.is_null() {
+                return;
+            }
+            let attributes = [ALC_FREQUENCY, RATE as i32, 0];
+            let context = alcCreateContext(device, attributes.as_ptr());
+            if context.is_null() {
+                alcCloseDevice(device);
+                return;
+            }
+            alcMakeContextCurrent(context);
+            let mut source = 0;
+            alGenSources(1, &mut source);
+            let mut buffers = [0u32; BUFFERS];
+            alGenBuffers(BUFFERS as i32, buffers.as_mut_ptr());
+            (self.device, self.context, self.source) = (device, context, source);
+            self.free = buffers.to_vec();
+            self.all = buffers.to_vec();
+            self.output.running.store(true, Ordering::Release);
+            self.played_at = emscripten_get_now();
+        }
+    }
+
+    /// Stops and frees what `start` made, the page's AudioContext closed with it.
+    unsafe fn release(&mut self) {
+        // SAFETY: the ids `start` made, on the page's thread.
+        unsafe {
+            alSourceStop(self.source);
+            alDeleteSources(1, &self.source);
+            alDeleteBuffers(self.all.len() as i32, self.all.as_ptr());
+            emscripten_run_script(CONTEXT_CLOSE.as_ptr());
+            alcMakeContextCurrent(std::ptr::null_mut());
+            alcDestroyContext(self.context);
+            alcCloseDevice(self.device);
+        }
+        (self.device, self.context, self.source) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        self.free.clear();
+        self.all.clear();
+    }
 }
 
 /// Every 10 ms: the buffers that played are mixed again and queued.
@@ -191,20 +253,16 @@ pub(crate) fn set_paused(paused: bool) {
 }
 
 pub(crate) fn close() {
-    let Some(w) = WEB.take() else { return };
+    let Some(mut w) = WEB.take() else { return };
     // SAFETY: the ids this output made; the callbacks are unregistered before the state goes.
     unsafe {
         emscripten_clear_interval(w.timer);
         emscripten_set_keydown_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, None, CALLING_THREAD);
         emscripten_set_mousedown_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, None, CALLING_THREAD);
         emscripten_set_touchend_callback_on_thread(EVENT_TARGET_DOCUMENT, std::ptr::null_mut(), true, None, CALLING_THREAD);
+        emscripten_set_visibilitychange_callback_on_thread(std::ptr::null_mut(), true, None, CALLING_THREAD);
         if !w.device.is_null() {
-            alSourceStop(w.source);
-            alDeleteSources(1, &w.source);
-            alDeleteBuffers(w.all.len() as i32, w.all.as_ptr());
-            alcMakeContextCurrent(std::ptr::null_mut());
-            alcDestroyContext(w.context);
-            alcCloseDevice(w.device);
+            w.release();
         }
     }
 }
