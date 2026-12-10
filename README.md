@@ -7,10 +7,19 @@ one hardware-accelerated canvas: layouts, smooth lists, animations, shaders, 3D 
 screen readers, on Windows, macOS, Linux, iOS, Android and in the browser. No garbage collector, no native widgets
 to fight: the same pixels everywhere, from a few lines of fluent Rust.
 
-- **Try it in your browser:** https://hellorust.drawnui.net (DrawnUI Hello app)
-- **Game made with it:** https://run.drawnui.net (Dungeon Run, 3D runner drawn with SkMesh)
-- **Full app built with it:** https://cpc.drawnui.net (DrawnCPC, Amstrad CPC 6128 emulator with catalogue of CPC
-  games, demos and music), source at https://github.com/taublast/DrawnCPC
+**Try in browser:**
+
+<table>
+<tr>
+<td align="center"><a href="https://hellorust.drawnui.net"><img src=".github/images/try-hello.jpg" width="380" alt="DrawnUI Hello app in a browser"></a><br><a href="https://hellorust.drawnui.net"><b>Hello app</b></a><br><sub>One page per feature, same app on desktop and phones</sub></td>
+<td align="center"><a href="https://run.drawnui.net"><img src=".github/images/try-dungeon.jpg" width="380" alt="Dungeon Run game"></a><br><a href="https://run.drawnui.net"><b>Dungeon Run</b></a><br><sub>3D runner drawn with SkMesh</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="https://cpc.drawnui.net"><img src=".github/images/try-cpc.jpg" width="380" alt="DrawnCPC emulator, Find Software screen"></a><br><a href="https://cpc.drawnui.net"><b>DrawnCPC</b></a><br><sub>Amstrad CPC 6128 emulator, 20,000+ games, demos and music, <a href="https://github.com/taublast/DrawnCPC">source</a></sub></td>
+<td align="center"><a href="https://add3d.drawnui.net"><img src=".github/images/try-add3d.jpg" width="380" alt="3D gallery: globe with pins"></a><br><a href="https://add3d.drawnui.net"><b>3D gallery</b></a><br><sub>Real 3D models inside app screens</sub></td>
+</tr>
+</table>
+
 - **Build with AI:** ready AI skill teaches your coding agent DrawnUI for Rust, see [AI skills](#ai-skills)
 - Crate: [`drawnui`](https://crates.io/crates/drawnui) · API docs: https://docs.rs/drawnui
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md) · Accessibility: [`ACCESSIBILITY.md`](ACCESSIBILITY.md)
