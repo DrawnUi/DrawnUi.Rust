@@ -4,6 +4,99 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.3 (crates.io, 2026-12-10)
+
+### Changed
+
+- Labels with a line limit now fill the last line up to the "…", so more of the text shows
+  ("Studio Headp…").
+
+## drawnui-audio 0.1.3 (crates.io, 2026-12-10)
+
+- Sound comes back on iPhone and iPad after a screen lock or an app switch: one tap and it plays on.
+
+## drawnui-audio 0.1.2 (crates.io, 2026-12-10)
+
+- In the browser, sound comes back after switching apps or tabs on iPhone and iPad: it resumes
+  when the page shows again, or at the next tap.
+
+## 1.8.2 (crates.io, 2026-12-10)
+
+### Changed
+
+- A fling toward the end of a list asks for the next page as it starts, when it will stop within
+  `load_more_offset` of the end: the page is on its way during the glide.
+- A fling also counts the time a page takes: `load_more_latency_ms` (0 = measured from the
+  scroll's own pages) asks for the next page while a fling as fast would still reach the end before
+  it arrives, so fast flings over slow pages keep moving.
+
+## 1.8.1 (crates.io, 2026-12-09)
+
+### Added
+
+- SkiaShell takes the app's own navigation: `nav_bar_template` builds the nav bar of every pushed
+  page (`ShellNavBarInfo`: title, route, the shell for `go_back` / `pop_to_root`), `tab_bar_template`
+  builds the tab bar (`ShellTabBarInfo`, `select_tab`) and `on_tab_selected` tells it the tab shown;
+  `show_nav_bar(false)` and `show_tab_bar(false)` leave a bar out and pages keep the safe area.
+  The built-in bars stay the default.
+- Fullscreen from the app: `Cx::set_fullscreen(on)` fills the screen (desktop: borderless on the
+  window's monitor, then back to the window's size; browser: the page goes fullscreen from a tap or
+  a key), `Cx::is_fullscreen()` reads it and `Ui::on_fullscreen_changed` hears every change, also
+  the user's own (the browser's Esc, the macOS green button).
+
+### Changed
+
+- SkiaShell's Back and Home buttons and its tab captions light up under the mouse on desktop and in
+  the browser.
+
+## 1.8.0 (crates.io, 2026-12-09)
+
+### Added
+
+- `drawnui::set_gpu_resource_cache_bytes(bytes)`: the GPU memory Skia keeps for pictures, caches
+  and effects. By default 3 screens of pixels of the largest area the app can draw in (27 MB on a
+  1080 x 2186 phone, 42 MB on a 2560 x 1440 monitor); in the browser and with 0, Skia's own default.
+- `drawnui::set_image_upload_budget_ms(ms)`: pictures that arrive together are handed to their
+  controls a few per frame, nearest to the screen first, so a scroll stays smooth while a page of
+  photos comes in (default 2 ms per frame).
+- `Gpu::gl_worker()`: a GL thread that shares the frame's GPU context, for GPU work that should not
+  run in a frame (shader compiles, texture preparation). `Cx::queue_gpu_task` runs GPU work after
+  frames for code that belongs to no control.
+- Light library for lit 2D effects and 3D add-ons: `drawnui::lights` (`Light`, `light_uniforms`,
+  the SkSL library with `lightSurface` and `lightToon`), the app's lights on `Cx::set_lights`, and
+  `Control::on_lights_changed` for controls that take them. `lightSurface` takes an optional
+  `metal` argument (0..1) that shades metal parts in their own color.
+
+### Changed
+
+- Recycled grids, wraps and split columns under a scroll prepare the rows a screen ahead in the
+  direction of the scroll, so their pictures are ready when the rows come into view.
+- Translucent text, shapes and cached rows draw without an extra layer: faster scrolling and fades
+  (0b34795).
+- A GIF asking for a picture that waits as a preload loads it next, before the other preloads, as
+  images already do.
+- Smoother scrolling of lists with rows of different heights in the browser: image caches of
+  nearby sizes share GPU textures.
+- Smoother first scroll: once the first screen is ready, the GPU programs a scroll needs are made
+  ahead of time (3c1644a).
+- A scroll's viewport and controls clipped to their bounds cut on whole pixels on a screen that
+  moves or scales, which keeps the GPU work for content moving under them the same from the first
+  frame; turned, skewed or in perspective they keep a smooth edge.
+- A picture whose source is set from an image handler (a preload's `done`, an `on_success`) shows
+  its new bitmap in that same frame, with no empty frame between the old picture and the new one.
+- During a fast fling, pictures already on the device (app files, the disk cache) load at once;
+  only web downloads wait until the fling slows.
+- Less memory on phones: picture and GPU caches sized to the device (Android: decoded pictures in
+  10 % of the app's memory class, 7.5 % on low-RAM devices; the GPU keeps 3 screens of pixels), a
+  photo grid uses about a quarter less.
+- A Fill child of a row or column takes what its siblings leave of the room, also when the row or
+  column is sized to its content, as in DrawnUI for .NET; a Fill column in a row centers its
+  children within its own width.
+- The headless test host loads fonts registered by path (`Ui::font`) from the working folder, and
+  `settle()` returns while an editor has the focus (timers that wait still run).
+- The starter templates' `web.sh` copies `drawnui_host.js` from drawnui as it comes from crates.io.
+- crates.io and the HelloRust page describe the crate for every platform it runs on.
+
 ## 1.7.1 (crates.io, 2026-12-04)
 
 ### Changed

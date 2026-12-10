@@ -7,10 +7,19 @@ one hardware-accelerated canvas: layouts, smooth lists, animations, shaders, 3D 
 screen readers, on Windows, macOS, Linux, iOS, Android and in the browser. No garbage collector, no native widgets
 to fight: the same pixels everywhere, from a few lines of fluent Rust.
 
-- **Try it in your browser:** https://hellorust.drawnui.net (DrawnUI Hello app)
-- **Game made with it:** https://run.drawnui.net (Dungeon Run, 3D runner drawn with SkMesh)
-- **Full app built with it:** https://cpc.drawnui.net (DrawnCPC, Amstrad CPC 6128 emulator with catalogue of CPC
-  games, demos and music), source at https://github.com/taublast/DrawnCPC
+**Try in browser:**
+
+<table>
+<tr>
+<td align="center"><a href="https://hellorust.drawnui.net"><img src=".github/images/try-hello.jpg" width="380" alt="DrawnUI Hello app in a browser"></a><br><a href="https://hellorust.drawnui.net"><b>Hello app</b></a><br><sub>One page per feature, same app on desktop and phones</sub></td>
+<td align="center"><a href="https://run.drawnui.net"><img src=".github/images/try-dungeon.jpg" width="380" alt="Dungeon Run game"></a><br><a href="https://run.drawnui.net"><b>Dungeon Run</b></a><br><sub>3D runner drawn with SkMesh</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="https://cpc.drawnui.net"><img src=".github/images/try-cpc.jpg" width="380" alt="DrawnCPC emulator, Find Software screen"></a><br><a href="https://cpc.drawnui.net"><b>DrawnCPC</b></a><br><sub>Amstrad CPC 6128 emulator, 20,000+ games, demos and music, <a href="https://github.com/taublast/DrawnCPC">source</a></sub></td>
+<td align="center"><a href="https://add3d.drawnui.net"><img src=".github/images/try-add3d.jpg" width="380" alt="3D gallery: globe with pins"></a><br><a href="https://add3d.drawnui.net"><b>3D gallery</b></a><br><sub>Real 3D models inside app screens</sub></td>
+</tr>
+</table>
+
 - **Build with AI:** ready AI skill teaches your coding agent DrawnUI for Rust, see [AI skills](#ai-skills)
 - Crate: [`drawnui`](https://crates.io/crates/drawnui) · API docs: https://docs.rs/drawnui
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md) · Accessibility: [`ACCESSIBILITY.md`](ACCESSIBILITY.md)
@@ -102,9 +111,9 @@ Please star ⭐ if you like it!
 
 | Crate | What it is | Version |
 |---|---|---|
-| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.7.1 |
+| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.3 |
 | [`drawnui-add3d`](https://crates.io/crates/drawnui-add3d) | 3D add-on: real 3D models in DrawnUI screens (glTF scenes with skeleton animations, many objects on one game field, shapes made in code); demo at [add3d.drawnui.net](https://add3d.drawnui.net) | 1.0.1 |
-| [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.0 |
+| [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.3 |
 | [`drawnui-skia-safe`](https://crates.io/crates/drawnui-skia-safe) | Skia for Rust: rust-skia's skia-safe plus SkMesh; drawnui re-exports it as `drawnui::skia` | 0.153.7 |
 | [`drawnui-skia-bindings`](https://crates.io/crates/drawnui-skia-bindings) | native Skia under drawnui-skia-safe, downloaded prebuilt from [DrawnUi/rust-skia](https://github.com/DrawnUi/rust-skia/releases) | 0.153.7 |
 
@@ -122,7 +131,7 @@ Or by hand, in a new project (`cargo new myapp`): `cargo add drawnui`, or in `Ca
 ```toml
 [dependencies]
 # The newest 1.x; `cargo update` moves a project to a newer one.
-drawnui = "1.7"
+drawnui = "1.8"
 
 [profile.release]
 lto = "thin"
@@ -179,7 +188,7 @@ Per platform:
 
   ```toml
   [patch.crates-io]
-  winit = { git = "https://github.com/DrawnUi/winit", rev = "fd3685990f74fb3e8917ee56f3a33690b9471d16" }
+  winit = { git = "https://github.com/DrawnUi/winit", rev = "9e6a4054669eda1b2e44fac6d98c968a1ed71ed7" }
   android-activity = { git = "https://github.com/DrawnUi/android-activity", rev = "d45520c015edc340c16770c2266d711327ce01f1" }
   ```
 - **iOS:** [`dev/ios`](dev/ios) builds an `.app` bundle for the simulator, or a signed one for a

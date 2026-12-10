@@ -1,6 +1,7 @@
 //! A recycled split stack (slots, not a list) under MeasureFirst: every item takes the size of
 //! the first one measured (C# SkiaLayout.ColumnRow firstCell), so items inserted below the screen
-//! are neither bound nor measured until they are shown. MeasureAll measures each of them.
+//! are neither bound nor measured until they come near it (the rows bound ahead). MeasureAll
+//! measures each of them.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -58,7 +59,9 @@ fn binds_for_an_insert(strategy: MeasuringStrategy) -> (u32, f32) {
 fn measure_first_inserts_below_the_screen_bind_nothing() {
     let (first, first_height) = binds_for_an_insert(MeasuringStrategy::MeasureFirst);
     let (all, all_height) = binds_for_an_insert(MeasuringStrategy::MeasureAll);
-    assert_eq!(first, 0, "MeasureFirst binds no item for an insert below the screen");
+    // Only the items in the rows bound ahead of the screen (their pictures load before they show):
+    // a quarter screen below at rest, two rows of two here.
+    assert!(first <= 4, "MeasureFirst binds only the items just below the screen: {first} binds");
     assert!(all >= 60, "MeasureAll measures every new item: {all} binds");
     // Same items, same size: the content is as tall either way.
     assert_eq!(first_height, all_height);

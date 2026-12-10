@@ -1,7 +1,8 @@
 //! DrawnUI VelocityImageLoaderLock: while a scroll flings faster than its
 //! `velocity_image_loader_lock` (2500 points per second), new picture loads wait, so the cells
 //! that fly by start no downloads; when the fling slows below it or stops, the pictures shown then
-//! load. A finger drag never holds them, and an app's own lock is left alone.
+//! load. A finger drag never holds them, and an app's own lock is left alone. Pictures already on the
+//! device (local files, the disk cache) load during a fling as at rest: only downloads wait.
 
 use drawnui::App as _;
 use drawnui::PointerKind;
@@ -13,9 +14,14 @@ struct App {
     scroll: Handle<SkiaScroll>,
 }
 
+/// 400 rows of pictures from the web (not in the disk cache: downloads).
 fn list() -> Headless<App> {
-    let ui = Ui::new(App::default(), |app: &mut App| {
-        let rows: Vec<_> = (0..400).map(|i| SkiaImage::new(format!("{i}.png")).fill_x().height_request(50)).collect();
+    list_of(|i| format!("https://cards.test/{i}.png"))
+}
+
+fn list_of(source: fn(usize) -> String) -> Headless<App> {
+    let ui = Ui::new(App::default(), move |app: &mut App| {
+        let rows: Vec<_> = (0..400).map(|i| SkiaImage::new(source(i)).fill_x().height_request(50)).collect();
         SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children(rows))
     });
     let mut host = Headless::new(ui, 200, 400, 1.0);
@@ -135,4 +141,32 @@ fn a_fast_wheel_with_gaps_between_notches_keeps_the_hold() {
     }
     assert!(!host.ui.tree.images.is_loading_locked());
     assert!(!host.ui.tree.images.take_requests().is_empty(), "the rows where it stopped load");
+}
+
+#[test]
+fn pictures_on_the_device_load_during_a_fast_fling() {
+    let mut host = list_of(|i| format!("{i}.png"));
+    // The first rows' loads answer (as failures), so the slots are free.
+    for request in host.ui.tree.images.take_requests() {
+        host.ui.image(request.id, None);
+    }
+    let (x, y) = (100.0, 350.0);
+    host.ui.pointer_touch(PointerKind::Down, x, y, host.time_ms());
+    for step in 1..=5 {
+        host.frame_after(10.0);
+        host.ui.pointer_touch(PointerKind::Move, x, y - step as f32 * 60.0, host.time_ms());
+    }
+    host.ui.pointer_touch(PointerKind::Up, x, y - 300.0, host.time_ms());
+    let (mut locked, mut started_while_locked) = (0, 0);
+    for _ in 0..600 {
+        host.frame_after(16.0);
+        let held = host.ui.tree.images.is_loading_locked();
+        for request in host.ui.tree.images.take_requests() {
+            started_while_locked += held as usize;
+            host.ui.image(request.id, None);
+        }
+        locked += held as usize;
+    }
+    assert!(locked > 5, "the fling held downloads back ({locked} frames)");
+    assert!(started_while_locked > 0, "local pictures loaded while it flung");
 }

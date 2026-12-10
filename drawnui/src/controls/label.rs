@@ -331,6 +331,9 @@ struct Line {
     base_rtl: bool,
     /// Indices in `Layout::advances`: one per character of the line.
     advances: Range<usize>,
+    /// The word that did not fit and went to the next line had spaces before it: they were left
+    /// out of both lines.
+    wrapped_spaces: Option<Token>,
 }
 
 /// One style resolved for a measure: the label's own or a span's (DrawnUi.React SpanFonts).
@@ -1519,7 +1522,7 @@ impl Layout {
             (st.ascent, st.descent)
         };
         let width = if has_runs { open.width - spacing } else { 0.0 };
-        let line = Line { runs: open.runs..self.runs.len(), text: open.text..self.text.len(), width, ascent, descent, new_paragraph, base_rtl: false, advances: 0..0 };
+        let line = Line { runs: open.runs..self.runs.len(), text: open.text..self.text.len(), width, ascent, descent, new_paragraph, base_rtl: false, advances: 0..0, wrapped_spaces: None };
         self.lines.push(line);
         *open = Open { runs: self.runs.len(), text: self.text.len(), width: 0.0, ascent: 0.0, descent: 0.0 };
     }
@@ -1571,6 +1574,9 @@ impl Layout {
                         continue;
                     }
                     self.close(&mut open, new_paragraph, sp, last_style);
+                    if space {
+                        self.lines.last_mut().expect("closed").wrapped_spaces = Some(token);
+                    }
                     new_paragraph = false;
                     continue;
                 }
@@ -1602,6 +1608,12 @@ impl Layout {
     fn truncate(&mut self, kept: usize, prm: &Params, main: usize) {
         let Some(last) = self.lines.get(kept - 1) else { return };
         let (runs_end, text_end) = (last.runs.end, last.text.end);
+        // C#: the last line is cut by characters, not words: it takes the next line of the same
+        // paragraph and the loop below drops characters until the ellipsis fits.
+        let next = self.lines.get(kept).filter(|n| prm.truncate && !n.new_paragraph).map(|n| {
+            let runs: Vec<_> = self.runs[n.runs.clone()].iter().map(|r| (r.style, r.font, r.width, self.text[r.text.clone()].to_string())).collect();
+            (last.wrapped_spaces, runs)
+        });
         self.lines.truncate(kept);
         self.runs.truncate(runs_end);
         self.text.truncate(text_end);
@@ -1610,6 +1622,21 @@ impl Layout {
         }
         let sp = prm.spacing;
         let line = self.lines.len() - 1;
+        if let Some((spaces, runs)) = next {
+            let l = &self.lines[line];
+            let has_runs = l.runs.end > l.runs.start;
+            let mut open = Open { runs: l.runs.start, text: l.text.start, width: if has_runs { l.width + sp } else { 0.0 }, ascent: l.ascent, descent: l.descent };
+            if let Some(token) = spaces.filter(|_| has_runs) {
+                self.append_spaces(&mut open, token, sp);
+            }
+            for (style, font, width, text) in runs {
+                let at = self.source.len();
+                self.source.push_str(&text);
+                self.append(&mut open, style, font, at..self.source.len(), width);
+            }
+            let l = &mut self.lines[line];
+            (l.runs.end, l.text.end, l.ascent, l.descent) = (self.runs.len(), self.text.len(), open.ascent, open.descent);
+        }
         let tail_style = self.runs.last().map_or(main, |r| r.style);
         self.word_runs.clear();
         self.word_widths.clear();
@@ -1863,6 +1890,16 @@ fn fire_span_tap(id: ControlId, _time_ms: f64, state: &mut dyn Any, cx: &mut Cx<
 }
 
 impl Control for SkiaLabel {
+    /// Text alone: no background, stroke, drop shadow, span backgrounds, underline, strikeout or
+    /// selection (`paint::fold_opacity`).
+    fn folds_opacity(&self, base: &crate::tree::Base) -> bool {
+        !base.p.background_color.is_some_and(|c| c.a() > 0)
+            && !self.has_stroke()
+            && !self.has_shadow()
+            && self.selection.length == 0
+            && self.spans.iter().all(|s| s.background_color.is_none() && !s.underline && !s.strikeout)
+    }
+
     fn measure(&mut self, cx: &mut LayoutCx, width: f32, height: f32) -> Size {
         let scale = cx.scale;
         let padding = cx.base().p.padding;
@@ -2207,6 +2244,10 @@ impl Control for SkiaLabel {
                         canvas.draw_text_blob(blob, (x, baseline), &stroke);
                     }
                     fill.set_color(color);
+                    // A folded opacity (`paint::fold_opacity`): a text-only label takes it here.
+                    if cx.alpha < 1.0 {
+                        fill.set_alpha_f(fill.alpha_f() * cx.alpha);
+                    }
                     canvas.draw_text_blob(blob, (x, baseline), &fill);
                 }
                 if let Some(span) = span {

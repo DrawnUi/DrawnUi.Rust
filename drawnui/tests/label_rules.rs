@@ -163,3 +163,24 @@ fn a_system_font_draws_what_the_fonts_lack() {
     let drawn = lit(&mut host(SkiaLabel::new("背").font_size(40).system_font_fallback(true)));
     assert!(drawn != boxed && drawn > 0, "glyph {drawn} px, box {boxed} px");
 }
+
+#[test]
+fn the_last_line_is_cut_by_characters() {
+    // DrawnUi.Net headless, FontSize 16, MaxLines 1: "Studio Hea.." at 90, "Studio Headph.." at 120,
+    // the whole text at 150. The ellipsis here is one wider character (C# draws ".."), so the
+    // cut keeps one character less.
+    let cut = |width: i32| {
+        let host = host(SkiaLabel::new("Studio Headphones").width_request(width).max_lines(1));
+        let lines: Vec<_> = label(&host).lines().map(|(text, w)| (text.to_string(), w)).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1 <= width as f32, "{lines:?}");
+        lines[0].0.clone()
+    };
+    assert_eq!(cut(90), "Studio He\u{2026}");
+    assert_eq!(cut(120), "Studio Headp\u{2026}");
+    assert_eq!(cut(150), "Studio Headphones");
+    // Any MaxLines: the last kept line takes the characters of the next one.
+    let two = lines(SkiaLabel::new("Studio Headphones with a long cable").width_request(90).max_lines(2));
+    assert_eq!(two.len(), 2);
+    assert!(two[1].chars().count() > "with a\u{2026}".chars().count(), "{two:?}");
+}

@@ -119,6 +119,10 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     responds_to_gestures / set_responds_to_gestures: bool = true, NONE;
     /// Points from the end of the content where the load-more handler fires.
     load_more_offset / set_load_more_offset: f32 = 0.0, NONE;
+    /// Milliseconds a page takes to arrive after the load-more handler asked for it; 0 = measured
+    /// from the pages this scroll got. During a fling the handler fires when a fling as fast as
+    /// this one would reach the end zone from where this one stops within that time.
+    load_more_latency_ms / set_load_more_latency_ms: f32 = 0.0, NONE;
     /// Points from the start of the content where the load-more-top handler fires.
     load_more_top_offset / set_load_more_top_offset: f32 = 0.0, NONE;
     /// The header stays at the start of the viewport while the content scrolls under it.
@@ -554,6 +558,8 @@ pub struct SkiaScroll {
     /// a list) and its frame time. It calls again once the content changed, or the user went away
     /// from the end (React CheckLoadMore).
     load_more_at: Option<(f32, f64)>,
+    /// Milliseconds the last page took from the call to the content changing (0 = none yet).
+    load_more_trip_ms: f32,
     /// The start calls once the user was 100 points away from it and comes back (React).
     load_more_top_armed: bool,
     /// A child took the pan of this press: the scroll does not pan in it (React childWasPanning).
@@ -1132,7 +1138,7 @@ impl SkiaScroll {
     }
 
     /// React CheckLoadMore: which handlers must run now (end, start). The end calls when the
-    /// viewport is within its offset of it, or there is nothing to scroll; then not again until the
+    /// viewport is within its offset of it, or a fling will stop there, or there is nothing to scroll; then not again until the
     /// content changed, or the user went 100 points away from the end for 2 s. The start calls when
     /// the viewport comes back to it after having been 100 points away. Over a templated list the
     /// content changed when its item count did (`items`): its length also changes whenever it
@@ -1145,20 +1151,35 @@ impl SkiaScroll {
             return due;
         }
         self.check_edges = false;
-        let (offset, min, extent) = match self.p.orientation {
-            ScrollOrientation::Vertical => (self.offset.y, self.min.y, self.extent.height / self.scale),
-            ScrollOrientation::Horizontal => (self.offset.x, self.min.x, self.extent.width / self.scale),
+        let (offset, min, extent, motion) = match self.p.orientation {
+            ScrollOrientation::Vertical => (self.offset.y, self.min.y, self.extent.height / self.scale, &self.y.motion),
+            ScrollOrientation::Horizontal => (self.offset.x, self.min.x, self.extent.width / self.scale, &self.x.motion),
             _ => return due,
+        };
+        // A fling toward the end is looked at where it will stop, plus how far a fling as fast
+        // as this one goes while a page is on its way: the next page is asked for early enough to
+        // be there when the viewport gets to the end, not after it.
+        let latency = if self.p.load_more_latency_ms > 0.0 { self.p.load_more_latency_ms } else { self.load_more_trip_ms };
+        let reach = match motion {
+            Some(Motion::Fling(fling)) if fling.curve.value_at(fling.secs) < offset => {
+                let ahead = Deceleration { value: 0.0, ..fling.curve }.value_at(latency / 1000.0).abs();
+                fling.curve.value_at(fling.secs) - ahead
+            }
+            _ => offset,
         };
         let (zone, top_zone) = (self.p.load_more_offset, self.p.load_more_top_offset);
         if self.on_load_more.is_some() {
             let (underfills, content) = (min >= 0.0, items.map_or(extent, |items| items as f32));
             if let Some((at, ms)) = self.load_more_at
-                && (at != content || (!underfills && offset - min > zone + 100.0 && time_ms - ms > 2000.0))
+                && (at != content || (!underfills && reach - min > zone + 100.0 && time_ms - ms > 2000.0))
             {
+                if at != content {
+                    // ponytail: the last trip only; smooth it if pages vary a lot.
+                    self.load_more_trip_ms = (time_ms - ms) as f32;
+                }
                 self.load_more_at = None;
             }
-            if self.load_more_at.is_none() && (underfills || offset <= min + zone) {
+            if self.load_more_at.is_none() && (underfills || reach <= min + zone) {
                 (self.load_more_at, due.0) = (Some((content, time_ms)), true);
             }
         }
@@ -1775,7 +1796,7 @@ impl Control for SkiaScroll {
         let (content, header, footer) = (child(self.slots.content), child(self.slots.header), child(self.slots.footer));
         let order = if self.p.header_behind { [header, content, footer] } else { [content, footer, header] };
         cx.canvas.save();
-        cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, true);
+        cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, crate::paint::clip_antialiased(cx.canvas));
         for child in order.into_iter().flatten() {
             cx.paint_child(child);
         }

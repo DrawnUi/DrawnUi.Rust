@@ -1,6 +1,6 @@
 ---
 name: drawnui-rust
-description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via skia-safe) for Windows, macOS, Linux, iOS, Android and the browser (macOS and iOS on Metal, iOS builds through dev/ios in the repo) — adding drawnui to a project (crates.io, Skia downloaded prebuilt with no setup, the starter template), the browser (wasm32-unknown-emscripten) build setup every app must copy into its own .cargo/config.toml, above all the 1 MB wasm stack and its overflow check, how to recognize and prove a wasm stack overflow, the web host page, the Linux build (clang 16+, X11 / Wayland, icon, clipboard), the Android app (GameActivity, Gradle, 16 KB pages, soft keyboard, TalkBack), transforms in 2D and 3D (rotation_x / rotation_y with perspective, translation_z depth, a card's back side, cached content and taps under 3D), popup windows (context menus and dropdowns that open past the app window's edge), masonry feeds (SkiaMasonry: Pinterest-style columns, children or items, LoadMore), and sound with the drawnui-audio add-on (streams, generators, mixer, browser autoplay). Load before building or debugging any Rust app that uses drawnui, especially its web or Android build, before turning, flipping or scaling controls, and before opening menus or popups.
+description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via skia-safe) for Windows, macOS, Linux, iOS, Android and the browser (wasm) - adding drawnui to a project (crates.io, prebuilt Skia, the starter template), the browser build setup every app copies into its .cargo/config.toml (the 1 MB wasm stack and its overflow check, proving a wasm stack overflow, the web host page), the Linux build (clang 16+, X11 / Wayland), the Android app (GameActivity, Gradle, 16 KB pages, soft keyboard, TalkBack), iOS on Metal, transforms in 2D and 3D (rotation with perspective, depth, a card's back side, taps under 3D), popup windows (context menus and dropdowns past the window's edge), masonry feeds (SkiaMasonry, LoadMore), and sound with the drawnui-audio add-on (streams, mixer, browser autoplay). Load before building or debugging any Rust app that uses drawnui, especially its web or Android build, before transforming controls, and before opening menus or popups.
 ---
 
 # DrawnUI for Rust: building an app
@@ -31,7 +31,7 @@ browser need no `[patch]`.
 ```toml
 [dependencies]
 # The newest 1.x; `cargo update` moves a project to a newer one.
-drawnui = "1.7"
+drawnui = "1.8"
 
 [profile.release]
 lto = "thin"
@@ -189,11 +189,6 @@ Runs started by scripts or test tools while someone works at the machine: set
 `DRAWNUI_NO_ACTIVATE=1` in the app's environment. The window then opens behind the one in use,
 without taking the keyboard or flashing in the taskbar, and draws as usual. Without it an app
 takes the foreground when it opens, as any app does.
-
-Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was drawn, as Chrome
-runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
-changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
-record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
 
 Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was drawn, as Chrome
 runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
@@ -529,6 +524,141 @@ time, the rows next to the screen first, so a fast scroll finds them ready; far 
 sizes when the list rests. `measure_budget` caps that work per frame (4 ms by default);
 `MeasureBudget::Items(0)` measures only what comes on screen.
 
+## Templated lists (ItemsSource and ItemTemplate)
+
+A list shows the app's own data: `.items(count, template, bind)` on a layout (DrawnUI
+`ItemsSource` + `ItemTemplate`). `count` reads how many items the app has, `template` builds one
+row and returns it with the handles of what changes in it, and `bind` shows item `index` in a row.
+With `RecyclingTemplate::Enabled` only the rows on screen (and a few ahead) exist; scrolled-off
+rows are bound to new items. The data stays in the app state; the list only reads it.
+
+```rust
+#[derive(Default)]
+struct App {
+    names: Vec<String>,
+    shown: Vec<usize>,
+    query: String,
+    list: Handle<SkiaLayout>,
+    search: Handle<SkiaEditor>,
+    submitted: Option<String>,
+    opened: Option<String>,
+}
+
+fn next_page(from: usize) -> Vec<String> {
+    (from..from + 30).map(|i| format!("Contact {i}")).collect()
+}
+
+/// What one row is made of: built once per view, reused for every item it shows.
+struct Row {
+    title: Handle<SkiaLabel>,
+    subtitle: Handle<SkiaLabel>,
+    /// The item this view shows now: set in `bind`, read when the row is tapped.
+    index: Rc<Cell<usize>>,
+}
+
+fn row() -> (Build<SkiaLayout>, Row) {
+    let (mut title, mut subtitle) = (Handle::default(), Handle::default());
+    let index = Rc::new(Cell::new(0));
+    let tapped = index.clone();
+    let view = SkiaLayout::column().fill_x().padding((16, 10)).spacing(2).background_color(Color::from_rgb(30, 32, 40))
+        .on_tapped(move |_me, app: &mut App, _cx| app.opened = Some(app.names[app.shown[tapped.get()]].clone()))
+        .children((
+        SkiaLabel::new("").font_size(16).text_color(Color::WHITE).assign(&mut title),
+        SkiaLabel::new("").font_size(13).text_color(Color::from_rgb(150, 156, 170)).assign(&mut subtitle),
+    ));
+    (view, Row { title, subtitle, index })
+}
+
+/// Shows item `index` in a view the list hands over (a new one or a recycled one).
+fn bind_row(row: &Row, app: &App, index: usize, cx: &mut Cx) {
+    row.index.set(index);
+    let name = &app.names[app.shown[index]];
+    if let Some(mut l) = cx.get_mut(row.title) {
+        l.set_text(name.clone());
+    }
+    if let Some(mut l) = cx.get_mut(row.subtitle) {
+        l.set_text(format!("Item {}", app.shown[index] + 1));
+    }
+}
+
+/// The list: a scroll that asks for the next page near its end, around a recycled column.
+fn list_for(app: &mut App) -> Build<SkiaScroll> {
+    SkiaScroll::new()
+        .fill()
+        .load_more_offset(600)
+        .on_load_more(|_me, app: &mut App, cx| {
+            let at = app.names.len();
+            app.names.extend(next_page(at));
+            refilter(app, cx);
+        })
+        .content(
+            SkiaLayout::column()
+                .spacing(1)
+                .recycling_template(RecyclingTemplate::Enabled)
+                .assign(&mut app.list)
+                .items(|app: &App| app.shown.len(), row, bind_row),
+        )
+}
+```
+
+A row's view shows different items as it is recycled, so a tap (or a button inside the row) reads
+the item from the row itself: keep the index in the row's handles (`index: Rc<Cell<usize>>`, with
+`use std::{cell::Cell, rc::Rc}`), set it in `bind`, and read it in the handler, as `row()` above
+does.
+
+When the data changes, tell the list what changed (DrawnUI `ObservableCollection` events), and
+it binds and measures only that: `cx.items_inserted(list, index, count)` (a page appended),
+`cx.items_removed(list, index, count)`, `cx.items_changed(list, index)` (one item's data),
+`cx.items_moved(list, from, to)`, and `cx.items_reset(list)` when everything changed (a new
+filter or sort). Rows of one height: `.measure_items_strategy(MeasuringStrategy::MeasureFirst)`
+measures the first and uses its height for all; rows of different heights keep the default
+`MeasureVisible`. `split(n)` on a column lays the items out in `n` columns. For the next page,
+`on_load_more` on the scroll fires `load_more_offset` points from the end (see "Loading the next
+page of a list"). This example runs as `drawnui/tests/skill_list_and_editor.rs` in the repository.
+
+## Text fields (SkiaEditor)
+
+`SkiaEditor::new()` is a single-line field that fills the width, with 12 x 8 points of padding
+inside. It is styled by its own properties, so it fits a dark design:
+
+```rust
+fn search_field() -> Build<SkiaEditor> {
+    SkiaEditor::new()
+        .placeholder_text("Search contacts")
+        .placeholder_color(Color::from_rgb(120, 126, 140))
+        .text_color(Color::WHITE)
+        .font_size(16)
+        .background_color(Color::from_rgb(40, 43, 54))
+        .corner_radius(10)
+        .stroke_color(Color::from_rgb(70, 74, 90))
+        .stroke_width(1)
+        .cursor_color(Color::from_rgb(110, 160, 255))
+        .accessibility_label("Search contacts")
+        .on_text_changed(|_me, app: &mut App, cx, text| {
+            app.query = text.to_lowercase();
+            refilter(app, cx);
+        })
+        .on_text_submitted(|_me, app: &mut App, _cx, text| app.submitted = Some(text.to_owned()))
+}
+
+/// The rows to show changed as a whole (a new filter): the list starts over from the new count.
+fn refilter(app: &mut App, cx: &mut Cx) {
+    app.shown = (0..app.names.len()).filter(|&i| app.names[i].to_lowercase().contains(&app.query)).collect();
+    cx.items_reset(app.list);
+}
+```
+
+- Text: `.text(..)` sets it, `me.set_text(..)` changes it later; `on_text_changed` gets every edit,
+  `on_text_submitted` gets Enter (single line) or the keyboard's Send.
+- Focus: `.is_focused(true)` focuses the field once it shows; at run time `cx.focus(Some(id))`
+  and `editor.is_focused()`.
+- Multiline: `.max_lines(5)` is five lines high, `.max_lines(-1).auto_height(true)` grows with
+  its lines; `.return_type(ReturnType::Send)` makes Enter submit a multiline field.
+- Passwords: `.is_password(true)` shows bullets; `.max_length(n)` caps the characters.
+- Soft keyboards: `.keyboard_type(KeyboardType::Numeric)` (also Decimal, Phone, Email).
+- Inside a styled shape of your own (a search bar with an icon), give the editor `.padding(0)`
+  and let the shape pad it, and size it by its line rather than a fixed height.
+
 ## Scrolling from code
 
 `cx.scroll_to(scroll, x, y, ms)` goes to a viewport offset (animated when `ms` > 0);
@@ -542,7 +672,9 @@ frame passes without a call.
 
 A `SkiaImage` decodes the whole file, and every control showing the same source shares that one
 copy, as in DrawnUi.Net: a picture shown as a thumbnail and then full width is sharp at once, with
-no second load. Decoded pictures stay in a cache of 128 MB by default (`cx.images().set_budget`;
+no second load. Decoded pictures stay in a cache sized to the device on Android (10 % of the app's
+`memoryClass`, 7.5 % on a low-RAM device; logged at start) and of 128 MB elsewhere
+(`cx.images().set_budget(bytes)` pins one, `Images::default_budget()` gives the automatic one;
 over it, the pictures no control shows go, shown longest ago first) and are served for 30 minutes
 (`cx.images().set_max_age(Duration)`): after that the next control showing one loads it again, so a
 picture updated on its server shows. `cx.images().clear_source(url)` drops one at once.
@@ -551,7 +683,9 @@ At most 5 pictures load at once (`Images::MAX_IN_FLIGHT`); the rest wait in line
 control shows first, preloads last. A load nobody waits for anymore (a recycled cell moved on to
 another item while its picture loaded) is dropped: taken out of the line, or, if it is already
 loading, stopped, its slot going at once to the next picture; the picture loads again if a control
-asks for it later. Preloads are kept.
+asks for it later. Preloads are kept. While a scroll flings faster than its
+`velocity_image_loader_lock` (2500 points a second), downloads from the web wait; pictures already
+on the device (the disk cache, local files) load at once, as at rest.
 
 With the `http` feature, pictures downloaded from the web are also kept on disk between app starts
 and loaded from there, on every platform except the browser (which has its own HTTP cache): the
@@ -559,6 +693,21 @@ original files in a `drawnui-images` folder of the platform's cache folder, 250 
 recently used deleted first, nothing expires. Settings: `Images::set_use_disk_cache(false)` turns it
 off, `Images::set_disk_cache_max_bytes`, `Images::set_disk_cache_folder` (before the first picture
 loads), `Images::clear_disk_cache()` (all on `drawnui::Images`).
+
+Pictures that arrive together (a list slowing down after a fling) are handed to their controls over
+the next frames, nearest to the screen first, at least one a frame, while their decoded bytes fit the
+frame's GPU upload budget: their first draw copies them to the GPU, and a burst of them in one frame
+would make it late. A picture already loaded shows at once. `drawnui::set_image_upload_budget_ms(ms)`
+sets the budget (default 2 ms; 0: every picture at once).
+
+GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
+3 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
+window is on, the browser's screen, a phone's screen without its system bars): 27 MB on a
+1080 x 2186 phone area, 42 MB on a 2560 x 1440 monitor. In the browser the automatic budget
+leaves Skia's own default. Measured on an Android phone with photo
+lists and feeds, 3 screens keep the same frames and placeholders as larger budgets with less GPU
+memory. What lies past the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
+Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
 ## Cache types
 
@@ -625,6 +774,15 @@ a removed control is skipped, and a burst of calls before that frame wakes the l
 once per new piece of data: every call is a frame, and nothing is drawn while no data comes.
 In the browser there is no other thread: the page script that hands data to the app (an exported
 function) calls the `requestFrame` that `DrawnUi.start` returns, after `invalidate`.
+
+Keep the UI thread free to answer the system. A worker that shares a lock with the UI thread
+holds it only to copy data, never across a system call: calls on the app's window from another
+thread (`ShowWindow`, `FlashWindowEx`, `SetForegroundWindow`, `SetWindowPos` on Windows) send a
+message the UI thread must answer, and UI Automation calls can wait on other windows. Ask the
+UI thread for window changes instead (a flag in the shared slot plus `waker.invalidate`, then act
+in the next frame), or use the asynchronous form (`ShowWindowAsync`). Code on the UI thread (a
+`cx.after` tick, an observer) takes only locks no worker keeps across such calls; with that, a
+hidden, minimized or covered window keeps answering.
 
 ## Textures from outside Skia (camera, video)
 
@@ -888,8 +1046,11 @@ app (return false) so it keeps a way out to its toolbar.
 
 Headless tests of an app with a running game loop: `settle()` and `tap()` panic (the tree never
 settles); step with `frame_after(ms)` and send `ui.pointer(Down / Up)` yourself, Down and Up with
-no frame between for a tap. A font registered with `Ui::font` arrives with `ui.asset(0, bytes)`
-(index in registration order); until then nothing is laid out and keys are dropped.
+no frame between for a tap. `settle()` moves the clock to every timer that waits, so a `cx.after`
+has run when it returns (step with `frame_after` to see the state before it); a focused editor's
+blinking caret does not keep it waiting. A font registered with `Ui::font` loads from the working
+folder (a test's: its package folder); one whose file is not there arrives with
+`ui.asset(index, bytes)` (index in registration order), and until then nothing is laid out.
 
 The Menu key and Shift+F10 (macOS: Shift+F10) open the context menu of the control the keyboard is on,
 as a right click at its center would: the first control up from it with `.on_context_menu(...)`, else
@@ -1069,14 +1230,6 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   covered or in a hidden tab, where DrawnUI draws no frames and the CPU rests. Work that must go on
   then (a player moving to the next track, an emulator making its sound) runs off the frame loop, on a
   thread or inside a generator; frame loops and game loops stop with the frames.
-- A game that must keep going while hidden (an emulator feeding its sound chip, game time):
-  `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
-  display's rate with the real time between ticks; nothing is laid out or drawn, every other loop
-  and animation sleeps, and the first frame after the window shows again draws the current state.
-  Default `InBackground::None`: the loop sleeps with the rest. Browser: Chrome runs it at full rate
-  in a hidden tab while the page plays sound (measured 59 ticks a second); a silent hidden tab gets
-  one tick a second. Phones keep an app running in the background only with a background mode the
-  app declares itself (iOS audio background mode, an Android foreground service).
 - A game that must keep going while hidden (an emulator feeding its sound chip, game time):
   `DrawnGame::new().allow_in_background(InBackground::Loop)`. Its loop keeps running at the
   display's rate with the real time between ticks; nothing is laid out or drawn, every other loop

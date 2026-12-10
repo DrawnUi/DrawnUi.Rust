@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 (crates.io, 2026-12-09)
+
+- Browser: on iPhone and iPad, the sound comes back with the first tap after the user returns from
+  another app or tab.
+
 ## 0.1.0 (crates.io, 2026-11-21)
 
 Impulse Tracker's model: samples (decoded from WAV, MP3, OGG Vorbis and FLAC once, streamed

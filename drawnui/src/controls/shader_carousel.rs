@@ -261,10 +261,12 @@ impl SkiaEffect for CarouselTransition {
         // textures are put where the carousel's content is, as an Image cache is recorded there.
         let shift = (cx.rect.left - node.base.rect.left, cx.rect.top - node.base.rect.top);
         let inner = crate::layout::content_rect(&node.base, cx.scale).with_offset(shift);
-        let texture = |cx: &PaintCx<'_>, index: usize| -> Option<(Image, Rect)> {
-            let slide = cx.node(*node.children.get(index)?)?;
-            let cache = cx.render[slide.id.index as usize].cache.as_ref()?;
-            let (image, m) = (cache.image()?.0, cache.margin());
+        let slides: Vec<Option<ControlId>> = node.children.iter().map(|&c| cx.node(c).map(|s| s.id)).collect();
+        let texture = |cx: &mut PaintCx<'_>, index: usize| -> Option<(Image, Rect)> {
+            let slide = (*slides.get(index)?)?;
+            let cache = cx.render[slide.index as usize].cache.as_mut()?;
+            let m = cache.margin();
+            let image = cache.image(cx.gpu)?.0;
             let (left, top) = ((inner.left - m.left).floor(), (inner.top - m.top).floor());
             Some((image.clone(), Rect::from_xywh(left, top, image.width() as f32, image.height() as f32)))
         };

@@ -642,6 +642,14 @@ window.DrawnUi = {
       requestFrame();
     });
     module._dui_system_theme(app, scheme.matches ? 1 : 0);
+    // Fullscreen, asked by the app or left with Esc: the app hears every change.
+    const sendFullscreen = () => {
+      module._dui_fullscreen(app, document.fullscreenElement || document.webkitFullscreenElement ? 1 : 0);
+      requestFrame();
+    };
+    document.addEventListener("fullscreenchange", sendFullscreen);
+    document.addEventListener("webkitfullscreenchange", sendFullscreen);
+    sendFullscreen();
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault(); // without it the browser never gives the context back
       lost = true;
@@ -1125,6 +1133,27 @@ window.DrawnUi = {
           case "u":
             window.open(rest, "_blank", "noopener");
             break;
+          case "F": {
+            // Cx::set_fullscreen. The output is applied in the animation frame right after the
+            // tap or key, still inside the browser's user-activation window. A refusal (no user
+            // input before it, an iPhone) tells the app the page stayed as it is.
+            const page = document.documentElement;
+            const enter = page.requestFullscreen || page.webkitRequestFullscreen;
+            const exit = document.exitFullscreen || document.webkitExitFullscreen;
+            const full = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+            const refused = (e) => {
+              console.warn("drawnui fullscreen", e);
+              module._dui_fullscreen(app, full() ? 1 : 0);
+              requestFrame();
+            };
+            try {
+              const done = rest === "1" ? !full() && enter && enter.call(page) : full() && exit && exit.call(document);
+              if (done && done.catch) done.catch(refused);
+            } catch (e) {
+              refused(e);
+            }
+            break;
+          }
           case "h": {
             if (!useHistory) break;
             // "push D HASH", "replace D HASH", "back"; no hash keeps the URL (React SkiaShell).

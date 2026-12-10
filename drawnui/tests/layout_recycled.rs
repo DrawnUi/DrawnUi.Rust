@@ -223,7 +223,9 @@ fn check(kind: Kind, scale: f32) {
     assert_eq!(all, count as usize, "{kind:?}: Disabled has a view per item");
     match kind {
         Kind::CachedCard => assert_eq!(on, count as usize, "under a cache every slot draws"),
-        _ => assert!(on > 0 && on < count as usize / 2, "{kind:?}: {on} views in use of {count}"),
+        // The slots seen plus the rows bound a screen ahead (their pictures load before they show)
+        // and those kept a screen behind: not every item.
+        _ => assert!(on > 0 && on < count as usize, "{kind:?}: {on} views in use of {count}"),
     }
 
     change([&mut enabled, &mut disabled], |app, cx, layout| {
@@ -470,7 +472,14 @@ fn a_scrolled_frame_allocates_nothing_while_the_same_slots_show() {
     let idle = allocations() - before;
     println!("300 scrolled frames, no slot entering: {idle} allocations");
     assert_eq!(idle, 0);
-    // Frames where slots enter and leave: a view goes from the pool into a slot and back.
+    // Frames where slots enter and leave: a view goes from the pool into a slot and back. One pass
+    // first makes the views the rows bound ahead need; after it the pool covers them.
+    for frame in 1..=300 {
+        viewport_to(&mut host, viewport, 500.0 + frame as f32 * 7.0);
+        host.frame_after(16.0);
+    }
+    viewport_to(&mut host, viewport, 500.0);
+    host.settle();
     let (first, before) = (layout_of(&host).visible_items(), allocations());
     for frame in 1..=300 {
         viewport_to(&mut host, viewport, 500.0 + frame as f32 * 7.0);

@@ -336,6 +336,7 @@ enum ModalFocus {
 const POINTER_FINGER: u64 = u64::MAX;
 
 type UiKeyHandler<S> = Box<dyn FnMut(&mut S, &KeyEvent<'_>, &mut Cx<'_>) -> bool>;
+type UiFullscreenHandler<S> = Box<dyn FnMut(&mut S, bool, &mut Cx<'_>)>;
 
 /// Queued pointer input: kind, button, a finger, location, arrival time in ms, `Some(id)` for a
 /// finger other than the one that drives the pointer, the popup window it came from.
@@ -346,6 +347,14 @@ type PointerInput = (PointerKind, MouseButton, bool, Point, f64, Option<u64>, Op
 pub enum SystemTheme {
     Light,
     Dark,
+}
+
+/// The GPU warm-up of the first screen (`Ui::draw`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Warm {
+    Waiting,
+    Due,
+    Done,
 }
 
 pub struct Ui<S: 'static> {
@@ -377,6 +386,8 @@ pub struct Ui<S: 'static> {
     font_urls: Vec<(String, String, i32, bool, bool)>,
     /// Registered fonts the host has not delivered yet. Nothing is laid out before they arrive.
     fonts_pending: usize,
+    /// The GPU warm-up of the first screen (see `draw`).
+    warm: Warm,
     scale: f32,
     fps: Fps,
     /// DrawnUI `Super.InsetsChanged`: the host reported another safe area.
@@ -486,6 +497,8 @@ pub struct Ui<S: 'static> {
     window_focus: Option<Box<dyn FnMut(&mut S, bool, &mut Cx<'_>)>>,
     /// Runs when the system's light / dark appearance is known and when it changes.
     system_theme: Option<Box<dyn FnMut(&mut S, SystemTheme, &mut Cx<'_>)>>,
+    /// Runs when the app fills the screen or goes back to its window (`on_fullscreen_changed`).
+    fullscreen: Option<UiFullscreenHandler<S>>,
     /// Runs for each popup window that closed (`on_popup_window_closed`).
     popup_closed: Option<Box<dyn FnMut(&mut S, PopupId, &mut Cx<'_>)>>,
     /// `on_app_closing`.
@@ -588,6 +601,7 @@ impl<S: 'static> Ui<S> {
             state_dirty: true,
             font_urls: Vec::new(),
             fonts_pending: 0,
+            warm: Warm::Waiting,
             scale: 1.0,
             fps: Fps::default(),
             insets_handler: None,
@@ -645,6 +659,7 @@ impl<S: 'static> Ui<S> {
             left_all_at: None,
             window_focus: None,
             system_theme: None,
+            fullscreen: None,
             popup_closed: None,
             app_closing: None,
             #[cfg(feature = "designer")]
@@ -684,6 +699,18 @@ impl<S: 'static> Ui<S> {
     pub fn font_fallback(mut self, alias: &str, url: &str) -> Self {
         self.font_urls.push((alias.to_owned(), url.to_owned(), 400, false, false));
         self
+    }
+
+    /// A host without a fetch of its own (the headless one): the fonts registered by path that
+    /// `read` finds, handed over as a host does. One it does not find stays waiting (a test hands
+    /// it over with `App::asset(index, bytes)`, the index being its registration order).
+    pub(crate) fn load_font_files(&mut self, read: impl Fn(&str) -> Option<Vec<u8>>) {
+        let urls: Vec<(usize, String)> = self.font_urls.iter().enumerate().filter(|(_, f)| !f.4).map(|(i, f)| (i, f.1.clone())).collect();
+        for (index, url) in urls {
+            if let Some(bytes) = read(&url) {
+                App::asset(self, index as u32, bytes);
+            }
+        }
     }
 
     /// Registers a font from bytes already in memory.
@@ -924,6 +951,14 @@ impl<S: 'static> Ui<S> {
         self
     }
 
+    /// Runs when the app fills the screen (true) or goes back to its window (false): after
+    /// `Cx::set_fullscreen`, and when the user changes it (F11, the OS, the browser's Esc).
+    /// `Cx::is_fullscreen` reads it. Hosts: Windows, macOS, Linux, the browser.
+    pub fn on_fullscreen_changed(mut self, f: impl FnMut(&mut S, bool, &mut Cx<'_>) + 'static) -> Self {
+        self.fullscreen = Some(Box::new(f));
+        self
+    }
+
     pub fn on_visibility_changed(mut self, f: impl FnMut(&mut S, bool, &mut Cx<'_>) + 'static) -> Self {
         self.visibility = Some(Box::new(f));
         self
@@ -976,6 +1011,18 @@ impl<S: 'static> Ui<S> {
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
         [animators::next_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > self.tree.time_ms)
+            .min_by(f64::total_cmp)
+    }
+
+    /// `wake_at` without the wakes that only keep controls at rest alive (a caret blink): what the
+    /// headless host's `settle` waits for.
+    pub(crate) fn busy_wake_at(&self) -> Option<f64> {
+        let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
+        let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
+        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
             .into_iter()
             .flatten()
             .filter(|t| *t > self.tree.time_ms)
@@ -2338,6 +2385,7 @@ impl<S: 'static> Ui<S> {
             target: None,
             playback_distorted: false,
             image_blits: &image_blits,
+            alpha: 1.0,
         };
         paint::render(&mut cx, root);
         self.draw_focus_ring(canvas, scale, Some(root));
@@ -2634,6 +2682,9 @@ impl<S: 'static> Ui<S> {
                 self.tree.close_popup(id);
             }
         }
+        // Pictures that arrived go to their controls under the frame's upload budget; what they
+        // mark is laid out and drawn in this frame.
+        images::hand_over(&mut self.tree, scale);
         layout::commit(&mut self.tree);
         if self.hover_popup.is_some_and(|id| !self.tree.popups.iter().any(|p| p.id == id)) {
             self.hover_popup = None;
@@ -2655,9 +2706,20 @@ impl<S: 'static> Ui<S> {
                 self.focus_opened_popup(newest.1);
             }
             self.update_tooltip(time_ms);
-            // Image handlers run before the bitmap is first painted.
-            if images::dispatch(&mut self.tree, &mut self.state) {
+            // Image handlers run before the bitmap is first painted. What they change (a source set
+            // from a preload's `done`) is laid out again before this frame's paint, so a picture
+            // never draws empty between its old and its new bitmap; a handler that one of those
+            // changes runs (a source already loaded reports success) runs too. Frames without
+            // handlers pay nothing.
+            for _ in 0..3 {
+                if !images::dispatch(&mut self.tree, &mut self.state) {
+                    break;
+                }
                 self.state_dirty = true;
+                layout::commit(&mut self.tree);
+                layout::measure(&mut self.tree, &self.fonts, &self.state, root, content.width(), content.height(), scale);
+                layout::arrange(&mut self.tree, &self.fonts, &self.state, root, content, scale);
+                self.layout_popups(content, scale);
             }
         }
         self.prepared = Some((time_ms, content, started, root.is_some()));
@@ -2677,6 +2739,46 @@ impl<S: 'static> Ui<S> {
         if gpu.epoch() != self.tree.gpu_epoch {
             self.tree.gpu_epoch = gpu.epoch();
             paint::gpu_changed(&mut self.tree);
+        }
+        // GPU warm-up (games compile their shaders while loading): the screen at rest is drawn
+        // where it was recorded, and a shader draw (a gradient, an image) moved for the first time,
+        // by a scroll, needs another GPU program, which the driver compiles in that frame (Mali:
+        // 8 to 12 ms, a dropped frame on the first fling). Once, when the first screen settled, it
+        // is drawn moved by a pixel under this frame and submitted, so the programs exist before
+        // the first scroll; the frame drawn over it covers every pixel.
+        if self.warm == Warm::Due
+            && laid_out
+            && let Some(root) = self.tree.root
+        {
+            self.warm = Warm::Done;
+            let Tree { nodes, render, drops, animators, bakes, .. } = &mut self.tree;
+            let image_blits = std::cell::Cell::new(0);
+            canvas.save();
+            canvas.translate((0.0, 1.0));
+            let mut cx = PaintCx {
+                canvas,
+                rect: content,
+                scale,
+                id: root,
+                fonts: &self.fonts,
+                nodes,
+                animators,
+                render,
+                drops,
+                gpu,
+                bakes,
+                offthread: false,
+                target: None,
+                playback_distorted: false,
+                image_blits: &image_blits,
+                alpha: 1.0,
+            };
+            paint::render(&mut cx, root);
+            canvas.restore();
+            // Submitted now: the full clear below drops the draws queued before it.
+            if let Some(mut context) = canvas.direct_context() {
+                context.flush_and_submit();
+            }
         }
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
@@ -2701,6 +2803,7 @@ impl<S: 'static> Ui<S> {
             target: None,
             playback_distorted: false,
             image_blits: &image_blits,
+            alpha: 1.0,
         };
         paint::render(&mut cx, root);
         // Popup windows drawn on the canvas, over everything.
@@ -4323,6 +4426,19 @@ impl<S: 'static> App for Ui<S> {
         }
     }
 
+    fn fullscreen(&mut self, on: bool) {
+        if self.tree.fullscreen == on {
+            return;
+        }
+        self.tree.fullscreen = on;
+        self.tree.needs_frame = true;
+        if let Some(handler) = self.fullscreen.as_mut() {
+            handler(&mut self.state, on, &mut Cx { tree: &mut self.tree });
+            self.state_dirty = true;
+            self.apply_focus_request();
+        }
+    }
+
     fn accessibility_focused_id(&self) -> Option<u32> {
         Ui::accessibility_focused(self).map(|f| f.index)
     }
@@ -4465,6 +4581,9 @@ impl<S: 'static> App for Ui<S> {
             frame.host.open_url(&url);
         }
         frame.host.close_app |= std::mem::take(&mut self.tree.close_app);
+        if let Some(on) = self.tree.fullscreen_request.take() {
+            frame.host.fullscreen = Some(on);
+        }
         frame.host.history.append(&mut self.tree.history_ops);
         if std::mem::take(&mut self.tree.paste_requested) {
             frame.host.request_paste();
@@ -4474,7 +4593,13 @@ impl<S: 'static> App for Ui<S> {
             frame.host.popup_windows.extend(self.popup_window_requests(frame.scale));
         }
         frame.host.wake_ms = self.wake_at();
-        self.needs_frame()
+        let more = self.needs_frame();
+        // The first screen settled: one more frame, with the GPU warm-up (`draw`). GPU canvases only.
+        if !more && self.warm == Warm::Waiting && self.fonts_pending == 0 && self.tree.root.is_some() {
+            self.warm = if frame.gpu.backend().is_some() { Warm::Due } else { Warm::Done };
+            return self.warm == Warm::Due;
+        }
+        more
     }
 
     fn popup_window_placed(&mut self, id: u32, width: f32, height: f32, scale: f32, offset: Point) {

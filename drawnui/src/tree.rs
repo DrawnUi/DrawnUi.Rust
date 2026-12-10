@@ -886,6 +886,10 @@ pub struct Tree {
     pub(crate) window_focused: Option<bool>,
     /// The system's light or dark appearance (`Cx::system_theme`); `None` until a host says.
     pub(crate) system_theme: Option<crate::SystemTheme>,
+    /// The app fills the screen, as the host reported last (`Cx::is_fullscreen`).
+    pub(crate) fullscreen: bool,
+    /// `Cx::set_fullscreen`, for the host after the frame.
+    pub(crate) fullscreen_request: Option<bool>,
     /// Designer actions by path, in the order added; a running one is out (`None`).
     pub(crate) designer_actions: Vec<(String, Option<DesignerAction>)>,
     /// Counts the changes of `designer_actions` (`Ui::designer_actions_revision`).
@@ -1301,6 +1305,21 @@ impl Cx<'_> {
     /// cannot tell (`Ui::on_system_theme_changed`).
     pub fn system_theme(&self) -> Option<crate::SystemTheme> {
         self.tree.system_theme
+    }
+
+    /// The app fills the screen (`set_fullscreen`, F11, the browser's own fullscreen).
+    pub fn is_fullscreen(&self) -> bool {
+        self.tree.fullscreen
+    }
+
+    /// The app fills the screen (true) or goes back to its window (false), after this frame.
+    /// Desktop: a borderless window over its monitor, then back to the window's size and place.
+    /// Browser: the page goes fullscreen; ask from a tap or a key handler (browsers allow it only
+    /// right after the user's input), and the user leaves with Esc. Every change, asked or not,
+    /// runs `Ui::on_fullscreen_changed`. Phones: nothing (apps there use `Ui::mobile_fullscreen`).
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.tree.fullscreen_request = Some(on);
+        self.tree.needs_frame = true;
     }
 
     /// Adds a designer action while the app runs (`Ui::designer_action`), or replaces the one with

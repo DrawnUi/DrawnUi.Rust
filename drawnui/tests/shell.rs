@@ -1043,3 +1043,94 @@ fn nav_bar_texts_are_settable() {
     host.tap(40.0, 28.0);
     assert_eq!(stack(&host), Vec::<String>::new());
 }
+
+/// Desktop UX norm: Back and Home on a page's nav bar and the tab captions show a light lift while
+/// the mouse is over them, in the nav bar's cached bitmap too, and lose it when the mouse leaves.
+#[test]
+fn nav_bar_and_tab_buttons_lift_under_the_mouse() {
+    let mut host = pages();
+    let id: ControlId = host.ui.state.shell.into();
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    let (x, y) = (14, 14); // Back's corner, off its text
+    let bar = host.pixel(x, y);
+    host.hover(x as f32, y as f32);
+    host.settle();
+    let lifted = host.pixel(x, y);
+    assert!(lifted.r() > bar.r() && lifted.g() > bar.g() && lifted.b() > bar.b(), "Back under the mouse: {bar:?} -> {lifted:?}");
+    host.hover(W / 2.0, H / 2.0);
+    host.settle();
+    assert_eq!(host.pixel(x, y), bar, "the lift goes with the mouse");
+
+    let mut host = tabs();
+    let (x, y) = (20, H as i32 - 20); // inside caption "A", off its text
+    let bar = host.pixel(x, y);
+    host.hover(x as f32, y as f32);
+    host.settle();
+    let lifted = host.pixel(x, y);
+    assert!(lifted.r() > bar.r(), "tab caption under the mouse: {bar:?} -> {lifted:?}");
+}
+
+/// An app's own nav bar (`nav_bar_template`) shows the page's title and its Back goes back.
+#[test]
+fn an_app_nav_bar_gets_the_title_and_goes_back() {
+    let mut host = host_of(|app| {
+        let shell = SkiaShell::new().assign(&mut app.shell).nav_bar_template(|app: &mut App, info: &ShellNavBarInfo| {
+            app.built.push(format!("bar '{}' {} back={} root={}", info.title, info.route, info.can_go_back, info.is_root));
+            let shell = info.shell;
+            SkiaLayer::new().width_request(60).fill_y().background_color(Color::YELLOW).on_tapped(move |_me, _: &mut App, cx| cx.go_back(shell, false))
+        });
+        events(routes(shell)).root(page(Color::BLUE))
+    });
+    let id: ControlId = host.ui.state.shell.into();
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    assert!(host.ui.state.built.contains(&"bar 'Page A' a back=true root=false".to_owned()), "{:?}", host.ui.state.built);
+    assert_eq!(host.pixel(20, 20), Color::YELLOW, "the app's bar in the nav bar strip");
+    assert_eq!(host.pixel(200, 150), Color::RED, "the page under it");
+    host.tap(20.0, 20.0);
+    host.settle();
+    assert!(stack(&host).is_empty(), "the bar's Back popped the page: {:?}", stack(&host));
+}
+
+/// `show_nav_bar(false)`: a pushed page starts at the top, no bar.
+#[test]
+fn without_a_nav_bar_the_page_starts_at_the_top() {
+    let mut host = host_of(|app| events(routes(SkiaShell::new().assign(&mut app.shell).show_nav_bar(false))).root(page(Color::BLUE)));
+    let id: ControlId = host.ui.state.shell.into();
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    assert_eq!(host.pixel(200, 2), Color::RED);
+}
+
+/// An app's own tab bar (`tab_bar_template`) switches tabs and hears `on_tab_selected`;
+/// `show_tab_bar(false)` lets the tab root reach the bottom.
+#[test]
+fn an_app_tab_bar_selects_tabs_and_hears_the_selection() {
+    let mut host = host_of(|app| {
+        let shell = SkiaShell::new()
+            .assign(&mut app.shell)
+            .tabs([("a", "A"), ("b", "B")])
+            .tab_bar_template(|app: &mut App, info: &ShellTabBarInfo| {
+                app.built.push(format!("tabs {} selected {}", info.tabs.len(), info.selected_tab));
+                let shell = info.shell;
+                SkiaLayer::new()
+                    .width_request(100)
+                    .fill_y()
+                    .horizontal_options(LayoutOptions::End)
+                    .background_color(Color::YELLOW)
+                    .on_tapped(move |_me, _: &mut App, cx| cx.select_tab(shell, 1))
+            })
+            .on_tab_selected(|_me, app: &mut App, _cx, i| app.events.push(format!("TabSelected {i}")));
+        events(routes(shell))
+    });
+    assert!(host.ui.state.built.contains(&"tabs 2 selected 0".to_owned()), "{:?}", host.ui.state.built);
+    assert_eq!(host.pixel(W as i32 - 20, H as i32 - 20), Color::YELLOW, "the app's bar at the bottom");
+    host.tap(W - 20.0, H - 20.0);
+    host.settle();
+    assert_eq!(shell(&host).selected_tab(), 1);
+    assert!(host.ui.state.events.contains(&"TabSelected 1".to_owned()), "{:?}", host.ui.state.events);
+
+    let mut host = host_of(|app| events(routes(SkiaShell::new().assign(&mut app.shell).show_tab_bar(false).tabs([("a", "A"), ("b", "B")]))));
+    assert_eq!(host.pixel(200, H as i32 - 2), Color::RED, "tab a's root reaches the bottom");
+}

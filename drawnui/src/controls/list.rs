@@ -215,6 +215,10 @@ impl Sizes {
 // ---------------------------------------------------------------- the list
 
 /// What a MeasureVisible list measures in one frame besides the rows on screen, against its
+/// Rows bound ahead of the viewport per frame (`show_slots`): a screen of them in one frame cost
+/// a 55 ms frame on a Mali-G57 phone at the start of a fling.
+const PRELOAD_BINDS_PER_FRAME: usize = 2;
+
 /// `measure_budget`: rows that came in above the viewport, then rows ahead. A frame starts at the
 /// list's measure, or at its arrange when it was not measured.
 #[derive(Clone, Copy)]
@@ -397,6 +401,12 @@ pub(crate) struct Items {
     /// The part of the list shown at the last arrange: when it moves (a finger, a fling, the
     /// wheel, an offset set from code), measuring ahead waits until it rests.
     shown: Option<(f32, f32)>,
+    /// Slotted: the visible area at the last binding, and the way the content last moved through
+    /// it (x, y: -1, 0 or 1), for binding the rows ahead (`show_slots`).
+    preload_from: Option<Rect>,
+    preload_dir: (f32, f32),
+    /// Slotted: the first and last item in the visible area (not the rows bound ahead).
+    seen_range: Option<(usize, usize)>,
     /// A realized cell may need its measure: the list was measured since the last arrange.
     cells_dirty: bool,
     /// Pixels the anchor row moved by since the scroll last took the shift.
@@ -1341,14 +1351,48 @@ impl Items {
     /// pool (C# DrawStack). Nothing changes, and nothing is allocated, while the same slots show.
     fn show_slots(&mut self, cx: &mut LayoutCx, pool_size: i32) {
         let area = self.slot_area(cx);
+        // Rows ahead are bound too, so their pictures load before they show (Glide ListPreloader,
+        // Coil prefetch, DrawnUI CellPreparationService): a screen ahead in the way the content
+        // moved last, a quarter of one on the other sides (a fling that turns back). A bound row
+        // is given back only past a screen on every side, so a scroll that jitters or turns back
+        // binds nothing again.
+        let keep = area.map(|a| Rect::new(a.left - a.width(), a.top - a.height(), a.right + a.width(), a.bottom + a.height()));
+        let bound = area.map(|a| {
+            if let Some(from) = self.preload_from {
+                let (dx, dy) = (a.left - from.left, a.top - from.top);
+                if dx != 0.0 || dy != 0.0 {
+                    self.preload_dir = (dx.signum(), dy.signum());
+                }
+            }
+            self.preload_from = Some(a);
+            let (w, h) = (a.width(), a.height());
+            let (dx, dy) = self.preload_dir;
+            let ahead = |d: f32, side: f32, length: f32| if d == side { length } else { length * 0.25 };
+            Rect::new(a.left - ahead(dx, -1.0, w), a.top - ahead(dy, -1.0, h), a.right + ahead(dx, 1.0, w), a.bottom + ahead(dy, 1.0, h))
+        });
         let mut changed = false;
+        let mut seen_range: Option<(usize, usize)> = None;
+        // Rows ahead are bound a few a frame, so a screen of them never lands in one frame; the
+        // rows in view always get theirs at once.
+        let mut ahead_left = PRELOAD_BINDS_PER_FRAME;
+        let mut ahead_waiting = false;
         for index in 0..self.slots.len() {
             let base = cx.child_base(self.slots[index].node);
             let r = base.rect;
-            let seen = base.p.is_visible
-                && area.is_none_or(|a| r.right > a.left && r.left < a.right && r.bottom > a.top && r.top < a.bottom);
-            match (seen, self.slots[index].view.is_some()) {
+            let inside = |a: &Rect| r.right > a.left && r.left < a.right && r.bottom > a.top && r.top < a.bottom;
+            let in_view = base.p.is_visible && area.is_none_or(|a| inside(&a));
+            if in_view {
+                seen_range = Some(seen_range.map_or((index, index), |(first, _)| (first, index)));
+            }
+            let has_view = self.slots[index].view.is_some();
+            let area = if has_view { keep } else { bound };
+            let seen = base.p.is_visible && area.is_none_or(|a| inside(&a));
+            match (seen, has_view) {
+                (true, false) if !in_view && ahead_left == 0 => ahead_waiting = true,
                 (true, false) => {
+                    if !in_view {
+                        ahead_left -= 1;
+                    }
                     self.attach(cx, index);
                     changed = true;
                 }
@@ -1359,6 +1403,16 @@ impl Items {
                     changed = true;
                 }
                 _ => {}
+            }
+        }
+        self.seen_range = seen_range;
+        // Rows ahead still to bind: this arrange runs again on the next frame, which binds the next few.
+        if ahead_waiting {
+            cx.tree.needs_frame = true;
+            let mut current = Some(cx.id);
+            while let Some(node) = current.and_then(|c| cx.tree.node_mut(c)) {
+                node.base.need_arrange = true;
+                current = node.parent;
             }
         }
         if changed {
@@ -1437,6 +1491,9 @@ impl<T: Control> Build<T> {
             frontier: 0,
             work: Work::new(MeasureBudget::Items(0)),
             shown: None,
+            preload_from: None,
+            preload_dir: (0.0, 0.0),
+            seen_range: None,
             cells_dirty: false,
             shift: 0.0,
             total: 0.0,
@@ -1582,9 +1639,7 @@ impl SkiaLayout {
     pub fn visible_items(&self) -> Option<(usize, usize)> {
         let items = self.items.as_ref()?;
         if items.slotted {
-            let mut seen = items.slots.iter().enumerate().filter(|(_, s)| s.view.is_some()).map(|(index, _)| index);
-            let first = seen.next()?;
-            return Some((first, seen.last().unwrap_or(first)));
+            return items.seen_range;
         }
         (!items.cells.is_empty()).then(|| (items.first, items.first + items.cells.len() - 1))
     }

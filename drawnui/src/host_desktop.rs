@@ -55,6 +55,23 @@ pub(crate) fn android_app() -> Option<crate::AndroidApp> {
     ANDROID_APP.lock().unwrap().clone()
 }
 
+/// Android: the decoded-picture cache sized to the device (`Images::default_budget`): 10 % of the
+/// app's `memoryClass` (7.5 % on a low-RAM device). Measured on a phone with a photo grid: with the
+/// list preloader 10 % shows no placeholders, as 20 % did, with half the memory. Logged once. `None` when the
+/// activity or the call is not there.
+#[cfg(target_os = "android")]
+pub(crate) fn android_image_budget() -> Option<usize> {
+    static BUDGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let (class_mb, low_ram) = android::memory_class()?;
+        // Tenths of a percent: 7.5 % on a low-RAM device.
+        let permille = if low_ram { 75 } else { 100 };
+        let bytes = (class_mb.max(0) as usize) * 1024 * 1024 / 1000 * permille;
+        android::log(&format!("drawnui: picture cache {} MB ({} % of memoryClass {class_mb} MB{})", bytes >> 20, permille as f32 / 10.0, if low_ram { ", low RAM" } else { "" }));
+        Some(bytes)
+    })
+}
+
 /// How long after a size change frames wait for the GPU before they are presented.
 const RESIZE_SYNC: Duration = Duration::from_millis(500);
 
@@ -324,6 +341,18 @@ fn system_theme(theme: winit::window::Theme) -> crate::SystemTheme {
     }
 }
 
+/// The largest area the app can draw in, pixels, for the GPU resource cache budget
+/// (`set_gpu_resource_cache_bytes`); it stays the same while the window is resized. Desktop: the
+/// monitor the window is on (the window when the system names none). iOS: the window's safe area,
+/// the screen's. Android: the window, until `report_safe_area` takes the system bars off.
+fn report_screen(window: &Window) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let size = window.current_monitor().map(|monitor| monitor.size()).filter(|s| s.width > 0 && s.height > 0).unwrap_or_else(|| window.inner_size());
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let size = window.inner_size();
+    crate::set_screen_pixels(size.width, size.height);
+}
+
 impl Desktop {
     /// Closes the popup windows (desktop), when there are any. Their windows go at once: a
     /// title-bar drag on Windows runs a modal move loop that never reaches `about_to_wait`, where
@@ -354,6 +383,9 @@ impl Desktop {
         #[cfg(target_os = "linux")]
         file_icon(&window);
         crate::gpu::set_gl_reorder(app.gpu_reorder());
+        report_screen(&window);
+        #[cfg(not(target_os = "android"))]
+        eprintln!("drawnui: GPU resource cache budget {} MB", crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels()) >> 20);
         let gpu = presenter.gpu();
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         let pacing = Pacing::new(&window);
@@ -670,6 +702,17 @@ impl Desktop {
         }
         let Some([left, top, right, bottom]) = android::system_insets() else { return };
         self.insets_read = true;
+        // The GPU budget counts the area the app draws in, without the system bars.
+        let size = self.window.inner_size();
+        let width = (size.width as i32 - left.max(0) - right.max(0)).max(0) as u32;
+        let height = (size.height as i32 - top.max(0) - bottom.max(0)).max(0) as u32;
+        crate::set_screen_pixels(width, height);
+        // Logged when it changes (the insets are read again after every resize and resume).
+        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let budget = crate::resolve_gpu_resource_cache_bytes(crate::screen_pixels());
+        if LOGGED.swap(budget, std::sync::atomic::Ordering::Relaxed) != budget {
+            android::log(&format!("drawnui: GPU resource cache budget {} MB ({width} x {height} pixels)", budget >> 20));
+        }
         let scale = self.window.scale_factor();
         let points = |px: i32| (px.max(0) as f64 / scale) as f32;
         let insets = crate::Thickness { left: points(left), top: points(top), right: points(right), bottom: points(bottom) };
@@ -1560,7 +1603,41 @@ mod android {
         fn AChoreographer_postFrameCallback(choreographer: *mut AChoreographer, callback: unsafe extern "C" fn(c_long, *mut c_void), data: *mut c_void);
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+
+    #[repr(C)]
+    struct DlInfo {
+        file: *const c_char,
+        base: *mut c_void,
+        symbol: *const c_char,
+        address: *mut c_void,
+    }
+
+    /// When the touch being handled happened (`crate::gestures::event_time_ms`), from the motion
+    /// event's time the DrawnUI winit fork exports (`winit_android_motion_event_time_ns`, the
+    /// `System.nanoTime()` base). Other winit builds have no such symbol: `handled_ms` then.
+    pub(super) fn touch_time_ms(handled_ms: f64) -> f64 {
+        type EventTime = extern "C" fn() -> i64;
+        static EVENT_TIME: OnceLock<Option<EventTime>> = OnceLock::new();
+        // SAFETY: this library's own file, opened again only to look a symbol up in it (no load);
+        // the symbol, when there, is the fork's `extern "C" fn() -> i64`.
+        let event_time = *EVENT_TIME.get_or_init(|| unsafe {
+            let mut info = DlInfo { file: std::ptr::null(), base: std::ptr::null_mut(), symbol: std::ptr::null(), address: std::ptr::null_mut() };
+            if dladdr(touch_time_ms as *const c_void, &mut info) == 0 || info.file.is_null() {
+                return None;
+            }
+            // RTLD_NOW | RTLD_NOLOAD: the library is loaded already.
+            let library = dlopen(info.file, 2 | 4);
+            let symbol = if library.is_null() { std::ptr::null_mut() } else { dlsym(library, c"winit_android_motion_event_time_ns".as_ptr()) };
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, EventTime>(symbol))
+        });
+        let Some(event_time) = event_time else { return handled_ms };
+        let mut now = Timespec { seconds: 0, nanoseconds: 0 };
+        // SAFETY: CLOCK_MONOTONIC (1), System.nanoTime()'s clock, into a local.
+        unsafe { clock_gettime(1, &mut now) };
+        crate::gestures::event_time_ms(handled_ms, now.seconds as i64 * 1_000_000_000 + now.nanoseconds as i64, event_time())
     }
 
     thread_local! {
@@ -1858,6 +1935,55 @@ mod android {
                     delete(env, local);
                 }
             }
+        }
+    }
+
+    /// `ActivityManager.getMemoryClass()` (MB) and `isLowRamDevice()` of the activity's process.
+    /// `None` when a call throws.
+    pub(super) fn memory_class() -> Option<(i32, bool)> {
+        use jni_sys::{JNIEnv, JavaVM, jobject, jvalue};
+        use std::ptr::{null, null_mut};
+        let app = super::android_app()?;
+        let (vm, activity) = (app.vm_as_ptr() as *mut JavaVM, app.activity_as_ptr() as jobject);
+        // SAFETY: as `display_refresh_rate`: framework methods present at every API level, on the
+        // activity, from a thread attached to its VM; each call checked for a thrown exception,
+        // local references deleted.
+        unsafe {
+            let mut env: *mut JNIEnv = null_mut();
+            ((**vm).AttachCurrentThread?)(vm, &mut env as *mut *mut JNIEnv as *mut *mut std::ffi::c_void, null_mut());
+            let e = &**env;
+            let failed = |env: *mut JNIEnv| {
+                let thrown = (e.ExceptionCheck.unwrap())(env) != 0;
+                if thrown {
+                    (e.ExceptionClear.unwrap())(env);
+                }
+                thrown
+            };
+            let method = |obj: jobject, name: &std::ffi::CStr, signature: &std::ffi::CStr| {
+                let class = (e.GetObjectClass?)(env, obj);
+                let method = (e.GetMethodID?)(env, class, name.as_ptr(), signature.as_ptr());
+                (e.DeleteLocalRef?)(env, class);
+                if method.is_null() || failed(env) { None } else { Some(method) }
+            };
+            let service = (e.NewStringUTF?)(env, c"activity".as_ptr());
+            let get = method(activity, c"getSystemService", c"(Ljava/lang/String;)Ljava/lang/Object;");
+            let manager = get.and_then(|id| {
+                let args = [jvalue { l: service }];
+                let result = (e.CallObjectMethodA?)(env, activity, id, args.as_ptr());
+                if failed(env) || result.is_null() { None } else { Some(result) }
+            });
+            (e.DeleteLocalRef?)(env, service);
+            let manager = manager?;
+            let class_mb = method(manager, c"getMemoryClass", c"()I").and_then(|id| {
+                let v = (e.CallIntMethodA?)(env, manager, id, null());
+                (!failed(env)).then_some(v)
+            });
+            let low_ram = method(manager, c"isLowRamDevice", c"()Z").and_then(|id| {
+                let v = (e.CallBooleanMethodA?)(env, manager, id, null());
+                (!failed(env)).then_some(v != 0)
+            });
+            (e.DeleteLocalRef?)(env, manager);
+            Some((class_mb?, low_ram.unwrap_or(false)))
         }
     }
 
@@ -2340,6 +2466,18 @@ impl ApplicationHandler<Arrived> for Desktop {
             event_loop.exit();
             return;
         }
+        // `Cx::set_fullscreen`: borderless over the window's monitor; winit gives the window its
+        // size and place back when it leaves. Phones have nothing to do.
+        if let Some(on) = self.host.fullscreen.take() {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                let monitor = self.window.current_monitor();
+                self.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(monitor)));
+                self.app.fullscreen(self.window.fullscreen().is_some());
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let _ = on;
+        }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             // The keyboard went to another app (not from one of our windows to another): popup
@@ -2533,13 +2671,22 @@ impl ApplicationHandler<Arrived> for Desktop {
             }
             // The app window moved: popup windows close, as native menus do (they would stay where
             // they were).
-            WindowEvent::Moved(_) => self.close_popups(),
+            WindowEvent::Moved(_) => {
+                self.close_popups();
+                // Moved to another monitor: the GPU budget follows its screen.
+                report_screen(&self.window);
+            }
             #[cfg(not(windows))]
             WindowEvent::ThemeChanged(theme) => {
                 self.app.system_theme(system_theme(theme));
                 self.redraw();
             }
             WindowEvent::Resized(size) => {
+                // The window may be on another monitor now (or the phone turned): the GPU budget's area.
+                report_screen(&self.window);
+                // Fullscreen changed by the user or the system (macOS' green button) comes as a resize.
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                self.app.fullscreen(self.window.fullscreen().is_some());
                 // The same size: only the safe area changed (Android hears insets as a resize),
                 // the surface stays.
                 #[cfg(target_os = "android")]
@@ -2715,6 +2862,10 @@ impl ApplicationHandler<Arrived> for Desktop {
             #[cfg(any(target_os = "ios", target_os = "android"))]
             WindowEvent::Touch(touch) => {
                 use winit::event::TouchPhase;
+                // On Android the time the touch happened, not when the loop got to it (fling velocity).
+                #[cfg(target_os = "android")]
+                let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, android::touch_time_ms(self.now_ms()));
+                #[cfg(not(target_os = "android"))]
                 let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, self.now_ms());
                 let kind = match touch.phase {
                     TouchPhase::Started if self.touch.is_none() => {

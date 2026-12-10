@@ -99,7 +99,7 @@ pub mod prelude {
     pub use crate::controls::snapping_layout::{SnappingBuild, SnappingSet};
     pub use crate::controls::shape::{BevelType, ShapeBuild, ShapeSet, ShapeType, SkiaBevel, SkiaShape};
     pub use crate::controls::shell::{
-        ModalOptions, NavigationSource, PopupOptions, ShellArguments, ShellBuild, ShellNavigatedArgs, ShellNavigatingArgs,
+        ModalOptions, NavigationSource, PopupOptions, ShellArguments, ShellBuild, ShellNavBarInfo, ShellNavigatedArgs, ShellNavigatingArgs, ShellTabBarInfo,
         ShellDefaults, ShellSet, SkiaShell, build_route, split_route,
     };
     pub use crate::controls::sprite::{SkiaSprite, SkiaSpriteSet, SpriteBuild, SpriteSet, SpriteSetBuild, SpriteSetSet};
@@ -218,6 +218,8 @@ pub struct Host {
     pub(crate) window_focus_requested: bool,
     /// `Cx::close_app`: the app ends itself (the desktop host closes its window after the frame).
     pub(crate) close_app: bool,
+    /// `Cx::set_fullscreen`: the app fills the screen or goes back to its window.
+    pub(crate) fullscreen: Option<bool>,
     /// Set by a host that shows popup windows in windows of their own (the desktop, not Wayland):
     /// without it the app draws them on its canvas.
     pub(crate) popup_windows_on: bool,
@@ -406,6 +408,9 @@ pub trait App {
     /// The system's light or dark appearance: once as soon as the host knows it, then on every
     /// change (`Ui::on_system_theme_changed`). Hosts that cannot tell never call it.
     fn system_theme(&mut self, _theme: SystemTheme) {}
+    /// The app fills the screen (`true`) or is back in its window: after `Cx::set_fullscreen`, or
+    /// changed by the user (F11, the browser's Esc). Runs `Ui::on_fullscreen_changed`.
+    fn fullscreen(&mut self, _on: bool) {}
     /// A screen reader started or stopped reading the app (the desktop host: an AccessKit client
     /// connected or left); `Ui::set_screen_reader_running`.
     fn screen_reader_running(&mut self, _running: bool) {}
@@ -522,6 +527,70 @@ pub trait App {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+}
+
+static IMAGE_UPLOAD_BUDGET_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2000);
+
+/// GPU upload time a frame spends on pictures that just arrived, milliseconds (DrawnUI
+/// `Super.ImageUploadBudgetMs`); default 2, 0 = no budget. Pictures loaded together (a list slowing
+/// down after a fling) are handed to their controls over the next frames, nearest to the screen
+/// first, at least one per frame, so their first draw (a copy to the GPU) never makes a frame late.
+/// A picture already loaded (shown before, cached) is never delayed. Estimated from the pictures'
+/// decoded bytes.
+pub fn set_image_upload_budget_ms(ms: f32) {
+    IMAGE_UPLOAD_BUDGET_US.store((ms.max(0.0) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The budget set with [`set_image_upload_budget_ms`].
+pub fn image_upload_budget_ms() -> f32 {
+    IMAGE_UPLOAD_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
+}
+
+static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// Pixels of the screen the app shows on, as the host last saw it; 0 = not known yet.
+static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// GPU memory Skia may keep for uploaded pictures, caches and other GPU resources (its resource
+/// cache budget; DrawnUI `Super.GpuResourceCacheBytes`). -1, the default: 3 screens of 4-byte
+/// pixels (screen area x 12, as DrawnUI for .NET) on native platforms, Skia's own default in the
+/// browser; 0: Skia's own default
+/// (256 MB); above 0: that many bytes. The screen is the largest area the app can draw in: the
+/// monitor the window is on, the browser's screen, a phone's screen without its system bars. Every
+/// GPU host applies it at its next frame, and again when that changes (another monitor).
+pub fn set_gpu_resource_cache_bytes(bytes: i64) {
+    GPU_RESOURCE_CACHE_BYTES.store(bytes.max(-1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The setting made with [`set_gpu_resource_cache_bytes`].
+pub fn gpu_resource_cache_bytes() -> i64 {
+    GPU_RESOURCE_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The budget [`set_gpu_resource_cache_bytes`] asks for on a screen of this many pixels; 0 =
+/// leave Skia's default (DrawnUI `Super.ResolveGpuResourceCacheBytes`).
+pub fn resolve_gpu_resource_cache_bytes(screen_pixels: u64) -> u64 {
+    match gpu_resource_cache_bytes() {
+        setting if setting >= 0 => setting as u64,
+        _ => screen_pixels * 4 * auto_budget_screens(cfg!(target_os = "emscripten")),
+    }
+}
+
+/// Screens of 4-byte pixels the automatic budget gives: 3 on every native platform; 0 in the
+/// browser, which keeps Skia's own default (as DrawnUI for .NET, whose budget is Android's).
+#[doc(hidden)]
+pub fn auto_budget_screens(browser: bool) -> u64 {
+    if browser { 0 } else { 3 }
+}
+
+/// The host tells the largest area the app can draw in, pixels: the monitor on the desktop, the
+/// browser's screen, a phone's screen without its system bars (as DrawnUI .NET counts it from
+/// Android DisplayMetrics).
+pub(crate) fn set_screen_pixels(width: u32, height: u32) {
+    SCREEN_PIXELS.store(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn screen_pixels() -> u64 {
+    SCREEN_PIXELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static MAX_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

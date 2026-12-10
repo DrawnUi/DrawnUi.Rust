@@ -240,6 +240,7 @@ pub(crate) fn post_render(cx: &mut PaintCx<'_>, id: ControlId, base: &Base, rect
         target: cx.target,
         playback_distorted: cx.playback_distorted,
         image_blits: cx.image_blits,
+        alpha: cx.alpha,
     };
     let mut drew = false;
     for effect in base.visual_effects.iter().filter(|e| e.is_post_renderer()) {
@@ -1117,10 +1118,10 @@ impl Uniforms<'_> {
 /// The Image cache of a control and the canvas rect it covers, when it has one: at `at`, the
 /// current destination of the effect that reads it, with the cache's margin around it (DrawnUI
 /// CacheAt), not where the cache was recorded.
-fn control_texture(cx: &PaintCx<'_>, id: ControlId, at: Option<Rect>) -> Option<CachedTexture> {
+fn control_texture(cx: &mut PaintCx<'_>, id: ControlId, at: Option<Rect>) -> Option<CachedTexture> {
     cx.node(id)?;
-    let cache = cx.render[id.index as usize].cache.as_ref()?;
-    let (image, bounds) = cache.image()?;
+    let cache = cx.render[id.index as usize].cache.as_mut()?;
+    let (image, bounds) = cache.image(cx.gpu)?;
     let bounds = match at {
         Some(at) => {
             let m = cache.margin();
@@ -1128,7 +1129,7 @@ fn control_texture(cx: &PaintCx<'_>, id: ControlId, at: Option<Rect>) -> Option<
         }
         None => bounds,
     };
-    Some(CachedTexture { image: image.clone(), bounds })
+    Some(CachedTexture { image, bounds })
 }
 
 /// A copy of what the canvas of `cx` shows inside `rect` (the canvas' own coordinates), from the

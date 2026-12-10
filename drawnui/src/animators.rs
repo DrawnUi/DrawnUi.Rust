@@ -180,6 +180,9 @@ pub(crate) struct Animator {
     hidden: Option<(f64, f64)>,
     /// A frame animator that keeps ticking while no frame can be shown (`InBackground::Loop`).
     background: bool,
+    /// Its wake only keeps a control at rest alive (a focused editor's caret blink): the
+    /// headless host's `settle` does not wait for it.
+    idle: bool,
 }
 
 fn start(
@@ -209,6 +212,7 @@ fn start(
         paused,
         hidden: None,
         background: false,
+        idle: false,
     });
     // The new animator's control may be hidden already.
     tree.visibility_epoch += 1;
@@ -228,8 +232,21 @@ pub(crate) fn start_frame(tree: &mut Tree, control: ControlId, frame: Frame) {
 /// no frames for them meanwhile, the host wakes up at that time. 0 wakes them at once.
 pub(crate) fn sleep(tree: &mut Tree, control: ControlId, until_ms: f64) {
     for a in tree.animators.iter_mut().filter(|a| a.control == control && a.frame.is_some()) {
-        a.wake_ms = until_ms;
+        (a.wake_ms, a.idle) = (until_ms, false);
     }
+}
+
+/// `sleep`, for a wake that only keeps a control at rest alive (a caret blink): the headless
+/// host's `settle` does not wait for it.
+pub(crate) fn sleep_idle(tree: &mut Tree, control: ControlId, until_ms: f64) {
+    for a in tree.animators.iter_mut().filter(|a| a.control == control && a.frame.is_some()) {
+        (a.wake_ms, a.idle) = (until_ms, true);
+    }
+}
+
+/// `next_wake` without the idle wakes (`sleep_idle`).
+pub(crate) fn next_busy_wake(tree: &Tree) -> Option<f64> {
+    tree.animators.iter().filter(|a| !a.idle).map(|a| a.wake_ms).filter(|t| *t > tree.time_ms && t.is_finite()).min_by(f64::total_cmp)
 }
 
 /// Lets the frame animators of a control tick while no frame can be shown (on), or only with the

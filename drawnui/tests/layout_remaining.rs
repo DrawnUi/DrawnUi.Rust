@@ -2,8 +2,9 @@
 //! a child keeps its content size there and is never cut by what is left (C# measures it with
 //! what is left and cuts it). Kept from C#: no measure is larger than its constraint
 //! (AdaptWidthConstraintToRequest), so an auto stack whose children overflow is measured at its
-//! constraint (React: at its content), and a child that fills the main axis of a stack whose main
-//! axis is set takes a share of what the others leave (React: its content). Sizes, rects and
+//! constraint (React: at its content), and a child that fills the main axis of a stack takes a share of
+//! what the others leave, also in a stack sized to its content (C# CalculateFillSpace; React: its
+//! content). Sizes, rects and
 //! constraints were read from the React engine with the same trees (`dist` in node), except where a
 //! comment names the C# rule that was kept.
 
@@ -217,16 +218,34 @@ fn nested_stacks_measure_their_children_unbounded_along_them() {
 }
 
 #[test]
-fn a_main_axis_fill_child_shares_only_on_a_set_main_axis() {
-    // Auto height: the Fill child has its content height, the last child is not cut. The C# rule
-    // kept (the column at its constraint) cuts the last child's rect at the end (React: 130..330).
+fn a_main_axis_fill_child_shares_the_rest_also_in_an_auto_stack() {
+    // C# CalculateFillSpace, numbers from DrawnUi.Net (net11 headless, spacing 0 here): a Fill
+    // child shares what is left of the room the stack measures in, also when the stack takes the
+    // size of its content. Nothing left: it gets 0 and draws nothing; the last child gets what
+    // remains (C# 300 x 134 at 116..250 with its spacing 8).
     let (panel, last) = (SkiaLayout::new().fill().children(boxed(80, 30)), boxed(-1, 200).fill_x());
     let (panel_id, last_id) = (panel.id(), last.id());
     let host = lay_out(300, 250, stack(LayoutType::Column, FILL, START).children((boxed(-1, 100).fill_x(), panel, last)));
-    assert_eq!(measured(&host, panel_id), size(300, 30));
-    assert_eq!(host.rect(panel_id), ltrb(0, 100, 300, 130));
-    assert_eq!(measured(&host, last_id), size(300, 200));
-    assert_eq!(host.rect(last_id), ltrb(0, 130, 300, 250));
+    assert_eq!(measured(&host, panel_id), size(0, 0));
+    assert_eq!(measured(&host, last_id), size(300, 150));
+    assert_eq!(host.rect(last_id), ltrb(0, 100, 300, 250));
+
+    // Room left: the Fill child grows to it although the stack is Start (C# 300 x 84 at 108..192
+    // with spacing 8), and the stack takes the whole constraint.
+    let (panel, last) = (SkiaLayout::new().fill().children(boxed(80, 30)), boxed(-1, 50).fill_x());
+    let (panel_id, last_id) = (panel.id(), last.id());
+    let column = stack(LayoutType::Column, FILL, START).children((boxed(-1, 100).fill_x(), panel, last));
+    let column_id = column.id();
+    let host = lay_out(300, 250, column);
+    assert_eq!((measured(&host, panel_id), host.rect(panel_id)), (size(300, 100), ltrb(0, 100, 300, 200)));
+    assert_eq!(host.rect(last_id), ltrb(0, 200, 300, 250));
+    assert_eq!(measured(&host, column_id), size(300, 250));
+
+    // A Start row 300 wide: the Fill child takes the rest (C# 192 at 108 with spacing 8).
+    let fill = boxed(-1, 40).fill_x();
+    let fill_id = fill.id();
+    let host = lay_out(300, 250, stack(LayoutType::Row, START, START).children((boxed(100, 40), fill)));
+    assert_eq!(host.rect(fill_id), ltrb(100, 0, 300, 40));
 
     // A child between others, no Fill sibling: unbounded.
     let seen = Seen::default();

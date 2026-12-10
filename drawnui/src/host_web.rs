@@ -214,6 +214,18 @@ pub extern "C" fn dui_run_due(s: *mut WebState, time_ms: f64) -> f64 {
 pub extern "C" fn dui_resize(s: *mut WebState, width: i32, height: i32, scale: f32) {
     let s = state(s);
     (s.width, s.height, s.scale) = (width, height, scale);
+    // The browser's screen in device pixels, the largest the canvas can get: the GPU resource
+    // cache budget's area (a small canvas in a page still gets a screen's budget).
+    unsafe extern "C" {
+        fn emscripten_get_screen_size(width: *mut i32, height: *mut i32);
+        fn emscripten_get_device_pixel_ratio() -> f64;
+    }
+    let (mut w, mut h) = (0, 0);
+    let ratio = unsafe {
+        emscripten_get_screen_size(&mut w, &mut h);
+        emscripten_get_device_pixel_ratio()
+    };
+    crate::set_screen_pixels((w as f64 * ratio) as u32, (h as f64 * ratio) as u32);
     s.surface = surface(&mut s.gpu, s.cpu.is_some(), width, height);
 }
 
@@ -360,6 +372,13 @@ pub extern "C" fn dui_system_theme(s: *mut WebState, dark: i32) {
     state(s).app.system_theme(if dark != 0 { crate::SystemTheme::Dark } else { crate::SystemTheme::Light });
 }
 
+/// The page is fullscreen (`on` 1) or not: at start and on every `fullscreenchange` (the app's
+/// request, the user's Esc), and when the browser refused a request.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_fullscreen(s: *mut WebState, on: i32) {
+    state(s).app.fullscreen(on != 0);
+}
+
 /// The page focus went to an element outside the canvas (a field of the page).
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_focus_out(s: *mut WebState) {
@@ -430,6 +449,7 @@ fn url(hash: Option<String>) -> String {
 ///                    weight, size. The overlay is flat: a title that repeats the name of the
 ///                    control it is in is left out, a group named by its title has no name.
 ///   `f N`            the engine moved the keyboard to node N (an arrow in a group): focus it
+///   `F 1` / `F 0`     the page goes fullscreen / leaves it (`Cx::set_fullscreen`)
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
     let s = state(s);
@@ -449,6 +469,8 @@ pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
         Some(area.map_or_else(|| "t".to_owned(), |r| format!("t {} {} {} {} {node} {hint}", r.left, r.top, r.width(), r.height())))
     } else if let Some(text) = host.clipboard.take() {
         Some(format!("p {text}"))
+    } else if let Some(on) = host.fullscreen.take() {
+        Some(format!("F {}", on as u8))
     } else if let Some(url) = (!host.urls.is_empty()).then(|| host.urls.remove(0)) {
         Some(format!("u {url}"))
     } else if let Some(op) = (!host.history.is_empty()).then(|| host.history.remove(0)) {

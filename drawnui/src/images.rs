@@ -102,6 +102,20 @@ struct Entry {
     loading: Option<Loading>,
 }
 
+/// A picture decoded for a control that waited for it, handed to the control at a coming frame
+/// under the upload budget (`crate::image_upload_budget_ms`).
+struct Handover {
+    control: ControlId,
+    source: String,
+    image: Image,
+    source_size: ISize,
+}
+
+/// Decoded bytes a frame copies to the GPU per millisecond of its upload budget: measured on a
+/// Mali-G57 phone (BV8800), where five 400 x 400 photos (3.2 MB) arriving in one frame took about
+/// 9.5 ms of GPU and 2.7 ms of CPU more than a frame without them. Faster GPUs are well inside it.
+const UPLOAD_BYTES_PER_MS: f32 = 400.0 * 1024.0;
+
 /// `handler(app state, cx)` of a preload that is over.
 type Done = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
 
@@ -135,6 +149,8 @@ pub struct Images {
     max_age: Duration,
     /// The frame clock of the frame being drawn, milliseconds.
     pub(crate) now_ms: f64,
+    /// Pictures waiting to be handed to their controls (`hand_over`).
+    handover: Vec<Handover>,
 }
 
 impl Default for Images {
@@ -152,11 +168,12 @@ impl Default for Images {
             events: Vec::new(),
             preloads: Vec::new(),
             done: Vec::new(),
-            budget: Self::DEFAULT_BUDGET,
+            budget: Self::default_budget(),
             used: 0,
             tick: 0,
             max_age: Self::DEFAULT_MAX_AGE,
             now_ms: 0.0,
+            handover: Vec::new(),
         }
     }
 }
@@ -169,6 +186,17 @@ impl Images {
     /// scrolls back without a reload; 22 photos of 1080 x 1350 (a phone's full width, about ten
     /// screens) fit too. With the same bytes again as textures it stays within a mobile browser tab.
     pub const DEFAULT_BUDGET: usize = 128 << 20;
+
+    /// The budget a new image manager starts with: sized to the device on Android (10 % of the
+    /// app's `memoryClass`, 7.5 % on a low-RAM device: about 25 MB on a phone with a 256 MB class),
+    /// `DEFAULT_BUDGET` elsewhere. `set_budget` pins another.
+    pub fn default_budget() -> usize {
+        #[cfg(target_os = "android")]
+        if let Some(bytes) = crate::host_desktop::android_image_budget() {
+            return bytes;
+        }
+        Self::DEFAULT_BUDGET
+    }
 
     /// How long a decoded picture is served from the cache: 30 min (DrawnUi.Net
     /// CacheLongevitySecs), so a file changed on its server shows after that at the latest.
@@ -276,14 +304,22 @@ impl Images {
     /// with `App::image`. A source leaves the queue only here, so every control that asked for it
     /// during the frame is in its one request: the box is the largest any of them needs.
     pub fn take_requests(&mut self) -> Vec<ImageRequest> {
-        // A fast fling: the cells flying by start nothing; the ones where it slows or stops load then.
-        if self.is_loading_locked() {
+        // The app's own lock holds every load.
+        if self.locked {
             return std::mem::take(&mut self.outbox);
         }
-        while self.flying.len() < Self::MAX_IN_FLIGHT
-            && let Some(source) = self.queue.pop_front()
-        {
-            self.normal = self.normal.saturating_sub(1);
+        // A fast fling: downloads from the web wait (the cells flying by start none; the ones where
+        // it slows or stops load then). What is on the device (the disk cache, local files) loads
+        // as it would at rest: a few milliseconds, off the frame thread, as Coil and Glide do.
+        let flinging = !self.holds.is_empty();
+        let mut at = 0;
+        while self.flying.len() < Self::MAX_IN_FLIGHT && at < self.queue.len() {
+            if flinging && !on_device(&self.queue[at]) {
+                at += 1;
+                continue;
+            }
+            let Some(source) = self.queue.remove(at) else { break };
+            self.normal -= (at < self.normal) as usize;
             let loading = self.entries.get_mut(&source).and_then(|entry| entry.loading.as_mut());
             let Some(loading) = loading else { continue };
             loading.flying = true;
@@ -397,6 +433,12 @@ impl Images {
                 loading.waiting.push((control, FULL));
                 if !loading.flying {
                     (loading.want, loading.frames) = (FULL, true);
+                    // A preload somebody waits for goes before the other preloads.
+                    if let Some(at) = self.queue.iter().skip(self.normal).position(|queued| queued == source) {
+                        let source = self.queue.remove(self.normal + at).expect("just found");
+                        self.queue.insert(self.normal, source);
+                        self.normal += 1;
+                    }
                 }
             }
             None => {
@@ -626,22 +668,17 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
         // A control removed meanwhile left a stale id behind.
         let waiting = tree.find_mut::<SkiaImage>(control).filter(|me| me.resolved == source);
         let Some(mut me) = waiting else { continue };
-        let auto = auto_sized(&me.base().p);
         let it = me.control_mut();
         let first = it.image.is_none();
         match &decoded {
             Some(Decoded { image, source_size, .. }) => {
-                (it.image, it.source_size, it.loading, it.error) = (Some(image.clone()), *source_size, false, false);
-                let handled = first && it.on_success.is_some();
-                // A bigger bitmap of the same picture changes no size.
-                let measure = first && (auto || it.remeasure_on_arrival);
-                me.mark(if measure { Dirty::MEASURE } else { Dirty::DRAW });
-                if handled {
-                    events.push((control, source.clone(), true));
-                }
                 if !within(want, loading.want) {
                     again.push((control, want));
                 }
+                // Handed over at the next frames, under the upload budget (`hand_over`).
+                let images = &mut tree.images;
+                images.handover.retain(|h| h.control != control);
+                images.handover.push(Handover { control, source: source.clone(), image: image.clone(), source_size: *source_size });
             }
             None if first => {
                 (it.loading, it.error) = (false, true);
@@ -675,9 +712,87 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
         images.normal += 1;
     }
     images.trim();
-    // A frame hands the next requests to the host and runs the handlers.
-    if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() {
+    // A frame hands the next requests to the host and the pictures to their controls, and runs
+    // the handlers.
+    if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() || !images.handover.is_empty() {
         tree.needs_frame = true;
+    }
+}
+
+/// At the start of a frame, before its layout: hands pictures that arrived to the controls waiting
+/// for them, nearest to the screen first, while their decoded bytes fit the frame's upload budget
+/// (`crate::image_upload_budget_ms`), at least one per frame; the rest wait for the next frames.
+/// Their first draw copies them to the GPU, so a frame takes on only what fits. Budget 0: all now.
+pub(crate) fn hand_over(tree: &mut Tree, scale: f32) {
+    if tree.images.handover.is_empty() {
+        return;
+    }
+    let mut waiting = std::mem::take(&mut tree.images.handover);
+    // The control showed another source meanwhile, or is gone: nothing to hand over.
+    waiting.retain(|h| tree.find::<SkiaImage>(h.control).is_some_and(|me| me.resolved == h.source));
+    let budget_ms = crate::image_upload_budget_ms();
+    if budget_ms > 0.0 && waiting.len() > 1 {
+        let screen = skia_safe::Rect::from_wh(tree.canvas_size.width * scale, tree.canvas_size.height * scale);
+        let distance = |id: ControlId| {
+            if tree.hidden(id) {
+                return f32::INFINITY;
+            }
+            let r = tree.screen_rect(id);
+            (screen.top - r.bottom).max(r.top - screen.bottom).max(screen.left - r.right).max(r.left - screen.right).max(0.0)
+        };
+        let mut keyed: Vec<(f32, Handover)> = waiting.into_iter().map(|h| (distance(h.control), h)).collect();
+        keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        waiting = keyed.into_iter().map(|(_, h)| h).collect();
+    }
+    let budget = budget_ms * UPLOAD_BYTES_PER_MS;
+    let (mut spent, mut given) = (0.0, 0);
+    let mut rest = Vec::new();
+    for h in waiting {
+        let bytes = h.image.width() as f32 * h.image.height() as f32 * 4.0;
+        if budget_ms > 0.0 && given > 0 && spent + bytes > budget {
+            rest.push(h);
+            continue;
+        }
+        spent += bytes;
+        given += 1;
+        give(tree, h);
+    }
+    tree.images.handover = rest;
+    if !tree.images.handover.is_empty() {
+        tree.needs_frame = true;
+    }
+}
+
+/// A picture to the control that waited for it: shown from this frame on, its success handler due.
+fn give(tree: &mut Tree, h: Handover) {
+    let Some(mut me) = tree.find_mut::<SkiaImage>(h.control).filter(|me| me.resolved == h.source) else { return };
+    let auto = auto_sized(&me.base().p);
+    let it = me.control_mut();
+    let first = it.image.is_none();
+    (it.image, it.source_size, it.loading, it.error) = (Some(h.image), h.source_size, false, false);
+    let handled = first && it.on_success.is_some();
+    // A bigger bitmap of the same picture changes no size.
+    let measure = first && (auto || it.remeasure_on_arrival);
+    me.mark(if measure { Dirty::MEASURE } else { Dirty::DRAW });
+    if handled {
+        tree.images.events.push((h.control, h.source, true));
+    }
+}
+
+/// The picture loads without the network: a local file or app asset, or a web address already in
+/// the disk cache. In the browser everything goes through the network (its own HTTP cache).
+fn on_device(source: &str) -> bool {
+    let web = source.starts_with("http://") || source.starts_with("https://");
+    if !web {
+        return !cfg!(target_os = "emscripten");
+    }
+    #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+    {
+        crate::image_disk_cache::enabled() && crate::image_disk_cache::path(source).exists()
+    }
+    #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
+    {
+        false
     }
 }
 

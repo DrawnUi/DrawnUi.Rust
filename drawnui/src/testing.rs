@@ -35,6 +35,9 @@ impl<S: 'static> Headless<S> {
         let surface = surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None).expect("raster surface");
         let mut ui = ui;
         ui.tree.synthetic_clock = true;
+        // Fonts registered by path load as on the desktop, read from the working folder (a test's:
+        // its package folder); one that is not there waits for the test to hand it over.
+        ui.load_font_files(|url| std::fs::read(url).ok());
         // ImageDoubleBuffered as on the desktop: bitmaps made apart from the frame.
         ui.tree.bakes.enabled = true;
         Self { ui, surface, gpu: Gpu::raster(), width, height, scale, time_ms: 0.0, hold_bakes: false, baking: Vec::new(), touch: false }
@@ -109,24 +112,28 @@ impl<S: 'static> Headless<S> {
     }
 
     /// Renders frames, 16 ms apart, until nothing is pending: running animations play to their
-    /// end, and the clock jumps to every timer that waits. Panics when the tree never settles (a
-    /// repeat-forever animator, one longer than 9.6 s).
+    /// end, and the clock jumps to every timer that waits (a `cx.after` of 3 s has run when it
+    /// returns; to see the state before a timer, step with `frame_after`). A focused editor's
+    /// blinking caret does not keep it waiting. Panics when the tree never settles (a
+    /// repeat-forever animator, a timer that re-arms itself, an animation longer than 9.6 s).
     pub fn settle(&mut self) {
         self.frame();
         for _ in 0..600 {
-            match (self.ui.needs_frame(), self.ui.wake_at()) {
+            match (self.ui.needs_frame(), self.ui.busy_wake_at()) {
                 (true, _) => self.frame_after(16.0),
                 (false, Some(wake)) => self.frame_after(wake - self.time_ms),
                 (false, None) => return,
             }
         }
-        panic!("the tree did not settle in 600 frames");
+        panic!("the tree did not settle in 600 frames: an animator repeats forever or a timer re-arms itself");
     }
 
     /// The bitmap of a control's Image, ImageDoubleBuffered or ImageComposite cache, as drawn now.
     pub fn cache_image(&self, id: impl Into<ControlId>) -> Option<skia_safe::Image> {
-        match &self.ui.tree.render.get(id.into().index as usize)?.cache.as_ref()?.content {
-            crate::paint::CachedContent::Image(image) => Some(image.clone()),
+        let cache = self.ui.tree.render.get(id.into().index as usize)?.cache.as_ref()?;
+        match (&cache.content, cache.pixels()) {
+            (crate::paint::CachedContent::Image(image), None) => Some(image.clone()),
+            (crate::paint::CachedContent::Image(image), Some(size)) => image.make_subset(None, skia_safe::IRect::from_size(size), Default::default()),
             _ => None,
         }
     }
@@ -154,6 +161,17 @@ impl<S: 'static> Headless<S> {
     /// The text the controls put on the clipboard since the last call (`Cx::set_clipboard`).
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.ui.tree.clipboard.take()
+    }
+
+    /// The fullscreen state the app asked for since the last call (`Cx::set_fullscreen`).
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.ui.tree.fullscreen_request.take()
+    }
+
+    /// The host reports the app filling the screen or back in its window, as after a request or
+    /// the user's F11 / Esc (`Ui::on_fullscreen_changed`).
+    pub fn fullscreen(&mut self, on: bool) {
+        crate::App::fullscreen(&mut self.ui, on);
     }
 
     /// The app ended itself since the last call (`Cx::close_app`): the desktop host would close its

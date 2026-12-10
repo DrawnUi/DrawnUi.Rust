@@ -9,6 +9,8 @@ mkdir -p dist
 cp "$built/myapp.js" "$built/myapp.wasm" dist/
 cp -r web/* assets dist/
 # The page script of the drawnui version this build linked: it and the wasm speak one protocol.
-manifest=$(cargo metadata --format-version 1 | grep -o '"manifest_path":"[^"]*drawnui[/\\]Cargo.toml"' | head -1 | cut -d'"' -f4)
+# The drawnui folder is drawnui/ in a checkout and drawnui-<version>/ from crates.io.
+manifest=$(cargo metadata --format-version 1 | grep -oE '"manifest_path":"[^"]*drawnui(-[0-9][^"/\]*)?[/\]+Cargo\.toml"' | head -1 | cut -d'"' -f4 | sed 's#\\\\*#/#g')
+if [ -z "$manifest" ]; then echo "drawnui not found in cargo metadata" >&2; exit 1; fi
 cp "$(dirname "$manifest")/web/drawnui_host.js" dist/
 echo "web build: $(pwd)/dist (serve it over http)"

@@ -1,6 +1,6 @@
 [package]
 name = "drawnui-audio"
-version = "0.1.0"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 description = "An add-on for DrawnUI for Rust: sound output on desktop, phones and the browser, streams the app pushes, generators and a mixer."
