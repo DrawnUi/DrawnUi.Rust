@@ -92,3 +92,73 @@ fn a_fling_toward_the_end_loads_more_when_it_starts() {
     host.settle();
     assert!(host.ui.state.fired_at.is_empty(), "{:?}", host.ui.state.fired_at);
 }
+
+#[derive(Default)]
+struct Timed {
+    rows: usize,
+    calls: Vec<f32>,
+    list: Handle<SkiaLayout>,
+}
+
+/// A list of `rows` rows of 50 in 400 with a 300 point end zone; its load-more handler only
+/// records the offset: the test adds the page, as a network answer would.
+fn timed(rows: usize, latency_ms: f32) -> Headless<Timed> {
+    let ui = Ui::new(Timed { rows, ..Default::default() }, move |app| {
+        SkiaScroll::new()
+            .fill()
+            .bounces(false)
+            .load_more_offset(300)
+            .load_more_latency_ms(latency_ms)
+            .on_load_more(|me, app: &mut Timed, _| app.calls.push(me.viewport_offset_y()))
+            .content(
+                SkiaLayout::column().spacing(0).measure_budget(MeasureBudget::Items(0)).assign(&mut app.list).items(
+                    |app: &Timed| app.rows,
+                    || {
+                        let mut row = Handle::default();
+                        (SkiaShape::new().fill_x().height_request(50).assign(&mut row), row)
+                    },
+                    |_: &Handle<SkiaShape>, _: &Timed, _, _| {},
+                ),
+            )
+    });
+    let mut host = Headless::new(ui, 200, 400, 1.0);
+    host.settle();
+    host
+}
+
+/// The page arrives `after_ms` after the call.
+fn answer(host: &mut Headless<Timed>, after_ms: f64, rows: usize) {
+    host.frame_after(after_ms);
+    let at = host.ui.state.rows;
+    host.ui.state.rows = rows;
+    let list = host.ui.state.list;
+    host.ui.tree.cx().items_inserted(list, at, rows - at);
+    host.settle();
+}
+
+/// With a page that takes time, a fling asks for it while a fling as fast would still reach the end
+/// zone before the page is there: from the stop of this fling plus the way a fling as fast goes in
+/// that time. Pages that come at once ask nothing earlier than the stop rule.
+#[test]
+fn a_fling_asks_for_a_slow_page_early_enough() {
+    // 100 rows: the zone starts at 4300; this fling stops at about 3240, short of it.
+    let mut host = timed(100, 0.0);
+    host.fling((100.0, 350.0), (100.0, 50.0), 50.0, 5);
+    host.settle();
+    assert!(host.ui.state.calls.is_empty(), "no latency: the stop rule only: {:?}", host.ui.state.calls);
+
+    let mut host = timed(100, 800.0);
+    host.fling((100.0, 350.0), (100.0, 50.0), 50.0, 5);
+    host.settle();
+    assert_eq!(host.ui.state.calls.len(), 1, "800 ms given: asked during the fling");
+
+    // Measured: 8 rows fill the viewport and ask at once; the page comes 800 ms later.
+    for (after_ms, early) in [(0.0, false), (800.0, true)] {
+        let mut host = timed(8, 0.0);
+        assert_eq!(host.ui.state.calls.len(), 1);
+        answer(&mut host, after_ms, 100);
+        host.fling((100.0, 350.0), (100.0, 50.0), 50.0, 5);
+        host.settle();
+        assert_eq!(host.ui.state.calls.len() == 2, early, "a page that took {after_ms} ms: {:?}", host.ui.state.calls);
+    }
+}
