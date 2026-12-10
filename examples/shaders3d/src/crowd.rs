@@ -31,19 +31,27 @@ pub(crate) struct Crowd {
     pub(crate) count: Cell<usize>,
 }
 
+/// S3D_BLOB, for measuring: 1 = blob shadows, 0 = shadow maps, unset = the platform's default.
+fn shadow_choice(layer: Build<SkiaScene3D>) -> Build<SkiaScene3D> {
+    match crate::setting("S3D_BLOB").as_deref() {
+        Some("1") => layer.shadow_quality(ShadowQuality3D::Blob),
+        Some("0") => layer.shadow_quality(ShadowQuality3D::Maps),
+        _ => layer,
+    }
+}
+
 pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column().fill_x().spacing(14).padding(20).children((
         SkiaLabel::new("Crowd").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
         fitted(
             FIELD.0,
             FIELD.1,
-            (SkiaScene3D::new()
+            (shadow_choice(SkiaScene3D::new()
                 .model_url("barrel", "assets/barrel.glb")
                 .tilt(52.0)
                 .shadows(true)
                 .tone_mapping(ToneMapping::AcesFilmic)
-                .pixel_ratio(crate::setting("S3D_RATIO").and_then(|v| v.parse().ok()))
-                .blob_shadows(crate::setting("S3D_BLOB").is_some_and(|v| v == "1"))
+                .pixel_ratio(crate::setting("S3D_RATIO").and_then(|v| v.parse().ok())))
                 .fill()
                 .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(72, 74, 78), Color::from_rgb(112, 114, 116)]).angle(0.0))
                 .accessibility_role(Aria::IMG)

@@ -114,7 +114,7 @@ pub(super) struct Style<'a> {
     pub(super) shadows: Option<Shadows>,
     /// Far surfaces draw simpler versions of themselves (`lod`).
     pub(super) lod: bool,
-    /// Soft dark discs on the ground under objects that cast no map shadow (`blob_shadows`).
+    /// Soft dark discs on the ground under objects that cast no map shadow (`ShadowQuality3D::Blob`, `set_blob_shadow`).
     pub(super) blobs: Option<Blobs>,
 }
 

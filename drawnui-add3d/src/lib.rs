@@ -58,7 +58,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -223,6 +223,51 @@ pub fn set_antialias(level: Antialias3D) {
     SMOOTHED.with_borrow(|controls| {
         for (id, waker) in controls {
             waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
+/// The kind of shadows a `SkiaScene3D` with `shadows(true)` draws: the app's level for every
+/// layer that does not set its own (`shadow_quality`). A setting for players too, as in a game's
+/// graphics menu: `set_shadow_quality` changes it while the app runs and every layer redraws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowQuality3D {
+    /// No shadows.
+    Off,
+    /// A soft dark disc on the ground under each object: about as fast as no shadows (a mid
+    /// phone: 500 objects at 59 fps, 25 with shadow maps).
+    Blob,
+    /// Each object casts its real shape from the lights (shadow maps).
+    Maps,
+}
+
+/// Phones (Android, iOS) draw blob shadows, desktops and browsers shadow maps, until the app sets
+/// another.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SHADOW_QUALITY_DEFAULT: ShadowQuality3D = ShadowQuality3D::Blob;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SHADOW_QUALITY_DEFAULT: ShadowQuality3D = ShadowQuality3D::Maps;
+
+static SHADOW_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SHADOW_QUALITY_DEFAULT as u8);
+
+/// The kind of shadows of every `SkiaScene3D` that does not set its own: `Blob` on phones, `Maps`
+/// on desktops and in browsers until the app sets another.
+pub fn shadow_quality() -> ShadowQuality3D {
+    match SHADOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ShadowQuality3D::Off,
+        1 => ShadowQuality3D::Blob,
+        _ => ShadowQuality3D::Maps,
+    }
+}
+
+/// Sets the kind of shadows of every `SkiaScene3D` that does not set its own; they all redraw.
+pub fn set_shadow_quality(level: ShadowQuality3D) {
+    if SHADOW_QUALITY.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW_APPLY);
         }
     });
 }

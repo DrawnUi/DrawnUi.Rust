@@ -22,8 +22,10 @@ Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step
 7. Blob shadows (47b055d, abe403a, Metal ac0bcaf): `blob_shadows` / `set_blob_shadow`; measured
    with flags `blob13` (1.3x discs) against 1.6x in `phone_lod.sh tier`.
 
-Then: one `quality` switch with the steps that pay, default on phones only after Nick sees the
-before/after captures. Names into drawnui-cross.
+Done 2026-12-10 (Nick's pick): `ShadowQuality3D { Off, Blob, Maps }`, `set_shadow_quality` /
+`shadow_quality`, per layer `.shadow_quality(level)`; Blob on Android/iOS, Maps elsewhere.
+Measured cool, Crowd 500: maps 24.7, blob 59.5, blob + pixel ratio 0.48 89.6 fps. Pixel ratio left
+to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 
 ## Other
 

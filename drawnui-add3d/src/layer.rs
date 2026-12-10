@@ -122,8 +122,10 @@ pub struct SkiaScene3D {
     lod: bool,
     /// Pixels per point the frame is drawn at (`pixel_ratio`), `None` = the device density.
     pixel_ratio: Option<f32>,
-    /// Objects added from now on get a blob shadow (`blob_shadows`).
-    blob_shadows: bool,
+    /// The kind of shadows (`shadow_quality`), `None` = the app's (`set_shadow_quality`).
+    shadow_quality: Option<super::ShadowQuality3D>,
+    /// The kind the last props change saw: a new one drops the last image.
+    drawn_quality: Cell<super::ShadowQuality3D>,
     /// The SkSL slots of every object (each object's materials may set their own) and their inputs.
     shaders: ShaderState,
     /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
@@ -182,7 +184,8 @@ impl SkiaScene3D {
             shadows: super::ShadowSettings::default(),
             lod: true,
             pixel_ratio: None,
-            blob_shadows: false,
+            shadow_quality: None,
+            drawn_quality: Cell::new(super::ShadowQuality3D::Off),
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
@@ -354,11 +357,30 @@ impl SkiaScene3D {
         m
     }
 
+    /// The kind of shadows it draws: its own (`shadow_quality`) or the app's, `Off` without
+    /// `shadows(true)`.
+    fn quality(&self) -> super::ShadowQuality3D {
+        if !self.shadows.on || render::debug_flag("noshadow") {
+            return super::ShadowQuality3D::Off;
+        }
+        self.shadow_quality.unwrap_or_else(super::shadow_quality)
+    }
+
+    /// The object gets a blob shadow: every object under `Blob`, under `Maps` those set so
+    /// (`set_blob_shadow`), none under `Off`.
+    fn blobbed(&self, o: &Object) -> bool {
+        match self.quality() {
+            super::ShadowQuality3D::Off => false,
+            super::ShadowQuality3D::Blob => true,
+            super::ShadowQuality3D::Maps => o.blob,
+        }
+    }
+
     /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`
     /// without objects.
     fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
         // Blob objects draw nothing into the maps: without any other caster there are none.
-        if render::debug_flag("noshadow") || objects.iter().all(|(_, o)| o.blob) {
+        if self.quality() != super::ShadowQuality3D::Maps || objects.iter().all(|(_, o)| self.blobbed(o)) {
             return None;
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -379,7 +401,7 @@ impl SkiaScene3D {
     /// lowest object stands on: a disc as wide as an object's footprint, smaller and lighter as the
     /// object rises above it. Discs outside the view (`view_proj`) are left out.
     fn blobs_of(&self, objects: &[(u32, &Object)], view_proj: Mat4) -> Option<render::Blobs> {
-        if !self.shadows.on || self.shadows.ground <= 0.0 || render::debug_flag("noshadow") || !objects.iter().any(|(_, o)| o.blob) {
+        if self.shadows.ground <= 0.0 || !objects.iter().any(|(_, o)| self.blobbed(o)) {
             return None;
         }
         let bounds: Vec<(Vec3, Vec3, &Object)> = objects
@@ -395,7 +417,7 @@ impl SkiaScene3D {
         let mut strip = Vec::new();
         // `blob13` flag: discs at 1.3 x the footprint in place of 1.6 (measurement, dense crowds).
         let wide = if render::debug_flag("blob13") { 1.3 } else { 1.6 };
-        for (lo, hi, o) in bounds.iter().filter(|b| b.2.blob) {
+        for (lo, hi, o) in bounds.iter().filter(|b| self.blobbed(b.2)) {
             // The footprint's width across (field y also holds the height an object leans toward the viewer).
             // ponytail: x extent only; a long model turned sideways gets a round disc of its depth.
             let r = (hi.x - lo.x) * 0.5;
@@ -538,6 +560,10 @@ impl Control for SkiaScene3D {
             super::follow_antialias(self.id, &waker);
             self.waker = Some(waker);
         }
+        // A new kind of shadows (its own or the app's, `set_shadow_quality`) draws again.
+        if self.drawn_quality.replace(self.quality()) != self.quality() {
+            self.last.stale();
+        }
         self.load_urls(cx);
         self.update_ticking(cx);
         self.follow_lights(cx);
@@ -556,8 +582,8 @@ impl Control for SkiaScene3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
-        self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps, self.objects.iter().any(|o| o.blob));
+        let maps = if self.quality() == super::ShadowQuality3D::Maps { render::shadow_maps(&self.shaders.lights) } else { 0 };
+        self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps, self.objects.iter().any(|o| self.blobbed(o)));
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.models.iter().any(|m| m.scene.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
@@ -699,12 +725,12 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !o.blob })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !self.blobbed(o) })
             .collect();
         let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let shadows = self.shadows.on.then(|| self.shadows_of(&visible, size)).flatten();
+        let shadows = self.shadows_of(&visible, size);
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
         let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
@@ -808,8 +834,9 @@ pub trait Scene3DBuild: Sized {
     /// about one pixel per point and 2.0 four times the pixels that show.
     fn pixel_ratio(self, ratio: Option<f32>) -> Self;
 
-    /// Objects added get a blob shadow (off by default): see `Scene3DSet::set_blob_shadow`.
-    fn blob_shadows(self, on: bool) -> Self;
+    /// The kind of shadows it draws with `shadows(true)`, in place of the app's
+    /// (`set_shadow_quality`: blob shadows on phones, shadow maps elsewhere by default).
+    fn shadow_quality(self, level: super::ShadowQuality3D) -> Self;
 
     /// Snow or rain over the field: see `Particles3D` (units: points; x across, y the height
     /// over the ground, z down the field).
@@ -917,8 +944,8 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
-    fn blob_shadows(mut self, on: bool) -> Self {
-        self.control_mut().blob_shadows = on;
+    fn shadow_quality(mut self, level: super::ShadowQuality3D) -> Self {
+        self.control_mut().shadow_quality = Some(level);
         self
     }
 
@@ -1074,9 +1101,9 @@ pub trait Scene3DSet {
     /// Turns an object around its vertical axis, degrees (0 = facing the player, 90 = to the right).
     fn set_facing(&mut self, name: &str, degrees: f32) -> bool;
 
-    /// A blob shadow for an object (with `shadows` on): a soft dark disc on the ground under it,
-    /// smaller and lighter as it rises, in place of its shadow from the lights. Much cheaper for
-    /// many small mobs: when no object casts a light's shadow, no shadow maps are drawn at all.
+    /// A blob shadow for one object under `ShadowQuality3D::Maps` (with `shadows` on): a soft dark
+    /// disc on the ground under it, smaller and lighter as it rises, in place of its shadow from
+    /// the lights. Under `Blob` every object has one, under `Off` none.
     fn set_blob_shadow(&mut self, name: &str, on: bool) -> bool;
 
     /// An object's height in points.
@@ -1202,7 +1229,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             player: Player::new(Some(scene)),
             mouse: [0.0; 4],
             materials: vec![MaterialOverride::default(); scene.materials.len()],
-            blob: layer.blob_shadows,
+            blob: false,
         };
         match layer.place(name) {
             Some(i) => layer.objects[i] = object,
@@ -1406,4 +1433,62 @@ fn with_object(me: &mut Mut<'_, SkiaScene3D>, name: &str, dirty: Dirty, f: impl 
     let done = f(o, &layer.models[o.model].scene);
     redraw(me, dirty);
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Mesh3D, Model3D, SHADOW_QUALITY_DEFAULT, ShadowQuality3D as Q, set_shadow_quality, shadow_quality};
+    use super::*;
+    use drawnui::prelude::*;
+    use drawnui::testing::Headless;
+
+    #[test]
+    fn shadows_follow_the_app_level_a_layer_choice_and_blob_objects() {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        assert_eq!(SHADOW_QUALITY_DEFAULT, Q::Blob, "phones: blob shadows");
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert_eq!(SHADOW_QUALITY_DEFAULT, Q::Maps, "desktops and browsers: shadow maps");
+        assert_eq!(shadow_quality(), SHADOW_QUALITY_DEFAULT);
+        #[derive(Default)]
+        struct App {
+            app: Handle<SkiaScene3D>,
+            own: Handle<SkiaScene3D>,
+        }
+        let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
+        let ui = Ui::new(App::default(), move |app: &mut App| {
+            SkiaLayout::row().children((
+                SkiaScene3D::new().model_from("ball", &ball).shadows(true).width_request(50).height_request(50).assign(&mut app.app),
+                SkiaScene3D::new().model_from("ball", &ball).shadows(true).shadow_quality(Q::Blob).width_request(50).height_request(50).assign(&mut app.own),
+            ))
+        });
+        set_shadow_quality(Q::Maps);
+        let mut host = Headless::new(ui, 120, 60, 1.0);
+        host.settle();
+        let (app, own) = (host.ui.state.app, host.ui.state.own);
+        for h in [app, own] {
+            let mut cx = host.ui.tree.cx();
+            let mut layer = cx.get_mut(h).expect("there");
+            layer.add("a", "ball", 10.0, 10.0, 10.0);
+            layer.add("b", "ball", 30.0, 10.0, 10.0);
+            layer.set_blob_shadow("b", true);
+        }
+        host.frame();
+        // The kind each layer draws (and last saw), and which objects get a blob.
+        let kinds = |host: &mut Headless<App>, h: Handle<SkiaScene3D>| {
+            let mut cx = host.ui.tree.cx();
+            let mut layer = cx.get_mut(h).expect("there");
+            let l = layer.control_mut();
+            (l.quality(), l.drawn_quality.get(), l.objects.iter().map(|o| l.blobbed(o)).collect::<Vec<_>>())
+        };
+        assert_eq!(kinds(&mut host, app), (Q::Maps, Q::Maps, vec![false, true]), "maps; set_blob_shadow gives one object a blob");
+        assert_eq!(kinds(&mut host, own), (Q::Blob, Q::Blob, vec![true, true]), "its own choice wins");
+        set_shadow_quality(Q::Blob);
+        host.frame();
+        assert_eq!(kinds(&mut host, app), (Q::Blob, Q::Blob, vec![true, true]), "the app's switch reached the layer");
+        set_shadow_quality(Q::Off);
+        host.frame();
+        assert_eq!(kinds(&mut host, app), (Q::Off, Q::Off, vec![false, false]));
+        assert_eq!(kinds(&mut host, own).0, Q::Blob, "still its own");
+        set_shadow_quality(SHADOW_QUALITY_DEFAULT);
+    }
 }
