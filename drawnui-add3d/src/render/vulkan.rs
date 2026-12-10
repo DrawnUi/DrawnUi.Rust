@@ -1248,9 +1248,10 @@ struct Prepared {
     samples: vk::SampleCountFlags,
     depth_format: vk::Format,
     shadow_format: vk::Format,
-    /// Materials' textures (repeat, mipmaps, anisotropic), slots' children (as 2D effects: linear,
-    /// clamped, no mipmaps), shadow maps (compared).
+    /// Materials' textures (repeat, mipmaps, anisotropic), panoramas (around in x, clamped in y),
+    /// slots' children (as 2D effects: linear, clamped, no mipmaps), shadow maps (compared).
     sampler: vk::Sampler,
+    env_sampler: vk::Sampler,
     child_sampler: vk::Sampler,
     shadow_sampler: vk::Sampler,
     /// The plain program, the shadow floor's and the blob shadows', taken by the context.
@@ -1517,6 +1518,17 @@ impl Prepared {
                     .max_anisotropy(if anisotropy { limits.max_sampler_anisotropy.min(8.0) } else { 1.0 }),
             )?;
             let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            // Panoramas (as the GL path): around in x (the seam), clamped in y (the poles), their levels as mipmaps.
+            let env_sampler = sampler(
+                vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(clamp)
+                    .address_mode_w(clamp)
+                    .max_lod(vk::LOD_CLAMP_NONE),
+            )?;
             let child_sampler = sampler(
                 vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
@@ -1572,6 +1584,7 @@ impl Prepared {
                 depth_format,
                 shadow_format,
                 sampler: material_sampler,
+                env_sampler,
                 child_sampler,
                 shadow_sampler,
                 programs: Some((plain, ground, blob)),
@@ -1707,7 +1720,7 @@ impl Drop for Context {
                     device.destroy_render_pass(pass, None);
                 }
             }
-            for s in [self.prep.sampler, self.prep.child_sampler, self.prep.shadow_sampler] {
+            for s in [self.prep.sampler, self.prep.env_sampler, self.prep.child_sampler, self.prep.shadow_sampler] {
                 device.destroy_sampler(s, None);
             }
             device.destroy_pipeline_cache(self.prep.dev.cache, None);
@@ -2440,10 +2453,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         for x in &program.textures {
                             let (view, layout, sampler) = match x.name.as_str() {
                                 "u_texture" => (texture.unwrap_or(blank.0), blank.1, context.prep.sampler),
-                                // ponytail: the materials' sampler repeats in y too: a pixel row of the other pole bleeds in at the very top and bottom.
-                                "u_env" => (env.map_or(blank.0, |e| e.1), blank.1, context.prep.sampler),
+                                "u_env" => (env.map_or(blank.0, |e| e.1), blank.1, context.prep.env_sampler),
                                 // The bands are read clamped inside each band by the shader.
-                                "u_env_rough" => (env.map_or(blank.0, |e| e.2), blank.1, context.prep.sampler),
+                                "u_env_rough" => (env.map_or(blank.0, |e| e.2), blank.1, context.prep.env_sampler),
                                 "u_normal_map" => (map_views[0].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
@@ -2531,7 +2543,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let start = images.len();
             for _ in &b.textures {
                 images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
-                images.push(vk::DescriptorImageInfo::default().sampler(context.prep.sampler));
+                images.push(vk::DescriptorImageInfo::default().sampler(context.prep.env_sampler));
             }
             draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
         }
