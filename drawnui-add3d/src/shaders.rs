@@ -150,6 +150,7 @@ impl ShaderState {
     }
 
     /// Lit by the app's lights.
+    #[cfg(test)]
     pub(super) fn lit(&self) -> bool {
         self.slots.1
     }

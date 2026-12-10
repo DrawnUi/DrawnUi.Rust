@@ -799,12 +799,24 @@ struct Frame {
     hdr: i32,
     velocity: i32,
     env_on: i32,
-    /// `env_look` is 16-byte aligned, and the ints before it leave the struct at 352 bytes.
-    _pad: [i32; 2],
+    /// 16-byte aligned in MSL: the ints before it end at 352, so it follows them directly.
     env_look: [f32; 4],
     env_sh: [[f32; 4]; 9],
     before_vp: [f32; 16],
 }
+
+// The MSL structs' layout, member for member: a member at another offset reads the wrong bytes
+// (a Frame padded 8 bytes too far read env_look's intensity as 0: environment scenes drew black).
+const _: () = {
+    assert!(std::mem::offset_of!(Frame, env_on) == 348);
+    assert!(std::mem::offset_of!(Frame, env_look) == 352);
+    assert!(std::mem::offset_of!(Frame, env_sh) == 368);
+    assert!(std::mem::offset_of!(Frame, before_vp) == 512);
+    assert!(std::mem::size_of::<Frame>() == 576);
+    assert!(std::mem::offset_of!(Object, emissive) == 192);
+    assert!(std::mem::offset_of!(Object, before) == 240);
+    assert!(std::mem::size_of::<Object>() == 304);
+};
 
 /// `Object` of the shaders: one primitive's place and material.
 #[repr(C)]
@@ -2341,6 +2353,13 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The panorama's levels and rough bands, uploaded once, while the context can still take
         // them: `env` is None until the reader has the image, and the lights' sky draws instead.
         let env_ready = style.environment.as_ref().is_some_and(|e| context.env_textures(&e.data).is_some());
+        if style.environment.is_some() && !env_ready {
+            // Once: the scene is lit with the sky instead, which would otherwise pass unnoticed.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log!("SkiaModel3D env: the panorama could not be put on the GPU; lit with the sky instead");
+            }
+        }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
         let env = style.environment.as_ref().filter(|_| env_ready);
@@ -2449,7 +2468,6 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             velocity: (velocity && style.before.is_some()) as i32,
             // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
             env_on: env.is_some() as i32,
-            _pad: [0; 2],
             env_look: env.map_or([0.0; 4], |e| e.look()),
             env_sh: env.map_or([[0.0; 4]; 9], |e| e.data.sh),
             before_vp: style.before.unwrap_or(view_proj).to_cols_array(),

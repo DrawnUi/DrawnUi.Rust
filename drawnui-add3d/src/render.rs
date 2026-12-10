@@ -190,7 +190,8 @@ impl Env {
         [self.intensity, a.cos(), a.sin(), self.data.rough_mip as f32]
     }
 
-    /// The shaders' `u_env_sh`: 9 x vec4.
+    /// The shaders' `u_env_sh`: 9 x vec4 (Metal takes `data.sh` as it is).
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     pub(super) fn sh(&self) -> Vec<f32> {
         self.data.sh.iter().flatten().copied().collect()
     }
@@ -515,6 +516,7 @@ pub(super) fn waiting() -> bool {
 /// The sample count a device with the counts `has` (1, 2, 4) takes for `asked` (0 = none):
 /// itself, else the other multisampled one it has, else 1. `down` (the HDR cap lowered it):
 /// never more than asked (Mali has 1 and 4: 2 gives 1).
+#[cfg(any(target_os = "android", test))]
 pub(super) fn sample_choice(has: impl Fn(u32) -> bool, asked: u32, down: bool) -> u32 {
     let (asked, other) = match asked {
         0 | 1 => return 1,
@@ -2625,6 +2627,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The environment behind the scene on Vulkan, drawn as the shadow floor is (four corners,
     /// `a_pos` in clip space, at the far end of the depth range).
+    #[cfg(any(target_os = "android", test))]
     pub(super) const ENV_BACKGROUND_VS: &str = include_str!(concat!(env!("OUT_DIR"), "/env_background_vs.glsl"));
 
     /// The environment behind the scene: the panorama along each pixel's ray (`u_inverse` = clip to
