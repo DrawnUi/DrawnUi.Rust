@@ -1132,7 +1132,7 @@ impl SkiaScroll {
     }
 
     /// React CheckLoadMore: which handlers must run now (end, start). The end calls when the
-    /// viewport is within its offset of it, or there is nothing to scroll; then not again until the
+    /// viewport is within its offset of it, or a fling will stop there, or there is nothing to scroll; then not again until the
     /// content changed, or the user went 100 points away from the end for 2 s. The start calls when
     /// the viewport comes back to it after having been 100 points away. Over a templated list the
     /// content changed when its item count did (`items`): its length also changes whenever it
@@ -1145,10 +1145,16 @@ impl SkiaScroll {
             return due;
         }
         self.check_edges = false;
-        let (offset, min, extent) = match self.p.orientation {
-            ScrollOrientation::Vertical => (self.offset.y, self.min.y, self.extent.height / self.scale),
-            ScrollOrientation::Horizontal => (self.offset.x, self.min.x, self.extent.width / self.scale),
+        let (offset, min, extent, motion) = match self.p.orientation {
+            ScrollOrientation::Vertical => (self.offset.y, self.min.y, self.extent.height / self.scale, &self.y.motion),
+            ScrollOrientation::Horizontal => (self.offset.x, self.min.x, self.extent.width / self.scale, &self.x.motion),
             _ => return due,
+        };
+        // A fling toward the end is looked at where it will stop: the next page is asked for when
+        // the fling starts, not when the viewport gets there (it would wait at the end for it).
+        let reach = match motion {
+            Some(Motion::Fling(fling)) => fling.curve.value_at(fling.secs).min(offset),
+            _ => offset,
         };
         let (zone, top_zone) = (self.p.load_more_offset, self.p.load_more_top_offset);
         if self.on_load_more.is_some() {
@@ -1158,7 +1164,7 @@ impl SkiaScroll {
             {
                 self.load_more_at = None;
             }
-            if self.load_more_at.is_none() && (underfills || offset <= min + zone) {
+            if self.load_more_at.is_none() && (underfills || reach <= min + zone) {
                 (self.load_more_at, due.0) = (Some((content, time_ms)), true);
             }
         }

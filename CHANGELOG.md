@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Changed
+
+- A fling toward the end of a list asks for the next page as it starts, when it will stop within
+  `load_more_offset` of the end: the page is on its way during the glide.
+
 ## 1.8.1 (crates.io, 2026-12-09)
 
 ### Added
