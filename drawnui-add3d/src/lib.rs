@@ -584,6 +584,8 @@ pub struct SkiaModel3D {
     off_screen: bool,
     /// A url asked for (`source`), loaded at the next props change.
     source: Option<String>,
+    /// The url being read (`scene::take_url`).
+    waiting_url: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
     /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
@@ -698,6 +700,7 @@ impl SkiaModel3D {
             laid_out: (0.0, 0.0, 1.0),
             off_screen: false,
             source: None,
+            waiting_url: None,
             load_state: LoadState3D::Ready,
             on_load_state: None,
             shaders: ShaderState::default(),
@@ -889,24 +892,26 @@ impl SkiaModel3D {
         }
     }
 
-    /// Starts loading the url asked for, if any.
+    /// Starts loading the url asked for, if any, and takes the scene once read.
     fn load_source(&mut self, cx: &mut Cx) {
         // An empty url waits for `set_source` (an app that starts its loads in an order of its own).
-        let Some(url) = self.source.take().filter(|url| !url.is_empty()) else { return };
-        let id = self.id;
-        let done: scene::UrlDone = Box::new(move |cx, read| {
-            if let Some(mut me) = cx.find_mut::<SkiaModel3D>(id) {
-                me.control_mut().loaded(read);
-                redraw(&mut me, Dirty::DRAW_APPLY);
+        if let Some(url) = self.source.take().filter(|url| !url.is_empty()) {
+            self.waiting_url = None;
+            match scene::load_url(cx, &url, self.id) {
+                // Another control holds the scene of this url: shared at once.
+                Some(read) => self.loaded(read),
+                None => {
+                    self.waiting_url = Some(url);
+                    self.load_state = LoadState3D::Loading;
+                    self.events.push(Event::LoadState(LoadState3D::Loading));
+                }
             }
-        });
-        match scene::load_url(cx, &url, done) {
-            // Another control holds the scene of this url: shared at once.
-            Some(read) => self.loaded(read),
-            None => {
-                self.load_state = LoadState3D::Loading;
-                self.events.push(Event::LoadState(LoadState3D::Loading));
-            }
+        }
+        // Read since (its thread woke this control).
+        if let Some(read) = self.waiting_url.as_deref().and_then(|url| scene::take_url(url, self.id)) {
+            self.waiting_url = None;
+            self.last.stale();
+            self.loaded(read);
         }
     }
 

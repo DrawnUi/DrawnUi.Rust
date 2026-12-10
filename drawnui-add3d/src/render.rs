@@ -602,10 +602,35 @@ fn eye(view_proj: Mat4) -> glam::Vec4 {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
-pub(super) use gl::{Target, draw, start_program};
+use gl::{draw as backend_draw, start_program as backend_start};
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+pub(super) use gl::Target;
 
 #[cfg(target_os = "android")]
-pub(super) use android::{Target, draw, start_program};
+use android::{draw as backend_draw, start_program as backend_start};
+#[cfg(target_os = "android")]
+pub(super) use android::Target;
+
+/// When the first 3D control of the process asked for its programs (`start_program`).
+static FIRST_CONTROL: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Builds the programs ahead (`backend_start`), the first time noting when (for `firstlog`).
+pub(super) fn start_program() {
+    FIRST_CONTROL.get_or_init(std::time::Instant::now);
+    backend_start();
+}
+
+/// Draws one 3D control. With the `firstlog` flag, says once how long after the first 3D control
+/// the first image came (a cold start: programs built, pipelines made, textures read).
+pub(super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    let image = backend_draw(target, gpu, items, style, view_proj, size);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if image.is_some() && debug_flag("firstlog") && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let ms = FIRST_CONTROL.get().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        log!("SkiaModel3D: first 3D image {ms:.0} ms after the first 3D control");
+    }
+    image
+}
 
 #[cfg(target_os = "android")]
 mod vulkan;
@@ -749,7 +774,9 @@ mod android {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(super) use metal::{Target, draw, start_program};
+use metal::{draw as backend_draw, start_program as backend_start};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(super) use metal::Target;
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod gl {

@@ -105,6 +105,8 @@ pub struct SkiaScene3D {
     errors: Vec<(String, String)>,
     /// Models asked for by url and not requested yet: name, url.
     urls: Vec<(String, String)>,
+    /// Models requested and being read: name, url (`scene::take_url`).
+    waiting_urls: Vec<(String, String)>,
     look: super::Look,
     tone: (super::ToneMapping, f32),
     fog: super::Fog,
@@ -172,6 +174,7 @@ impl SkiaScene3D {
             on_tapped: None,
             errors: Vec::new(),
             urls: Vec::new(),
+            waiting_urls: Vec::new(),
             look: super::Look::Lit,
             tone: (super::ToneMapping::None, 1.0),
             fog: super::Fog::None,
@@ -234,19 +237,22 @@ impl SkiaScene3D {
         Some(self.models[o.model].scene.animations.get(o.player.main?.animation)?.name.as_str())
     }
 
-    /// Starts loading the models asked for by url, each shared with every control of that url.
+    /// Starts loading the models asked for by url, each shared with every control of that url, and
+    /// takes the ones read since (their thread woke this control).
     fn load_urls(&mut self, cx: &mut Cx) {
         for (name, url) in std::mem::take(&mut self.urls) {
-            let id = self.id;
-            let model = name.clone();
-            let done: scene::UrlDone = Box::new(move |cx, read| {
-                if let Some(mut me) = cx.find_mut::<SkiaScene3D>(id) {
-                    me.control_mut().add_model(model, read);
-                    redraw(&mut me, Dirty::DRAW);
+            match scene::load_url(cx, &url, self.id) {
+                Some(read) => self.add_model(name, read),
+                None => self.waiting_urls.push((name, url)),
+            }
+        }
+        for (name, url) in std::mem::take(&mut self.waiting_urls) {
+            match scene::take_url(&url, self.id) {
+                Some(read) => {
+                    self.add_model(name, read);
+                    self.last.stale();
                 }
-            });
-            if let Some(read) = scene::load_url(cx, &url, done) {
-                self.add_model(name, read);
+                None => self.waiting_urls.push((name, url)),
             }
         }
     }

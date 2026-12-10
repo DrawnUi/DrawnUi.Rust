@@ -9,6 +9,7 @@ use std::rc::{Rc, Weak};
 
 use glam::{Mat4, Quat, Vec3};
 use drawnui::skia::Data;
+use drawnui::{ControlId, Dirty};
 
 /// An animation playing: its index and seconds into it.
 #[derive(Clone, Copy)]
@@ -75,13 +76,24 @@ thread_local! {
     static SCENES: RefCell<HashMap<(usize, usize), Weak<Scene>>> = RefCell::new(HashMap::new());
 }
 
-/// The scene of these bytes, read once while any control holds it.
-/// What a control does with a scene from a url once it is read (or could not be).
-pub(super) type UrlDone = Box<dyn FnOnce(&mut drawnui::Cx<'_>, Result<Rc<Scene>, String>)>;
+/// A url being read, shared with the thread reading it: the controls waiting (it wakes them) and
+/// the scene once read.
+#[derive(Default)]
+struct Reading {
+    waiting: Vec<ControlId>,
+    read: Option<Result<Scene, String>>,
+}
 
+type Waiting = std::sync::Arc<std::sync::Mutex<Reading>>;
+
+/// Where a url's scene stands.
 enum UrlEntry {
+    /// Fetched or being read; its controls are woken (`Dirty::DRAW_APPLY`) once it is read.
+    Loading(Waiting),
+    /// Read, kept here until each waiting control took it (`take_url`).
+    Ready(Result<Rc<Scene>, String>, Vec<ControlId>),
+    /// Held by controls: shared while any holds it.
     Loaded(Weak<Scene>),
-    Loading(Vec<UrlDone>),
 }
 
 thread_local! {
@@ -89,53 +101,95 @@ thread_local! {
     static URLS: RefCell<HashMap<String, UrlEntry>> = RefCell::new(HashMap::new());
 }
 
-/// The scene of `url`: at once when a control holds it already (`Some`), else `done` runs when it
-/// arrives. Every control asking for a url while it loads waits for the same fetch, and they
-/// share the one copy read from it. A failure is not remembered: the next request fetches again.
-pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, done: UrlDone) -> Option<Result<Rc<Scene>, String>> {
+/// Asks for the scene of `url` for control `me`: at once when a control holds it already
+/// (`Some`), else `me` is woken with `Dirty::DRAW_APPLY` once it is read and takes it with
+/// `take_url` (call it on every props change while waiting). Every control asking for a url while
+/// it loads waits for the same fetch, and they share the one copy read from it. The file is read
+/// on a thread of its own, never on the UI thread (a city's textures take most of a second on a
+/// phone), except in the browser. A failure is not remembered: the next request fetches again.
+pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Option<Result<Rc<Scene>, String>> {
     let fetch = URLS.with_borrow_mut(|urls| {
-        if let Some(UrlEntry::Loaded(scene)) = urls.get(url)
-            && let Some(scene) = scene.upgrade()
-        {
-            return Err(scene);
-        }
         match urls.get_mut(url) {
+            Some(UrlEntry::Loaded(scene)) => {
+                if let Some(scene) = scene.upgrade() {
+                    return Err(scene);
+                }
+            }
             Some(UrlEntry::Loading(waiting)) => {
-                waiting.push(done);
-                Ok(false)
+                waiting.lock().unwrap_or_else(|e| e.into_inner()).waiting.push(me);
+                return Ok(None);
             }
-            _ => {
-                urls.retain(|_, entry| !matches!(entry, UrlEntry::Loaded(scene) if scene.strong_count() == 0));
-                urls.insert(url.to_owned(), UrlEntry::Loading(vec![done]));
-                Ok(true)
+            Some(UrlEntry::Ready(_, waiting)) => {
+                waiting.push(me);
+                return Ok(None);
             }
+            None => {}
         }
+        urls.retain(|_, entry| !matches!(entry, UrlEntry::Loaded(scene) if scene.strong_count() == 0));
+        let waiting: Waiting = std::sync::Arc::new(std::sync::Mutex::new(Reading { waiting: vec![me], read: None }));
+        urls.insert(url.to_owned(), UrlEntry::Loading(waiting.clone()));
+        Ok(Some(waiting))
     });
-    match fetch {
+    let waiting = match fetch {
         Err(scene) => return Some(Ok(scene)),
-        Ok(false) => return None,
-        Ok(true) => {}
-    }
+        Ok(None) => return None,
+        Ok(Some(waiting)) => waiting,
+    };
     let key = url.to_owned();
     cx.fetch_bytes(url, move |cx, bytes| {
-        let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(Rc::new) };
-        let waiting = URLS.with_borrow_mut(|urls| {
-            let waiting = match urls.remove(&key) {
-                Some(UrlEntry::Loading(waiting)) => waiting,
-                _ => Vec::new(),
-            };
-            if let Ok(scene) = &read {
-                urls.insert(key, UrlEntry::Loaded(Rc::downgrade(scene)));
+        let key = key;
+        let waker = cx.waker();
+        let read = move || {
+            let started = std::time::Instant::now();
+            let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes) };
+            if super::render::debug_flag("firstlog") {
+                log!("SkiaModel3D: {key} ({} KB) read in {:.0} ms", bytes.len() / 1024, started.elapsed().as_secs_f32() * 1000.0);
             }
-            waiting
-        });
-        for done in waiting {
-            done(cx, read.clone());
-        }
+            // Handed over and the controls woken under one lock: one that joins later finds it
+            // already there (`take_url` right after `load_url`).
+            let mut reading = waiting.lock().unwrap_or_else(|e| e.into_inner());
+            reading.read = Some(read);
+            for id in &reading.waiting {
+                waker.invalidate(*id, Dirty::DRAW_APPLY);
+            }
+        };
+        // The browser has no threads here: read now.
+        #[cfg(target_os = "emscripten")]
+        read();
+        #[cfg(not(target_os = "emscripten"))]
+        std::thread::spawn(read);
     });
     None
 }
 
+/// The scene of `url` once read, for a control waiting for it (`load_url`): `Some` once, then it
+/// is shared as any loaded scene.
+pub(super) fn take_url(url: &str, me: ControlId) -> Option<Result<Rc<Scene>, String>> {
+    URLS.with_borrow_mut(|urls| {
+        if let Some(UrlEntry::Loading(reading)) = urls.get(url) {
+            let mut reading = reading.lock().unwrap_or_else(|e| e.into_inner());
+            let read = reading.read.take()?;
+            let waiting = std::mem::take(&mut reading.waiting);
+            drop(reading);
+            urls.insert(url.to_owned(), UrlEntry::Ready(read.map(Rc::new), waiting));
+        }
+        let Some(UrlEntry::Ready(read, waiting)) = urls.get_mut(url) else { return None };
+        let at = waiting.iter().position(|id| *id == me)?;
+        waiting.swap_remove(at);
+        let read = read.clone();
+        // ponytail: a waiting control removed before it took the scene keeps it here until the url
+        // is asked for again; a removal hook would let it go at once.
+        if waiting.is_empty() {
+            match &read {
+                Ok(scene) => urls.insert(url.to_owned(), UrlEntry::Loaded(Rc::downgrade(scene))),
+                Err(_) => urls.remove(url),
+            };
+        }
+        Some(read)
+    })
+}
+
+/// The scene of these bytes, read once while any control holds it.
 pub(super) fn shared(bytes: &[u8]) -> Result<Rc<Scene>, String> {
     let key = (bytes.as_ptr() as usize, bytes.len());
     if let Some(scene) = SCENES.with_borrow(|s| s.get(&key).and_then(Weak::upgrade)) {
@@ -342,19 +396,28 @@ impl Scene {
             .collect::<Result<_, _>>()?;
         let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
 
-        let images: Vec<(Vec<u8>, u32, u32)> = gltf
+        let encoded: Vec<Vec<u8>> = gltf
             .images()
-            .map(|image| {
-                let encoded: Vec<u8> = match image.source() {
-                    gltf::image::Source::View { view, .. } => {
-                        let data = &buffers[view.buffer().index()];
-                        data[view.offset()..view.offset() + view.length()].to_vec()
-                    }
-                    gltf::image::Source::Uri { uri, .. } => data_uri(uri).unwrap_or_default(),
-                };
-                decode_image(&encoded).unwrap_or_else(|| (vec![255; 4], 1, 1))
+            .map(|image| match image.source() {
+                gltf::image::Source::View { view, .. } => {
+                    let data = &buffers[view.buffer().index()];
+                    data[view.offset()..view.offset() + view.length()].to_vec()
+                }
+                gltf::image::Source::Uri { uri, .. } => data_uri(uri).unwrap_or_default(),
             })
             .collect();
+        let decode = |encoded: &Vec<u8>| decode_image(encoded).unwrap_or_else(|| (vec![255; 4], 1, 1));
+        // The textures are decoded side by side (most of a big file's read time), except in the
+        // browser, which has no threads here.
+        #[cfg(target_os = "emscripten")]
+        let images: Vec<(Vec<u8>, u32, u32)> = encoded.iter().map(decode).collect();
+        #[cfg(not(target_os = "emscripten"))]
+        let images: Vec<(Vec<u8>, u32, u32)> = std::thread::scope(|scope| {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(encoded.len().max(1));
+            let chunk = encoded.len().div_ceil(workers).max(1);
+            let parts: Vec<_> = encoded.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(decode).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
+        });
 
         let materials = gltf
             .materials()
