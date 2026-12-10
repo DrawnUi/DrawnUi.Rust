@@ -686,7 +686,7 @@ impl GpuTimes {
             // Per draw: a pass drawn several times (the chain's levels) sums.
             let total: f64 = self.sums.iter().map(|s| s.1).sum::<f64>() / 120.0 / 1e6;
             let parts: Vec<String> = self.sums.iter().map(|s| format!("{} {:.2}", s.0, s.1 / 120.0 / 1e6)).collect();
-            eprintln!("SkiaModel3D gpu ms per draw: {} | total {total:.2}", parts.join(" | "));
+            log!("SkiaModel3D gpu ms per draw: {} | total {total:.2}", parts.join(" | "));
             *self = Self::default();
         }
     }
@@ -1163,7 +1163,7 @@ mod gl {
             });
             let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, motion };
             if !complete {
-                eprintln!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
+                log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
                 free_post(post);
                 return None;
@@ -1344,7 +1344,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         $( $name: {
                             let at = gpu.gl_proc_address(stringify!($name));
                             if at.is_null() {
-                                eprintln!("SkiaModel3D: no GL function {}", stringify!($name));
+                                log!("SkiaModel3D: no GL function {}", stringify!($name));
                                 return None;
                             }
                             // SAFETY: the context's own function of that name, with the GL signature.
@@ -1535,7 +1535,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn load_timer(gpu: &Gpu) {
         let at = gpu.gl_proc_address("glFinish");
         let timer = (super::gpu_times_on() && !at.is_null()).then(|| {
-            eprintln!("SkiaModel3D gpu times: each pass between glFinish calls (slower frames while on)");
+            log!("SkiaModel3D gpu times: each pass between glFinish calls (slower frames while on)");
             Timer {
                 // SAFETY: the context's glFinish.
                 finish: unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn()>(at) },
@@ -1905,7 +1905,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// Logs a shader that did not compile.
     fn check(s: u32) -> u32 {
         if let Some(log) = failed(s) {
-            eprintln!("SkiaModel3D shader: {log}");
+            log!("SkiaModel3D shader: {log}");
         }
         s
     }
@@ -2035,7 +2035,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         if images as u32 > fit {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("SkiaModel3D: a shader slot reads {images} images; {fit} fit with OpenGL (iMaterialImage takes one), the others read nothing");
+                log!("SkiaModel3D: a shader slot reads {images} images; {fit} fit with OpenGL (iMaterialImage takes one), the others read nothing");
             }
         }
         (images as u32).min(fit)
@@ -2264,7 +2264,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
             if ok == 0 {
-                eprintln!("SkiaModel3D: the shader program did not link");
+                log!("SkiaModel3D: the shader program did not link");
             }
             (program, uniforms(program))
         }
@@ -2383,7 +2383,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
             if let Some(log) = failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
-                eprintln!("SkiaModel3D SkSL: {log}");
+                log!("SkiaModel3D SkSL: {log}");
                 return Err(log);
             }
             Ok(slot_finish(program, &decls, slots))
@@ -2530,7 +2530,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             };
             let program = built.map(|p| slot_finish(p, &b.decls, &slots));
             if let Err(log) = &program {
-                eprintln!("SkiaModel3D SkSL: {log}");
+                log!("SkiaModel3D SkSL: {log}");
             }
             context.slotted.insert(slots, program);
         }

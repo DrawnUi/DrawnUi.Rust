@@ -799,11 +799,13 @@ pub trait Scene3DBuild: Sized {
     /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
     fn lod(self, on: bool) -> Self;
 
-    /// Pixels per point the 3D frame is drawn at (`None`, the default: the device density, every
-    /// pixel of the screen), as three.js's `setPixelRatio`: the frame and its glow and blur passes
+    /// Pixels per point the 3D frame is drawn at (`None`, the default: every pixel the control
+    /// covers on screen), as three.js's `setPixelRatio`: the frame and its glow and blur passes
     /// are drawn at the control's size in points times the ratio, then scaled to the control with
-    /// a bilinear filter. Below the density it draws fewer pixels, the main cost of 3D on phones:
-    /// cap it as three.js apps do, `Some(density.min(1.5))`.
+    /// a bilinear filter. Fewer pixels are the main saving of 3D on phones: cap it as three.js apps
+    /// do, `Some(density.min(1.5))`. The ratio counts the control's own points, before any scale
+    /// of its parents: inside a parent drawn at a third of its size on a 3x screen, `None` draws
+    /// about one pixel per point and 2.0 four times the pixels that show.
     fn pixel_ratio(self, ratio: Option<f32>) -> Self;
 
     /// Objects added get a blob shadow (off by default): see `Scene3DSet::set_blob_shadow`.

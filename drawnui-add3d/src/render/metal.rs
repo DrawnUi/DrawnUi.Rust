@@ -827,7 +827,7 @@ impl Pipelines {
         let on = velocity;
         // SAFETY: one bool at index 0, as the shader declares it.
         unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&on).cast(), MTLDataType::Bool, 0) };
-        let fs = self.library.newFunctionWithName_constantValues_error(&NSString::from_str("fs"), &constants).map_err(|e| eprintln!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()?;
+        let fs = self.library.newFunctionWithName_constantValues_error(&NSString::from_str("fs"), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()?;
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&self.vs));
@@ -862,7 +862,7 @@ impl Pipelines {
             d.setRasterSampleCount(if pick || shadow { 1 } else { samples });
             device
                 .newRenderPipelineStateWithDescriptor_error(&d)
-                .map_err(|e| eprintln!("SkiaModel3D pipeline: {}", e.localizedDescription()))
+                .map_err(|e| log!("SkiaModel3D pipeline: {}", e.localizedDescription()))
                 .ok()
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
@@ -888,7 +888,7 @@ impl Pipelines {
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
-        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| eprintln!("SkiaModel3D shader: {e}")).ok()?;
+        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| log!("SkiaModel3D shader: {e}")).ok()?;
         Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()) })
     }
 
@@ -932,7 +932,7 @@ impl Program {
             color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
-            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
+            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
         })();
         made_ones.borrow_mut().insert((samples, hdr, velocity), made.clone());
         made
@@ -1037,7 +1037,7 @@ fn worker() -> &'static Worker {
                 let built = match Pipelines::new(&job.device, &job.source) {
                     Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
                     Err(log) => {
-                        eprintln!("SkiaModel3D SkSL: {log}");
+                        log!("SkiaModel3D SkSL: {log}");
                         Err(log)
                     }
                 };
@@ -2708,7 +2708,7 @@ impl Post {
 
 impl PostProgram {
     fn new(device: &Device, vs_src: &str, fs_src: &str, uniforms: &'static [PostUniform], textures: &'static [PostTexture]) -> Option<PostProgram> {
-        let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| eprintln!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
+        let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| log!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
         let (vs_lib, fs_lib) = (library(vs_src)?, library(fs_src)?);
         // Both stages are called `main_`: naga names every entry point that way.
         let name = NSString::from_str("main_");
@@ -2732,7 +2732,7 @@ impl PostProgram {
             // SAFETY: index 0 always exists.
             unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
             d.setRasterSampleCount(1);
-            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| eprintln!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
+            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
         })();
         self.pipelines.borrow_mut().insert(key, made.clone());
         made

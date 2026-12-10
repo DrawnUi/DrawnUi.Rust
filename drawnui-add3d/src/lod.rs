@@ -142,7 +142,7 @@ impl Shared {
         // How long a model's levels took: `DRAWNUI_3D_DEBUG=lodlog` (Android: debug.drawnui.3d).
         if !more && crate::render::debug_flag("lodlog") {
             let made: usize = self.levels.iter().flatten().filter_map(OnceLock::get).map(Vec::len).sum();
-            eprintln!("SkiaModel3D: {made} levels of detail ready in {:.0} ms", self.started.elapsed().as_secs_f32() * 1000.0);
+            log!("SkiaModel3D: {made} levels of detail ready in {:.0} ms", self.started.elapsed().as_secs_f32() * 1000.0);
         }
         more
     }

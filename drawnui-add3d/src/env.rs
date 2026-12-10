@@ -144,7 +144,7 @@ impl EnvironmentImage {
 
 fn log_ready(data: &EnvData, ms: f32) {
     let (w, h, _) = &data.levels[0];
-    eprintln!("SkiaModel3D: environment {w}x{h} ready in {ms:.0} ms");
+    log!("SkiaModel3D: environment {w}x{h} ready in {ms:.0} ms");
 }
 
 fn finish(shared: &Shared, done: Result<EnvData, String>) {
@@ -155,7 +155,7 @@ fn finish(shared: &Shared, done: Result<EnvData, String>) {
     };
     match done {
         Ok(data) => *state = State::Ready(Arc::new(data)),
-        Err(why) => eprintln!("SkiaModel3D: the environment could not be read: {why}"),
+        Err(why) => log!("SkiaModel3D: the environment could not be read: {why}"),
     }
     drop(state);
     for (id, waker) in watchers {
