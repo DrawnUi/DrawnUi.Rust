@@ -61,6 +61,8 @@ pub(crate) struct App {
     crowd: Handle<SkiaScene3D>,
     /// How many barrels the Crowd screen shows.
     crowd_count: std::rc::Rc<crowd::Crowd>,
+    /// Large files not in git that are not fetched yet (`assets/<file>.fetch` without its file).
+    missing: Vec<String>,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
@@ -155,6 +157,17 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             )),
             SkiaLayout::new().fill().row(1).children((screen(slots::page(app), 0), screen(lights::page(app), 1), screen(street::page(app), 4), screen(city::page(app), 2), screen(glow::page(app), 3), screen(motion::page(app), 5), screen(studio::page(app), 6), screen(crowd::page(app), 7))),
         )),
+        // Without its model a 3D view stays empty: the files to fetch, said where it shows.
+        SkiaLabel::new(&missing_text(&app.missing))
+            .is_visible(!app.missing.is_empty())
+            .vertical_options(LayoutOptions::End)
+            .horizontal_options(LayoutOptions::Center)
+            .margin((0, 0, 0, 16))
+            .padding((14, 8))
+            .font_size(14)
+            .text_color(Color::WHITE)
+            .background_color(Color::from_rgb(0x8B, 0, 0))
+            .accessibility_role(Aria::ALERT),
         SkiaLabelFps::new()
             .vertical_options(LayoutOptions::End)
             .horizontal_options(LayoutOptions::End)
@@ -176,8 +189,42 @@ impl App {
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
         let n = |key: &str, unset: usize| setting(key).and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
-        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), ..Self::default() }
+        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), missing: missing_assets(), ..Self::default() }
     }
+}
+
+/// The models and panoramas not in git that are not fetched yet: each `assets/<file>.fetch`
+/// whose file is neither beside the program nor in the working folder (where the desktop host
+/// reads app files). Desktop only: Android and the browser are built with them fetched.
+fn missing_assets() -> Vec<String> {
+    static MISSING: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    MISSING
+        .get_or_init(|| {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "emscripten")))]
+            {
+                let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("assets")));
+                let folders: Vec<std::path::PathBuf> = beside.into_iter().chain([std::path::PathBuf::from("assets")]).collect();
+                let mut missing: Vec<String> = folders
+                    .iter()
+                    .filter_map(|dir| std::fs::read_dir(dir).ok())
+                    .flat_map(|dir| dir.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".fetch").map(str::to_owned)))
+                    .filter(|name| !folders.iter().any(|dir| dir.join(name).is_file()))
+                    .collect();
+                missing.sort();
+                missing.dedup();
+                if !missing.is_empty() {
+                    eprintln!("shaders3d: missing {}; fetch them with dev/fetch-assets.sh shaders3d (Windows: dev\\fetch-assets.ps1 -Example shaders3d)", missing.join(", "));
+                }
+                missing
+            }
+            #[cfg(any(target_os = "android", target_os = "ios", target_os = "emscripten"))]
+            Vec::new()
+        })
+        .clone()
+}
+
+fn missing_text(missing: &[String]) -> String {
+    format!("Not fetched yet: {}. Run dev/fetch-assets.sh shaders3d (Windows: dev\\fetch-assets.ps1 -Example shaders3d).", missing.join(", "))
 }
 
 /// A start setting: the environment variable, or on Android the system property
@@ -229,3 +276,30 @@ pub fn run() {
         )
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawnui::testing::Headless;
+
+    /// A model file not fetched yet is said on screen, so an empty 3D view is not mistaken for
+    /// a broken renderer; with every file there nothing shows.
+    #[test]
+    fn missing_files_are_named_on_screen() {
+        for missing in [vec!["barrel.glb".to_owned()], Vec::new()] {
+            let shown = !missing.is_empty();
+            let state = App { missing, ..App::default() };
+            let mut host = Headless::new(Ui::new(state, build), 1100, 860, 1.0);
+            host.ui.set_accessibility_enabled(true);
+            for _ in 0..4 {
+                host.frame_after(16.0);
+            }
+            if let Ok(path) = std::env::var("S3D_TEST_PNG").map(|p| format!("{p}-{shown}.png")) {
+                host.save_png(&path);
+            }
+            let alert = host.ui.accessibility_nodes().into_iter().any(|n| n.label.contains("barrel.glb") && n.label.contains("fetch-assets.sh"));
+            assert_eq!(alert, shown);
+        }
+    }
+}
+

@@ -142,6 +142,10 @@ pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Op
         let read = move || {
             let started = std::time::Instant::now();
             let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes) };
+            // A model that does not come leaves its view empty and quiet: said once per fetch.
+            if let Err(why) = &read {
+                log!("SkiaModel3D: {key} could not be read: {why}");
+            }
             if super::render::debug_flag("firstlog") {
                 log!("SkiaModel3D: {key} ({} KB) read in {:.0} ms", bytes.len() / 1024, started.elapsed().as_secs_f32() * 1000.0);
             }
