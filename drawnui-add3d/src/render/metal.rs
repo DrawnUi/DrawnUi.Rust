@@ -47,6 +47,9 @@ const SHADOW_TEXTURE: usize = 28;
 const SHADOW_SAMPLER: usize = 2;
 /// Where the vertex stage takes the tangents (after the slots' uniform buffer).
 const TANGENTS: usize = 10;
+/// Where the vertex stage takes its objects' rows (`Row` in the shaders), and the floats in one.
+const ROWS: usize = 11;
+const ROW_FLOATS: usize = 40;
 
 /// The WebGL2 shaders in Metal's language. The vertex stage ends by moving GL's depth (-1..1)
 /// into Metal's (0..1), so the projections stay the same for both.
@@ -140,8 +143,20 @@ struct Object {
     float4x4 before;
 };
 
+/// One object of a draw, read by its instance: a draw of one reads one row, an instanced draw one
+/// per object sharing the surface. Its matrix and the one the frame before, its colour, its field
+/// space's place (w: 1 = `before` is worth using).
+struct Row {
+    float4x4 model;
+    float4x4 before;
+    float4 color;
+    float4 field_w;
+};
+
 struct VOut {
     float4 position [[position]];
+    float4 icolor [[flat]];
+    float3 ifield [[flat]];
     float3 nrm;
     float3 pos;
     float2 uv;
@@ -303,6 +318,7 @@ fragment FsOut blob_fs(BlobOut in [[stage_in]]) {
 //DUI_SLOTS
 
 vertex VOut vs(uint vid [[vertex_id]],
+               uint iid [[instance_id]],
                const device packed_float3* positions [[buffer(0)]],
                const device packed_float3* normals [[buffer(1)]],
                const device float2* uvs [[buffer(2)]],
@@ -312,8 +328,13 @@ vertex VOut vs(uint vid [[vertex_id]],
                constant Frame& f [[buffer(6)]],
                constant Object& o [[buffer(7)]],
                constant float4x4* joint_matrices [[buffer(8)]],
-               const device float4* tangents [[buffer(10)]]
+               const device float4* tangents [[buffer(10)]],
+               const device Row* rows [[buffer(11)]]
                DUI_VS_ARGS) {
+    Row r = rows[iid];
+    // The object's field space: the turn all of the draw's objects share, its own place.
+    float4x4 field = o.field;
+    field[3] = float4(r.field_w.xyz, 1.0);
     float3 dui_p = float3(positions[vid]);
 #ifdef DUI_MOVEMENT
     // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
@@ -327,7 +348,7 @@ vertex VOut vs(uint vid [[vertex_id]],
         skin = w.x * joint_matrices[int(j.x)] + w.y * joint_matrices[int(j.y)]
              + w.z * joint_matrices[int(j.z)] + w.w * joint_matrices[int(j.w)];
     }
-    float4x4 m = o.model * skin;
+    float4x4 m = r.model * skin;
     float3x3 m3 = float3x3(m[0].xyz, m[1].xyz, m[2].xyz);
     VOut out;
     out.nrm = m3 * float3(normals[vid]);
@@ -339,7 +360,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     float4 p = f.view_proj * world;
     if (f.pick == 3) {
         // A shadow map: the point in field space, seen from the light (`view_proj` there).
-        p = f.view_proj * (o.field * world);
+        p = f.view_proj * (field * world);
     } else if (f.outline > 0.0) {
         // The outline pass: the back faces pushed out along their smoothed normals, a fixed
         // number of pixels on screen, a little behind.
@@ -354,7 +375,9 @@ vertex VOut vs(uint vid [[vertex_id]],
     // Where the same point was last frame: the node's pose and the camera as they were. A skinned
     // mesh is given the camera move only, as on GL; a node that has just appeared is given none,
     // so it does not smear in from nowhere.
-    float4 was = (o.moved != 0 ? o.before * skin : m) * float4(dui_p, 1.0);
+    float4 was = (r.field_w.w != 0.0 ? r.before * skin : m) * float4(dui_p, 1.0);
+    out.icolor = r.color;
+    out.ifield = r.field_w.xyz;
     float4 b = f.before_vp * was;
     b.z = 0.5 * (b.z + b.w);
     out.before = b;
@@ -389,13 +412,15 @@ fragment FsOut fs(VOut in [[stage_in]],
                    DUI_FS_ARGS) {
     if (f.outline_pass != 0) { return dui_out(f, in, float4(f.outline_color.rgb * f.outline_color.a, f.outline_color.a)); }
     float3 n = normalize(front ? in.nrm : -in.nrm);
-    float3x3 f3 = float3x3(o.field[0].xyz, o.field[1].xyz, o.field[2].xyz);
+    float4x4 field = o.field;
+    field[3] = float4(in.ifield, 1.0);
+    float3x3 f3 = float3x3(field[0].xyz, field[1].xyz, field[2].xyz);
 #ifdef DUI_SLOTS
     // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
     // normal facing the viewer and the direction toward the viewer.
-    float3 dui_ip = (o.field * float4(in.pos, 1.0)).xyz;
+    float3 dui_ip = (field * float4(in.pos, 1.0)).xyz;
     float3 dui_in = normalize(f3 * n);
-    float3 dui_iv = normalize(f.eye.w > 0.5 ? (o.field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : f3 * f.eye.xyz);
+    float3 dui_iv = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : f3 * f.eye.xyz);
     // The normal the app lights' shadows are read along (`lightShadow`), as the GL path's.
     DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm));
 #endif
@@ -404,7 +429,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float4 dui_c = dui.dui_color(in.uv * f.shader_size);
     float4 c = float4(pow(dui_c.rgb / max(dui_c.a, 1e-5), float3(2.2)), dui_c.a);
 #else
-    float4 c = o.color;
+    float4 c = in.icolor;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (o.textured != 0) { float4 t = image.sample(smp, in.uv); c *= float4(pow(t.rgb, float3(2.2)), t.a); }
 #endif
@@ -434,14 +459,14 @@ fragment FsOut fs(VOut in [[stage_in]],
 #endif
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
-    if (f.shadow_light.z > 0) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (o.field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
+    if (f.shadow_light.z > 0) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
 #ifdef DUI_LIGHTS
     // The app's lights (lights::LIGHTS_SKSL), in their own space.
-    float3 dui_fp = (o.field * float4(in.pos, 1.0)).xyz;
+    float3 dui_fp = (field * float4(in.pos, 1.0)).xyz;
     float3 dui_fn = normalize(f3 * n);
-    float3 dui_eye = normalize(f.eye.w > 0.5 ? (o.field * float4(f.eye.xyz, 1.0)).xyz - dui_fp : f3 * f.eye.xyz);
+    float3 dui_eye = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_fp : f3 * f.eye.xyz);
     if (f.look == 2) lit = c.rgb;
     else if (f.look == 1) lit = dui.lightToon(dui_fp, dui_fn, c.rgb);
     else {
@@ -1095,6 +1120,9 @@ struct Primitive {
     vertices: [Buffer; 7],
     indices: Buffer,
     count: usize,
+    /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
+    /// the first time a level other than the full one is drawn.
+    lods: std::cell::OnceCell<Option<(Buffer, Vec<(usize, usize)>)>>,
 }
 
 /// One model on the GPU: per mesh its primitives; its textures.
@@ -1456,7 +1484,7 @@ impl Context {
                             buffer(device, bytes(&outline))?,
                             buffer(device, &tangents)?,
                         ];
-                        Some(Primitive { vertices, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len() })
+                        Some(Primitive { vertices, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
                     })
                     .collect()
             })
@@ -1655,6 +1683,27 @@ fn bind_slots<'a>(
     }
 }
 
+/// A slot program's uniforms alone (`bind_slots` binds its children too), for a surface whose
+/// values differ from the frame's.
+fn bind_uniforms(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, context: &Context, program: &SlotProgram, uniforms: &[u8]) {
+    // ponytail: a uniform block over 4 KB makes a buffer per surface; a ring buffer if that shows.
+    let big = (uniforms.len() > MAX_SET_BYTES).then(|| buffer(context.device(), uniforms)).flatten();
+    let Some(ptr) = NonNull::new(uniforms.as_ptr() as *mut c_void) else { return };
+    // SAFETY: `uniforms` lives through the calls, which copy it; the indices are `slot_sources`'.
+    unsafe {
+        match &big {
+            Some(b) => encoder.setFragmentBuffer_offset_atIndex(Some(b), 0, FRAGMENT_SLOT_UNIFORMS),
+            None => encoder.setFragmentBytes_length_atIndex(ptr, uniforms.len(), FRAGMENT_SLOT_UNIFORMS),
+        }
+        if program.layout.vertex {
+            match &big {
+                Some(b) => encoder.setVertexBuffer_offset_atIndex(Some(b), 0, VERTEX_SLOT_UNIFORMS),
+                None => encoder.setVertexBytes_length_atIndex(ptr, uniforms.len(), VERTEX_SLOT_UNIFORMS),
+            }
+        }
+    }
+}
+
 /// A post pass's uniform block, whose size the translated shader decides rather than a Rust type.
 fn set_fragment_bytes(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, bytes: &[u8], index: usize) {
     let Some(ptr) = NonNull::new(bytes.as_ptr() as *mut c_void) else { return };
@@ -1687,6 +1736,31 @@ fn pick_target(device: &Device) -> Option<(Texture, Texture, Buffer)> {
 }
 
 /// What every pass of a draw shares: the frame's objects, their programs and what those read.
+/// What the surfaces drawn in one instanced call share (Vulkan's `InstanceKey`): the program, the
+/// model's surface, what a slot or the material reads, the field space's turn.
+#[derive(Hash, PartialEq, Eq)]
+struct InstanceKey {
+    program: usize,
+    model: usize,
+    mesh: usize,
+    prim: usize,
+    cut: u32,
+    rough: u32,
+    image: usize,
+    color: [u32; 4],
+    mouse: [u32; 4],
+    field: [u32; 12],
+}
+
+/// A surface's row (`Row` in the shaders): its matrix, its matrix the frame before, its colour, its
+/// field space's place and whether `before` is worth using.
+fn row(out: &mut Vec<f32>, model: Mat4, before: Option<Mat4>, color: [f32; 4], field: Mat4) {
+    out.extend_from_slice(&model.to_cols_array());
+    out.extend_from_slice(&before.unwrap_or(model).to_cols_array());
+    out.extend_from_slice(&color);
+    out.extend_from_slice(&field.w_axis.truncate().extend(before.is_some() as i32 as f32).to_array());
+}
+
 struct Pass<'a> {
     context: &'a Context,
     items: &'a [Item<'a>],
@@ -1709,11 +1783,44 @@ struct Pass<'a> {
     waiting: Vec<bool>,
     /// The shadow maps the frame reads (0 = no shadows).
     casting: i32,
+    /// Per item: drawn whatever the frustum (snow and rain, slots that move vertices, `nocull`).
+    kept: Vec<bool>,
+    /// Levels of detail on, and the frame's camera they are measured with (view-projection, pixels).
+    lod: (bool, Mat4, ISize),
+    /// More lights than a surface takes: each surface lit by the ones that light it most.
+    many: bool,
+    casters: &'a [super::Caster],
+    picks: RefCell<super::LightPicks>,
 }
 
 impl<'a> Pass<'a> {
     fn uniforms_of(&self, program: &SlotProgram) -> &[u8] {
         self.uniform_bytes.iter().find(|(at, _)| std::ptr::eq(*at, program)).map_or(&[][..], |(_, v)| v.as_slice())
+    }
+
+    /// The indices surface `prim` of mesh `mesh` on `item`'s node `node` draws with at its level of
+    /// detail (`lod_level`): the buffer, its first index and count.
+    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, shadow: bool) -> (&'p Buffer, usize, usize) {
+        let (on, vp, size) = self.lod;
+        let level = super::lod_level(on, item, node, mesh, prim, (vp, size), shadow) as usize;
+        let levels = item.scene.lods.of(mesh, prim);
+        if level == 0 || level > levels.len() {
+            return (&gpu_p.indices, 0, gpu_p.count);
+        }
+        let made = gpu_p.lods.get_or_init(|| {
+            let all: Vec<u32> = levels.iter().flat_map(|l| l.indices.iter().copied()).collect();
+            let mut ranges = Vec::with_capacity(levels.len());
+            let mut first = 0;
+            for l in levels {
+                ranges.push((first, l.indices.len()));
+                first += l.indices.len();
+            }
+            buffer(self.context.device(), bytes(&all)).map(|b| (b, ranges))
+        });
+        match made {
+            Some((b, ranges)) => (b, ranges[level - 1].0, ranges[level - 1].1),
+            None => (&gpu_p.indices, 0, gpu_p.count),
+        }
     }
 
     /// The image the app gave for a child, or transparent black where it gave none, which is what
@@ -1743,6 +1850,7 @@ impl<'a> Pass<'a> {
         encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
         let identity = Mat4::IDENTITY.to_cols_array();
         let mut joints = vec![identity; MAX_JOINTS];
+        let planes = super::frustum(vp);
         // SAFETY: the bound objects outlive the encoder; indices match the shaders.
         unsafe {
             encoder.setFragmentSamplerState_atIndex(Some(&context.sampler), 0);
@@ -1780,6 +1888,72 @@ impl<'a> Pass<'a> {
             frame.outline_pass = outline_pass as i32;
             set_bytes(encoder, frame, 6, false);
             set_bytes(encoder, frame, 0, true);
+            // As Vulkan: unskinned opaque surfaces sharing all but place and colour, in the frame
+            // or a shadow map, drawn in one call by the first of them (`lead`, its rows); the
+            // others (`follows`) are not drawn on their own. A pick numbers each surface; many
+            // lights pick per surface.
+            let mut lead: HashMap<(usize, usize, usize), Vec<f32>> = HashMap::new();
+            let mut follows: std::collections::HashSet<(usize, usize, usize)> = std::collections::HashSet::new();
+            if matches!(pick, 0 | 3) && !self.many && !outline_pass && !pass_blend && !super::debug_flag("noinst") {
+                let mut groups: HashMap<InstanceKey, (usize, usize, usize)> = HashMap::new();
+                for (n, (item, gpu_model)) in self.items.iter().zip(self.models).enumerate() {
+                    if self.waiting.get(n).copied().unwrap_or(false) || (pick == 3 && !item.casts) {
+                        continue;
+                    }
+                    let scene = item.scene;
+                    for (i, node) in scene.nodes.iter().enumerate() {
+                        let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
+                        if node.skin.is_some() || item.hidden.get(i).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
+                            if gpu_p.is_none() {
+                                continue;
+                            }
+                            let material = p.material.and_then(|i| scene.materials.get(i));
+                            let changed = p.material.and_then(|i| item.materials.get(i));
+                            let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
+                            let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                            if changed.is_some_and(|c| c.hidden) || blend {
+                                continue;
+                            }
+                            if !self.kept[n] && !super::may_show(&planes, item, i, m, pi, pick == 3) {
+                                continue;
+                            }
+                            let color = color_of(changed, material);
+                            let reads_own = program.is_some_and(|p| p.layout.children.last().is_some_and(|c| c == "iMaterialImage"));
+                            let key = InstanceKey {
+                                program: program.map_or(0, |p| p as *const SlotProgram as usize),
+                                model: Rc::as_ptr(gpu_model) as usize,
+                                mesh: m,
+                                prim: pi,
+                                cut: cut.to_bits(),
+                                rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
+                                image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
+                                // `iMaterialImage` is made from the colour: there it is shared too.
+                                color: if reads_own { color.map(f32::to_bits) } else { [0; 4] },
+                                mouse: item.mouse.map(f32::to_bits),
+                                field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
+                            };
+                            let before = item.before.and_then(|b| b.get(i)).copied();
+                            match groups.get(&key) {
+                                Some(first) => {
+                                    if let Some(rows) = lead.get_mut(first) {
+                                        row(rows, item.pose[i], before, color, item.field);
+                                    }
+                                    follows.insert((n, i, pi));
+                                }
+                                None => {
+                                    let mut rows = Vec::new();
+                                    row(&mut rows, item.pose[i], before, color, item.field);
+                                    groups.insert(key, (n, i, pi));
+                                    lead.insert((n, i, pi), rows);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // The first surface of the pass puts its program in use.
             let mut current: Option<*const SlotProgram> = None;
             let mut started = false;
@@ -1819,6 +1993,9 @@ impl<'a> Pass<'a> {
                         // An alpha slot makes the surface see-through: it draws with the blended ones.
                         let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                            continue;
+                        }
+                        if (!self.kept[n] && !super::may_show(&planes, item, i, m, pi, pick == 3)) || follows.contains(&(n, i, pi)) {
                             continue;
                         }
                         if let Some(skin) = skin.filter(|_| !posed) {
@@ -1904,6 +2081,23 @@ impl<'a> Pass<'a> {
                         encoder.setCullMode(cull);
                         set_bytes(encoder, &object, 7, false);
                         set_bytes(encoder, &object, 1, true);
+                        if self.many && pick == 0 {
+                            // As GL: this surface's lights, and where the shadow casters are among them.
+                            let values = self.picks.borrow_mut().surface(style.shaders.lights, self.casters, item, item.pose[i], scene.sphere(m, pi));
+                            if let Some(program) = program {
+                                let mut bytes = self.uniforms_of(program).to_vec();
+                                for (name, v) in &values.uniforms {
+                                    for b in program.layout.bindings.iter().filter(|b| b.name == *name) {
+                                        write_binding(&mut bytes, b, v);
+                                    }
+                                }
+                                bind_uniforms(encoder, context, program, &bytes);
+                            }
+                            for (k, l) in values.shadow_light.iter().take(2).enumerate() {
+                                frame.shadow_light[k] = *l;
+                            }
+                            set_bytes(encoder, frame, 0, true);
+                        }
                         // SAFETY: as above; the index buffer holds `count` u32 indices.
                         unsafe {
                             for (index, b) in gpu_p.vertices.iter().enumerate() {
@@ -1917,7 +2111,25 @@ impl<'a> Pass<'a> {
                             if reads_own {
                                 encoder.setFragmentTexture_atIndex(Some(own), program.map_or(0, |p| p.layout.children.len()));
                             }
-                            encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(MTLPrimitiveType::Triangle, gpu_p.count, MTLIndexType::UInt32, &gpu_p.indices, 0);
+                            // Its objects' rows: the group it leads, else its own.
+                            let mut one = Vec::new();
+                            let rows = match lead.get(&(n, i, pi)) {
+                                Some(rows) => rows,
+                                None => {
+                                    row(&mut one, model, before, color, item.field);
+                                    &one
+                                }
+                            };
+                            let row_bytes = bytes(rows);
+                            // ponytail: a group over 4 KB of rows makes a buffer per draw; a ring buffer if that shows.
+                            let big = (row_bytes.len() > MAX_SET_BYTES).then(|| buffer(context.device(), row_bytes)).flatten();
+                            match (&big, NonNull::new(row_bytes.as_ptr() as *mut c_void)) {
+                                (Some(b), _) => encoder.setVertexBuffer_offset_atIndex(Some(b), 0, ROWS),
+                                (None, Some(ptr)) => encoder.setVertexBytes_length_atIndex(ptr, row_bytes.len(), ROWS),
+                                (None, None) => {}
+                            }
+                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, pick == 3);
+                            encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle, count, MTLIndexType::UInt32, indices, first * 4, rows.len() / ROW_FLOATS);
                         }
                     }
                 }
@@ -2083,7 +2295,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let image_size = style.shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(style.shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
         let uniform_bytes: Vec<(*const SlotProgram, Vec<u8>)> =
             base.into_iter().chain(programs.iter().filter_map(|p| p.0)).map(|p| (p as *const SlotProgram, p.uniforms(&style.shaders, image_size))).collect();
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, velocity, waiting, casting: casting as i32 };
+        // As GL: surfaces outside a pass's frustum are not drawn, but for objects whose slots move
+        // vertices (their bounds at rest do not hold) and snow or rain.
+        let moving = |s: &Slots| s.get(Slot::Movement).is_some();
+        let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(&slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
+        let lod = (style.lod && !super::debug_flag("nolod"), view_proj, size);
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, velocity, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default() };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
