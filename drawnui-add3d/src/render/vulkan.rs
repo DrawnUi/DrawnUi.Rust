@@ -128,12 +128,21 @@ struct Model {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pass {
     Main(u32, u8),
+    /// As `Main`, the depth pre-pass: depth only, no fragment stage (see `prepass`).
+    Depth(u32, u8),
     Shadow,
     Ground(u32, u8),
     /// As `Ground`, drawn under what is there (the environment under a mirror floor's reflection).
     Under(u32, u8),
     Pick,
     Post(bool),
+}
+
+/// The frame's opaque surfaces write their depth first, then each pixel is lit once: a tiled phone
+/// GPU otherwise lights every surface behind the nearest one (City on a Mali-G57: 12 fps without,
+/// 36 with). The `noprepass` debug flag turns it off (measurement).
+fn prepass() -> bool {
+    !super::debug_flag("noprepass")
 }
 
 /// A program on the device: its two shaders, its uniform blocks and textures (`vk_glsl`), the layout
@@ -202,6 +211,11 @@ impl Program {
                     program.pipeline(dev, Pass::Main(samples.as_raw(), 0), blend, cull);
                 }
             }
+            if prepass() {
+                for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
+                    program.pipeline(dev, Pass::Depth(samples.as_raw(), 0), false, cull);
+                }
+            }
         }
         if !ground {
             for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
@@ -255,6 +269,7 @@ impl Program {
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.modules[0]).name(entry),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(self.modules[1]).name(entry),
         ];
+        let depth_only = matches!(pass, Pass::Depth(..));
         let ground = matches!(pass, Pass::Ground(..) | Pass::Under(..));
         let under = matches!(pass, Pass::Under(..));
         // A bloom pass: a triangle made from the vertex index, over the whole frame, no depth.
@@ -283,12 +298,12 @@ impl Program {
             .depth_bias_slope_factor(1.5)
             .line_width(1.0);
         let samples = match pass {
-            Pass::Main(s, _) | Pass::Ground(s, _) | Pass::Under(s, _) => vk::SampleCountFlags::from_raw(s),
+            Pass::Main(s, _) | Pass::Depth(s, _) | Pass::Ground(s, _) | Pass::Under(s, _) => vk::SampleCountFlags::from_raw(s),
             Pass::Shadow | Pass::Pick | Pass::Post(_) => vk::SampleCountFlags::TYPE_1,
         };
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
         // Under what is drawn: everywhere the reflection leaves uncovered, whatever its depth.
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(!post && !under).depth_write_enable(!blend && !post).depth_compare_op(vk::CompareOp::LESS);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(!post && !under).depth_write_enable(!blend && !post).depth_compare_op(if matches!(pass, Pass::Main(..)) && prepass() { vk::CompareOp::LESS_OR_EQUAL } else { vk::CompareOp::LESS });
         let attachment = [vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(blend)
             .src_color_blend_factor(if under { vk::BlendFactor::ONE_MINUS_DST_ALPHA } else { vk::BlendFactor::ONE })
@@ -297,13 +312,13 @@ impl Program {
             .src_alpha_blend_factor(if under { vk::BlendFactor::ONE_MINUS_DST_ALPHA } else { vk::BlendFactor::ONE })
             .dst_alpha_blend_factor(if under { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA })
             .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            .color_write_mask(if depth_only { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::RGBA })];
         // Motion blur's frame: the velocity target blends as the color (a blended surface writes
         // none: 0 with alpha 0).
         let two = [attachment[0], attachment[0]];
         let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(match pass {
             Pass::Shadow => &[],
-            Pass::Main(_, 2 | 3) | Pass::Ground(_, 2 | 3) | Pass::Under(_, 2 | 3) => &two,
+            Pass::Main(_, 2 | 3) | Pass::Depth(_, 2 | 3) | Pass::Ground(_, 2 | 3) | Pass::Under(_, 2 | 3) => &two,
             _ => &attachment,
         });
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -312,16 +327,16 @@ impl Program {
             Pass::Shadow => dev.shadow_pass,
             Pass::Pick => dev.pick_pass,
             Pass::Post(level) => dev.post_passes[if level { 0 } else { 1 }],
-            Pass::Main(_, 2) | Pass::Ground(_, 2) | Pass::Under(_, 2) => dev.motion_passes[pass_index(samples)],
-            Pass::Main(_, 3) | Pass::Ground(_, 3) | Pass::Under(_, 3) => dev.both_passes[pass_index(samples)],
-            Pass::Main(_, 1) | Pass::Ground(_, 1) | Pass::Under(_, 1) => dev.hdr_passes[pass_index(samples)],
+            Pass::Main(_, 2) | Pass::Depth(_, 2) | Pass::Ground(_, 2) | Pass::Under(_, 2) => dev.motion_passes[pass_index(samples)],
+            Pass::Main(_, 3) | Pass::Depth(_, 3) | Pass::Ground(_, 3) | Pass::Under(_, 3) => dev.both_passes[pass_index(samples)],
+            Pass::Main(_, 1) | Pass::Depth(_, 1) | Pass::Ground(_, 1) | Pass::Under(_, 1) => dev.hdr_passes[pass_index(samples)],
             _ => dev.passes[pass_index(samples)],
         };
         if render_pass == vk::RenderPass::null() {
             return None;
         }
         let info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(if depth_only { &stages[..1] } else { &stages })
             .vertex_input_state(&input)
             .input_assembly_state(&assembly)
             .viewport_state(&viewport)
@@ -1125,6 +1140,11 @@ impl Context {
                     self.plain.pipeline(dev, Pass::Main(samples.as_raw(), 1), blend, cull);
                 }
             }
+            if prepass() {
+                for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
+                    self.plain.pipeline(dev, Pass::Depth(samples.as_raw(), 1), false, cull);
+                }
+            }
             self.ground.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
             self.blob.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
         }
@@ -1918,6 +1938,7 @@ struct Render {
 }
 
 /// One surface drawn: its program, pipeline state, uniform offsets, textures and buffers.
+#[derive(Clone)]
 struct Draw<'a> {
     program: Rc<Program>,
     /// The shadow map it draws into (`None` = the frame or a pick).
@@ -1938,6 +1959,10 @@ struct Draw<'a> {
     instances: (u32, u32),
     /// The indices it draws (its level of detail's): buffer, first index, count.
     indices: (vk::Buffer, u32, u32),
+    /// A cut surface (its fragments can be discarded): no depth pre-pass.
+    cut: bool,
+    /// A depth pre-pass draw: the draw it repeats (its texture set).
+    twin: Option<usize>,
 }
 
 /// One bloom pass: its program, what it draws into (a half-float level, or the control's image),
@@ -1988,15 +2013,20 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
     };
     let mut sets: Vec<vk::DescriptorSet> = Vec::with_capacity(draws.len());
     for (k, d) in draws.iter().enumerate() {
-        if d.program.textures.is_empty() {
+        if d.program.textures.is_empty() || d.twin.is_some() {
             sets.push(vk::DescriptorSet::null());
             continue;
         }
-        if k > 0 && Rc::ptr_eq(&draws[k - 1].program, &d.program) && same(&draws[k - 1].textures, &d.textures) {
+        if k > 0 && draws[k - 1].twin.is_none() && Rc::ptr_eq(&draws[k - 1].program, &d.program) && same(&draws[k - 1].textures, &d.textures) {
             sets.push(sets[k - 1]);
             continue;
         }
         sets.push(texture_set_for(context, index, &d.program, &d.textures, images)?);
+    }
+    for (k, d) in draws.iter().enumerate() {
+        if let Some(t) = d.twin {
+            sets[k] = sets[t];
+        }
     }
     let post_sets: Vec<vk::DescriptorSet> = post.iter().map(|d| texture_set_for(context, index, &d.program, &d.textures, images)).collect::<Option<_>>()?;
     let c = &*context;
@@ -2410,6 +2440,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let camera_before = style.before.map(|b| mirror.filter(|_| render.mirror).map_or(b, |m| b * m.0.matrix));
             // Surfaces of several objects drawn in one call: per shared key its draw and rows.
             let mut groups: HashMap<InstanceKey, (usize, Vec<f32>)> = HashMap::new();
+            let first = draws.len();
             for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
                 // Snow and rain are never picked: a tap goes through them.
                 if waiting[n] || (matches!(render.pick, 1 | 2) && item.key == crate::PARTICLES) || (render.pick == 3 && !item.casts) {
@@ -2620,12 +2651,24 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             row(&mut data);
                             groups.insert(g, (draws.len(), data));
                         }
-                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices });
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices, cut: cut > 0.0, twin: None });
                     }
                 }
             }
             for (d, data) in groups.into_values() {
                 draws[d].instances = (push(&mut staging, bytes(&data), 16), (data.len() / 36) as u32);
+            }
+            // The depth pre-pass: the frame's opaque surfaces again, before them, depth only (the
+            // same uniforms and rows).
+            if prepass() && !render.mirror && !render.outline && !render.blend && render.pick == 0 && render.map.is_none() {
+                let depth: Vec<Draw> = draws[first..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| matches!(d.pass, Pass::Main(..)) && !d.cut)
+                    .map(|(k, d)| Draw { pass: if let Pass::Main(s, f) = d.pass { Pass::Depth(s, f) } else { d.pass }, twin: Some(first + k), ..d.clone() })
+                    .collect();
+                let n = depth.len();
+                draws.splice(first..first, depth.into_iter().map(|d| Draw { twin: d.twin.map(|t| t + n), ..d }));
             }
             if render.mirror {
                 mirror_end = draws.len();
@@ -2650,7 +2693,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
         }
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty()) {
@@ -2662,7 +2705,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let offsets = push_blocks(&mut staging, &v, no_joints, align_to);
             let corners = push(&mut staging, bytes(&b.strip), 16);
             let start = images.len();
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0) });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -2681,7 +2724,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.env_sampler));
             }
             let pass = if mirror_end > 0 { Pass::Under(samples.as_raw(), kind) } else { Pass::Ground(samples.as_raw(), kind) };
-            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
+            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).
