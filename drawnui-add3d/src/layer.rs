@@ -221,14 +221,8 @@ impl SkiaScene3D {
     /// clear since leaves it stale; it is then made again), so a frame that moves thousands of
     /// objects by name does not search the list for each.
     fn place(&self, name: &str) -> Option<usize> {
-        let at = |places: &std::collections::HashMap<String, usize>| places.get(name).copied().filter(|&i| self.objects.get(i).is_some_and(|o| o.name == name));
-        if let Some(i) = at(&self.places.borrow()) {
-            return Some(i);
-        }
-        // ponytail: an unknown name rebuilds the places each time (a search, as before).
-        let mut places = self.places.borrow_mut();
-        *places = self.objects.iter().enumerate().map(|(i, o)| (o.name.clone(), i)).collect();
-        at(&places)
+        // `add`, `remove` and `clear` keep the places in step with `objects`.
+        self.places.borrow().get(name).copied()
     }
 
     /// The main animation of an object, by name.
@@ -1253,12 +1247,17 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         let before = layer.objects.len();
         layer.objects.retain(|o| o.name != name);
         let removed = layer.objects.len() != before;
+        if removed {
+            *layer.places.get_mut() = layer.objects.iter().enumerate().map(|(i, o)| (o.name.clone(), i)).collect();
+        }
         redraw(self, Dirty::DRAW_APPLY);
         removed
     }
 
     fn clear(&mut self) {
-        self.control_mut().objects.clear();
+        let layer = self.control_mut();
+        layer.objects.clear();
+        layer.places.get_mut().clear();
         redraw(self, Dirty::DRAW_APPLY);
     }
 
@@ -1496,5 +1495,34 @@ mod tests {
         assert_eq!(kinds(&mut host, app), (Q::Off, Q::Off, vec![false, false]));
         assert_eq!(kinds(&mut host, own).0, Q::Blob, "still its own");
         set_shadow_quality(SHADOW_QUALITY_DEFAULT);
+    }
+
+    #[test]
+    fn objects_are_found_by_name_after_add_remove_replace_and_clear() {
+        #[derive(Default)]
+        struct App {
+            field: Handle<SkiaScene3D>,
+        }
+        let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
+        let ui = Ui::new(App::default(), move |app: &mut App| SkiaScene3D::new().model_from("ball", &ball).width_request(50).height_request(50).assign(&mut app.field));
+        let mut host = Headless::new(ui, 60, 60, 1.0);
+        host.settle();
+        let mut cx = host.ui.tree.cx();
+        let mut field = cx.get_mut(host.ui.state.field).expect("there");
+        for name in ["a", "b", "c"] {
+            assert!(field.add(name, "ball", 1.0, 1.0, 5.0));
+        }
+        assert!(field.remove("b"));
+        assert!(!field.set_facing("b", 1.0), "removed");
+        assert!(field.set_position("c", 7.0, 8.0), "moved down a place, still found");
+        let l = field.control_mut();
+        assert_eq!((l.objects.len(), l.objects[1].name.as_str(), l.objects[1].x), (2, "c", 7.0));
+        assert!(field.add("a", "ball", 3.0, 3.0, 5.0), "the same name replaces");
+        assert_eq!(field.control_mut().objects.len(), 2);
+        field.clear();
+        assert!(!field.set_facing("a", 1.0), "cleared");
+        assert!(field.add("c", "ball", 1.0, 1.0, 5.0));
+        assert!(field.set_facing("c", 90.0));
+        assert_eq!(field.control_mut().objects.len(), 1);
     }
 }
