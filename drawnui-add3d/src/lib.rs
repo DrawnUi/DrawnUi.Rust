@@ -58,7 +58,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, AmbientOcclusion, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -135,6 +135,24 @@ pub struct MotionBlur {
 impl Default for MotionBlur {
     fn default() -> Self {
         Self { shutter: 0.5, samples: 8 }
+    }
+}
+
+/// Ambient occlusion (three.js `SAOPass` / `GTAOPass`): creases, corners and the ground under and
+/// between objects get less of the light from all around, so the image gains contact and depth.
+/// Drawn from the scene's depth at half size, after the scene, darkening it before the glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientOcclusion {
+    /// How far a surface shades the surfaces around it, as a part of the scene's size (a model's
+    /// size; a scene layer's size on screen): 0.05 by default.
+    pub radius: f32,
+    /// How dark the shade gets (1 by default, 0 = none, up to about 3).
+    pub intensity: f32,
+}
+
+impl Default for AmbientOcclusion {
+    fn default() -> Self {
+        Self { radius: 0.05, intensity: 1.0 }
     }
 }
 
@@ -543,6 +561,8 @@ pub struct SkiaModel3D {
     bloom: Option<Bloom>,
     /// Motion blur (`motion_blur`), `None` = none.
     motion_blur: Option<MotionBlur>,
+    /// Ambient occlusion (`ambient_occlusion`), `None` = none.
+    ambient_occlusion: Option<AmbientOcclusion>,
     /// Light and reflections from an HDR panorama (`environment`).
     environment: Option<Environment>,
     /// The camera and the pose of the frame before, for motion blur.
@@ -677,6 +697,7 @@ impl SkiaModel3D {
             fog: Fog::None,
             bloom: None,
             motion_blur: None,
+            ambient_occlusion: None,
             environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
@@ -1017,6 +1038,11 @@ impl SkiaModel3D {
     /// as seen; a turned one fits the model's outline turned around the vertical (a ball keeps its
     /// size at every tilt), a lean toward the pointer over its whole range so hovering never moves
     /// the camera.
+    /// Drawn in a half-float frame with passes after it (bloom, motion blur, ambient occlusion).
+    fn hdr(&self) -> bool {
+        self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some()
+    }
+
     fn camera(&self, scene: &Rc<Scene>, size: (f32, f32)) -> Mat4 {
         let aspect = size.0 / size.1.max(1.0);
         let margin = self.frame_margin;
@@ -1228,7 +1254,7 @@ impl SkiaModel3D {
         if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
             self.last.stale();
         }
-        self.last.get(gpu, size, scale, antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), |gpu| self.render(gpu, size, scale))
+        self.last.get(gpu, size, scale, antialias_samples(self.antialias, self.hdr()), |gpu| self.render(gpu, size, scale))
     }
 
     /// The scene at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -1251,7 +1277,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1640,6 +1666,9 @@ pub trait Model3DBuild: Sized {
     /// Motion blur on what moves between frames (`None` by default): see `MotionBlur`.
     fn motion_blur(self, blur: MotionBlur) -> Self;
 
+    /// Shade in creases, corners and under objects (`None` by default): see `AmbientOcclusion`.
+    fn ambient_occlusion(self, ao: AmbientOcclusion) -> Self;
+
     /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
     fn environment(self, environment: Environment) -> Self;
 
@@ -1895,6 +1924,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn ambient_occlusion(mut self, ao: AmbientOcclusion) -> Self {
+        self.control_mut().ambient_occlusion = Some(ao);
+        self
+    }
+
     fn environment(mut self, environment: Environment) -> Self {
         self.control_mut().environment = Some(environment);
         self
@@ -2042,6 +2076,9 @@ pub trait Model3DSet {
 
     /// Motion blur from now on (`None` = none): see `MotionBlur`.
     fn set_motion_blur(&mut self, blur: Option<MotionBlur>);
+
+    /// Ambient occlusion from now on (`None` = none): see `AmbientOcclusion`.
+    fn set_ambient_occlusion(&mut self, ao: Option<AmbientOcclusion>);
 
     /// The environment from now on (`None` = the sky of the lights): see `Environment`.
     fn set_environment(&mut self, environment: Option<Environment>);
@@ -2239,6 +2276,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_motion_blur(&mut self, blur: Option<MotionBlur>) {
         self.control_mut().motion_blur = blur;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_ambient_occlusion(&mut self, ao: Option<AmbientOcclusion>) {
+        self.control_mut().ambient_occlusion = ao;
         redraw(self, Dirty::DRAW);
     }
 

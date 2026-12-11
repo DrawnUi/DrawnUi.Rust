@@ -53,7 +53,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
         SkiaLayout::row()
             .spacing(8)
             .horizontal_options(LayoutOptions::Center)
-            .children((weather_button("Clear", 0), weather_button("Snow", 1), weather_button("Rain", 2))),
+            .children((weather_button("Clear", 0), weather_button("Snow", 1), weather_button("Rain", 2), crate::ao_button(apply_ao))),
         caption("Sun shadows, sky reflections, ACES tone mapping, distance haze. 118k triangles, 50 materials."),
         caption("Textures: ambientCG (CC0). Cars: Riverside '88, Negotiator '80, Illinois '90, Fairheaven LT '80 and SW '84 by DanielZhabotinsky (CC BY 4.0)."),
     ))
@@ -86,8 +86,16 @@ fn weather_button(caption: &str, index: usize) -> Build<SkiaButton> {
         })
 }
 
+/// The City's ambient occlusion: the shade between the towers and in the streets, about 15 m.
+fn apply_ao(app: &App, cx: &mut Cx) {
+    if let Some(mut city) = cx.get_mut(app.city) {
+        city.set_ambient_occlusion(app.ao.then_some(AmbientOcclusion { radius: 0.02, intensity: 1.5 }));
+    }
+}
+
 /// Moves the camera every frame.
 pub(crate) fn start(cx: &mut Cx, app: &App) {
+    apply_ao(app, cx);
     let city = app.city;
     // The weather the example opened with (S3D_WEATHER): the buttons set it from here on.
     if app.city_weather > 0 {

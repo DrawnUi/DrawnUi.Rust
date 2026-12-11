@@ -93,6 +93,9 @@ pub(super) struct Style<'a> {
     pub(super) bloom: Option<super::Bloom>,
     /// Motion blur: a velocity image drawn with the scene, the scene blurred along it before the glow.
     pub(super) motion_blur: Option<super::MotionBlur>,
+    /// Ambient occlusion and its radius in world units: the depth drawn with the scene (a second
+    /// color target), darkened at half size, blurred and multiplied in the last pass.
+    pub(super) ambient_occlusion: Option<(super::AmbientOcclusion, f32)>,
     /// Light and reflections from a panorama, once it is read (`None` = the lights' sky).
     pub(super) environment: Option<Env>,
     /// The camera of the frame before (`None` = no frame before: no blur this frame).
@@ -667,6 +670,27 @@ mod vulkan;
 /// GPU times per pass, logged every 120 frames: on with the environment variable
 /// `DRAWNUI_GPU_TIMES` (Android: `adb shell setprop debug.drawnui.gputimes 1` before the start).
 #[allow(dead_code)]
+/// What the surfaces write into the scene's second target (`u_velocity`): 1 the velocity (motion
+/// blur), `DEPTH_OUT` the depth (ambient occlusion), 3 both, 0 nothing. The depth is 1 - z (0 =
+/// nothing drawn) as two half floats, the value cut to 8 bits and the rest relative to it: about 19
+/// bits, kept whole when a multisampled edge averages two neighbours.
+pub(super) const DEPTH_OUT: i32 = 2;
+
+pub(super) fn second_out(motion: bool, ao: bool) -> i32 {
+    motion as i32 | (ao as i32) << 1
+}
+
+/// The second target's format: two half floats for the velocity or the depth, four for both.
+pub(super) fn second_format<F: Default>(motion: bool, ao: bool, two: F, four: F) -> F {
+    if motion && ao {
+        four
+    } else if motion || ao {
+        two
+    } else {
+        F::default()
+    }
+}
+
 pub(super) fn gpu_times_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1068,8 +1092,9 @@ mod gl {
         frame: u32,
         color: u32,
         depth: u32,
-        /// Motion blur's velocity (half float), 0 = none.
+        /// The second target (velocity, depth: `Post::second`), 0 = none, and its format.
         velocity: u32,
+        second: u32,
         size: ISize,
         samples: i32,
         /// RGBA8, or RGBA16F with bloom.
@@ -1086,9 +1111,15 @@ mod gl {
         depth: u32,
         down: Vec<Level>,
         up: Vec<Level>,
-        /// With motion blur: how far each pixel's surface moved since the frame before (a second
-        /// color target of `frame`), and the scene blurred along it.
+        /// The second color target of `frame` (0 = none) and its format: how far each pixel's surface
+        /// moved since the frame before (motion blur) and its depth (ambient occlusion, `DEPTH_OUT`);
+        /// two half floats for either, four for both.
+        second: u32,
+        second_format: u32,
+        /// With motion blur: the scene blurred along the velocity.
         motion: Option<Motion>,
+        /// With ambient occlusion: the light reaching each pixel at half size, then blurred.
+        ao: Option<(Level, Level)>,
     }
 
     /// Motion blur's images: the velocity (full size, the scene frame's second target), the blurred
@@ -1096,7 +1127,6 @@ mod gl {
     /// filter, 2012: a moving edge smears over the still pixels next to it).
     #[derive(Clone, Copy)]
     struct Motion {
-        velocity: u32,
         blurred: Level,
         blocks: Level,
         tiles: Level,
@@ -1169,8 +1199,16 @@ mod gl {
             glDeleteFramebuffers(1, &post.frame);
             glDeleteTextures(1, &post.color);
             glDeleteRenderbuffers(1, &post.depth);
+            if post.second != 0 {
+                glDeleteTextures(1, &post.second);
+            }
+            if let Some((a, b)) = post.ao {
+                for l in [a, b] {
+                    glDeleteFramebuffers(1, &l.frame);
+                    glDeleteTextures(1, &l.texture);
+                }
+            }
             if let Some(m) = post.motion {
-                glDeleteTextures(1, &m.velocity);
                 for l in [m.blurred, m.blocks, m.tiles, m.near] {
                     glDeleteFramebuffers(1, &l.frame);
                     glDeleteTextures(1, &l.texture);
@@ -1187,9 +1225,9 @@ mod gl {
 
     /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
     /// cannot draw half floats; frees them when bloom goes off.
-    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, size: ISize) -> Option<&Post> {
+    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, ao: bool, size: ISize) -> Option<&Post> {
         let target = target.as_mut()?;
-        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion) {
+        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion || p.ao.is_some() != ao) {
             if let Some(p) = target.post.take() {
                 free_post(p);
             }
@@ -1216,21 +1254,28 @@ mod gl {
                 down.push(half_float_level(s));
             }
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
-            let motion = motion.then(|| {
-                let blurred = half_float_level(ISize::new((size.width / 2).max(1), (size.height / 2).max(1)));
-                let velocity = float_level(size, RG16F, RG);
-                // SAFETY: as `shader`; the velocity texture goes on the scene frame as its second
-                // target, its own frame is not needed.
+            // The velocity or the depth (two half floats), both (four).
+            let second_format = super::second_format(motion, ao, RG16F, RGBA16F);
+            let second = (second_format != 0).then(|| {
+                let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
+                // SAFETY: as `shader`; the texture goes on the scene frame as its second target, its
+                // own frame is not needed.
                 unsafe {
-                    glDeleteFramebuffers(1, &velocity.frame);
+                    glDeleteFramebuffers(1, &second.frame);
                     glBindFramebuffer(FRAMEBUFFER, scene.frame);
-                    glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, TEXTURE_2D, velocity.texture, 0);
+                    glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, TEXTURE_2D, second.texture, 0);
                     glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
                 }
-                let tiles = ISize::new((size.width + BLUR_TILE - 1) / BLUR_TILE, (size.height + BLUR_TILE - 1) / BLUR_TILE);
-                Motion { velocity: velocity.texture, blurred, blocks: half_float_level(blocks(size, BLUR_BLOCK)), tiles: half_float_level(tiles), near: half_float_level(tiles) }
+                second.texture
             });
-            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, motion };
+            let motion = motion.then(|| {
+                let blurred = half_float_level(ISize::new((size.width / 2).max(1), (size.height / 2).max(1)));
+                let tiles = ISize::new((size.width + BLUR_TILE - 1) / BLUR_TILE, (size.height + BLUR_TILE - 1) / BLUR_TILE);
+                Motion { blurred, blocks: half_float_level(blocks(size, BLUR_BLOCK)), tiles: half_float_level(tiles), near: half_float_level(tiles) }
+            });
+            let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
+            let ao = ao.then(|| (half_float_level(half), half_float_level(half)));
+            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao };
             if !complete {
                 log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
@@ -2630,8 +2675,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vao: u32,
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
-        last: (u32, [i32; 9]),
+        last: (u32, [i32; 11]),
         blur: (u32, [i32; 6]),
+        ao: (u32, [i32; 5]),
+        ao_blur: (u32, [i32; 2]),
         tiles: (u32, [i32; 6]),
         near: (u32, [i32; 1]),
         env: (u32, [i32; 6]),
@@ -2679,6 +2726,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// a moving ball smears over the still floor next to it, the floor does not smear over the ball.
     pub(super) const POST_BLUR_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_blur_fs.glsl"));
 
+    /// Ambient occlusion, 1, at half size: the light reaching each pixel from the depth around it
+    /// (scalable ambient obscurance), with its distance for the blur.
+    pub(super) const POST_AO_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_ao_fs.glsl"));
+
+    /// Ambient occlusion, 2: blurred over the 4 x 4 pattern, within one surface.
+    pub(super) const POST_AO_BLUR_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_ao_blur_fs.glsl"));
+
     fn post_programs() -> PostPrograms {
         let link = |fs: &str| {
             // SAFETY: as `compile`.
@@ -2693,6 +2747,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
         let (tiles, near, env) = (link(POST_TILES_FS), link(POST_NEAR_FS), link(ENV_BACKGROUND_FS));
+        let (ao, ao_blur) = (link(POST_AO_FS), link(POST_AO_BLUR_FS));
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -2701,7 +2756,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             vao,
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
-            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa"]).try_into().expect("9")),
+            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao"]).try_into().expect("11")),
+            ao: (ao, locs(ao, &["u_depth", "u_inverse", "u_radius", "u_intensity", "u_ba"]).try_into().expect("5")),
+            ao_blur: (ao_blur, locs(ao_blur, &["u_ao", "u_apart"]).try_into().expect("2")),
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
             tiles: (tiles, locs(tiles, &["u_velocity", "u_scale", "u_size", "u_tile", "u_step", "u_max"]).try_into().expect("6")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
@@ -2712,7 +2769,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// After the scene is drawn into `p.frame` (resolved): motion blur along the velocity image, the
     /// glow's chain down and back up, then the scene plus its glow, tone mapped, into `output`.
     /// `aa`: smooth the edges in the last pass (the scene drawn without multisampling).
-    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
+    /// `ao`: ambient occlusion, its radius in world units and clip space to world.
+    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
         let pp = context.post.get_or_init(post_programs);
         // Without bloom: no chain, the last pass adds no glow.
         let n = if bloom.is_some() { p.down.len() } else { 0 };
@@ -2730,7 +2788,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glDisable(CULL_FACE);
             glDisable(BLEND);
             glBindVertexArray(pp.vao);
-            for unit in 0..4 {
+            for unit in 0..5 {
                 unbind_sampler(unit);
             }
             let draw_into = |l: &Level| {
@@ -2753,7 +2811,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(vel, 0);
                     glUniform1f(max, BLUR_TILE as f32);
                     for (into, from, from_px, side, every, factor) in [
-                        (&m.blocks, m.velocity, p.size, BLUR_BLOCK, 2, [size[0] * shutter_scale, size[1] * shutter_scale]),
+                        (&m.blocks, p.second, p.size, BLUR_BLOCK, 2, [size[0] * shutter_scale, size[1] * shutter_scale]),
                         (&m.tiles, m.blocks.texture, m.blocks.size, BLUR_TILE / BLUR_BLOCK, 1, [1.0, 1.0]),
                     ] {
                         draw_into(into);
@@ -2776,7 +2834,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUseProgram(prog);
                     draw_into(&m.blurred);
                     bind(0, p.color);
-                    bind(1, m.velocity);
+                    bind(1, p.second);
                     bind(2, m.near.texture);
                     glUniform1i(scene, 0);
                     glUniform1i(vel, 1);
@@ -2788,6 +2846,33 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     bind(2, 0);
                     glActiveTexture(TEXTURE0);
                     Some((m.blurred.texture, m.near.texture))
+                }
+                _ => None,
+            };
+            // Ambient occlusion: the light reaching each pixel at half size, then blurred.
+            let occlusion = match (ao, p.ao) {
+                (Some((a, radius, inverse)), Some((raw, blurred))) if p.second != 0 => {
+                    let radius = radius.max(1e-6);
+                    let (prog, [depth, inverse_at, radius_at, intensity, ba]) = pp.ao;
+                    timer_pass("ao");
+                    glUseProgram(prog);
+                    draw_into(&raw);
+                    bind(0, p.second);
+                    glUniform1i(ba, p.motion.is_some() as i32);
+                    glUniform1i(depth, 0);
+                    glUniformMatrix4fv(inverse_at, 1, 0, inverse.to_cols_array().as_ptr());
+                    glUniform1f(radius_at, radius);
+                    glUniform1f(intensity, a.intensity.max(0.0));
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    let (prog, [src, apart]) = pp.ao_blur;
+                    timer_pass("ao blur");
+                    glUseProgram(prog);
+                    draw_into(&blurred);
+                    bind(0, raw.texture);
+                    glUniform1i(src, 0);
+                    glUniform1f(apart, radius * 0.5);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    Some(blurred.texture)
                 }
                 _ => None,
             };
@@ -2825,7 +2910,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glDrawArrays(TRIANGLES, 0, 3);
                 }
             }
-            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at]) = pp.last;
+            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at, ao_on, ao_at]) = pp.last;
             timer_pass("last");
             glUseProgram(prog);
             glBindFramebuffer(FRAMEBUFFER, output);
@@ -2844,8 +2929,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glUniform1i(blurred_at, 2);
             glUniform1i(near_at, 3);
             glUniform1i(aa_at, aa as i32);
+            bind(4, occlusion.unwrap_or(0));
+            glUniform1i(ao_at, 4);
+            // DRAWNUI_3D_DEBUG=aoshow: the occlusion alone, gray.
+            glUniform1i(ao_on, if occlusion.is_none() { 0 } else if super::debug_flag("aoshow") { 2 } else { 1 });
             glDrawArrays(TRIANGLES, 0, 3);
-            for unit in [3, 2, 1, 0] {
+            for unit in [4, 3, 2, 1, 0] {
                 bind(unit, 0);
             }
             glBindVertexArray(0);
@@ -3146,7 +3235,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
     /// another count here), `None` at 0 or when the device has no multisampling; 0 frees its buffers.
-    fn ensure_msaa(target: &mut Option<Target>, (asked, down): (u32, bool), size: ISize, format: u32, motion: bool) -> Option<u32> {
+    fn ensure_msaa(target: &mut Option<Target>, (asked, down): (u32, bool), size: ISize, format: u32, second: u32) -> Option<u32> {
         let target = target.as_mut()?;
         let samples = if asked > 0 {
             let mut max = 0;
@@ -3174,9 +3263,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glGenFramebuffers(1, &mut frame);
                 glGenRenderbuffers(2, buffers.as_mut_ptr());
             }
-            Msaa { frame, color: buffers[0], depth: buffers[1], velocity: 0, size: ISize::new(0, 0), samples: 0, format }
+            Msaa { frame, color: buffers[0], depth: buffers[1], velocity: 0, second: 0, size: ISize::new(0, 0), samples: 0, format }
         });
-        if msaa.size != size || msaa.samples != samples || msaa.format != format || (msaa.velocity != 0) != motion {
+        if msaa.size != size || msaa.samples != samples || msaa.format != format || msaa.second != second {
             // SAFETY: as `shader`.
             unsafe {
                 glBindRenderbuffer(RENDERBUFFER, msaa.color);
@@ -3186,17 +3275,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glBindFramebuffer(FRAMEBUFFER, msaa.frame);
                 glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, msaa.color);
                 glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, msaa.depth);
-                // Motion blur's velocity, multisampled as the color; averaged on the resolve.
-                if motion && msaa.velocity == 0 {
+                // The second target (velocity, depth), multisampled as the color; averaged on the resolve.
+                if second != 0 && msaa.velocity == 0 {
                     glGenRenderbuffers(1, &mut msaa.velocity);
-                } else if !motion && msaa.velocity != 0 {
+                } else if second == 0 && msaa.velocity != 0 {
                     glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, RENDERBUFFER, 0);
                     glDeleteRenderbuffers(1, &msaa.velocity);
                     msaa.velocity = 0;
                 }
-                if motion {
+                if second != 0 {
                     glBindRenderbuffer(RENDERBUFFER, msaa.velocity);
-                    glRenderbufferStorageMultisample(RENDERBUFFER, samples, RG16F, size.width, size.height);
+                    glRenderbufferStorageMultisample(RENDERBUFFER, samples, second, size.width, size.height);
                     glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, RENDERBUFFER, msaa.velocity);
                     glDrawBuffers(2, [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1].as_ptr());
                 } else {
@@ -3206,6 +3295,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             msaa.size = size;
             msaa.samples = samples;
             msaa.format = format;
+            msaa.second = second;
         }
         Some(msaa.frame)
     }
@@ -3320,12 +3410,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // With bloom the scene goes into the half-float frame, the last pass into `output`.
         // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
         let motion = style.motion_blur.is_some();
-        let post = ensure_post(target, style.bloom.is_some() || motion, motion, size).map(|p| (p.frame, p.motion.is_some()));
+        // Ambient occlusion reads the scene's depth after it is drawn, then darkens it in the last pass.
+        let ao = style.ambient_occlusion.is_some();
+        let post = ensure_post(target, style.bloom.is_some() || motion || ao, motion, ao, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
+        let second = post.map_or(0, |p| p.2);
         let motion = post.is_some_and(|p| p.1);
+        // What the surfaces write into the second target (`DEPTH_OUT`).
+        let second_out = super::second_out(motion, post.is_some() && ao);
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
-        let msaa = ensure_msaa(target, if super::debug_flag("msaa1") { (0, false) } else { style.samples }, size, if post.is_some() { RGBA16F } else { RGBA8 }, motion);
+        let msaa = ensure_msaa(target, if super::debug_flag("msaa1") { (0, false) } else { style.samples }, size, if post.is_some() { RGBA16F } else { RGBA8 }, second);
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         CONTEXT.with_borrow(|context| {
@@ -3585,9 +3680,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                             None => vp * model,
                                         };
                                         glUniformMatrix4fv(u.before, 1, 0, before.to_cols_array().as_ptr());
-                                        glUniform1i(u.velocity, (!pass_blend) as i32);
+                                        glUniform1i(u.velocity, if pass_blend { 0 } else { second_out });
                                     } else {
-                                        glUniform1i(u.velocity, 0);
+                                        // Ambient occlusion alone: opaque surfaces write their depth.
+                                        glUniform1i(u.velocity, if pick == 0 && !pass_blend && second_out == super::DEPTH_OUT { second_out } else { 0 });
                                     }
                                     if u.mouse >= 0 {
                                         glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
@@ -3872,8 +3968,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     timer_pass("resolve");
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
-                    if motion {
-                        // One target at a time: the color, then the velocity.
+                    if second != 0 {
+                        // One target at a time: the color, then the velocity / depth.
                         glReadBuffer(COLOR_ATTACHMENT0);
                         glDrawBuffers(1, [COLOR_ATTACHMENT0].as_ptr());
                         glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, COLOR_BUFFER_BIT, NEAREST);
@@ -3887,14 +3983,15 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                     // The multisampled frame is resolved: its samples and depth never go to memory.
                     glBindFramebuffer(DRAW_FRAMEBUFFER, msaa);
-                    invalidate(if motion { &[COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1, DEPTH_ATTACHMENT] } else { &[COLOR_ATTACHMENT0, DEPTH_ATTACHMENT] });
+                    invalidate(if second != 0 { &[COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1, DEPTH_ATTACHMENT] } else { &[COLOR_ATTACHMENT0, DEPTH_ATTACHMENT] });
                 } else {
                     // Nothing reads the depth after the scene.
                     glBindFramebuffer(DRAW_FRAMEBUFFER, resolved);
                     invalidate(&[DEPTH_ATTACHMENT]);
                 }
                 if let Some(p) = target.post.as_ref() {
-                    post_passes(context, p, style.bloom, style.motion_blur, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
+                    let ao = style.ambient_occlusion.map(|(a, radius)| (a, radius, view_proj.inverse()));
+                    post_passes(context, p, style.bloom, style.motion_blur, ao, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
                 }
                 timer_done();
                 glBindFramebuffer(FRAMEBUFFER, 0);

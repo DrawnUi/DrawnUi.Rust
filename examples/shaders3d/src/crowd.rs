@@ -64,6 +64,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .accessibility_role(Aria::RADIO_GROUP)
             .accessibility_label("Barrels in the yard")
             .children(COUNTS.into_iter().map(count_button).collect::<Vec<_>>()),
+        crate::ao_button(apply_ao).horizontal_options(LayoutOptions::Center),
         caption("Steel barrel, Poly Haven (CC0). Copies of one model are drawn together, one call for all of them."),
     ))
 }
@@ -87,6 +88,13 @@ fn grid(count: usize) -> (usize, f32, f32) {
     let across = ((count as f32 * FIELD.0 / FIELD.1).sqrt().ceil() as usize).max(1);
     let cell = FIELD.0 / across as f32;
     (across, cell, FIELD.0 + cell)
+}
+
+/// The Crowd's ambient occlusion: the shade where barrels stand close and on the ground around them.
+pub(crate) fn apply_ao(app: &App, cx: &mut Cx) {
+    if let Some(mut crowd) = cx.get_mut(app.crowd) {
+        crowd.set_ambient_occlusion(app.ao.then_some(AmbientOcclusion { radius: 0.02, intensity: 1.2 }));
+    }
 }
 
 /// Fills the yard with barrels once their model is here, then pans it every frame.

@@ -112,6 +112,7 @@ pub struct SkiaScene3D {
     fog: super::Fog,
     bloom: Option<super::Bloom>,
     motion_blur: Option<super::MotionBlur>,
+    ambient_occlusion: Option<super::AmbientOcclusion>,
     environment: Option<super::Environment>,
     /// The camera and each object's pose of the frame before, by its place in `objects` and its
     /// model, for motion blur.
@@ -180,6 +181,7 @@ impl SkiaScene3D {
             fog: super::Fog::None,
             bloom: None,
             motion_blur: None,
+            ambient_occlusion: None,
             environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
@@ -704,7 +706,7 @@ impl SkiaScene3D {
         if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
             self.last.stale();
         }
-        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), |gpu| self.render(gpu, size, scale))
+        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some()), |gpu| self.render(gpu, size, scale))
     }
 
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -733,7 +735,7 @@ impl SkiaScene3D {
         let shadows = self.shadows_of(&visible, size);
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -865,6 +867,9 @@ pub trait Scene3DBuild: Sized {
     /// Motion blur on what moves between frames (see `Model3DBuild::motion_blur`).
     fn motion_blur(self, blur: super::MotionBlur) -> Self;
 
+    /// Shade in creases, corners and under objects (see `Model3DBuild::ambient_occlusion`).
+    fn ambient_occlusion(self, ao: super::AmbientOcclusion) -> Self;
+
     /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
     fn environment(self, environment: super::Environment) -> Self;
 
@@ -990,6 +995,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
+    fn ambient_occlusion(mut self, ao: super::AmbientOcclusion) -> Self {
+        self.control_mut().ambient_occlusion = Some(ao);
+        self
+    }
+
     fn environment(mut self, environment: super::Environment) -> Self {
         self.control_mut().environment = Some(environment);
         self
@@ -1078,6 +1088,9 @@ pub trait Scene3DSet {
 
     /// Motion blur from now on (`None` = none): see `MotionBlur`.
     fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>);
+
+    /// Ambient occlusion from now on (`None` = none): see `AmbientOcclusion`.
+    fn set_ambient_occlusion(&mut self, ao: Option<super::AmbientOcclusion>);
 
     /// The environment from now on (`None` = the sky of the lights): see `Environment`.
     fn set_environment(&mut self, environment: Option<super::Environment>);
@@ -1195,6 +1208,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>) {
         self.control_mut().motion_blur = blur;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_ambient_occlusion(&mut self, ao: Option<super::AmbientOcclusion>) {
+        self.control_mut().ambient_occlusion = ao;
         redraw(self, Dirty::DRAW);
     }
 

@@ -63,9 +63,25 @@ pub(crate) struct App {
     crowd_count: std::rc::Rc<crowd::Crowd>,
     /// Large files not in git that are not fetched yet (`assets/<file>.fetch` without its file).
     missing: Vec<String>,
+    /// Ambient occlusion on the City and the Crowd.
+    ao: bool,
 }
 
 use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
+
+/// The ambient occlusion switch under a screen: filled while it is on; `apply` gives the control its new setting.
+pub(crate) fn ao_button(apply: fn(&App, &mut Cx)) -> Build<SkiaButton> {
+    SkiaButton::new("Ambient occlusion")
+        .accessibility_role(Aria::BUTTON)
+        .observe(|me, app: &App| {
+            me.set_background_color(if app.ao { ACCENT } else { QUIET });
+            me.set_accessibility_is_pressed(Some(app.ao));
+        })
+        .on_tapped(move |_me, app: &mut App, cx| {
+            app.ao = !app.ao;
+            apply(app, cx);
+        })
+}
 
 /// A caption under a demo item.
 pub(crate) fn caption(text: &str) -> Build<SkiaLabel> {
@@ -180,7 +196,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 
 impl App {
     /// The screen the example opens on, and the City's weather, from the environment: S3D_TAB
-    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio, 7 Crowd), S3D_WEATHER (0 clear, 1 snow, 2 rain),
+    /// (0 Slots, 1 Lights, 2 City, 3 Glow, 4 Street, 5 Motion, 6 Studio, 7 Crowd), S3D_WEATHER (0 clear, 1 snow, 2 rain), S3D_AO (1 = ambient occlusion on the City and the Crowd),
     /// S3D_BLOOM (0 none, 1 tight, 2 wide) and S3D_LIGHTS (8 = the street's first 8 lights only),
     /// S3D_BLUR (0 = motion blur off), S3D_ENV (the Studio's panorama: 0 none, 1 studio, 2 sky),
     /// S3D_COUNT (the Crowd's barrels, 2000 unset), S3D_RATIO (the Crowd's pixel ratio, unset = the density), S3D_BLOB (the Crowd's shadows: 1 = blob, 0 = maps, unset = the platform's default). On Android, where an app has no environment,
@@ -189,7 +205,7 @@ impl App {
     /// example; a test script sets them to reach a screen on a phone, where there is no way to tap.
     fn start_state() -> Self {
         let n = |key: &str, unset: usize| setting(key).and_then(|v| v.parse::<usize>().ok()).unwrap_or(unset);
-        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), missing: missing_assets(), ..Self::default() }
+        Self { tab: n("S3D_TAB", 0), city_weather: n("S3D_WEATHER", 0), glow_bloom: n("S3D_BLOOM", 1), street_all: n("S3D_LIGHTS", 24) != 8, motion_blur: n("S3D_BLUR", 1) != 0, ao: n("S3D_AO", 0) != 0, studio_env: n("S3D_ENV", 1), crowd_count: std::rc::Rc::new(crowd::Crowd { count: std::cell::Cell::new(n("S3D_COUNT", 2000)) }), missing: missing_assets(), ..Self::default() }
     }
 }
 
@@ -254,7 +270,7 @@ pub fn run() {
             root
         });
         let (effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase, crowd, crowd_count) = built.expect("built");
-        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase, ..App::start_state() };
+        let handles = App { effects, parts, slots_field, lights_proof, lights_field, lights_stones, lights_bulb, city, glow_square, street, motion, studio_spheres, studio_vase, crowd, ..App::start_state() };
         let cx = &mut ui.tree.cx();
         slots::start(cx, &handles);
         lights::start(cx, &handles);
@@ -263,6 +279,7 @@ pub fn run() {
         street::start(cx, &handles);
         motion::start(cx, &handles);
         studio::start(cx, &handles);
+        crowd::apply_ao(&handles, cx);
         crowd::start(cx, crowd, crowd_count);
         // The bloom passes built after the first frames, before the Glow screen asks for them.
         drawnui_add3d::prepare_shaders(cx, &[drawnui_add3d::ShaderSet::new().bloom(true)]);

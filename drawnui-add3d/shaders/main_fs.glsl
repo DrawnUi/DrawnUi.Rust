@@ -47,6 +47,10 @@ uniform highp int u_pick;
 uniform float u_pick_id;
 // Motion blur: 1 = write how far this point moved on screen since the frame before (half the
 // clip-space move: uv units) into o_velocity; 0 = nothing (a blended surface leaves what is under it).
+// Ambient occlusion: 2 = the depth (1 - z) in .rg as two half floats: the value cut to 8 bits, and
+// what was cut, times 256 over the value (never below what a half float keeps); 3 = the move in .rg
+// and the depth in .ba. 8 bits: a multisampled edge's average of two neighbouring values is still
+// a half float, so the edge keeps every bit.
 uniform int u_velocity;
 in highp vec4 v_clip;
 in highp vec4 v_before;
@@ -142,7 +146,11 @@ vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough)
 
 //DUI_SLOTS
 void main() {
-    o_velocity = u_velocity == 1 ? vec4((v_clip.xy / v_clip.w - v_before.xy / v_before.w) * 0.5, 0.0, 1.0) : vec4(0.0);
+    float far = 1.0 - gl_FragCoord.z;
+    float far_hi = unpackHalf2x16(packHalf2x16(vec2(far, 0.0)) & 0xFFFCu).x;
+    vec2 depth = vec2(far_hi, far_hi > 0.0 ? (far - far_hi) / far_hi * 256.0 : 0.0);
+    vec2 move = (v_clip.xy / v_clip.w - v_before.xy / v_before.w) * 0.5;
+    o_velocity = u_velocity == 0 ? vec4(0.0) : u_velocity == 1 ? vec4(move, 0.0, 1.0) : u_velocity == 2 ? vec4(depth, 0.0, 1.0) : vec4(move, depth);
     if (u_outline_pass) { o_color = vec4((u_hdr != 0 ? pow(u_outline_color.rgb, vec3(2.2)) : u_outline_color.rgb) * u_outline_color.a, u_outline_color.a); return; }
 #ifdef DUI_INPUTS
     // The slots' 3D inputs, in the lights' space (lights::LIGHTS_SKSL): the surface point, its
