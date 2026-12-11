@@ -405,7 +405,7 @@ impl SkiaScene3D {
         // A ground point (x, y) is where an object standing there has its foot: the world point
         // (x, -y, y); height goes along an object's tilted up.
         let ground_to_world = self.ground_to_world();
-        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size))
+        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size, None))
     }
 
     /// The blob shadows of these objects' blob casters (`set_blob_shadow`), on the ground the

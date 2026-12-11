@@ -264,21 +264,35 @@ pub(super) struct Caster {
 
 /// The shadows of objects within `bounds` (field space) lit by `lights` (field space; empty = the
 /// look's own key light, `own_light` toward it): a shadow map for the first directional light and
-/// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none.
-pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, ground: f32, ground_to_world: Mat4, size: ISize) -> Shadows {
+/// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none. `reach`:
+/// the camera (`view_proj`) and how far from it the sun's shadows go (`shadow_reach`), None = the
+/// sun's map covers the whole model.
+pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, ground: f32, ground_to_world: Mat4, size: ISize, reach: Option<(Mat4, f32)>) -> Shadows {
     use drawnui::lights::Light;
     use glam::Vec3;
     let (lo, hi) = bounds;
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-4);
-    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, if debug_flag("map1024") { 1024 } else { 2048 });
+    // With a reach the sun's map covers what the camera sees up to it, when that is less than the model.
+    let near = reach.and_then(|(vp, d)| reach_sphere(vp, d, ground_to_world.inverse())).filter(|s| s.1 < radius);
+    // A reach's map covers far less than the model: 1024 is already sharper, and a quarter of the fill.
+    let map = ((size.width.max(size.height) as u32 * 3 / 2).next_power_of_two() as i32).clamp(512, if debug_flag("map1024") || near.is_some() { 1024 } else { 2048 });
     let bias = |extent: f32| extent / map as f32 * 1.5;
     let up = |d: Vec3| if d.z.abs() < 0.95 { Vec3::Z } else { Vec3::Y };
     let sun = |to_light: Vec3, light: i32| {
         let l = to_light.normalize_or(Vec3::Z);
-        let view = Mat4::look_at_rh(center + l * radius * 3.0, center, up(l));
+        let (mut at, r) = near.unwrap_or((center, radius));
+        if near.is_some() {
+            // On whole texels of the map across the light: the shadows' edges hold still while the camera moves.
+            let turn = Mat4::look_at_rh(Vec3::ZERO, -l, up(l));
+            let (texel, c) = (2.0 * r / map as f32, turn.transform_point3(at));
+            at = turn.inverse().transform_point3(Vec3::new((c.x / texel).round() * texel, (c.y / texel).round() * texel, c.z));
+        }
+        // Back far enough toward the light to keep every caster of the model in the map.
+        let back = (r * 3.0).max((center - at).dot(l) + radius + r * 0.5);
+        let view = Mat4::look_at_rh(at + l * back, at, up(l));
         // Deep enough to reach the floor where long shadows fall.
-        Caster { light, view_proj: Mat4::orthographic_rh_gl(-radius, radius, -radius, radius, radius * 0.5, radius * 14.0) * view, bias: bias(2.0 * radius) }
+        Caster { light, view_proj: Mat4::orthographic_rh_gl(-r, r, -r, r, r * 0.5, back + r * 11.0) * view, bias: bias(2.0 * r) }
     };
     let spot = |position: Vec3, direction: Vec3, range: f32, outer: f32, light: i32| {
         let d = direction.normalize_or(-Vec3::Z);
@@ -319,6 +333,31 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
         ground_quad: [Vec3::new(x - r, y - r, z), Vec3::new(x + r, y - r, z), Vec3::new(x + r, y + r, z), Vec3::new(x - r, y + r, z)],
         ground_to_world,
     }
+}
+
+/// The sphere (field space, `field` from the camera's world) around what `view_proj` sees up to
+/// `reach` from its camera; None for a camera without a place.
+fn reach_sphere(view_proj: Mat4, reach: f32, field: Mat4) -> Option<(glam::Vec3, f32)> {
+    use glam::Vec3;
+    let e = eye(view_proj);
+    if e.w == 0.0 || reach <= 0.0 {
+        return None;
+    }
+    let (inverse, eye) = (view_proj.inverse(), e.truncate());
+    let at = |x: f32, y: f32, z: f32| inverse.project_point3(Vec3::new(x, y, z));
+    let ahead = (at(0.0, 0.0, 1.0) - eye).normalize_or_zero();
+    let depth = |p: Vec3| (p - eye).dot(ahead);
+    let end = reach.min(depth(at(0.0, 0.0, 1.0)));
+    let center = field.transform_point3(eye + ahead * end * 0.5);
+    let mut radius = 0.0f32;
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let (n, f) = (at(x, y, -1.0), at(x, y, 1.0));
+        let t = ((end - depth(n)) / (depth(f) - depth(n)).max(1e-6)).clamp(0.0, 1.0);
+        for p in [n, n.lerp(f, t)] {
+            radius = radius.max(field.transform_point3(p).distance(center));
+        }
+    }
+    Some((center, radius))
 }
 
 /// How many shadow maps `shadows` makes for these lights: the program variant surfaces read.
@@ -4326,7 +4365,7 @@ mod shadow_tests {
         let spot = Light::Spot { position: [0.0, 0.0, 5.0], direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0, range: 0.0, inner: 20.0, outer: 30.0 };
         let sun = Light::Directional { direction: [0.3, 0.2, -1.0], color: Color::WHITE, intensity: 1.0 };
         let lights = [Light::Sky { top: Color::WHITE, bottom: Color::BLACK }, Light::Point { position: [0.0; 3], color: Color::WHITE, intensity: 1.0, range: 0.0 }, spot, sun, sun, spot];
-        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, 0.35, Mat4::IDENTITY, ISize::new(300, 200));
+        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, 0.35, Mat4::IDENTITY, ISize::new(300, 200), None);
         // Sky is not counted: point 0, spot 1, sun 2; the second sun and spot cast nothing.
         assert_eq!(s.casters.iter().map(|c| c.light).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(s.map, 512);
@@ -4382,12 +4421,31 @@ mod shadow_tests {
 
     #[test]
     fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
-        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900));
+        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900), None);
         assert_eq!(s.casters.len(), 1);
         assert_eq!(s.casters[0].light, -1);
         assert_eq!(s.map, 2048);
         // The floor sits under the lowest point.
         assert!(s.ground_quad.iter().all(|v| v.z == 0.0));
+    }
+
+    #[test]
+    fn a_shadow_reach_puts_the_sun_map_around_what_the_camera_sees() {
+        let world = (Vec3::new(-100.0, -100.0, 0.0), Vec3::new(100.0, 100.0, 10.0));
+        let camera = Mat4::perspective_rh_gl(60f32.to_radians(), 1.5, 0.1, 1000.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::Z);
+        let sun = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, 0.0, Mat4::IDENTITY, ISize::new(800, 600), reach).casters[0].view_proj;
+        let inside = |vp: Mat4, p: Vec3| {
+            let c = vp.project_point3(p);
+            c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && c.z.abs() <= 1.0
+        };
+        let (whole, near) = (sun(None), sun(Some((camera, 30.0))));
+        assert!(inside(whole, Vec3::new(90.0, 90.0, 0.0)) && inside(whole, Vec3::new(20.0, 0.0, 0.0)));
+        assert!(inside(near, Vec3::new(20.0, 0.0, 0.0)) && inside(near, Vec3::new(1.0, 0.0, 0.0)), "what the camera sees near it");
+        assert!(!inside(near, Vec3::new(90.0, 90.0, 0.0)) && !inside(near, Vec3::new(-60.0, 0.0, 0.0)), "far parts and behind the camera are left out");
+        assert!(inside(near, Vec3::new(20.0, 0.0, 10.0)), "the tallest caster toward the sun stays in the map's depth");
+        assert_eq!(sun(Some((camera, 5000.0))), whole, "a reach past the model: the whole model, as without");
+        let map = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, 0.0, Mat4::IDENTITY, ISize::new(1600, 900), reach).map;
+        assert_eq!((map(None), map(Some((camera, 30.0)))), (2048, 1024), "a reach's smaller map");
     }
 }
 

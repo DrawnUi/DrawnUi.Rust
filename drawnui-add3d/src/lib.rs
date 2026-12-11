@@ -494,7 +494,7 @@ impl Camera3D {
     }
 }
 
-/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`).
+/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`, `shadow_reach`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShadowSettings {
     pub(crate) on: bool,
@@ -502,11 +502,13 @@ pub(crate) struct ShadowSettings {
     pub(crate) ground: f32,
     /// 0 = hard edges, 1 = very soft.
     pub(crate) soft: f32,
+    /// How far from the camera the sun's shadows go, model units; 0 = the whole model.
+    pub(crate) reach: f32,
 }
 
 impl Default for ShadowSettings {
     fn default() -> Self {
-        ShadowSettings { on: false, ground: 0.35, soft: 0.5 }
+        ShadowSettings { on: false, ground: 0.35, soft: 0.5, reach: 0.0 }
     }
 }
 
@@ -1321,7 +1323,7 @@ impl SkiaModel3D {
         let field = self.light_space();
         let shadows = (self.shadows.on && !render::debug_flag("noshadow")).then(|| {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
-            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size)
+            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size, (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach)))
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
@@ -1696,6 +1698,12 @@ pub trait Model3DBuild: Sized {
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
 
+    /// How far from the camera the sun's shadows go, in the model's units (0, the default = the
+    /// whole model). For a big world seen from inside (a town, a landscape): the sun's shadow map
+    /// covers only what the camera sees up to `distance`, so those shadows are sharper and the
+    /// shadow pass skips the parts of the model past it. Farther surfaces show no sun shadow.
+    fn shadow_reach(self, distance: f32) -> Self;
+
     /// How lit colors become screen colors (`ToneMapping::None` by default).
     fn tone_mapping(self, mapping: ToneMapping) -> Self;
 
@@ -1953,6 +1961,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn shadow_reach(mut self, distance: f32) -> Self {
+        self.control_mut().shadows.reach = distance.max(0.0);
+        self
+    }
+
     fn tone_mapping(mut self, mapping: ToneMapping) -> Self {
         self.control_mut().tone.0 = mapping;
         self
@@ -2128,6 +2141,9 @@ pub trait Model3DSet {
 
     /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
+
+    /// How far from the camera the sun's shadows go from now on (see `Model3DBuild::shadow_reach`).
+    fn set_shadow_reach(&mut self, distance: f32);
 
     /// Levels of detail on or off from now on (see `Model3DBuild::lod`).
     fn set_lod(&mut self, on: bool);
@@ -2326,6 +2342,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_shadows(&mut self, on: bool) {
         self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_shadow_reach(&mut self, distance: f32) {
+        self.control_mut().shadows.reach = distance.max(0.0);
         redraw(self, Dirty::DRAW);
     }
 
