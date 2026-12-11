@@ -567,7 +567,8 @@ pub(super) fn write_file(path: &std::path::Path, bytes: &[u8]) {
 }
 
 impl Translated {
-    const MAGIC: u32 = 0x5649_5544; // "DUIV"
+    /// "DUI4": four blocks (the draw block came after "DUIV", which had three).
+    const MAGIC: u32 = 0x3449_5544;
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -595,7 +596,8 @@ impl Translated {
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
 #[cfg(not(target_os = "android"))]
 impl TranslatedMsl {
-    const MAGIC: u32 = 0x4d49_5544; // "DUIM"
+    /// "DUM4": four blocks (the draw block came after "DUIM", which had three).
+    const MAGIC: u32 = 0x344d_5544;
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
