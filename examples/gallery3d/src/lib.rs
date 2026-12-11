@@ -445,6 +445,8 @@ struct App {
     pin_names: [Handle<SkiaShape>; 6],
     open_pin: Option<usize>,
     spin_paused: bool,
+    /// The sofa casting shadows on itself and the floor.
+    shadows: bool,
     /// The sofa standing on a polished floor that mirrors it.
     mirror: bool,
     /// The sun rising behind the Earth, its light streaming past the rim (light shafts).
@@ -572,6 +574,20 @@ fn left_column<T: Control>(b: Build<T>, width: f32, height: f32) -> Build<T> {
     })
 }
 
+/// A labelled switch over a flag of the app (the switch says the label; the text is decoration),
+/// the sofa dressed again when it turns.
+fn toggle(label: &'static str, hint: &'static str, flag: fn(&mut App) -> &mut bool) -> Build<SkiaLayout> {
+    SkiaLayout::row().spacing(10).children((
+        SkiaLabel::new(label).font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+        Switch3D::new(false, label).vertical_options(LayoutOptions::Center).accessibility_hint(hint).on_tapped(move |me, app: &mut App, cx| {
+            let on = flag(app);
+            *on = !*on;
+            me.set_on(*on);
+            apply_swatch(app, cx);
+        }),
+    ))
+}
+
 /// A choice among others (a radio): the accent when chosen (`chosen` reads the app state), quiet
 /// otherwise; `width` `None` = as wide as its caption.
 fn choice(caption: &str, width: Option<f32>, chosen: impl Fn(&App) -> bool + 'static) -> Build<Button3D> {
@@ -696,6 +712,7 @@ fn dress(viewer: &mut Mut<'_, SkiaModel3D>, app: &App) {
     viewer.set_material_image("upholstery", app.fabrics.get(app.swatch).cloned());
     viewer.set_material_color("upholstery", Some(Color::WHITE));
     viewer.set_material_roughness("upholstery", Some(SWATCHES[app.swatch].2));
+    viewer.set_shadows(app.shadows);
     viewer.set_mirror_floor(app.mirror.then(MirrorFloor::default));
 }
 
@@ -872,15 +889,9 @@ fn product_viewer(app: &mut App) -> Build<SkiaShape> {
             choice("From a link", None, |app| app.source == Source::Url).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Url)),
             choice("Broken link", None, |app| app.source == Source::Broken).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Broken)),
         )),
-        // A polished floor under the sofa: off from the start.
-        SkiaLayout::row().spacing(10).children((
-            SkiaLabel::new("Mirror floor").font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
-            Switch3D::new(false, "Mirror floor").vertical_options(LayoutOptions::Center).accessibility_hint("The sofa stands on a polished floor").on_tapped(|me, app: &mut App, cx| {
-                app.mirror = !app.mirror;
-                me.set_on(app.mirror);
-                apply_swatch(app, cx);
-            }),
-        )),
+        // Shadows and a polished floor under the sofa: off from the start.
+        toggle("Shadows", "The sofa casts shadows on itself and the floor", |app| &mut app.shadows),
+        toggle("Mirror floor", "The sofa stands on a polished floor", |app| &mut app.mirror),
         Button3D::new("Reset view", QUIET, Some(140.0)).accessibility_hint("Turns the sofa back to the front").on_tapped(|_me, app: &mut App, cx| {
             if let Some(mut viewer) = cx.get_mut(app.viewer) {
                 viewer.reset_view();
