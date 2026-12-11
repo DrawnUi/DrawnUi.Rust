@@ -52,6 +52,12 @@ uniform float u_pick_id;
 // and the depth in .ba. 8 bits: a multisampled edge's average of two neighbouring values is still
 // a half float, so the edge keeps every bit.
 uniform int u_velocity;
+// A mirror floor's pass (`u_mirror_fade.x` > 0, the strength): the scene drawn once more, mirrored
+// across the floor. A point's height above the floor (`u_mirror`: the plane in the world, normal
+// and offset) fades its reflection out by `u_mirror_fade.y` (1 / the height where it is gone);
+// what lies below the floor is not reflected.
+uniform highp vec4 u_mirror;
+uniform vec2 u_mirror_fade;
 in highp vec4 v_clip;
 in highp vec4 v_before;
 layout(location=0) out vec4 o_color;
@@ -145,7 +151,7 @@ vec3 dui_reflect(vec3 env, float n_dot_v, vec3 albedo, float metal, float rough)
 //!include tone.glsl
 
 //DUI_SLOTS
-void main() {
+void dui_surface() {
     // A uniform branch: frames with no second target pay nothing for it.
     o_velocity = vec4(0.0);
     if (u_velocity != 0) {
@@ -268,4 +274,16 @@ void main() {
 #else
     o_color = u_hdr != 0 ? vec4(lit * c.a, c.a) : vec4(pow(lit, vec3(1.0 / 2.2)) * c.a, c.a);
 #endif
+}
+
+void main() {
+    float dui_m = 1.0;
+    if (u_mirror_fade.x > 0.0) {
+        float h = dot(u_mirror.xyz, v_pos) + u_mirror.w;
+        if (h < 0.0) discard;
+        dui_m = 1.0 - clamp(h * u_mirror_fade.y, 0.0, 1.0);
+        dui_m = u_mirror_fade.x * dui_m * dui_m;
+    }
+    dui_surface();
+    o_color *= dui_m;
 }

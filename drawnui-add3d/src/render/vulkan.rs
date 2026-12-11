@@ -130,6 +130,8 @@ enum Pass {
     Main(u32, u8),
     Shadow,
     Ground(u32, u8),
+    /// As `Ground`, drawn under what is there (the environment under a mirror floor's reflection).
+    Under(u32, u8),
     Pick,
     Post(bool),
 }
@@ -253,7 +255,8 @@ impl Program {
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.modules[0]).name(entry),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(self.modules[1]).name(entry),
         ];
-        let ground = matches!(pass, Pass::Ground(..));
+        let ground = matches!(pass, Pass::Ground(..) | Pass::Under(..));
+        let under = matches!(pass, Pass::Under(..));
         // A bloom pass: a triangle made from the vertex index, over the whole frame, no depth.
         let post = matches!(pass, Pass::Post(_));
         let streams = if post { 0 } else if ground { 1 } else { STREAMS as u32 };
@@ -280,18 +283,19 @@ impl Program {
             .depth_bias_slope_factor(1.5)
             .line_width(1.0);
         let samples = match pass {
-            Pass::Main(s, _) | Pass::Ground(s, _) => vk::SampleCountFlags::from_raw(s),
+            Pass::Main(s, _) | Pass::Ground(s, _) | Pass::Under(s, _) => vk::SampleCountFlags::from_raw(s),
             Pass::Shadow | Pass::Pick | Pass::Post(_) => vk::SampleCountFlags::TYPE_1,
         };
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(!post).depth_write_enable(!blend && !post).depth_compare_op(vk::CompareOp::LESS);
+        // Under what is drawn: everywhere the reflection leaves uncovered, whatever its depth.
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(!post && !under).depth_write_enable(!blend && !post).depth_compare_op(vk::CompareOp::LESS);
         let attachment = [vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(blend)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .src_color_blend_factor(if under { vk::BlendFactor::ONE_MINUS_DST_ALPHA } else { vk::BlendFactor::ONE })
+            .dst_color_blend_factor(if under { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA })
             .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .src_alpha_blend_factor(if under { vk::BlendFactor::ONE_MINUS_DST_ALPHA } else { vk::BlendFactor::ONE })
+            .dst_alpha_blend_factor(if under { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA })
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         // Motion blur's frame: the velocity target blends as the color (a blended surface writes
@@ -299,7 +303,7 @@ impl Program {
         let two = [attachment[0], attachment[0]];
         let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(match pass {
             Pass::Shadow => &[],
-            Pass::Main(_, 2 | 3) | Pass::Ground(_, 2 | 3) => &two,
+            Pass::Main(_, 2 | 3) | Pass::Ground(_, 2 | 3) | Pass::Under(_, 2 | 3) => &two,
             _ => &attachment,
         });
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -308,9 +312,9 @@ impl Program {
             Pass::Shadow => dev.shadow_pass,
             Pass::Pick => dev.pick_pass,
             Pass::Post(level) => dev.post_passes[if level { 0 } else { 1 }],
-            Pass::Main(_, 2) | Pass::Ground(_, 2) => dev.motion_passes[pass_index(samples)],
-            Pass::Main(_, 3) | Pass::Ground(_, 3) => dev.both_passes[pass_index(samples)],
-            Pass::Main(_, 1) | Pass::Ground(_, 1) => dev.hdr_passes[pass_index(samples)],
+            Pass::Main(_, 2) | Pass::Ground(_, 2) | Pass::Under(_, 2) => dev.motion_passes[pass_index(samples)],
+            Pass::Main(_, 3) | Pass::Ground(_, 3) | Pass::Under(_, 3) => dev.both_passes[pass_index(samples)],
+            Pass::Main(_, 1) | Pass::Ground(_, 1) | Pass::Under(_, 1) => dev.hdr_passes[pass_index(samples)],
             _ => dev.passes[pass_index(samples)],
         };
         if render_pass == vk::RenderPass::null() {
@@ -1904,6 +1908,8 @@ struct InstanceKey {
 /// One pass of a draw: into the frame (`map` = None) or into the shadow map of caster `map`.
 struct Render {
     view_proj: Mat4,
+    /// The mirror floor's pass: `view_proj` mirrored across the floor, the triangles' winding flipped.
+    mirror: bool,
     /// GL's `u_pick`: 0 the frame, 1 and 2 a pick's passes, 3 a shadow map.
     pick: i32,
     outline: bool,
@@ -2268,14 +2274,18 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let mut renders: Vec<Render> = Vec::new();
         if draw_maps {
             for (k, c) in casters.iter().enumerate().take(MAX_CASTERS) {
-                renders.push(Render { view_proj: c.view_proj, pick: 3, outline: false, blend: false, map: Some(k) });
+                renders.push(Render { view_proj: c.view_proj, mirror: false, pick: 3, outline: false, blend: false, map: Some(k) });
             }
         }
-        if style.outline > 0.0 {
-            renders.push(Render { view_proj, pick: 0, outline: true, blend: false, map: None });
+        // The mirror floor first: the scene mirrored across the floor, faded, over nothing (GL's).
+        let mirror = style.mirror.as_ref().and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
+        for (vp, is_mirror) in mirror.map(|m| (m.1, true)).into_iter().chain([(view_proj, false)]) {
+            if style.outline > 0.0 {
+                renders.push(Render { view_proj: vp, mirror: is_mirror, pick: 0, outline: true, blend: false, map: None });
+            }
+            renders.push(Render { view_proj: vp, mirror: is_mirror, pick: 0, outline: false, blend: false, map: None });
+            renders.push(Render { view_proj: vp, mirror: is_mirror, pick: 0, outline: false, blend: true, map: None });
         }
-        renders.push(Render { view_proj, pick: 0, outline: false, blend: false, map: None });
-        renders.push(Render { view_proj, pick: 0, outline: false, blend: true, map: None });
         // The picked pixel made the whole 1 x 1 target (as on GL); opaque then blended, unblended.
         if let Some(request) = pick {
             let (w, h) = (size.width as f32, size.height as f32);
@@ -2283,7 +2293,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let vp = Mat4::from_scale(Vec3::new(w, h, 1.0)) * Mat4::from_translation(Vec3::new(-nx, -ny, 0.0)) * view_proj;
             for pass in 1..=2 {
                 for blend in [false, true] {
-                    renders.push(Render { view_proj: vp, pick: pass, outline: false, blend, map: None });
+                    renders.push(Render { view_proj: vp, mirror: false, pick: pass, outline: false, blend, map: None });
                 }
             }
         }
@@ -2341,7 +2351,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             set("u_outline", &[if r.outline { style.outline } else { 0.0 }]);
             set("u_view_proj", &r.view_proj.to_cols_array());
             set("u_light", &light);
-            set("u_eye", &eye);
+            set("u_eye", &if r.mirror { super::eye(r.view_proj).to_array() } else { eye });
+            if let (true, Some(m)) = (r.mirror, mirror) {
+                set("u_mirror", &m.0.plane);
+                set("u_mirror_fade", &m.0.fade);
+            }
             set("u_look", &[style.look as i32 as f32]);
             set("u_tone", &[(style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32]);
             set("u_hdr", &[hdr as i32 as f32]);
@@ -2388,8 +2402,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // vertices (their bounds at rest do not hold) and snow or rain.
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
         let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(shaders.slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
+        // Where the mirror floor's draws end: the environment goes under them.
+        let mut mirror_end = 0;
         for (r, render) in renders.iter().enumerate() {
             let planes = super::frustum(render.view_proj);
+            // The camera of the frame before, mirrored in the mirror's pass.
+            let camera_before = style.before.map(|b| mirror.filter(|_| render.mirror).map_or(b, |m| b * m.0.matrix));
             // Surfaces of several objects drawn in one call: per shared key its draw and rows.
             let mut groups: HashMap<InstanceKey, (usize, Vec<f32>)> = HashMap::new();
             for (n, (item, gpu_model)) in items.iter().zip(&models).enumerate() {
@@ -2426,10 +2444,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if !kept[n] && !super::may_show(&planes, item, i, m, pi, render.pick == 3) {
                             continue;
                         }
+                        // The mirror's pass turns the triangles' winding: the other side is culled.
+                        let (front, back) = if render.mirror { (vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT) } else { (vk::CullModeFlags::FRONT, vk::CullModeFlags::BACK) };
                         let cull = match (render.outline, material.is_some_and(|m| m.double_sided)) {
-                            (true, _) => vk::CullModeFlags::FRONT,
+                            (true, _) => front,
                             (false, true) => vk::CullModeFlags::NONE,
-                            (false, false) => vk::CullModeFlags::BACK,
+                            (false, false) => back,
                         };
                         let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
@@ -2479,7 +2499,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             data.extend_from_slice(&item.field.w_axis.to_array());
                             let before = match (motion && render.pick == 0 && render.map.is_none(), item.before.and_then(|b| b.get(i))) {
                                 (false, _) => Mat4::IDENTITY,
-                                (true, Some(was)) => style.before.unwrap_or(render.view_proj) * *was,
+                                (true, Some(was)) => camera_before.unwrap_or(render.view_proj) * *was,
                                 (true, None) => render.view_proj * model,
                             };
                             data.extend_from_slice(&before.to_cols_array());
@@ -2546,7 +2566,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 // new object: where it is now, no blur).
                                 let was = if skin.is_some() { Some(Mat4::IDENTITY) } else { item.before.and_then(|b| b.get(i)).copied() };
                                 let before = match was {
-                                    Some(m) => style.before.unwrap_or(render.view_proj) * m,
+                                    Some(m) => camera_before.unwrap_or(render.view_proj) * m,
                                     None => render.view_proj * model,
                                 };
                                 set("u_before", &before.to_cols_array());
@@ -2607,6 +2627,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             for (d, data) in groups.into_values() {
                 draws[d].instances = (push(&mut staging, bytes(&data), 16), (data.len() / 36) as u32);
             }
+            if render.mirror {
+                mirror_end = draws.len();
+            }
         }
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0) {
@@ -2657,7 +2680,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.env_sampler));
             }
-            draws.insert(0, Draw { program: b, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
+            let pass = if mirror_end > 0 { Pass::Under(samples.as_raw(), kind) } else { Pass::Ground(samples.as_raw(), kind) };
+            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0) });
         }
         // Bloom: the chain down from the scene, the glow back up, then the scene plus its glow into
         // the control's image (the GL path's `bloom_passes`).

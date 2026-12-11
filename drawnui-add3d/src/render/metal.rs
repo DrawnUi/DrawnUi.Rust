@@ -113,7 +113,18 @@ struct Frame {
     float4 env_sh[9];
     /// The camera as it was last frame, for the velocity image.
     float4x4 before_vp;
+    /// A mirror floor's pass (`mirror_fade.x` > 0, the strength): the floor's plane in the world
+    /// (normal, offset) and 1 / the height where the reflection is gone (`mirror_fade.y`).
+    float4 mirror;
+    float4 mirror_fade;
 };
+
+/// How much of a point's reflection the mirror floor shows (1 outside its pass), as main_fs.glsl.
+static float dui_mirror(constant Frame& f, float3 p) {
+    if (f.mirror_fade.x <= 0.0) return 1.0;
+    float k = 1.0 - clamp((dot(f.mirror.xyz, p) + f.mirror.w) * f.mirror_fade.y, 0.0, 1.0);
+    return f.mirror_fade.x * k * k;
+}
 
 struct Object {
     float4x4 model;
@@ -474,7 +485,7 @@ vertex VOut vs(uint vid [[vertex_id]],
 /// writes nothing there (zero, blended away), so what is behind it stays.
 static FsOut dui_out(constant Frame& f, VOut in, float4 color) {
     FsOut out;
-    out.color = color;
+    out.color = color * dui_mirror(f, in.pos);
     if (dui_velocity) {
         int mode = dui_blend ? 0 : f.velocity;
         float2 move = (in.clip.xy / in.clip.w - in.before.xy / in.before.w) * 0.5;
@@ -506,6 +517,8 @@ fragment FsOut fs(VOut in [[stage_in]],
                    texture2d<float> env_rough [[texture(23)]],
                    sampler env_smp [[sampler(3)]]
                    DUI_FS_ARGS) {
+    // The mirror floor's pass: what lies below the floor is not reflected.
+    if (f.mirror_fade.x > 0.0 && dot(f.mirror.xyz, in.pos) + f.mirror.w < 0.0) discard_fragment();
     if (f.outline_pass != 0) { return dui_out(f, in, float4(f.outline_color.rgb * f.outline_color.a, f.outline_color.a)); }
     float3 n = normalize(front ? in.nrm : -in.nrm);
     float4x4 field = o.field;
@@ -819,6 +832,8 @@ struct Frame {
     env_look: [f32; 4],
     env_sh: [[f32; 4]; 9],
     before_vp: [f32; 16],
+    mirror: [f32; 4],
+    mirror_fade: [f32; 4],
 }
 
 // The MSL structs' layout, member for member: a member at another offset reads the wrong bytes
@@ -828,7 +843,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, env_look) == 352);
     assert!(std::mem::offset_of!(Frame, env_sh) == 368);
     assert!(std::mem::offset_of!(Frame, before_vp) == 512);
-    assert!(std::mem::size_of::<Frame>() == 576);
+    assert!(std::mem::offset_of!(Frame, mirror) == 576);
+    assert!(std::mem::size_of::<Frame>() == 608);
     assert!(std::mem::offset_of!(Object, emissive) == 192);
     assert!(std::mem::offset_of!(Object, before) == 240);
     assert!(std::mem::size_of::<Object>() == 304);
@@ -890,6 +906,7 @@ struct Program {
     ground: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
     blob: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
     env: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
+    env_under: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -941,6 +958,17 @@ fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: boo
 }
 
 /// Blending as every blended surface draws, premultiplied.
+/// `blend_over`, or with `under` drawn under what is there (only where it is not covered).
+fn blend(a: &MTLRenderPipelineColorAttachmentDescriptor, under: bool) {
+    blend_over(a);
+    if under {
+        a.setSourceRGBBlendFactor(MTLBlendFactor::OneMinusDestinationAlpha);
+        a.setDestinationRGBBlendFactor(MTLBlendFactor::One);
+        a.setSourceAlphaBlendFactor(MTLBlendFactor::OneMinusDestinationAlpha);
+        a.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+    }
+}
+
 fn blend_over(a: &MTLRenderPipelineColorAttachmentDescriptor) {
     a.setBlendingEnabled(true);
     a.setSourceRGBBlendFactor(MTLBlendFactor::One);
@@ -1035,26 +1063,31 @@ impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| log!("SkiaModel3D shader: {e}")).ok()?;
-        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()) })
+        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
     fn ground(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.ground, "ground", samples, hdr, second)
+        self.floor(&self.ground, "ground", samples, hdr, second, false)
     }
 
     /// The blob shadows' pipeline, as the floor's.
     fn blob(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.blob, "blob", samples, hdr, second)
+        self.floor(&self.blob, "blob", samples, hdr, second, false)
     }
 
     /// The environment behind the scene, as the floor's (it covers what is there).
     fn env(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.env, "env", samples, hdr, second)
+        self.floor(&self.env, "env", samples, hdr, second, false)
+    }
+
+    /// The environment under a mirror floor's reflection: only what it leaves uncovered.
+    fn env_under(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        self.floor(&self.env_under, "env", samples, hdr, second, true)
     }
 
     /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
-    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8, under: bool) -> Option<Pipeline> {
         if let Some(p) = made_ones.borrow().get(&(samples, hdr, second)) {
             return p.clone();
         }
@@ -1072,9 +1105,9 @@ impl Program {
                 // SAFETY: index 1 is within the eight Metal allows.
                 let target = unsafe { d.colorAttachments().objectAtIndexedSubscript(1) };
                 target.setPixelFormat(second_format(second));
-                blend_over(&target);
+                blend(&target, under);
             }
-            blend_over(&color);
+            blend(&color, under);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
             self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
@@ -1282,8 +1315,8 @@ struct Context {
     epoch: u32,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     program: Program,
-    /// Depth test with writes (opaque and outline) and without (blended).
-    depth: [Retained<ProtocolObject<dyn MTLDepthStencilState>>; 2],
+    /// Depth test with writes (opaque and outline) and without (blended); none (under a mirror floor's reflection).
+    depth: [Retained<ProtocolObject<dyn MTLDepthStencilState>>; 3],
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
     /// (a texture shared with a material keeps its own mipmaps and repeat).
@@ -1472,13 +1505,13 @@ impl Context {
         let device: Retained<Device> = unsafe { Retained::retain(device as *mut Device) }?;
         let queue: Retained<ProtocolObject<dyn MTLCommandQueue>> = unsafe { Retained::retain(queue as *mut ProtocolObject<dyn MTLCommandQueue>) }?;
         let program = program(&device)?;
-        let depth_state = |write: bool| {
+        let depth_state = |write: bool, test: MTLCompareFunction| {
             let d = MTLDepthStencilDescriptor::new();
-            d.setDepthCompareFunction(MTLCompareFunction::Less);
+            d.setDepthCompareFunction(test);
             d.setDepthWriteEnabled(write);
             device.newDepthStencilStateWithDescriptor(&d)
         };
-        let depth = [depth_state(true)?, depth_state(false)?];
+        let depth = [depth_state(true, MTLCompareFunction::Less)?, depth_state(false, MTLCompareFunction::Less)?, depth_state(false, MTLCompareFunction::Always)?];
         let s = MTLSamplerDescriptor::new();
         s.setMinFilter(MTLSamplerMinMagFilter::Linear);
         s.setMagFilter(MTLSamplerMinMagFilter::Linear);
@@ -2014,7 +2047,8 @@ impl<'a> Pass<'a> {
     /// Draws every surface through `encoder`. `pick` 0 = the frame; 1 and 2 = the passes a pick
     /// reads (see `fs`), through `vp`, with the surfaces numbered into `ids` in pass 1; 3 = a
     /// shadow map, `vp` from field space. `maps` are the shadow maps the frame reads.
-    fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, maps: [&Texture; 2]) {
+    /// `mirrored`: the mirror floor's pass (`vp` mirrored across the floor), its winding flipped.
+    fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, maps: [&Texture; 2], mirrored: bool) {
         let context = self.context;
         let style = self.style;
         let device = context.device();
@@ -2023,7 +2057,7 @@ impl<'a> Pass<'a> {
         frame.pick = pick;
         // Only the frame reads the shadow maps (GL: a shadow map or a pick has no shadows).
         frame.shadow_light[2] = if pick == 0 { self.casting } else { 0 };
-        encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
+        encoder.setFrontFacingWinding(if mirrored { MTLWinding::Clockwise } else { MTLWinding::CounterClockwise });
         let identity = Mat4::IDENTITY.to_cols_array();
         let mut joints = vec![identity; MAX_JOINTS];
         let planes = super::frustum(vp);
@@ -2537,6 +2571,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             env_look: env.map_or([0.0; 4], |e| e.look()),
             env_sh: env.map_or([[0.0; 4]; 9], |e| e.data.sh),
             before_vp: style.before.unwrap_or(view_proj).to_cols_array(),
+            mirror: [0.0; 4],
+            mirror_fade: [0.0; 4],
         };
         let commands = context.queue.commandBuffer()?;
         // The shadow maps first, each a depth-only pass seen from its light.
@@ -2550,7 +2586,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 depth.setStoreAction(MTLStoreAction::Store);
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
-                pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank]);
+                pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false);
                 encoder.endEncoding();
             }
         }
@@ -2560,12 +2596,24 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         };
         let descriptor = render_pass(scene_color, scene_depth, scene_msaa.as_ref(), velocity_pair);
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
-        // The environment behind everything: first in the frame, no depth written.
+        // The mirror floor first: the scene mirrored across the floor, faded, over nothing (GL's).
+        let mirror = style.mirror.as_ref().and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
+        if let Some((m, vp)) = mirror {
+            let (eye, before) = (frame.eye, frame.before_vp);
+            frame.eye = super::eye(vp).to_array();
+            frame.before_vp = style.before.map_or(vp, |b| b * m.matrix).to_cols_array();
+            frame.mirror = m.plane;
+            frame.mirror_fade = [m.fade[0], m.fade[1], 0.0, 0.0];
+            pass.run(&encoder, &mut frame, vp, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], true);
+            (frame.eye, frame.before_vp, frame.mirror_fade) = (eye, before, [0.0; 4]);
+        }
+        // The environment behind everything: first in the frame, no depth written (under the
+        // reflection, where one is drawn).
         if let (true, Some((panorama, _))) = (env.is_some_and(|e| e.background), pass.env)
-            && let Some(pipeline) = context.program.env(samples.max(1), hdr, second)
+            && let Some(pipeline) = if mirror.is_some() { context.program.env_under(samples.max(1), hdr, second) } else { context.program.env(samples.max(1), hdr, second) }
         {
             encoder.setRenderPipelineState(&pipeline);
-            encoder.setDepthStencilState(Some(&context.depth[1]));
+            encoder.setDepthStencilState(Some(&context.depth[if mirror.is_some() { 2 } else { 1 }]));
             encoder.setCullMode(MTLCullMode::None);
             let inverse = view_proj.inverse().to_cols_array();
             set_bytes(&encoder, &frame, 0, true);
@@ -2577,7 +2625,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
             }
         }
-        pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)]);
+        pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], false);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
             && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second)
@@ -2673,7 +2721,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 let descriptor = render_pass(color, depth, None, None);
                                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                                 let blank = &context.blank_depth;
-                                pass.run(&encoder, &mut frame, vp, mode + 1, &mut surfaces, [blank, blank]);
+                                pass.run(&encoder, &mut frame, vp, mode + 1, &mut surfaces, [blank, blank], false);
                                 encoder.endEncoding();
                                 if let Some(blit) = commands.blitCommandEncoder() {
                                     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };

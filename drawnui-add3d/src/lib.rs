@@ -58,7 +58,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, AmbientOcclusion, LightShafts, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
+    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -174,6 +174,26 @@ pub struct LightShafts {
 impl Default for LightShafts {
     fn default() -> Self {
         Self { strength: 0.6, length: 0.8, sun_size: 0.06 }
+    }
+}
+
+/// A mirror floor (three.js `Reflector`): the model shows upside down in a glossy floor under it,
+/// fading out with the height above the floor, as on a showroom floor or a product page. The floor
+/// is the one the shadows fall on (the bottom of the model's box) and shows nothing but the
+/// reflection: whatever is behind the control stays. Drawn as the model a second time, mirrored, in
+/// the same frame: no image of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MirrorFloor {
+    /// How much of the model the floor reflects where it touches it, 0 to 1 (0.35 by default).
+    pub strength: f32,
+    /// How high above the floor the reflection fades out, as a part of the model's height (0.5 by
+    /// default; 1 = the whole model).
+    pub fade: f32,
+}
+
+impl Default for MirrorFloor {
+    fn default() -> Self {
+        Self { strength: 0.35, fade: 0.5 }
     }
 }
 
@@ -586,6 +606,8 @@ pub struct SkiaModel3D {
     ambient_occlusion: Option<AmbientOcclusion>,
     /// Light shafts from the sun (`light_shafts`), `None` = none.
     light_shafts: Option<LightShafts>,
+    /// A mirror floor under the model (`mirror_floor`), `None` = none.
+    mirror_floor: Option<MirrorFloor>,
     /// Light and reflections from an HDR panorama (`environment`).
     environment: Option<Environment>,
     /// The camera and the pose of the frame before, for motion blur.
@@ -722,6 +744,7 @@ impl SkiaModel3D {
             motion_blur: None,
             ambient_occlusion: None,
             light_shafts: None,
+            mirror_floor: None,
             environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
@@ -1302,7 +1325,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1697,6 +1720,9 @@ pub trait Model3DBuild: Sized {
     /// The sun's light streaming between objects (`None` by default): see `LightShafts`.
     fn light_shafts(self, shafts: LightShafts) -> Self;
 
+    /// The model reflected in a glossy floor under it (`None` by default): see `MirrorFloor`.
+    fn mirror_floor(self, mirror: MirrorFloor) -> Self;
+
     /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
     fn environment(self, environment: Environment) -> Self;
 
@@ -1962,6 +1988,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn mirror_floor(mut self, mirror: MirrorFloor) -> Self {
+        self.control_mut().mirror_floor = Some(mirror);
+        self
+    }
+
     fn environment(mut self, environment: Environment) -> Self {
         self.control_mut().environment = Some(environment);
         self
@@ -2115,6 +2146,9 @@ pub trait Model3DSet {
 
     /// Light shafts from now on (`None` = none): see `LightShafts`.
     fn set_light_shafts(&mut self, shafts: Option<LightShafts>);
+
+    /// The mirror floor from now on (`None` = none): see `MirrorFloor`.
+    fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>);
 
     /// The environment from now on (`None` = the sky of the lights): see `Environment`.
     fn set_environment(&mut self, environment: Option<Environment>);
@@ -2322,6 +2356,11 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_light_shafts(&mut self, shafts: Option<LightShafts>) {
         self.control_mut().light_shafts = shafts;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>) {
+        self.control_mut().mirror_floor = mirror;
         redraw(self, Dirty::DRAW);
     }
 

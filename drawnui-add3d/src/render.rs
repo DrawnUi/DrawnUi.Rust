@@ -99,6 +99,8 @@ pub(super) struct Style<'a> {
     /// Light shafts from the sun (`shafts_of`): drawn from the depth (the same second target) at
     /// half size and added in the last pass, in the frames where the sun is seen.
     pub(super) light_shafts: Option<Shafts>,
+    /// The mirror floor (`mirror_of`): the scene drawn once more, mirrored across the floor, first.
+    pub(super) mirror: Option<Mirror>,
     /// Light and reflections from a panorama, once it is read (`None` = the lights' sky).
     pub(super) environment: Option<Env>,
     /// The camera of the frame before (`None` = no frame before: no blur this frame).
@@ -742,6 +744,42 @@ fn sun_shafts(s: super::LightShafts, lights: &[drawnui::lights::Light], to_world
     }
     let f = |v: u8| (v as f32 / 255.0).powf(2.2) * intensity.max(0.0) * s.strength * near;
     Some(Shafts { seen: true, sun: [ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5], color: [f(color.r()), f(color.g()), f(color.b())], length: s.length.clamp(0.0, 1.0), disc: s.sun_size.max(1e-3) })
+}
+
+/// A mirror floor as a frame draws it: the reflection across the floor in the world (`matrix`),
+/// the floor's plane in the world (a point's height above it = `plane.xyz . p + plane.w`) and the
+/// fade (`strength`, 1 / the height where the reflection is gone, world units).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mirror {
+    pub(super) matrix: Mat4,
+    pub(super) plane: [f32; 4],
+    pub(super) fade: [f32; 2],
+}
+
+/// The mirror floor under objects within `bounds` (ground space, z up): the bottom of their box,
+/// `ground_to_world` taking ground space to the world the camera sees.
+pub(super) fn mirror_of(m: super::MirrorFloor, (lo, hi): (glam::Vec3, glam::Vec3), ground_to_world: Mat4) -> Mirror {
+    use glam::Vec3;
+    let reflect = Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0 * lo.z)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0));
+    let c = (lo + hi) * 0.5;
+    let foot = ground_to_world.transform_point3(Vec3::new(c.x, c.y, lo.z));
+    let up = ground_to_world.transform_point3(Vec3::new(c.x, c.y, hi.z)) - foot;
+    let n = up.normalize_or(Vec3::Z);
+    Mirror {
+        matrix: ground_to_world * reflect * ground_to_world.inverse(),
+        plane: [n.x, n.y, n.z, -n.dot(foot)],
+        fade: [m.strength.clamp(0.0, 1.0), 1.0 / (m.fade.max(0.01) * up.length().max(1e-4))],
+    }
+}
+
+impl Mirror {
+    /// The mirror pass's camera when the camera is above the floor (below it the floor hides the
+    /// reflection), and nothing to draw at strength 0.
+    pub(super) fn view_proj(&self, view_proj: Mat4) -> Option<Mat4> {
+        let e = eye(view_proj);
+        let above = self.plane[0] * e.x + self.plane[1] * e.y + self.plane[2] * e.z + self.plane[3] * e.w > 0.0;
+        (above && self.fade[0] > 0.0).then(|| view_proj * self.matrix)
+    }
 }
 
 pub(super) fn gpu_times_on() -> bool {
@@ -2039,9 +2077,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const LESS: u32 = 0x0201;
     const BACK: u32 = 0x0405;
     const FRONT: u32 = 0x0404;
+    const CW: u32 = 0x0900;
     const CCW: u32 = 0x0901;
     const ONE: u32 = 1;
     const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+    const ONE_MINUS_DST_ALPHA: u32 = 0x0305;
     const TEXTURE0: u32 = 0x84C0;
     const UNPACK_ALIGNMENT: u32 = 0x0CF5;
 
@@ -2142,6 +2182,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         hdr: i32,
         before: i32,
         velocity: i32,
+        mirror: i32,
+        mirror_fade: i32,
         env: i32,
         env_on: i32,
         env_sh: i32,
@@ -2466,6 +2508,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 hdr: loc("u_hdr"),
                 before: loc("u_before"),
                 velocity: loc("u_velocity"),
+                mirror: loc("u_mirror"),
+                mirror_fade: loc("u_mirror_fade"),
                 env: loc("u_env"),
                 env_on: loc("u_env_on"),
                 env_sh: loc("u_env_sh"),
@@ -3623,8 +3667,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     .iter()
                     .map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(shaders.slots) || i.materials.iter().any(|m| moving(&m.shaders)))
                     .collect();
-                let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>| {
+                // `mirror`: the mirror floor's pass (`vp` already mirrored): the camera seen in the
+                // floor, the camera before mirrored too, the fade on.
+                let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
                 let planes = super::frustum(vp);
+                let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
                 let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
                     let id = p.map_or(context.program, |p| p.program);
@@ -3639,7 +3686,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(u.joint_rows, JOINT_UNIT as i32);
                     glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
                     glUniform3fv(u.light, 1, light.to_array().as_ptr());
-                    glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());
+                    glUniform4fv(u.eye, 1, super::eye(if mirror.is_some() { vp } else { view_proj }).to_array().as_ptr());
+                    glUniform4fv(u.mirror, 1, mirror.map_or([0.0; 4], |m| m.plane).as_ptr());
+                    glUniform2fv(u.mirror_fade, 1, mirror.map_or([0.0; 2], |m| m.fade).as_ptr());
                     glUniform1i(u.texture, 0);
                     glUniform1i(u.normal_map, MAP_UNIT as i32);
                     glUniform1i(u.mr_map, MAP_UNIT as i32 + 1);
@@ -3693,7 +3742,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     // Equal surfaces of several objects (same model, primitive, program and material
                     // values but the color): one instanced draw, led by the first of them.
                     let batched = if instancing && !pass_blend && (pick == 0 || pick == 3) {
-                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, style.before, &rows, &planes, &kept, (lod_on, view_proj, size), &mut |item, i, m, pi| {
+                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, camera_before, &rows, &planes, &kept, (lod_on, view_proj, size), &mut |item, i, m, pi| {
                             (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
                         })
                     } else {
@@ -3778,7 +3827,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                         // (a new object: where it is now, no blur).
                                         let was = if skin.is_some() { Some(Mat4::IDENTITY) } else { item.before.and_then(|b| b.get(i)).copied() };
                                         let before = match was {
-                                            Some(m) => style.before.unwrap_or(vp) * m,
+                                            Some(m) => camera_before.unwrap_or(vp) * m,
                                             None => vp * model,
                                         };
                                         glUniformMatrix4fv(u.before, 1, 0, before.to_cols_array().as_ptr());
@@ -3925,7 +3974,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             glBindFramebuffer(FRAMEBUFFER, fbo);
                             glViewport(0, 0, map, map);
                             glClear(0x0100);
-                            run(c.view_proj, 3, &mut Vec::new());
+                            run(c.view_proj, 3, &mut Vec::new(), None);
                         }
                         glDisable(POLYGON_OFFSET_FILL);
                         glColorMask(1, 1, 1, 1);
@@ -3940,7 +3989,19 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glActiveTexture(TEXTURE0);
                 }
                 timer_pass("scene");
-                // The environment behind everything: no depth, the scene draws over it.
+                // The mirror floor first: the scene mirrored across the floor (its turn flips the
+                // triangles' winding), faded, over nothing; the camera above the floor sees it
+                // behind everything that stands on the floor.
+                let mirror = style.mirror.as_ref().and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
+                if let Some((m, vp)) = mirror {
+                    glFrontFace(CW);
+                    run(vp, 0, &mut Vec::new(), Some(m));
+                    glFrontFace(CCW);
+                    glDisable(BLEND);
+                    glDepthMask(1);
+                }
+                // The environment behind everything: no depth, the scene draws over it (under the
+                // reflection, where one is drawn).
                 if let Some((e, (texture, _))) = env.filter(|e| e.0.background) {
                     let pp = context.post.get_or_init(post_programs);
                     let (prog, [env_at, look, inverse, hdr, tone, exposure]) = pp.env;
@@ -3956,12 +4017,18 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1i(hdr, post.is_some() as i32);
                     glUniform1i(tone, (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32);
                     glUniform1f(exposure, style.tone.1);
+                    if mirror.is_some() {
+                        // Under the reflection: only what it leaves uncovered.
+                        glEnable(BLEND);
+                        glBlendFunc(ONE_MINUS_DST_ALPHA, ONE);
+                    }
                     glDrawArrays(TRIANGLES, 0, 3);
+                    glDisable(BLEND);
                     glActiveTexture(TEXTURE0);
                     glEnable(DEPTH_TEST);
                     glDepthMask(1);
                 }
-                run(view_proj, 0, &mut Vec::new());
+                run(view_proj, 0, &mut Vec::new(), None);
                 // The floor showing the shadows, over what is drawn, under nothing that stands on it.
                 if let (Some(s), Some(g)) = (style.shadows.as_ref().filter(|s| s.ground > 0.0 && !s.casters.is_empty()), context.ground.as_ref()) {
                     glUseProgram(g.program);
@@ -4034,7 +4101,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             for (mode, out) in read.iter_mut().enumerate() {
                                 glClearColor(0.0, 0.0, 0.0, 0.0);
                                 glClear(0x4000 | 0x0100);
-                                run(vp, mode as i32 + 1, &mut surfaces);
+                                run(vp, mode as i32 + 1, &mut surfaces, None);
                                 // Into the buffer (offset 0, 16) without waiting, or here and now.
                                 let to = if fence.is_some() { (mode * 16) as *mut u8 } else { out.as_mut_ptr().cast() };
                                 glReadPixels(0, 0, 1, 1, RGBA, FLOAT, to);
@@ -4136,6 +4203,30 @@ mod shafts_tests {
         assert!(t.seen && (t.sun[1] - s.sun[1]).abs() < 1e-4, "the same sun in z-up lights: {:?}", t.sun);
         assert!(!super::shafts_of(shafts, &sun([0.0, -0.2, -1.0]), Mat4::IDENTITY, view_proj).seen, "behind the camera");
         assert!(!super::shafts_of(shafts, &[Light::Sky { top: Color::WHITE, bottom: Color::BLACK }], Mat4::IDENTITY, view_proj).seen, "no sun");
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use glam::{Mat4, Vec3};
+
+    #[test]
+    fn the_floor_mirrors_the_model_under_it() {
+        // A model from z 1 to 3 in ground space (z up), ground space turned to y up in the world.
+        let to_world = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let m = super::mirror_of(crate::MirrorFloor::default(), (Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, 1.0, 3.0)), to_world);
+        let top = to_world.transform_point3(Vec3::new(0.5, 0.0, 3.0));
+        let seen = m.matrix.transform_point3(top);
+        assert!((seen - to_world.transform_point3(Vec3::new(0.5, 0.0, -1.0))).length() < 1e-5, "mirrored under the floor: {seen}");
+        let height = |p: Vec3| m.plane[0] * p.x + m.plane[1] * p.y + m.plane[2] * p.z + m.plane[3];
+        assert!((height(top) - 2.0).abs() < 1e-5 && height(seen) < 0.0, "heights {} {}", height(top), height(seen));
+        // Gone at half the model's height (2): 1 / 1.
+        assert!((m.fade[0] - 0.35).abs() < 1e-6 && (m.fade[1] - 1.0).abs() < 1e-5, "{:?}", m.fade);
+        // A camera above the floor sees the reflection, one below it does not.
+        let camera = |y: f32| Mat4::perspective_rh_gl(0.8, 1.0, 0.1, 100.0) * Mat4::look_at_rh(Vec3::new(0.0, y, 8.0), Vec3::new(0.0, 2.0, 0.0), Vec3::Y);
+        assert!(m.view_proj(camera(4.0)).is_some());
+        assert!(m.view_proj(camera(0.5)).is_none());
+        assert!(super::mirror_of(crate::MirrorFloor { strength: 0.0, fade: 0.5 }, (Vec3::ZERO, Vec3::ONE), Mat4::IDENTITY).view_proj(camera(4.0)).is_none());
     }
 }
 

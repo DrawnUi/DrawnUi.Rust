@@ -445,6 +445,8 @@ struct App {
     pin_names: [Handle<SkiaShape>; 6],
     open_pin: Option<usize>,
     spin_paused: bool,
+    /// The sofa standing on a polished floor that mirrors it.
+    mirror: bool,
     /// The sun rising behind the Earth, its light streaming past the rim (light shafts).
     sunrise: bool,
     /// The city picked in the list (its button lit).
@@ -694,6 +696,7 @@ fn dress(viewer: &mut Mut<'_, SkiaModel3D>, app: &App) {
     viewer.set_material_image("upholstery", app.fabrics.get(app.swatch).cloned());
     viewer.set_material_color("upholstery", Some(Color::WHITE));
     viewer.set_material_roughness("upholstery", Some(SWATCHES[app.swatch].2));
+    viewer.set_mirror_floor(app.mirror.then(MirrorFloor::default));
 }
 
 fn apply_swatch(app: &App, cx: &mut Cx) {
@@ -868,6 +871,15 @@ fn product_viewer(app: &mut App) -> Build<SkiaShape> {
             choice("In the app", None, |app| app.source == Source::App).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::App)),
             choice("From a link", None, |app| app.source == Source::Url).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Url)),
             choice("Broken link", None, |app| app.source == Source::Broken).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Broken)),
+        )),
+        // A polished floor under the sofa: off from the start.
+        SkiaLayout::row().spacing(10).children((
+            SkiaLabel::new("Mirror floor").font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+            Switch3D::new(false, "Mirror floor").vertical_options(LayoutOptions::Center).accessibility_hint("The sofa stands on a polished floor").on_tapped(|me, app: &mut App, cx| {
+                app.mirror = !app.mirror;
+                me.set_on(app.mirror);
+                apply_swatch(app, cx);
+            }),
         )),
         Button3D::new("Reset view", QUIET, Some(140.0)).accessibility_hint("Turns the sofa back to the front").on_tapped(|_me, app: &mut App, cx| {
             if let Some(mut viewer) = cx.get_mut(app.viewer) {
