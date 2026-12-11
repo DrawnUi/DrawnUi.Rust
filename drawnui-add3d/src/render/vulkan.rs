@@ -229,7 +229,9 @@ impl Program {
     fn compile(dev: &Dev, vs: &str, fs: &str, blend: bool) -> Result<Program, String> {
         // `mediump` flag: fragments GL ES declares mediump run at RelaxedPrecision, as on GL.
         let relaxed = super::debug_flag("mediump") && fs.contains("precision mediump float;");
-        let vs = &vs.replacen("#version 300 es", &format!("#version 300 es\n#define DUI_MAX_JOINTS {MAX_JOINTS}"), 1);
+        // The depth pre-pass and the lit pass compute the same position: invariant, or a driver may
+        // compile the two pipelines differently and the lit pass misses its own depth (speckles).
+        let vs = &vs.replacen("#version 300 es", &format!("#version 300 es\ninvariant gl_Position;\n#define DUI_MAX_JOINTS {MAX_JOINTS}"), 1);
         let t = vk_glsl::translate_cached(vs, fs, cache_dir(), relaxed)?;
         if [VS_BLOCK, FS_BLOCK, DRAW].iter().any(|&k| t.blocks[k].size as u64 > BLOCK_RANGE) {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
