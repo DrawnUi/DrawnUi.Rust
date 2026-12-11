@@ -30,7 +30,7 @@ pub unsafe extern "C" fn dui_glsl_translate(
     out_len: *mut usize,
 ) -> i32 {
     // SAFETY: as documented above.
-    unsafe { answer((vs, vs_len), (fs, fs_len), (cache, cache_len), out, out_len, |vs, fs, dir| vk_glsl::translate_cached(vs, fs, dir).map(|t| t.encode())) }
+    unsafe { answer((vs, vs_len), (fs, fs_len), (cache, cache_len), out, out_len, |vs, fs, dir| vk_glsl::translate_cached(vs, fs, dir, false).map(|t| t.encode())) }
 }
 
 /// `dui_glsl_translate` for Metal: the answer is the program in MSL (`vk_glsl`'s `TranslatedMsl`
