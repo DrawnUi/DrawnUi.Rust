@@ -2071,6 +2071,18 @@ pub trait Model3DSet {
     /// Stops an animation started with `play_layer`.
     fn stop_layer(&mut self, name: &str);
 
+    /// Limits the layer playing this animation to these nodes (bones) and everything under them:
+    /// a wing flap on the wings while the main animation walks. An empty list lifts the limit.
+    /// Set before or while it plays. False when the scene has no such animation or a node is missing.
+    fn set_layer_mask(&mut self, name: &str, nodes: &[&str]) -> bool;
+
+    /// How much of the layer playing this animation shows over what plays below, 0 to 1 (1 = all).
+    fn set_layer_weight(&mut self, name: &str, weight: f32) -> bool;
+
+    /// Adds the layer playing this animation to what plays below: its change from its own first
+    /// frame (a breath or a lean over any walk), as three.js' additive clips.
+    fn set_layer_additive(&mut self, name: &str, additive: bool) -> bool;
+
     /// Stops or resumes all animations where they are.
     fn set_playing(&mut self, on: bool);
 
@@ -2278,6 +2290,22 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn stop_layer(&mut self, name: &str) {
         with_animation(self, name, Player::remove_layer);
+    }
+
+    fn set_layer_mask(&mut self, name: &str, nodes: &[&str]) -> bool {
+        let model = self.control_mut();
+        let Some(scene) = model.scene.clone() else { return false };
+        let Some(found) = nodes.iter().map(|n| model.node_named(n)).collect::<Option<Vec<usize>>>() else { return false };
+        let mask = (!found.is_empty()).then(|| scene.hidden_by(|n| found.contains(&n)));
+        with_animation(self, name, |p, a| p.mix(a).mask = mask)
+    }
+
+    fn set_layer_weight(&mut self, name: &str, weight: f32) -> bool {
+        with_animation(self, name, |p, a| p.mix(a).weight = weight)
+    }
+
+    fn set_layer_additive(&mut self, name: &str, additive: bool) -> bool {
+        with_animation(self, name, |p, a| p.mix(a).additive = additive)
     }
 
     fn set_playing(&mut self, on: bool) {
@@ -2519,6 +2547,36 @@ mod tests {
         let punch = scene.animations.iter().position(|a| a.name == "CharacterArmature|Punch");
         let (a, b) = (scene.pose(punch, 0.0), scene.pose(punch, 0.4));
         assert!(a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)), "the bones move");
+    }
+
+    #[test]
+    fn layers_take_a_mask_a_weight_and_additive_by_name() {
+        use drawnui::prelude::*;
+        use drawnui::testing::Headless;
+        #[derive(Default)]
+        struct App {
+            dragon: Handle<SkiaModel3D>,
+        }
+        let ui = Ui::new(App::default(), |app: &mut App| SkiaModel3D::new(DRAGON).width_request(80).height_request(80).assign(&mut app.dragon));
+        let mut host = Headless::new(ui, 100, 100, 1.0);
+        // The dragon loops its first animation: a few frames, not settle().
+        for _ in 0..3 {
+            host.frame();
+        }
+        let h = host.ui.state.dragon;
+        let mut cx = host.ui.tree.cx();
+        let mut me = cx.get_mut(h).expect("there");
+        let punch = "CharacterArmature|Punch";
+        assert!(me.play_layer(punch));
+        assert!(me.set_layer_mask(punch, &["UpperArm.R", "UpperArm.L"]));
+        assert!(!me.set_layer_mask(punch, &["UpperArm.R", "no such bone"]), "a missing bone says so");
+        assert!(!me.set_layer_mask("no such animation", &["UpperArm.R"]));
+        assert!(me.set_layer_weight(punch, 0.5));
+        assert!(me.set_layer_additive(punch, true));
+        assert!(me.set_layer_mask(punch, &[]), "an empty list lifts the mask");
+        let model = me.control_mut();
+        let mask = model.player.mix(model.animation_named(punch).unwrap());
+        assert!(mask.mask.is_none() && mask.weight == 0.5 && mask.additive);
     }
 
     #[test]
