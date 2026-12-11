@@ -29,6 +29,13 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 
 ## Other
 
+- shaders3d Crowd on BV8800: the AO button row costs about 0.5 ms a frame with AO off (A/B 2026-12-11; the engine with
+  AO off measured equal to before AO without that row). An Image cache on the row made it slower, likely because the
+  buttons' `observe` closures run every frame while the yard pans, so the cache is recorded again each frame. Check
+  whether observers fire per frame and whether same-value setters invalidate; then cache the still controls.
+- Ambient occlusion: blended surfaces (fire, smoke) over a shaded area are darkened too (whole-image multiply, as
+  three.js); a bilateral upsample would sharpen the half-size edges.
+
 - Shadow map size follows the control's pixels (max side x 1.5, next power of two, 512 to 2048):
   the phone's Crowd view takes 2048. Arm advises 512 to 1024 on phones; pixel_ratio lowers it too.
 - R11G11B10F has no alpha: the 3D frame is composited over the app's 2D background, so it fits
