@@ -2128,6 +2128,7 @@ impl<'a> Pass<'a> {
                         }
                         if let Some(skin) = skin.filter(|_| !posed) {
                             posed = true;
+                            super::over_joints(item.scene, skin, MAX_JOINTS);
                             let used = skin.joints.len().clamp(1, MAX_JOINTS);
                             for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
                                 joints[j] = (item.pose[*joint] * *ibm).to_cols_array();

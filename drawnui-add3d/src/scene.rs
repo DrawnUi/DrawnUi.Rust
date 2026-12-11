@@ -141,7 +141,7 @@ pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Op
         let waker = cx.waker();
         let read = move || {
             let started = std::time::Instant::now();
-            let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes) };
+            let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(|scene| Scene { name: key.clone(), ..scene }) };
             // A model that does not come leaves its view empty and quiet: said once per fetch.
             if let Err(why) = &read {
                 log!("SkiaModel3D: {key} could not be read: {why}");
@@ -321,6 +321,8 @@ pub(super) struct Scene {
     spheres: std::cell::OnceCell<Vec<Vec<(Vec3, f32)>>>,
     /// Per primitive its simpler versions for far away, made off the frame (`lod`).
     pub(super) lods: crate::lod::Lods,
+    /// What the logs call it: its url, else the glTF scene's name.
+    pub(super) name: String,
 }
 
 /// The box around a model at rest or through one animation, and its outline turned around the vertical.
@@ -544,7 +546,8 @@ impl Scene {
 
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
         let lods = crate::lod::Lods::start(&meshes);
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods };
+        let name = gltf.scenes().next().and_then(|s| s.name()).unwrap_or("a glTF model").to_owned();
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
@@ -553,7 +556,7 @@ impl Scene {
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
         let lods = crate::lod::Lods::start(&meshes);
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods };
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
         scene.bounds = scene.rest_bounds();
         scene
     }

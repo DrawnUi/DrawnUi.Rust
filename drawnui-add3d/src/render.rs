@@ -586,6 +586,33 @@ thread_local! {
 /// sphere at rest against the frustum). A skinned mesh is placed by its joints: always kept.
 /// A shadow map's pass places objects in the lights' space (`Item::field`, as the vertex shader
 /// does): its planes are tested there.
+/// Says once per skin that it has more joints than this renderer holds: the joints past `cap` stay at rest.
+// ponytail: keyed by the skin's address, a later model at a freed one's address is not told again.
+fn over_joints(scene: &crate::scene::Scene, skin: &crate::scene::Skin, cap: usize) -> bool {
+    if skin.joints.len() <= cap {
+        return false;
+    }
+    thread_local!(static TOLD: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default());
+    let first = TOLD.with_borrow_mut(|told| told.insert(skin as *const _ as usize));
+    if first {
+        log!("add3d: {} has a skin of {} joints, this GPU moves {}: the joints past them stay at rest", scene.name, skin.joints.len(), cap);
+    }
+    first
+}
+
+#[cfg(test)]
+mod over_joints_tests {
+    #[test]
+    fn a_skin_over_the_cap_is_told_once() {
+        let mut scene = crate::scene::Scene::assemble(Vec::new(), Vec::new(), Vec::new());
+        scene.skins.push(crate::scene::Skin { joints: vec![0; 300], inverse_bind: Vec::new() });
+        scene.skins.push(crate::scene::Skin { joints: vec![0; 88], inverse_bind: Vec::new() });
+        assert!(super::over_joints(&scene, &scene.skins[0], 256));
+        assert!(!super::over_joints(&scene, &scene.skins[0], 256), "told once");
+        assert!(!super::over_joints(&scene, &scene.skins[1], 256), "under the cap: nothing to tell");
+    }
+}
+
 fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
     if item.scene.nodes[node].skin.is_some() {
         return true;
@@ -3541,6 +3568,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     if let Some(skin) = skin {
                                         if !posed {
                                             posed = true;
+                                            super::over_joints(scene, skin, max_joints());
                                             for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(max_joints()).enumerate() {
                                                 joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
                                             }

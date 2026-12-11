@@ -2213,6 +2213,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 let Some(skin) = node.skin.and_then(|s| item.scene.skins.get(s)).filter(|_| node.mesh.is_some()) else { continue };
                 // Only the skin's joints, written in place: glTF's joint indices stay below the skin's
                 // count, so the rest of the bound range is never read.
+                super::over_joints(item.scene, skin, MAX_JOINTS);
                 let at = align(staging.len() as u64, align_to) as usize;
                 staging.resize(at, 0);
                 for j in 0..skin.joints.len().min(MAX_JOINTS) {
