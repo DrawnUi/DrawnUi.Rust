@@ -158,8 +158,8 @@ impl Default for AmbientOcclusion {
 
 /// Light shafts (three.js god rays): the sun's light streaming through the gaps between objects and
 /// across the air in front of them. The sun is the scene's first `Directional` light, seen where
-/// nothing is drawn; while it is behind the camera there are none. Drawn from the scene's depth at
-/// half size, after the scene, added before the glow.
+/// nothing is drawn; while it is behind the camera there are none. Drawn from the scene's depth at a
+/// quarter of the size, after the scene, added before the glow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightShafts {
     /// How bright the shafts are, times the sun's own light (0.6 by default).

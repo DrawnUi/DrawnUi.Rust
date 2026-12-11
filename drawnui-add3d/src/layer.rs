@@ -351,8 +351,6 @@ impl SkiaScene3D {
         .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
 
-    /// World to field space around an object (see `lights`): its tilted frame back to the ground,
-    /// its own up as height, its forward as down the field.
     /// The lights' (field) space back to world, for directions: what every object's field space
     /// turns (the translations left out).
     fn lights_to_world(&self) -> Mat4 {
@@ -360,6 +358,8 @@ impl SkiaScene3D {
         (swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians()))).inverse()
     }
 
+    /// World to field space around an object (see `lights`): its tilted frame back to the ground,
+    /// its own up as height, its forward as down the field.
     fn field_space(&self, o: &Object) -> Mat4 {
         let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         // swap * tilt, then the two translations folded in: every object every frame, one product.
