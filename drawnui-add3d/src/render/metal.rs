@@ -2782,16 +2782,16 @@ mod tests {
                 continue;
             }
             for blend in [false, true] {
-                assert!(pipelines.get(&device, blend, samples, false, false).is_some(), "{samples} samples, blend {blend}");
+                assert!(pipelines.get(&device, blend, samples, false, 0).is_some(), "{samples} samples, blend {blend}");
             }
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
         assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
-        pipelines.get(&device, false, 2, false, false);
+        pipelines.get(&device, false, 2, false, 0);
         assert_eq!(pipelines.sets.borrow().len(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.
-        assert!(pipelines.get(&device, false, 1, true, false).is_some(), "a half-float pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 0).is_some(), "a half-float pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
         assert!(pipelines.get(&device, false, 1, true, 1).is_some(), "a velocity pipeline");
