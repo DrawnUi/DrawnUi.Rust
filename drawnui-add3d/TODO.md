@@ -29,10 +29,8 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 
 ## Other
 
-- shaders3d Crowd on BV8800: the AO button row costs about 0.5 ms a frame with AO off (A/B 2026-12-11; the engine with
-  AO off measured equal to before AO without that row). An Image cache on the row made it slower, likely because the
-  buttons' `observe` closures run every frame while the yard pans, so the cache is recorded again each frame. Check
-  whether observers fire per frame and whether same-value setters invalidate; then cache the still controls.
+- shaders3d Crowd button row ~0.5 ms/frame under live 3D (BV8800); try one cache over the whole bar. Engine checked
+  by drawnui-rust: observers run per frame while an animator ticks (by design), equal values do not invalidate.
 - Ambient occlusion: blended surfaces (fire, smoke) over a shaded area are darkened too (whole-image multiply, as
   three.js); a bilateral upsample would sharpen the half-size edges.
 
