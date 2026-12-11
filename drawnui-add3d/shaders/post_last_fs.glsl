@@ -14,6 +14,10 @@ uniform int u_aa;
 // Ambient occlusion (.r = light reaching), 0 = none.
 uniform int u_ao_on;
 uniform sampler2D u_ao;
+// Light shafts (.r = the sun's light reaching through the air, half size), times the sun's color.
+uniform int u_shafts_on;
+uniform sampler2D u_shafts;
+uniform vec3 u_shafts_color;
 out vec4 o_color;
 //!include tone.glsl
 
@@ -42,8 +46,10 @@ void main() {
     vec2 far = u_blur != 0 ? texture(u_near, v_uv).xy : vec2(0.0);
     vec4 s = dot(far, far) >= 0.25 ? texture(u_blurred, v_uv) : u_aa != 0 ? dui_fxaa(v_uv) : texture(u_scene, v_uv);
     if (u_ao_on == 2) { o_color = vec4(vec3(texture(u_ao, v_uv).r), 1.0); return; }
+    if (u_shafts_on == 2) { o_color = vec4(vec3(texture(u_shafts, v_uv).r), 1.0); return; }
     if (u_ao_on != 0) s.rgb *= texture(u_ao, v_uv).r;
     vec3 b = texture(u_bloom, v_uv).rgb * u_strength;
+    if (u_shafts_on != 0) b += texture(u_shafts, v_uv).r * u_shafts_color;
     vec3 c = s.rgb + b;
     float a = clamp(max(s.a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
     if (a <= 0.0) { o_color = vec4(0.0); return; }

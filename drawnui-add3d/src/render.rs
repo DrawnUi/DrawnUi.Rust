@@ -96,6 +96,9 @@ pub(super) struct Style<'a> {
     /// Ambient occlusion and its radius in world units: the depth drawn with the scene (a second
     /// color target), darkened at half size, blurred and multiplied in the last pass.
     pub(super) ambient_occlusion: Option<(super::AmbientOcclusion, f32)>,
+    /// Light shafts from the sun (`shafts_of`): drawn from the depth (the same second target) at
+    /// half size and added in the last pass, in the frames where the sun is seen.
+    pub(super) light_shafts: Option<Shafts>,
     /// Light and reflections from a panorama, once it is read (`None` = the lights' sky).
     pub(super) environment: Option<Env>,
     /// The camera of the frame before (`None` = no frame before: no blur this frame).
@@ -681,6 +684,12 @@ pub(super) fn second_out(motion: bool, ao: bool) -> i32 {
 }
 
 /// The second target's format: two half floats for the velocity or the depth, four for both.
+/// The light shafts' frames: a quarter of the control's size each way (soft light, the cost of a
+/// sixteenth of its pixels).
+pub(super) fn shafts_size(size: ISize) -> ISize {
+    ISize::new((size.width / 4).max(1), (size.height / 4).max(1))
+}
+
 pub(super) fn second_format<F: Default>(motion: bool, ao: bool, two: F, four: F) -> F {
     if motion && ao {
         four
@@ -689,6 +698,50 @@ pub(super) fn second_format<F: Default>(motion: bool, ao: bool, two: F, four: F)
     } else {
         F::default()
     }
+}
+
+/// Light shafts as a frame draws them: the sun on screen (uv, 0 at the bottom left as GL draws;
+/// Metal flips y), its light (linear, times the strength and how near the screen it is; `None`
+/// this frame while no sun is seen), the shafts' length and the sun's radius as a part of the height.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shafts {
+    pub(super) seen: bool,
+    pub(super) sun: [f32; 2],
+    pub(super) color: [f32; 3],
+    pub(super) length: f32,
+    pub(super) disc: f32,
+}
+
+/// The light shafts of a frame: the first directional light of `lights` (the lights' space,
+/// `to_world` turns its direction into what `view_proj` takes) is the sun, seen on screen where its
+/// rays come from. Not `seen` while it is behind the camera or far off screen, or without a sun:
+/// the targets stay, the pass is left out.
+pub(super) fn shafts_of(s: super::LightShafts, lights: &[drawnui::lights::Light], to_world: Mat4, view_proj: Mat4) -> Shafts {
+    let none = Shafts { seen: false, sun: [0.0; 2], color: [0.0; 3], length: 0.0, disc: 1.0 };
+    sun_shafts(s, lights, to_world, view_proj).unwrap_or(none)
+}
+
+fn sun_shafts(s: super::LightShafts, lights: &[drawnui::lights::Light], to_world: Mat4, view_proj: Mat4) -> Option<Shafts> {
+    use drawnui::lights::Light;
+    let (direction, color, intensity) = lights.iter().find_map(|l| match *l {
+        Light::Directional { direction, color, intensity } => Some((direction, color, intensity)),
+        _ => None,
+    })?;
+    // The rays shine toward `direction`: the sun is the other way, at the end of the view.
+    let toward = -to_world.transform_vector3(glam::Vec3::from(direction)).normalize_or_zero();
+    let clip = view_proj * toward.extend(0.0);
+    if clip.w <= 1e-4 || s.strength <= 0.0 {
+        return None;
+    }
+    let ndc = glam::Vec2::new(clip.x, clip.y) / clip.w;
+    // Full while the sun is within half a screen of the edge, none from two screens out.
+    let off = (ndc.abs().max_element() - 1.5).max(0.0);
+    let near = 1.0 - (off / 2.5).min(1.0);
+    if near <= 0.0 {
+        return None;
+    }
+    let f = |v: u8| (v as f32 / 255.0).powf(2.2) * intensity.max(0.0) * s.strength * near;
+    Some(Shafts { seen: true, sun: [ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5], color: [f(color.r()), f(color.g()), f(color.b())], length: s.length.clamp(0.0, 1.0), disc: s.sun_size.max(1e-3) })
 }
 
 pub(super) fn gpu_times_on() -> bool {
@@ -1120,6 +1173,9 @@ mod gl {
         motion: Option<Motion>,
         /// With ambient occlusion: the light reaching each pixel at half size, then blurred.
         ao: Option<(Level, Level)>,
+        /// With light shafts: the sun's light reaching each pixel through the air at a quarter of the size, then
+        /// smoothed along the rays.
+        shafts: Option<(Level, Level)>,
     }
 
     /// Motion blur's images: the velocity (full size, the scene frame's second target), the blurred
@@ -1202,11 +1258,9 @@ mod gl {
             if post.second != 0 {
                 glDeleteTextures(1, &post.second);
             }
-            if let Some((a, b)) = post.ao {
-                for l in [a, b] {
-                    glDeleteFramebuffers(1, &l.frame);
-                    glDeleteTextures(1, &l.texture);
-                }
+            for l in [post.ao, post.shafts].into_iter().flatten().flat_map(|(a, b)| [a, b]) {
+                glDeleteFramebuffers(1, &l.frame);
+                glDeleteTextures(1, &l.texture);
             }
             if let Some(m) = post.motion {
                 for l in [m.blurred, m.blocks, m.tiles, m.near] {
@@ -1225,9 +1279,9 @@ mod gl {
 
     /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
     /// cannot draw half floats; frees them when bloom goes off.
-    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, ao: bool, size: ISize) -> Option<&Post> {
+    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, ao: bool, shafts: bool, size: ISize) -> Option<&Post> {
         let target = target.as_mut()?;
-        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion || p.ao.is_some() != ao) {
+        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion || p.ao.is_some() != ao || p.shafts.is_some() != shafts) {
             if let Some(p) = target.post.take() {
                 free_post(p);
             }
@@ -1255,7 +1309,7 @@ mod gl {
             }
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
             // The velocity or the depth (two half floats), both (four).
-            let second_format = super::second_format(motion, ao, RG16F, RGBA16F);
+            let second_format = super::second_format(motion, ao || shafts, RG16F, RGBA16F);
             let second = (second_format != 0).then(|| {
                 let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
                 // SAFETY: as `shader`; the texture goes on the scene frame as its second target, its
@@ -1275,7 +1329,10 @@ mod gl {
             });
             let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
             let ao = ao.then(|| (half_float_level(half), half_float_level(half)));
-            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao };
+            // Soft light: a quarter of the size is enough, and a quarter of the half's cost.
+            let quarter = super::shafts_size(size);
+            let shafts = shafts.then(|| (half_float_level(quarter), half_float_level(quarter)));
+            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao, shafts };
             if !complete {
                 log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
@@ -2675,7 +2732,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vao: u32,
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
-        last: (u32, [i32; 11]),
+        last: (u32, [i32; 14]),
+        shafts: (u32, [i32; 8]),
         blur: (u32, [i32; 6]),
         ao: (u32, [i32; 5]),
         ao_blur: (u32, [i32; 3]),
@@ -2733,6 +2791,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// Ambient occlusion, 2: blurred over the 4 x 4 pattern, within one surface.
     pub(super) const POST_AO_BLUR_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_ao_blur_fs.glsl"));
 
+    /// Light shafts at a quarter of the size: the sun's light each pixel gathers on its way toward the sun
+    /// where nothing is drawn (screen-space light scattering).
+    pub(super) const POST_SHAFTS_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_shafts_fs.glsl"));
+
     fn post_programs() -> PostPrograms {
         let link = |fs: &str| {
             // SAFETY: as `compile`.
@@ -2747,7 +2809,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
         let (tiles, near, env) = (link(POST_TILES_FS), link(POST_NEAR_FS), link(ENV_BACKGROUND_FS));
-        let (ao, ao_blur) = (link(POST_AO_FS), link(POST_AO_BLUR_FS));
+        let (ao, ao_blur, shafts) = (link(POST_AO_FS), link(POST_AO_BLUR_FS), link(POST_SHAFTS_FS));
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -2756,7 +2818,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             vao,
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
-            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao"]).try_into().expect("11")),
+            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao", "u_shafts_on", "u_shafts", "u_shafts_color"]).try_into().expect("14")),
+            shafts: (shafts, locs(shafts, &["u_depth", "u_ba", "u_sun", "u_disc", "u_aspect", "u_length", "u_pass", "u_src"]).try_into().expect("8")),
             ao: (ao, locs(ao, &["u_depth", "u_inverse", "u_radius", "u_intensity", "u_ba"]).try_into().expect("5")),
             ao_blur: (ao_blur, locs(ao_blur, &["u_ao", "u_apart", "u_dir"]).try_into().expect("3")),
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
@@ -2770,7 +2833,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// glow's chain down and back up, then the scene plus its glow, tone mapped, into `output`.
     /// `aa`: smooth the edges in the last pass (the scene drawn without multisampling).
     /// `ao`: ambient occlusion, its radius in world units and clip space to world.
-    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
+    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, shafts: Option<super::Shafts>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
         let pp = context.post.get_or_init(post_programs);
         // Without bloom: no chain, the last pass adds no glow.
         let n = if bloom.is_some() { p.down.len() } else { 0 };
@@ -2788,7 +2851,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glDisable(CULL_FACE);
             glDisable(BLEND);
             glBindVertexArray(pp.vao);
-            for unit in 0..5 {
+            for unit in 0..6 {
                 unbind_sampler(unit);
             }
             let draw_into = |l: &Level| {
@@ -2880,6 +2943,33 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 _ => None,
             };
+            // Light shafts: the sun's light through the gaps, at a quarter of the size.
+            let rays = match (shafts, p.shafts) {
+                (Some(s), Some((raw, smooth))) if s.seen && p.second != 0 => {
+                    let (prog, [depth, ba, sun, disc, aspect, length, pass, src]) = pp.shafts;
+                    timer_pass("shafts");
+                    glUseProgram(prog);
+                    glUniform1i(depth, 0);
+                    glUniform1i(src, 1);
+                    glUniform1i(ba, p.motion.is_some() as i32);
+                    glUniform2f(sun, s.sun[0], s.sun[1]);
+                    glUniform1f(disc, s.disc);
+                    glUniform1f(aspect, p.size.width as f32 / p.size.height.max(1) as f32);
+                    glUniform1f(length, s.length);
+                    // The sky's light along each ray, then smoothed along it.
+                    draw_into(&raw);
+                    bind(0, p.second);
+                    glUniform1i(pass, 0);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    draw_into(&smooth);
+                    bind(1, raw.texture);
+                    glUniform1i(pass, 1);
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    bind(1, 0);
+                    Some((smooth.texture, s.color))
+                }
+                _ => None,
+            };
             // The glow reads the scene as drawn.
             let scene_color = p.color;
             if n >= 2 {
@@ -2914,7 +3004,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glDrawArrays(TRIANGLES, 0, 3);
                 }
             }
-            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at, ao_on, ao_at]) = pp.last;
+            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at, ao_on, ao_at, shafts_on, shafts_at, shafts_color]) = pp.last;
             timer_pass("last");
             glUseProgram(prog);
             glBindFramebuffer(FRAMEBUFFER, output);
@@ -2937,8 +3027,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glUniform1i(ao_at, 4);
             // DRAWNUI_3D_DEBUG=aoshow: the occlusion alone, gray.
             glUniform1i(ao_on, if occlusion.is_none() { 0 } else if super::debug_flag("aoshow") { 2 } else { 1 });
+            bind(5, rays.map_or(0, |r| r.0));
+            glUniform1i(shafts_at, 5);
+            // DRAWNUI_3D_DEBUG=shaftsshow: the shafts alone, gray.
+            glUniform1i(shafts_on, if rays.is_none() { 0 } else if super::debug_flag("shaftsshow") { 2 } else { 1 });
+            let c = rays.map_or([0.0; 3], |r| r.1);
+            glUniform3fv(shafts_color, 1, c.as_ptr());
             glDrawArrays(TRIANGLES, 0, 3);
-            for unit in [4, 3, 2, 1, 0] {
+            for unit in [5, 4, 3, 2, 1, 0] {
                 bind(unit, 0);
             }
             glBindVertexArray(0);
@@ -3416,11 +3512,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let motion = style.motion_blur.is_some();
         // Ambient occlusion reads the scene's depth after it is drawn, then darkens it in the last pass.
         let ao = style.ambient_occlusion.is_some();
-        let post = ensure_post(target, style.bloom.is_some() || motion || ao, motion, ao, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
+        let shafts = style.light_shafts.is_some();
+        let post = ensure_post(target, style.bloom.is_some() || motion || ao || shafts, motion, ao, shafts, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
         let second = post.map_or(0, |p| p.2);
         let motion = post.is_some_and(|p| p.1);
-        // What the surfaces write into the second target (`DEPTH_OUT`).
-        let second_out = super::second_out(motion, post.is_some() && ao);
+        // What the surfaces write into the second target (`DEPTH_OUT`): the depth for ambient
+        // occlusion and light shafts.
+        let second_out = super::second_out(motion, post.is_some() && (ao || shafts));
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
@@ -3995,7 +4093,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 if let Some(p) = target.post.as_ref() {
                     let ao = style.ambient_occlusion.map(|(a, radius)| (a, radius, view_proj.inverse()));
-                    post_passes(context, p, style.bloom, style.motion_blur, ao, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
+                    post_passes(context, p, style.bloom, style.motion_blur, ao, style.light_shafts, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
                 }
                 timer_done();
                 glBindFramebuffer(FRAMEBUFFER, 0);
@@ -4011,6 +4109,35 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metal;
+
+#[cfg(test)]
+mod shafts_tests {
+    use drawnui::prelude::Color;
+    use drawnui::lights::Light;
+    use glam::{Mat4, Vec3};
+
+    /// The sun is where its rays come from: ahead of a camera looking into the light, on screen
+    /// above the middle for a sun a little over the horizon; behind the camera no shafts; no
+    /// directional light, none.
+    #[test]
+    fn the_sun_is_seen_where_its_rays_come_from() {
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let view_proj = Mat4::perspective_rh_gl(50f32.to_radians(), 1.0, 0.1, 100.0) * view;
+        let sun = |direction: [f32; 3]| [Light::Sky { top: Color::WHITE, bottom: Color::BLACK }, Light::Directional { direction, color: Color::WHITE, intensity: 1.0 }];
+        let shafts = crate::LightShafts::default();
+        // Rays toward +z and a little down: the sun ahead of the camera, a little up.
+        let s = super::shafts_of(shafts, &sun([0.0, -0.2, 1.0]), Mat4::IDENTITY, view_proj);
+        assert!(s.seen, "the sun ahead is seen");
+        assert!((s.sun[0] - 0.5).abs() < 1e-3 && s.sun[1] > 0.55 && s.sun[1] < 0.9, "above the middle: {:?}", s.sun);
+        assert!(s.color.iter().all(|c| (*c - 0.6).abs() < 1e-3), "white at strength 0.6: {:?}", s.color);
+        // The lights' space turned: `to_world` brings the direction back.
+        let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let t = super::shafts_of(shafts, &sun([0.0, 1.0, -0.2]), swap, view_proj);
+        assert!(t.seen && (t.sun[1] - s.sun[1]).abs() < 1e-4, "the same sun in z-up lights: {:?}", t.sun);
+        assert!(!super::shafts_of(shafts, &sun([0.0, -0.2, -1.0]), Mat4::IDENTITY, view_proj).seen, "behind the camera");
+        assert!(!super::shafts_of(shafts, &[Light::Sky { top: Color::WHITE, bottom: Color::BLACK }], Mat4::IDENTITY, view_proj).seen, "no sun");
+    }
+}
 
 #[cfg(test)]
 mod shader_text_tests {
@@ -4031,6 +4158,7 @@ mod shader_text_tests {
             ("post_tiles_fs", include_str!(concat!(env!("OUT_DIR"), "/post_tiles_fs.glsl"))),
             ("post_near_fs", include_str!(concat!(env!("OUT_DIR"), "/post_near_fs.glsl"))),
             ("post_blur_fs", include_str!(concat!(env!("OUT_DIR"), "/post_blur_fs.glsl"))),
+            ("post_shafts_fs", include_str!(concat!(env!("OUT_DIR"), "/post_shafts_fs.glsl"))),
             ("env_background_vs", include_str!(concat!(env!("OUT_DIR"), "/env_background_vs.glsl"))),
             ("env_background_fs", include_str!(concat!(env!("OUT_DIR"), "/env_background_fs.glsl"))),
         ] {

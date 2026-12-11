@@ -22,6 +22,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("post_vs", "post_blur_fs"),
     ("post_vs", "post_ao_fs"),
     ("post_vs", "post_ao_blur_fs"),
+    ("post_vs", "post_shafts_fs"),
     ("env_background_vs", "env_background_fs"),
     ("main_vs", "main_fs"),
 ];
