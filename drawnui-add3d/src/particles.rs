@@ -56,34 +56,61 @@ pub struct Particles3D {
     size: Option<f32>,
     color: Color,
     opacity: f32,
+    /// Other kinds drawn with these (`and`), each with its own settings.
+    more: Vec<Particles3D>,
 }
 
+/// Kinds one control draws at once (`Particles3D::and`); more are left out, with a log.
+pub const MAX_PARTICLE_KINDS: usize = 8;
+
 impl Particles3D {
+    fn new(kind: ParticleKind, count: u32, color: Color, opacity: f32) -> Particles3D {
+        Particles3D { kind, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color, opacity, more: Vec::new() }
+    }
+
+    /// Draws `other` together with these: fire and smoke, rain and snow, each with its own
+    /// settings (set them on each before joining). Up to `MAX_PARTICLE_KINDS` sets.
+    ///
+    /// ```ignore
+    /// Particles3D::fire(300).area(lo, hi).and(Particles3D::smoke(150).area(lo, top))
+    /// ```
+    pub fn and(mut self, mut other: Particles3D) -> Self {
+        let more = std::mem::take(&mut other.more);
+        self.more.push(other);
+        self.more.extend(more);
+        self
+    }
+
+    /// These and the sets joined with `and`, in order, at most `MAX_PARTICLE_KINDS`.
+    pub(super) fn sets(&self) -> impl Iterator<Item = &Particles3D> {
+        std::iter::once(self).chain(&self.more).take(MAX_PARTICLE_KINDS)
+    }
+
     /// `count` snowflakes, white.
     pub fn snow(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Snow, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 0.95 }
+        Particles3D::new(ParticleKind::Snow, count, Color::WHITE, 0.95)
     }
 
     /// `count` raindrops, pale blue grey streaks.
     pub fn rain(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Rain, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::from_rgb(190, 205, 225), opacity: 0.45 }
+        Particles3D::new(ParticleKind::Rain, count, Color::from_rgb(190, 205, 225), 0.45)
     }
 
     /// `count` strips of paper in bright colors (pink, yellow, green, blue, violet).
     pub fn confetti(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Confetti, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::WHITE, opacity: 1.0 }
+        Particles3D::new(ParticleKind::Confetti, count, Color::WHITE, 1.0)
     }
 
     /// `count` flames rising from the bottom of the box (its area), narrowing as they climb and
     /// turning to dark smoke near the top. The flames glow: they stay bright in the dark.
     pub fn fire(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Fire, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::BLACK, opacity: 0.9 }
+        Particles3D::new(ParticleKind::Fire, count, Color::BLACK, 0.9)
     }
 
     /// `count` puffs of grey smoke rising from the bottom of the box (its area), growing and
     /// thinning out; `color` tints them.
     pub fn smoke(count: u32) -> Particles3D {
-        Particles3D { kind: ParticleKind::Smoke, count, area: None, speed: None, wind: [0.0, 0.0], size: None, color: Color::from_rgb(150, 150, 155), opacity: 0.45 }
+        Particles3D::new(ParticleKind::Smoke, count, Color::from_rgb(150, 150, 155), 0.45)
     }
 
     /// The box they fall through (fire and smoke: rise in, from the footprint of its bottom), lowest corner and highest; they come in at the top and wrap
@@ -357,15 +384,18 @@ impl BuiltParticles {
 
 /// The material of the particles: the movement and fade slots, and confetti's colors (programs
 /// shared by every control).
-pub(super) fn materials(kind: ParticleKind) -> Vec<MaterialOverride> {
+pub(super) fn materials(kind: ParticleKind, index: usize) -> Vec<MaterialOverride> {
+    // A set after the first reads its own inputs (`iParticle2Low`...): every set's values go to the
+    // renderer at once, as slot inputs, and each set's program reads its own.
+    let text = |t: &str| -> Rc<str> { if index == 0 { Rc::from(t) } else { Rc::from(t.replace("iParticle", &format!("iParticle{}", index + 1))) } };
     let mut m = MaterialOverride::default();
-    m.shaders.0[Slot::Movement as usize] = Some(Rc::from(MOVE));
-    m.shaders.0[Slot::Alpha as usize] = Some(Rc::from(FADE));
+    m.shaders.0[Slot::Movement as usize] = Some(text(MOVE));
+    m.shaders.0[Slot::Alpha as usize] = Some(text(FADE));
     if kind == ParticleKind::Confetti {
-        m.shaders.0[Slot::Color as usize] = Some(Rc::from(COLOR));
+        m.shaders.0[Slot::Color as usize] = Some(text(COLOR));
     }
     if kind == ParticleKind::Fire {
-        m.shaders.0[Slot::Glow as usize] = Some(Rc::from(GLOW));
+        m.shaders.0[Slot::Glow as usize] = Some(text(GLOW));
     }
     m.own_slots = true;
     vec![m]
@@ -373,7 +403,7 @@ pub(super) fn materials(kind: ParticleKind) -> Vec<MaterialOverride> {
 
 impl Particles3D {
     /// Ready to draw over a scene whose box is `bounds`; `old` is kept when its mesh still fits.
-    pub(super) fn build(&self, bounds: (Vec3, Vec3), old: Option<BuiltParticles>) -> BuiltParticles {
+    pub(super) fn build(&self, bounds: (Vec3, Vec3), old: Option<BuiltParticles>, index: usize) -> BuiltParticles {
         let area = self.area_in(bounds);
         let (size, speed) = self.size_speed(area);
         let c = self.color;
@@ -387,14 +417,15 @@ impl Particles3D {
             ParticleKind::Fire => ([0.8, 0.4], size * 0.15),
             ParticleKind::Smoke => ([0.7, 0.6], size * 0.3),
         };
+        let n = &NAMES[index.min(MAX_PARTICLE_KINDS - 1)];
         let uniforms = [
-            ("iParticleLow", [lo.x, lo.y, lo.z, 0.0], 3),
-            ("iParticleBox", [box_.x, box_.y, box_.z, 0.0], 3),
-            ("iParticleMotion", [speed, self.wind[0], self.wind[1], sway], 4),
-            ("iParticleVary", [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
-            ("iParticleLook", [self.opacity, self.kind as u8 as f32, 0.0, 0.0], 2),
-            ("iParticleRight", [0.0; 4], 3),
-            ("iParticleUp", [0.0; 4], 3),
+            (n[0], [lo.x, lo.y, lo.z, 0.0], 3),
+            (n[1], [box_.x, box_.y, box_.z, 0.0], 3),
+            (n[2], [speed, self.wind[0], self.wind[1], sway], 4),
+            (n[3], [vary[0], vary[1], particle_grid(self.count) as f32, 0.0], 3),
+            (n[4], [self.opacity, self.kind as u8 as f32, 0.0, 0.0], 2),
+            (n[5], [0.0; 4], 3),
+            (n[6], [0.0; 4], 3),
         ];
         let (half, fall) = match self.kind {
             ParticleKind::Snow => ((size * 0.5, size * 0.5), None),
@@ -412,26 +443,54 @@ impl Particles3D {
         let pose = scene.world(&scene.rest());
         let hidden = vec![false; scene.nodes.len()];
         let node = scene.nodes.iter().position(|n| n.mesh.is_some()).unwrap_or(0);
-        BuiltParticles { key, scene, node, half, fall, pose, hidden, materials: materials(self.kind), uniforms }
+        BuiltParticles { key, scene, node, half, fall, pose, hidden, materials: materials(self.kind, index), uniforms }
     }
 }
 
+/// Builds every set of `p` into `built` (kept per place while it fits), then `ready` on each.
+pub(super) fn build_sets(built: &mut Vec<BuiltParticles>, p: &Particles3D, bounds: impl Fn(usize) -> (Vec3, Vec3), mut ready: impl FnMut(&mut BuiltParticles)) {
+    let sets: Vec<&Particles3D> = p.sets().collect();
+    if p.more.len() + 1 > MAX_PARTICLE_KINDS && built.len() != sets.len() {
+        crate::log_line(&format!("add3d: {} particle kinds on one control, {MAX_PARTICLE_KINDS} are drawn", p.more.len() + 1));
+    }
+    built.truncate(sets.len());
+    let mut old: Vec<Option<BuiltParticles>> = built.drain(..).map(Some).collect();
+    old.resize_with(sets.len(), || None);
+    for (i, (s, o)) in sets.iter().zip(old).enumerate() {
+        let mut b = s.build(bounds(i), o, i);
+        ready(&mut b);
+        built.push(b);
+    }
+}
+
+/// The slot inputs of each set: `iParticleLow`... for the first, `iParticle2Low`... for the second.
+static NAMES: std::sync::LazyLock<Vec<[&'static str; 7]>> = std::sync::LazyLock::new(|| {
+    (0..MAX_PARTICLE_KINDS)
+        .map(|i| {
+            ["Low", "Box", "Motion", "Vary", "Look", "Right", "Up"].map(|n| -> &'static str {
+                if i == 0 { Box::leak(format!("iParticle{n}").into_boxed_str()) } else { Box::leak(format!("iParticle{}{n}", i + 1).into_boxed_str()) }
+            })
+        })
+        .collect()
+});
+
 /// The app's slot inputs with the particles' added, kept in `cache` (rebuilt only when names change).
-pub(super) fn merged_uniforms<'a>(cache: &'a mut Vec<(String, Vec<f32>)>, app: &[(String, Vec<f32>)], ours: &[(&'static str, [f32; 4], usize)]) -> &'a [(String, Vec<f32>)] {
-    let fits = cache.len() == app.len() + ours.len()
+pub(super) fn merged_uniforms<'a>(cache: &'a mut Vec<(String, Vec<f32>)>, app: &[(String, Vec<f32>)], sets: &[BuiltParticles]) -> &'a [(String, Vec<f32>)] {
+    let ours = || sets.iter().flat_map(|b| &b.uniforms);
+    let fits = cache.len() == app.len() + sets.len() * 7
         && cache.iter().zip(app.iter()).all(|(a, b)| a.0 == b.0)
-        && cache[app.len()..].iter().zip(ours.iter()).all(|(a, b)| a.0 == b.0);
+        && cache[app.len()..].iter().zip(ours()).all(|(a, b)| a.0 == b.0);
     if !fits {
         cache.clear();
         cache.extend(app.iter().cloned());
-        cache.extend(ours.iter().map(|(n, v, k)| (n.to_string(), v[..*k].to_vec())));
+        cache.extend(ours().map(|(n, v, k)| (n.to_string(), v[..*k].to_vec())));
         return cache;
     }
     for (a, b) in cache.iter_mut().zip(app.iter()) {
         a.1.clear();
         a.1.extend_from_slice(&b.1);
     }
-    for (a, (_, v, k)) in cache[app.len()..].iter_mut().zip(ours.iter()) {
+    for (a, (_, v, k)) in cache[app.len()..].iter_mut().zip(ours()) {
         a.1.clear();
         a.1.extend_from_slice(&v[..*k]);
     }
@@ -445,17 +504,17 @@ mod tests {
     #[test]
     fn mesh_is_kept_while_only_motion_changes() {
         let bounds = (Vec3::ZERO, Vec3::new(100.0, 50.0, 100.0));
-        let a = Particles3D::snow(10).build(bounds, None);
+        let a = Particles3D::snow(10).build(bounds, None, 0);
         let scene = Rc::clone(&a.scene);
-        let b = Particles3D::snow(10).wind(5.0, 0.0).build(bounds, Some(a));
+        let b = Particles3D::snow(10).wind(5.0, 0.0).build(bounds, Some(a), 0);
         assert!(Rc::ptr_eq(&scene, &b.scene));
         assert_eq!(b.uniforms[2].1[1], 5.0);
-        let mut c = Particles3D::rain(10).build(bounds, Some(b));
+        let mut c = Particles3D::rain(10).build(bounds, Some(b), 0);
         assert!(!Rc::ptr_eq(&scene, &c.scene));
         // a drop straight down, seen from the front: across the screen and up it
         c.face(Mat4::IDENTITY);
         assert!(c.uniforms[5].1[0] > 0.0 && c.uniforms[6].1[1] > 0.0);
-        let mut s = Particles3D::snow(10).size(2.0).build(bounds, None);
+        let mut s = Particles3D::snow(10).size(2.0).build(bounds, None, 0);
         s.face(Mat4::IDENTITY);
         assert_eq!((s.uniforms[5].1, s.uniforms[6].1), ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]));
         // 10 particles on a 4 x 4 grid of cells
@@ -465,13 +524,13 @@ mod tests {
     #[test]
     fn confetti_has_its_own_mesh_colors_and_flat_strips() {
         let bounds = (Vec3::ZERO, Vec3::new(100.0, 50.0, 100.0));
-        let snow = Particles3D::snow(10).build(bounds, None);
+        let snow = Particles3D::snow(10).build(bounds, None, 0);
         let scene = Rc::clone(&snow.scene);
         // same count and color as the snow: a new mesh all the same, with the color slot
-        let mut c = Particles3D::confetti(10).build(bounds, Some(snow));
+        let mut c = Particles3D::confetti(10).build(bounds, Some(snow), 0);
         assert!(!Rc::ptr_eq(&scene, &c.scene));
         assert!(c.materials[0].shaders.0[Slot::Color as usize].is_some());
-        assert!(materials(ParticleKind::Snow)[0].shaders.0[Slot::Color as usize].is_none());
+        assert!(materials(ParticleKind::Snow, 0)[0].shaders.0[Slot::Color as usize].is_none());
         assert_eq!(c.uniforms[4].1[1], 2.0);
         // a strip, wider than tall, facing the camera
         c.face(Mat4::IDENTITY);
@@ -481,7 +540,7 @@ mod tests {
     #[test]
     fn fire_rises_from_a_column_on_the_floor_and_glows() {
         let bounds = (Vec3::ZERO, Vec3::new(100.0, 50.0, 100.0));
-        let f = Particles3D::fire(10).build(bounds, None);
+        let f = Particles3D::fire(10).build(bounds, None, 0);
         // a column a fifth of the scene wide, on its floor, in the middle
         assert_eq!(f.uniforms[0].1[..3], [40.0, 0.0, 40.0]);
         assert_eq!(f.uniforms[1].1[0], 20.0);
@@ -489,18 +548,41 @@ mod tests {
         let m = &f.materials[0].shaders.0;
         assert!(m[Slot::Glow as usize].is_some() && m[Slot::Color as usize].is_none());
         // smoke keeps its own color: no color slot, no glow
-        let s = &materials(ParticleKind::Smoke)[0].shaders.0;
+        let s = &materials(ParticleKind::Smoke, 0)[0].shaders.0;
         assert!(s[Slot::Glow as usize].is_none() && s[Slot::Color as usize].is_none());
     }
 
     #[test]
     fn merged_uniforms_update_in_place() {
+        let bounds = (Vec3::ZERO, Vec3::splat(10.0));
         let app = vec![("iTint".to_string(), vec![1.0])];
-        let ours = [("iParticleLook", [0.5, 0.0, 0.0, 0.0], 2)];
         let mut cache = Vec::new();
-        assert_eq!(merged_uniforms(&mut cache, &app, &ours).len(), 2);
-        let ours = [("iParticleLook", [0.7, 1.0, 0.0, 0.0], 2)];
-        let merged = merged_uniforms(&mut cache, &app, &ours);
-        assert_eq!(merged[1], ("iParticleLook".to_string(), vec![0.7, 1.0]));
+        let one = [Particles3D::snow(10).opacity(0.5).build(bounds, None, 0)];
+        assert_eq!(merged_uniforms(&mut cache, &app, &one).len(), 8);
+        let one = [Particles3D::snow(10).opacity(0.7).build(bounds, None, 0)];
+        let merged = merged_uniforms(&mut cache, &app, &one);
+        assert_eq!(merged[5], ("iParticleLook".to_string(), vec![0.7, 0.0]));
+    }
+
+    #[test]
+    fn joined_kinds_keep_their_settings_and_read_their_own_inputs() {
+        let p = Particles3D::fire(30).wind(1.0, 0.0).and(Particles3D::smoke(20).and(Particles3D::rain(10)));
+        let sets: Vec<_> = p.sets().map(|s| (s.kind(), s.count(), s.wind)).collect();
+        assert_eq!(sets, vec![(ParticleKind::Fire, 30, [1.0, 0.0]), (ParticleKind::Smoke, 20, [0.0, 0.0]), (ParticleKind::Rain, 10, [0.0, 0.0])]);
+        let bounds = (Vec3::ZERO, Vec3::splat(10.0));
+        let built: Vec<_> = p.sets().enumerate().map(|(i, s)| s.build(bounds, None, i)).collect();
+        assert_eq!(built[0].uniforms[0].0, "iParticleLow");
+        assert_eq!(built[1].uniforms[2].0, "iParticle2Motion");
+        assert_eq!(built[2].uniforms[6].0, "iParticle3Up");
+        let text = |b: &BuiltParticles| b.materials[0].shaders.0[Slot::Movement as usize].clone().unwrap();
+        assert!(text(&built[0]).contains("iParticleLow") && !text(&built[0]).contains("iParticle2"));
+        assert!(text(&built[1]).contains("iParticle2Low") && !text(&built[1]).contains("iParticleLow"));
+        let mut cache = Vec::new();
+        let merged = merged_uniforms(&mut cache, &[], &built);
+        assert_eq!(merged.len(), 21);
+        let names: std::collections::HashSet<_> = merged.iter().map(|m| m.0.as_str()).collect();
+        assert_eq!(names.len(), 21, "every set's inputs have names of their own");
+        let many = (0..10).fold(Particles3D::snow(1), |p, _| p.and(Particles3D::rain(1)));
+        assert_eq!(many.sets().count(), MAX_PARTICLE_KINDS);
     }
 }

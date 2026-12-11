@@ -85,7 +85,13 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .camera(camera(0.0))
             .lights(&lights())
             .tone_mapping(ToneMapping::AcesFilmic)
-            .particles(Particles3D::fire(300).area([BRAZIER.0 - 0.35, 0.7, BRAZIER.1 - 0.35], [BRAZIER.0 + 0.35, 1.9, BRAZIER.1 + 0.35]).size(0.22))
+            .particles(
+                // The flames, and their smoke rising over them: two kinds on one control.
+                Particles3D::fire(300)
+                    .area([BRAZIER.0 - 0.35, 0.7, BRAZIER.1 - 0.35], [BRAZIER.0 + 0.35, 1.9, BRAZIER.1 + 0.35])
+                    .size(0.22)
+                    .and(Particles3D::smoke(90).area([BRAZIER.0 - 0.3, 1.6, BRAZIER.1 - 0.3], [BRAZIER.0 + 0.3, 3.6, BRAZIER.1 + 0.3]).size(0.5).speed(0.5).wind(0.15, 0.0)),
+            )
             .fill_x()
             .height_request(560)
             .observe(|me, app: &App| me.set_height_request(if app.width <= 0.0 { 560.0 } else { ((app.width - 40.0) * 0.6).clamp(380.0, 560.0) }))

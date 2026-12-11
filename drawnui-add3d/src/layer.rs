@@ -133,7 +133,7 @@ pub struct SkiaScene3D {
     /// Snow or rain over the field (`particles`): see `SkiaModel3D`'s.
     particles: Option<super::Particles3D>,
     particle_materials: Vec<MaterialOverride>,
-    built_particles: RefCell<Option<super::particles::BuiltParticles>>,
+    built_particles: RefCell<Vec<super::particles::BuiltParticles>>,
     particle_uniforms: RefCell<Vec<(String, Vec<f32>)>>,
 }
 
@@ -192,7 +192,7 @@ impl SkiaScene3D {
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
-            built_particles: RefCell::new(None),
+            built_particles: RefCell::new(Vec::new()),
             particle_uniforms: RefCell::new(Vec::new()),
         };
         let mut build = Build::new(layer);
@@ -278,9 +278,9 @@ impl SkiaScene3D {
         if self.particles == particles {
             return;
         }
-        self.particle_materials = particles.as_ref().map(|p| super::particles::materials(p.kind())).unwrap_or_default();
+        self.particle_materials = particles.iter().flat_map(|p| p.sets().enumerate().flat_map(|(i, s)| super::particles::materials(s.kind(), i))).collect();
         if particles.is_none() {
-            *self.built_particles.get_mut() = None;
+            self.built_particles.get_mut().clear();
         }
         self.particles = particles;
         self.shaders.changed();
@@ -749,14 +749,15 @@ impl SkiaScene3D {
             let ground = self.ground_to_world();
             let height = h * 0.5 / 1.25;
             let bounds = (Vec3::ZERO, Vec3::new(w, height, h + height * 1.25 * self.tilt.to_radians().cos()));
-            let old = built.take();
-            let b = built.insert(p.build(bounds, old));
             // x, height, ground y to the world; the lights' space is the ground's (x, y, height)
             let swap = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W);
-            b.pose.iter_mut().for_each(|m| *m = ground * swap);
-            b.face(view_proj);
-            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-            items.push(render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field: ground.inverse(), mouse: [0.0; 4], key: super::PARTICLES, casts: true });
+            super::particles::build_sets(&mut built, p, |_| bounds, |b| {
+                b.pose.iter_mut().for_each(|m| *m = ground * swap);
+                b.face(view_proj);
+            });
+            style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
+            let field = ground.inverse();
+            items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true }));
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(

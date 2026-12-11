@@ -594,7 +594,7 @@ pub struct SkiaModel3D {
     /// slots' inputs with the particles' box added.
     particles: Option<Particles3D>,
     particle_materials: Vec<MaterialOverride>,
-    built_particles: RefCell<Option<particles::BuiltParticles>>,
+    built_particles: RefCell<Vec<particles::BuiltParticles>>,
     particle_uniforms: RefCell<Vec<(String, Vec<f32>)>>,
 }
 
@@ -706,7 +706,7 @@ impl SkiaModel3D {
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
-            built_particles: RefCell::new(None),
+            built_particles: RefCell::new(Vec::new()),
             particle_uniforms: RefCell::new(Vec::new()),
         };
         let mut build = Build::new(model);
@@ -812,9 +812,9 @@ impl SkiaModel3D {
         if self.particles == particles {
             return;
         }
-        self.particle_materials = particles.as_ref().map(|p| particles::materials(p.kind())).unwrap_or_default();
+        self.particle_materials = particles.iter().flat_map(|p| p.sets().enumerate().flat_map(|(i, s)| particles::materials(s.kind(), i))).collect();
         if particles.is_none() {
-            *self.built_particles.get_mut() = None;
+            self.built_particles.get_mut().clear();
         }
         self.particles = particles;
         // Its programs are built and checked again.
@@ -1266,13 +1266,12 @@ impl SkiaModel3D {
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
             Some(p) => {
-                // Snow or rain: a second object over the scene, falling through the box around it.
-                let old = built.take();
-                let b = built.insert(p.build(scene.bounds, old));
-                b.face(view_proj);
-                style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &b.uniforms);
-                let falling = render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true };
-                render::draw(&mut self.target.borrow_mut(), gpu, &[item, falling], &style, view_proj, size)
+                // Snow, rain, fire...: one more object per kind over the scene, falling through the box around it.
+                particles::build_sets(&mut built, p, |_| scene.bounds, |b| b.face(view_proj));
+                style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
+                let mut items = vec![item];
+                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true }));
+                render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)
             }
             None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
         };
