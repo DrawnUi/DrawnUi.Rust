@@ -1337,7 +1337,7 @@ impl SkiaModel3D {
         let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
         let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
         style.before = before.as_ref().map(|b| b.0);
-        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true };
+        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true, skinned: Default::default() };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
@@ -1346,7 +1346,7 @@ impl SkiaModel3D {
                 particles::build_sets(&mut built, p, |_| scene.bounds, |b| b.face(view_proj));
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
                 let mut items = vec![item];
-                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true }));
+                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true, skinned: Default::default() }));
                 render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)
             }
             None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),

@@ -114,6 +114,8 @@ pub struct SkiaScene3D {
     motion_blur: Option<super::MotionBlur>,
     ambient_occlusion: Option<super::AmbientOcclusion>,
     light_shafts: Option<super::LightShafts>,
+    /// A mirror floor under the objects (`mirror_floor`), `None` = none.
+    mirror_floor: Option<super::MirrorFloor>,
     environment: Option<super::Environment>,
     /// The camera and each object's pose of the frame before, by its place in `objects` and its
     /// model, for motion blur.
@@ -184,6 +186,7 @@ impl SkiaScene3D {
             motion_blur: None,
             ambient_occlusion: None,
             light_shafts: None,
+            mirror_floor: None,
             environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
@@ -389,23 +392,31 @@ impl SkiaScene3D {
 
     /// The shadows of these objects (`shadows`), all standing on the layer's one ground. `None`
     /// without objects.
-    fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize) -> Option<render::Shadows> {
+    fn shadows_of(&self, objects: &[(u32, &Object)], size: ISize, view_proj: Mat4) -> Option<render::Shadows> {
         // Blob objects draw nothing into the maps: without any other caster there are none.
         if self.quality() != super::ShadowQuality3D::Maps || objects.iter().all(|(_, o)| self.blobbed(o)) {
             return None;
         }
+        let (lo, hi) = self.ground_bounds(objects)?;
+        let (_, o) = objects.first()?;
+        let own = self.field_space(o).transform_vector3(Vec3::from(render::OWN_LIGHT));
+        // A ground point (x, y) is where an object standing there has its foot: the world point
+        // (x, -y, y); height goes along an object's tilted up.
+        let ground_to_world = self.ground_to_world();
+        let reach = (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach));
+        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size, reach))
+    }
+
+    /// The box around these objects on the layer's ground (x across, y down the field, z height);
+    /// `None` without objects.
+    fn ground_bounds(&self, objects: &[(u32, &Object)]) -> Option<(Vec3, Vec3)> {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (_, o) in objects {
             let (a, b) = super::moved_bounds(self.field_space(o) * self.placement(o), self.models[o.model].scene.bounds);
             lo = lo.min(a);
             hi = hi.max(b);
         }
-        let (_, o) = objects.first()?;
-        let own = self.field_space(o).transform_vector3(Vec3::from(render::OWN_LIGHT));
-        // A ground point (x, y) is where an object standing there has its foot: the world point
-        // (x, -y, y); height goes along an object's tilted up.
-        let ground_to_world = self.ground_to_world();
-        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size, None))
+        (!objects.is_empty()).then_some((lo, hi))
     }
 
     /// The blob shadows of these objects' blob casters (`set_blob_shadow`), on the ground the
@@ -736,15 +747,15 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !self.blobbed(o) })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !self.blobbed(o), skinned: Default::default() })
             .collect();
         let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
-        let shadows = self.shadows_of(&visible, size);
+        let shadows = self.shadows_of(&visible, size, view_proj);
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), mirror: None, environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -768,7 +779,7 @@ impl SkiaScene3D {
             });
             style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
             let field = ground.inverse();
-            items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true }));
+            items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true, skinned: Default::default() }));
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -861,6 +872,12 @@ pub trait Scene3DBuild: Sized {
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
 
+    /// How far from the camera the sun's shadows go, in points (0, the default = every object):
+    /// for a big field seen from close, the sun's shadow map covers only what the camera sees up
+    /// to `distance`, so those shadows are sharper and objects past it cast none (see
+    /// `Model3DBuild::shadow_reach`).
+    fn shadow_reach(self, distance: f32) -> Self;
+
     /// How lit colors become screen colors (see `Model3DBuild::tone_mapping`).
     fn tone_mapping(self, mapping: super::ToneMapping) -> Self;
 
@@ -881,6 +898,10 @@ pub trait Scene3DBuild: Sized {
 
     /// The sun's light streaming between objects (see `Model3DBuild::light_shafts`).
     fn light_shafts(self, shafts: super::LightShafts) -> Self;
+
+    /// The objects reflected in a glossy floor under them, on the ground the lowest one stands on
+    /// (`None` by default): see `MirrorFloor`.
+    fn mirror_floor(self, mirror: super::MirrorFloor) -> Self;
 
     /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
     fn environment(self, environment: super::Environment) -> Self;
@@ -982,6 +1003,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self
     }
 
+    fn shadow_reach(mut self, distance: f32) -> Self {
+        self.control_mut().shadows.reach = distance.max(0.0);
+        self
+    }
+
     fn tone_mapping(mut self, mapping: super::ToneMapping) -> Self {
         self.control_mut().tone.0 = mapping;
         self
@@ -1014,6 +1040,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn light_shafts(mut self, shafts: super::LightShafts) -> Self {
         self.control_mut().light_shafts = Some(shafts);
+        self
+    }
+
+    fn mirror_floor(mut self, mirror: super::MirrorFloor) -> Self {
+        self.control_mut().mirror_floor = Some(mirror);
         self
     }
 
@@ -1094,6 +1125,9 @@ pub trait Scene3DSet {
     /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
 
+    /// How far from the camera the sun's shadows go from now on (see `Scene3DBuild::shadow_reach`).
+    fn set_shadow_reach(&mut self, distance: f32);
+
     /// Levels of detail on or off from now on (see `Scene3DBuild::lod`).
     fn set_lod(&mut self, on: bool);
 
@@ -1111,6 +1145,9 @@ pub trait Scene3DSet {
 
     /// Light shafts from now on (`None` = none): see `LightShafts`.
     fn set_light_shafts(&mut self, shafts: Option<super::LightShafts>);
+
+    /// The mirror floor from now on (`None` = none): see `MirrorFloor`.
+    fn set_mirror_floor(&mut self, mirror: Option<super::MirrorFloor>);
 
     /// The environment from now on (`None` = the sky of the lights): see `Environment`.
     fn set_environment(&mut self, environment: Option<super::Environment>);
@@ -1211,6 +1248,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         redraw(self, Dirty::DRAW);
     }
 
+    fn set_shadow_reach(&mut self, distance: f32) {
+        self.control_mut().shadows.reach = distance.max(0.0);
+        redraw(self, Dirty::DRAW);
+    }
+
     fn set_lod(&mut self, on: bool) {
         self.control_mut().lod = on;
         redraw(self, Dirty::DRAW);
@@ -1238,6 +1280,11 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_light_shafts(&mut self, shafts: Option<super::LightShafts>) {
         self.control_mut().light_shafts = shafts;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_mirror_floor(&mut self, mirror: Option<super::MirrorFloor>) {
+        self.control_mut().mirror_floor = mirror;
         redraw(self, Dirty::DRAW);
     }
 
@@ -1539,6 +1586,49 @@ mod tests {
         assert_eq!(kinds(&mut host, app), (Q::Off, Q::Off, vec![false, false]));
         assert_eq!(kinds(&mut host, own).0, Q::Blob, "still its own");
         set_shadow_quality(SHADOW_QUALITY_DEFAULT);
+    }
+
+    #[test]
+    fn the_mirror_floor_and_the_shadow_reach_stand_on_the_layers_ground() {
+        #[derive(Default)]
+        struct App {
+            field: Handle<SkiaScene3D>,
+        }
+        let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
+        let ui = Ui::new(App::default(), move |app: &mut App| {
+            SkiaScene3D::new().model_from("ball", &ball).shadows(true).shadow_quality(Q::Maps).mirror_floor(crate::MirrorFloor::default()).width_request(100).height_request(100).assign(&mut app.field)
+        });
+        let mut host = Headless::new(ui, 120, 120, 1.0);
+        host.settle();
+        let field = host.ui.state.field;
+        {
+            let mut cx = host.ui.tree.cx();
+            let mut layer = cx.get_mut(field).expect("there");
+            layer.add("near", "ball", 10.0, 10.0, 10.0);
+            layer.add("far", "ball", 600.0, 400.0, 30.0);
+        }
+        host.frame();
+        let mut cx = host.ui.tree.cx();
+        let mut layer = cx.get_mut(field).expect("there");
+        let l = layer.control_mut();
+        let objects: Vec<(u32, &Object)> = l.objects.iter().enumerate().map(|(i, o)| (i as u32, o)).collect();
+        let (lo, hi) = l.ground_bounds(&objects).expect("two objects");
+        assert!((hi.x - lo.x) > 500.0, "both objects: {lo} {hi}");
+        // The floor passes through every object's foot, its normal along their up.
+        let mirror = render::mirror_of(l.mirror_floor.expect("set"), (lo, hi), l.ground_to_world());
+        for (x, y) in [(10.0, 10.0), (600.0, 400.0)] {
+            let foot = l.ground_to_world().transform_point3(Vec3::new(x, y, lo.z));
+            let off = mirror.plane[0] * foot.x + mirror.plane[1] * foot.y + mirror.plane[2] * foot.z + mirror.plane[3];
+            assert!(off.abs() < 1e-3, "the foot at ({x}, {y}) is {off} off the floor");
+        }
+        // A camera close to the near ball: with a reach the sun's map covers far less than both objects.
+        let near = l.ground_to_world().transform_point3(Vec3::new(10.0, 10.0, lo.z));
+        let camera = Mat4::perspective_rh_gl(45f32.to_radians(), 1.0, 1.0, 5000.0) * Mat4::look_at_rh(near + Vec3::new(0.0, 40.0, 60.0), near, Vec3::Y);
+        let extent = |s: render::Shadows| 1.0 / s.casters[0].view_proj.row(0).truncate().length();
+        let whole = extent(l.shadows_of(&objects, ISize::new(100, 100), camera).expect("maps"));
+        l.shadows.reach = 50.0;
+        let reached = extent(l.shadows_of(&objects, ISize::new(100, 100), camera).expect("maps"));
+        assert!(reached < whole * 0.25, "the reach's map {reached} against the whole field's {whole}");
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub(super) struct Item<'a> {
     pub(super) key: u32,
     /// It draws into the shadow maps (false: a blob shadow under it instead, `Blobs`).
     pub(super) casts: bool,
+    /// Each skinned node's sphere in this pose (`skinned_sphere`), made the first time a pass asks.
+    pub(super) skinned: std::cell::OnceCell<Vec<Option<(glam::Vec3, f32)>>>,
 }
 
 /// How a control draws its objects: the look, and an outline around every shape.
@@ -630,7 +632,8 @@ thread_local! {
 }
 
 /// Whether primitive `prim` of mesh `mesh` on `item`'s node `node` may show inside `planes` (its
-/// sphere at rest against the frustum). A skinned mesh is placed by its joints: always kept.
+/// sphere at rest against the frustum). A skinned mesh is placed by its joints: its sphere around
+/// where its joints take it (`skinned_sphere`).
 /// A shadow map's pass places objects in the lights' space (`Item::field`, as the vertex shader
 /// does): its planes are tested there.
 /// Says once per skin that it has more joints than this renderer holds: the joints past `cap` stay at rest.
@@ -661,14 +664,55 @@ mod over_joints_tests {
 }
 
 fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
-    if item.scene.nodes[node].skin.is_some() {
-        return true;
-    }
-    let pose = if shadow { item.field * item.pose[node] } else { item.pose[node] };
-    let (center, radius) = item.scene.sphere(mesh, prim);
+    let ((center, radius), pose) = if item.scene.nodes[node].skin.is_some() {
+        // Placed by its joints, in the world: the shadow pass's field space around it.
+        let Some(sphere) = skinned_sphere(item, node) else { return true };
+        (sphere, if shadow { item.field } else { Mat4::IDENTITY })
+    } else {
+        (item.scene.sphere(mesh, prim), if shadow { item.field * item.pose[node] } else { item.pose[node] })
+    };
     let at = pose.transform_point3(center);
     let r = radius * pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
     planes.iter().all(|p| p.truncate().dot(at) + p.w >= -r)
+}
+
+/// The world sphere around skinned node `node`'s mesh in `item`'s pose; None = unknown (keep it).
+/// A skinned vertex is a weighted mean of its joints' moves of it, so it lies in the box around the
+/// mesh's sphere at rest moved by each joint of the skin.
+// ponytail: every joint of the skin for every primitive of the mesh; per-primitive joint sets if bounds prove too loose.
+fn skinned_sphere(item: &Item, node: usize) -> Option<(glam::Vec3, f32)> {
+    use glam::Vec3;
+    let all = item.skinned.get_or_init(|| {
+        let scene = item.scene;
+        scene
+            .nodes
+            .iter()
+            .map(|n| {
+                let (mesh, skin) = (n.mesh?, scene.skins.get(n.skin?)?);
+                // Past every renderer's joints some stay at rest: where, no sphere says.
+                if skin.joints.is_empty() || skin.joints.len() > 256 {
+                    return None;
+                }
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for prim in 0..scene.meshes.get(mesh)?.len() {
+                    let (c, r) = scene.sphere(mesh, prim);
+                    lo = lo.min(c - r);
+                    hi = hi.max(c + r);
+                }
+                let (c, r) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for (joint, ibm) in skin.joints.iter().zip(&skin.inverse_bind) {
+                    let m = *item.pose.get(*joint)? * *ibm;
+                    let at = m.transform_point3(c);
+                    let r = r * m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+                    lo = lo.min(at - r);
+                    hi = hi.max(at + r);
+                }
+                (lo.x <= hi.x).then(|| ((lo + hi) * 0.5, (hi - lo).length() * 0.5))
+            })
+            .collect()
+    });
+    all.get(node).copied().flatten()
 }
 
 /// Where the camera is (w 1), or the way it looks for a camera without a place (w 0).
@@ -796,18 +840,21 @@ pub(super) struct Mirror {
 }
 
 /// The mirror floor under objects within `bounds` (ground space, z up): the bottom of their box,
-/// `ground_to_world` taking ground space to the world the camera sees.
+/// `ground_to_world` taking ground space to the world the camera sees. The objects show flipped
+/// along their own up (a layer's objects lean toward the viewer: their up is not the floor's
+/// normal), the floor's plane is the ground's, and the fade is a part of the objects' height.
 pub(super) fn mirror_of(m: super::MirrorFloor, (lo, hi): (glam::Vec3, glam::Vec3), ground_to_world: Mat4) -> Mirror {
     use glam::Vec3;
     let reflect = Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0 * lo.z)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0));
     let c = (lo + hi) * 0.5;
     let foot = ground_to_world.transform_point3(Vec3::new(c.x, c.y, lo.z));
     let up = ground_to_world.transform_point3(Vec3::new(c.x, c.y, hi.z)) - foot;
-    let n = up.normalize_or(Vec3::Z);
+    let n = ground_to_world.x_axis.truncate().cross(ground_to_world.y_axis.truncate()).normalize_or(up.normalize_or(Vec3::Z));
+    let n = if n.dot(up) < 0.0 { -n } else { n };
     Mirror {
         matrix: ground_to_world * reflect * ground_to_world.inverse(),
         plane: [n.x, n.y, n.z, -n.dot(foot)],
-        fade: [m.strength.clamp(0.0, 1.0), 1.0 / (m.fade.max(0.01) * up.length().max(1e-4))],
+        fade: [m.strength.clamp(0.0, 1.0), 1.0 / (m.fade.max(0.01) * up.dot(n).max(1e-4))],
     }
 }
 
@@ -4405,7 +4452,7 @@ mod shadow_tests {
             let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
             let poses = vec![pose; scene.nodes.len()];
             let hidden = vec![false; scene.nodes.len()];
-            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true };
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, skinned: Default::default() };
             let to_clip = vp * if shadow { field * pose } else { pose };
             let drawn = scene.meshes[mesh][0].positions.iter().any(|p| {
                 let c = to_clip * Vec3::from(*p).extend(1.0);
@@ -4416,6 +4463,64 @@ mod shadow_tests {
             if drawn { kept_draws += 1 } else if !keep { culled += 1 }
         }
         // Both cases happen: surfaces drawn, and surfaces culled (the test sees both sides).
+        assert!(kept_draws > 200 && culled > 200, "drawn {kept_draws}, culled {culled}");
+    }
+
+    /// The same for a skinned mesh, placed by two joints that move apart: every vertex a weighted
+    /// mean of its joints' moves of it (as main_vs.glsl skins), the surface kept wherever one lands
+    /// inside the pass, and characters off screen culled.
+    #[test]
+    fn culling_keeps_every_skinned_surface_its_pass_draws() {
+        let mut scene = crate::shapes::Model3D::new().part("body", crate::shapes::Mesh3D::cylinder(0.3, 1.0), Color::WHITE).to_scene();
+        let node = scene.nodes.iter().position(|n| n.mesh.is_some()).expect("a mesh node");
+        let mesh = scene.nodes[node].mesh.expect("mesh");
+        let joint = |name: &str| crate::scene::Node { name: name.into(), parent: None, translation: Vec3::ZERO, rotation: glam::Quat::IDENTITY, scale: Vec3::ONE, mesh: None, skin: None };
+        let joints = [scene.nodes.len(), scene.nodes.len() + 1];
+        scene.nodes.extend([joint("hips"), joint("hand")]);
+        scene.skins.push(crate::scene::Skin { joints: joints.to_vec(), inverse_bind: vec![Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, -0.8, 0.0))] });
+        scene.nodes[node].skin = Some(0);
+        let p = &mut scene.meshes[mesh][0];
+        let count = p.positions.len();
+        p.joints = vec![[0.0, 1.0, 0.0, 0.0]; count];
+        p.weights = p.positions.iter().map(|v| { let w = (v[1] + 0.5).clamp(0.0, 1.0); [1.0 - w, w, 0.0, 0.0] }).collect();
+        let scene = Rc::new(scene);
+        let mut seed = 0x2545_F491u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        let (mut kept_draws, mut culled) = (0, 0);
+        for _ in 0..4000 {
+            let mut r = |a: f32, b: f32| a + (b - a) * random();
+            let turn = |r: &mut dyn FnMut(f32, f32) -> f32| glam::Quat::from_euler(glam::EulerRot::XYZ, r(-3.0, 3.0), r(-3.0, 3.0), r(-3.0, 3.0));
+            let place = |r: &mut dyn FnMut(f32, f32) -> f32, s: f32| Vec3::new(r(-s, s), r(-s, s), r(-s, s));
+            let field = Mat4::from_rotation_translation(turn(&mut r), place(&mut r, 6.0));
+            let mut poses = vec![Mat4::IDENTITY; scene.nodes.len()];
+            // The node's own place is ignored for a skinned mesh: only its joints count.
+            poses[node] = Mat4::from_translation(place(&mut r, 30.0));
+            let hips = Mat4::from_scale_rotation_translation(Vec3::splat(r(0.5, 2.0)), turn(&mut r), place(&mut r, 6.0));
+            poses[joints[0]] = hips;
+            poses[joints[1]] = hips * Mat4::from_rotation_translation(turn(&mut r), place(&mut r, 3.0));
+            let shadow = r(0.0, 1.0) < 0.5;
+            let view = Mat4::look_at_rh(place(&mut r, 12.0) + Vec3::new(0.0, 0.0, 15.0), Vec3::ZERO, Vec3::Y);
+            let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
+            let hidden = vec![false; scene.nodes.len()];
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, skinned: Default::default() };
+            let skin = &scene.skins[0];
+            let moves: Vec<Mat4> = skin.joints.iter().zip(&skin.inverse_bind).map(|(j, ibm)| poses[*j] * *ibm).collect();
+            let p = &scene.meshes[mesh][0];
+            let drawn = p.positions.iter().zip(&p.weights).any(|(v, w)| {
+                let v = Vec3::from(*v).extend(1.0);
+                let world = moves[0] * v * w[0] + moves[1] * v * w[1];
+                let c = vp * if shadow { field * world } else { world };
+                c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w && c.z.abs() <= c.w
+            });
+            let keep = may_show(&frustum(vp), &item, node, mesh, 0, shadow);
+            assert!(!drawn || keep, "culled a skinned surface its {} pass draws", if shadow { "shadow" } else { "scene" });
+            if drawn { kept_draws += 1 } else if !keep { culled += 1 }
+        }
         assert!(kept_draws > 200 && culled > 200, "drawn {kept_draws}, culled {culled}");
     }
 
