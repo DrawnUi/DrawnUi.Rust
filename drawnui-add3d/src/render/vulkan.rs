@@ -31,8 +31,8 @@ use super::super::shaders::{Slot, Slots};
 use super::vk_glsl::{self, FS_BLOCK, JOINTS, VS_BLOCK};
 use super::{Item, MAX_CASTERS, PickOutcome, PickRequest, Shadows, Style};
 
-/// Joint matrices a skinned mesh may use, as in the other paths.
-const MAX_JOINTS: usize = 64;
+/// Joint matrices a skinned mesh may use: 16 KB of them, the uniform range Vulkan guarantees.
+const MAX_JOINTS: usize = 256;
 const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Bloom's frames: the scene and the chain's levels in half float, light brighter than white kept.
 const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
@@ -210,6 +210,7 @@ impl Program {
     fn compile(dev: &Dev, vs: &str, fs: &str, blend: bool) -> Result<Program, String> {
         // `mediump` flag: fragments GL ES declares mediump run at RelaxedPrecision, as on GL.
         let relaxed = super::debug_flag("mediump") && fs.contains("precision mediump float;");
+        let vs = &vs.replacen("#version 300 es", &format!("#version 300 es\n#define DUI_MAX_JOINTS {MAX_JOINTS}"), 1);
         let t = vk_glsl::translate_cached(vs, fs, cache_dir(), relaxed)?;
         if t.blocks[VS_BLOCK].size as u64 > BLOCK_RANGE || t.blocks[FS_BLOCK].size as u64 > BLOCK_RANGE {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
@@ -2204,8 +2205,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let align_to = context.prep.uniform_align;
         let mut staging = std::mem::take(&mut context.staging);
         staging.clear();
-        let identity = vec![Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
-        let no_joints = push(&mut staging, bytes(&identity), align_to);
+        // An unskinned draw reads no joints: one matrix stands for them (the buffer has room past it).
+        let no_joints = push(&mut staging, bytes(&Mat4::IDENTITY.to_cols_array()), align_to);
         let mut joint_offsets: HashMap<(usize, usize), u32> = HashMap::new();
         for (o, item) in items.iter().enumerate() {
             for (i, node) in item.scene.nodes.iter().enumerate() {
@@ -2410,7 +2411,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let maps = material.map_or_else(Default::default, |m| m.maps);
                         let map_view = |image: Option<usize>| image.and_then(|i| gpu_model.textures.get(i)).and_then(Option::as_ref).map(|t| t.view);
                         let map_views = [map_view(maps.normal.map(|n| n.0)), map_view(maps.metal_rough), map_view(maps.emissive_map), map_view(maps.occlusion.map(|o| o.0))];
-                        let on = if render.pick == 0 { map_views.iter().enumerate().fold(0, |bits, (k, v)| bits | ((v.is_some() as i32) << k)) } else { 0 };
+                        let on = if render.pick == 0 { map_views.iter().enumerate().fold((maps.unlit as i32) << 4, |bits, (k, v)| bits | ((v.is_some() as i32) << k)) } else { 0 };
                         set("u_model", &model.to_cols_array());
                         set("u_color", &color);
                         set("u_rough", &[changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness))]);

@@ -793,8 +793,21 @@ mod gl {
     use super::super::shaders::{self, Slot};
     use drawnui::GlTarget;
 
-    /// Joint matrices a skinned mesh may use (WebGL2 guarantees 256 vertex uniform vectors).
-    const MAX_JOINTS: usize = 64;
+    /// Joint matrices a skinned mesh may use: as many as the device's vertex uniforms hold past the
+    /// other uniforms (128 vectors kept for them), 64 at least, 256 at most (desktop GL and WebGL2
+    /// with 4096 vectors take 256, 1024 vectors give 224). Read once, from the first context.
+    fn max_joints() -> usize {
+        thread_local!(static MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        MAX.with(|max| {
+            if max.get() == 0 {
+                let mut components = 0;
+                // SAFETY: a GL query on the current context.
+                unsafe { glGetIntegerv(0x8B4A, &mut components) }; // MAX_VERTEX_UNIFORM_COMPONENTS
+                max.set((components.max(0) as usize / 4).saturating_sub(128).div_euclid(4).clamp(64, 256));
+            }
+            max.get()
+        })
+    }
 
     /// Floats per object in the instance buffer: its matrix's 3 rows, its color, its field space's
     /// place (`u_field`, and one unused), its matrix the frame before.
@@ -937,7 +950,7 @@ mod gl {
                 if let (Some((s, skin)), false) = (skin, p.joints.is_empty()) {
                     let row = *at.entry((n, s)).or_insert_with(|| {
                         let row = joints.len() / 16;
-                        for (joint, ibm) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS) {
+                        for (joint, ibm) in skin.joints.iter().zip(&skin.inverse_bind) {
                             joints.extend_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
                         }
                         row
@@ -1912,10 +1925,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             version.is_null() || std::ffi::CStr::from_ptr(version.cast()).to_string_lossy().starts_with("OpenGL ES")
         };
         // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
-        let version = if es { "#version 300 es
-#define DUI_INSTANCING" } else { "#version 330
-#define DUI_INSTANCING" };
-        source.replacen("#version 300 es", version, 1).into()
+        let version = if es { "#version 300 es" } else { "#version 330" };
+        source.replacen("#version 300 es", &format!("{version}\n#define DUI_INSTANCING\n#define DUI_MAX_JOINTS {}", max_joints()), 1).into()
     }
 
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
@@ -3437,7 +3448,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         slot_inputs(p, shaders, image_size, units);
                     }
                 };
-                let mut joints = vec![0f32; MAX_JOINTS * 16];
+                let mut joints = vec![0f32; max_joints() * 16];
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
                 let passes: &[(bool, bool)] = if pick == 3 {
                     // A shadow map: what blocks the light, opaque surfaces only.
@@ -3530,11 +3541,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     if let Some(skin) = skin {
                                         if !posed {
                                             posed = true;
-                                            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
+                                            for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(max_joints()).enumerate() {
                                                 joints[j * 16..j * 16 + 16].copy_from_slice(&(item.pose[*joint] * *ibm).to_cols_array());
                                             }
                                         }
-                                        glUniformMatrix4fv(u.joints, skin.joints.len().min(MAX_JOINTS) as i32, 0, joints.as_ptr());
+                                        glUniformMatrix4fv(u.joints, skin.joints.len().min(max_joints()) as i32, 0, joints.as_ptr());
                                     }
                                     glUniformMatrix4fv(u.model, 1, 0, model.to_cols_array().as_ptr());
                                     if motion && pick == 0 {
@@ -3598,7 +3609,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     (t.is_some() as i32) << unit
                                 };
                                 let on = if pick == 0 {
-                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0))
+                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0)) | (maps.unlit as i32) << 4
                                 } else {
                                     0
                                 };

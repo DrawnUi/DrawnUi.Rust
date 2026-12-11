@@ -30,8 +30,8 @@ use super::{Item, Style};
 use drawnui::Gpu;
 use drawnui::skia::{ISize, Image};
 
-/// Joint matrices a skinned mesh may use, as in the WebGL2 path.
-const MAX_JOINTS: usize = 64;
+/// Joint matrices a skinned mesh may use (past 64 they go in a buffer: `setVertexBytes` takes 4 KB).
+const MAX_JOINTS: usize = 256;
 /// The sampler the slots read their children through: clamped, linear, no mipmaps, as 2D effects
 /// sample them. Index 0 is the material's own (repeating, mipmapped).
 const CHILD_SAMPLER: usize = 1;
@@ -531,7 +531,9 @@ fragment FsOut fs(VOut in [[stage_in]],
     float rough = o.rough;
     float metal = o.metal;
     float ao = 1.0;
-    float3 glow = o.emissive.rgb;
+    // glTF KHR_materials_unlit (map bit 16): the color as it is, toned and fogged as the rest.
+    bool dui_unlit = (o.maps & 16) != 0;
+    float3 glow = dui_unlit ? float3(0.0) : o.emissive.rgb;
     if ((o.maps & 1) != 0) n = dui_normal_map(n, normal_map.sample(smp, in.uv).rgb, o.normal_scale, in.tan, in.pos, in.uv);
     if ((o.maps & 2) != 0) { float4 mr = mr_map.sample(smp, in.uv); rough *= mr.g; metal *= mr.b; }
     if ((o.maps & 4) != 0) glow *= pow(emissive_map.sample(smp, in.uv).rgb, float3(2.2));
@@ -541,7 +543,7 @@ fragment FsOut fs(VOut in [[stage_in]],
 #endif
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
-    if (f.shadow_light.z > 0) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
+    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
 #ifdef DUI_LIGHTS
@@ -549,7 +551,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float3 dui_fp = (field * float4(in.pos, 1.0)).xyz;
     float3 dui_fn = normalize(f3 * n);
     float3 dui_eye = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_fp : f3 * f.eye.xyz);
-    if (f.look == 2) lit = c.rgb;
+    if (dui_unlit || f.look == 2) lit = c.rgb;
     else if (f.look == 1) lit = dui.lightToon(dui_fp, dui_fn, c.rgb);
     else {
         // Metal lights little by diffuse light; smooth surfaces mirror the app's sky.
@@ -564,7 +566,7 @@ fragment FsOut fs(VOut in [[stage_in]],
         }
     }
 #else
-    if (f.look == 2) {
+    if (dui_unlit || f.look == 2) {
         lit = c.rgb;
     } else if (f.look == 1) {
         lit = c.rgb * (sun > 0.35 ? 1.0 : 0.62);
@@ -2130,8 +2132,14 @@ impl<'a> Pass<'a> {
                             for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
                                 joints[j] = (item.pose[*joint] * *ibm).to_cols_array();
                             }
-                            // SAFETY: `joints` lives through the call, which copies it.
-                            unsafe { encoder.setVertexBytes_length_atIndex(NonNull::from(&joints[0]).cast(), used * 64, 8) };
+                            let data = bytes(&joints[..used]);
+                            // SAFETY: `joints` lives through the call, which copies it; the encoder keeps the buffer.
+                            unsafe {
+                                match (data.len() > MAX_SET_BYTES).then(|| buffer(context.device(), data)).flatten() {
+                                    Some(b) => encoder.setVertexBuffer_offset_atIndex(Some(&b), 0, 8),
+                                    None => encoder.setVertexBytes_length_atIndex(NonNull::from(&joints[0]).cast(), data.len(), 8),
+                                }
+                            }
                         }
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
@@ -2175,7 +2183,7 @@ impl<'a> Pass<'a> {
                         let map = |image: Option<usize>| image.and_then(|i| gpu_model.textures.get(i));
                         let map_textures = [map(maps.normal.map(|n| n.0)), map(maps.metal_rough), map(maps.emissive_map), map(maps.occlusion.map(|o| o.0))];
                         let on = match pick {
-                            0 => map_textures.iter().enumerate().fold(0, |on, (unit, t)| on | ((t.is_some() as i32) << unit)),
+                            0 => map_textures.iter().enumerate().fold((maps.unlit as i32) << 4, |on, (unit, t)| on | ((t.is_some() as i32) << unit)),
                             _ => 0,
                         };
                         let object = Object {

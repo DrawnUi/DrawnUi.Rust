@@ -267,11 +267,14 @@ pub(super) struct Maps {
     pub(super) emissive_map: Option<usize>,
     /// Ambient occlusion (red) and how much of it shows.
     pub(super) occlusion: Option<(usize, f32)>,
+    /// glTF KHR_materials_unlit: the base color as it is (light already in it, as a photoscan's),
+    /// no light, shadow or glow; tone and fog still apply. Drawn as map bit 16.
+    pub(super) unlit: bool,
 }
 
 impl Default for Maps {
     fn default() -> Self {
-        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None }
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false }
     }
 }
 
@@ -443,6 +446,7 @@ impl Scene {
                         emissive: m.emissive_factor().map(|v| v * m.emissive_strength().unwrap_or(1.0)),
                         emissive_map: m.emissive_texture().map(|t| t.texture().source().index()),
                         occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
+                        unlit: m.unlit(),
                     },
                 }
             })
@@ -891,3 +895,12 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
     image.read_pixels(&info, &mut pixels, (w * 4) as usize, (0, 0), drawnui::skia::image::CachingHint::Disallow).then_some((pixels, w as u32, h as u32))
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_unlit_material_keeps_its_color_as_it_is() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_unlit"],"materials":[{"extensions":{"KHR_materials_unlit":{}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert!(scene.materials[0].maps.unlit && !scene.materials[1].maps.unlit);
+    }
+}

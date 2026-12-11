@@ -8,7 +8,11 @@ layout(location=5) in vec3 a_outline_nrm;
 layout(location=6) in vec4 a_tangent;
 uniform mat4 u_model;
 uniform mat4 u_view_proj;
-uniform mat4 u_joints[64];
+// The joint matrices a skin may use: the renderer sets how many its device holds.
+#ifndef DUI_MAX_JOINTS
+#define DUI_MAX_JOINTS 64
+#endif
+uniform mat4 u_joints[DUI_MAX_JOINTS];
 uniform float u_outline;
 uniform vec2 u_viewport;
 uniform highp int u_pick;
