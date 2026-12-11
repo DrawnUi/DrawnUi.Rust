@@ -9,8 +9,10 @@
 //! - GL's depth (-1..1) moved into Vulkan's (0..1) at the end of the vertex shader; clip space
 //!   stays GL's otherwise (the image comes out bottom-up, as on GL).
 //!
-//! Set 0: the vertex block (`VS_BLOCK`), the fragment block (`FS_BLOCK`) and the joints (`JOINTS`),
-//! dynamic uniform buffers. Set 1: the program's textures, each a texture at an even binding and its
+//! Set 0: the vertex block (`VS_BLOCK`), the fragment block (`FS_BLOCK`), the joints (`JOINTS`)
+//! and the draw block (`DRAW`), dynamic uniform buffers. A program drawn once per object (it reads
+//! `u_model`) keeps the values each surface changes (`DRAW_NAMES`) in the draw block, which both
+//! stages declare alike: a pass writes the stage blocks once and each surface only its draw block. Set 1: the program's textures, each a texture at an even binding and its
 //! sampler at the next.
 //!
 //! Metal (`translate_msl`, Apple builds) takes the same text through naga's MSL writer: the blocks
@@ -24,11 +26,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) const VS_BLOCK: usize = 0;
 pub(super) const FS_BLOCK: usize = 1;
 pub(super) const JOINTS: usize = 2;
-/// Metal: the buffer index of the vertex block, the fragment block and the joints, in both stages.
+pub(super) const DRAW: usize = 3;
+/// The uniforms of an object's program that each surface sets: they go in the draw block.
+pub(super) const DRAW_NAMES: [&str; 19] = [
+    "u_instanced", "u_model", "u_color", "u_rough", "u_cut", "u_maps", "u_normal_scale", "u_metal", "u_emissive", "u_occlusion_strength",
+    "u_textured", "iMouse", "u_field", "u_field_one", "iMaterialIndex", "iMaterialImageResolution", "u_before", "u_velocity", "u_pick_id",
+];
+/// Marks where the draw block goes in a stage's text until both stages are read.
+const DRAW_MARK: &str = "//dui-draw-block\n";
+/// Metal: the buffer index of the vertex block, the fragment block, the joints and the draw block,
+/// in both stages.
 #[allow(dead_code)]
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
 #[cfg(not(target_os = "android"))]
-pub(super) const MSL_BUFFERS: [u8; 3] = [8, 9, 10];
+pub(super) const MSL_BUFFERS: [u8; 4] = [8, 9, 10, 11];
 
 /// Where a uniform sits in its block and how its values are written: `rows` x `columns` values per
 /// element (columns 16 bytes apart), `count` elements `stride` bytes apart.
@@ -69,7 +80,7 @@ pub(super) struct Tex {
 pub(super) struct Translated {
     pub(super) vs: Vec<u32>,
     pub(super) fs: Vec<u32>,
-    pub(super) blocks: [Block; 3],
+    pub(super) blocks: [Block; 4],
     pub(super) textures: Vec<Tex>,
 }
 
@@ -83,7 +94,7 @@ pub(super) struct TranslatedMsl {
     pub(super) fs: String,
     pub(super) vs_entry: String,
     pub(super) fs_entry: String,
-    pub(super) blocks: [Block; 3],
+    pub(super) blocks: [Block; 4],
     pub(super) textures: Vec<Tex>,
 }
 
@@ -161,14 +172,41 @@ fn texts(vs: &str, fs: &str, metal: bool) -> (String, String, Vec<Tex>) {
             textures.push(Tex { name, binding: 2 * textures.len() as u32, shadow });
         }
     }
-    let vs_text = vulkanize(&vs, true, &varyings, &textures, metal);
-    let fs_text = vulkanize(&fs, false, &varyings, &textures, metal);
-    (vs_text, fs_text, textures)
+    let per_object = vs.lines().any(|l| matches!(declaration(l.trim(), "uniform "), Some((_, "u_model"))));
+    // A name the stages declare differently stays in each stage's block.
+    let mut apart: HashSet<String> = HashSet::new();
+    loop {
+        let draw = |name: &str| per_object && DRAW_NAMES.contains(&name) && !apart.contains(name);
+        let (vs_text, vs_draw) = vulkanize(&vs, true, &varyings, &textures, metal, &draw);
+        let (fs_text, fs_draw) = vulkanize(&fs, false, &varyings, &textures, metal, &draw);
+        let mut members: Vec<(String, String)> = vs_draw;
+        let mut differ = false;
+        for (name, decl) in fs_draw {
+            match members.iter().find(|(n, _)| *n == name) {
+                Some((_, d)) if *d != decl => {
+                    apart.insert(name);
+                    differ = true;
+                }
+                Some(_) => {}
+                None => members.push((name, decl)),
+            }
+        }
+        if differ {
+            continue;
+        }
+        let block = if members.is_empty() {
+            String::new()
+        } else {
+            let body: String = members.iter().map(|(_, d)| format!("    {d}\n")).collect();
+            format!("layout(std140, set = 0, binding = {DRAW}) uniform DuiDraw {{\n{body}}};\n")
+        };
+        return (vs_text.replacen(DRAW_MARK, &block, 1), fs_text.replacen(DRAW_MARK, &block, 1), textures);
+    }
 }
 
 /// The uniform blocks of set 0 as the two stages declare them.
-fn blocks(vs: &naga::Module, fs: &naga::Module) -> [Block; 3] {
-    let mut blocks: [Block; 3] = Default::default();
+fn blocks(vs: &naga::Module, fs: &naga::Module) -> [Block; 4] {
+    let mut blocks: [Block; 4] = Default::default();
     for module in [vs, fs] {
         for (_, var) in module.global_variables.iter() {
             let (naga::AddressSpace::Uniform, Some(binding)) = (var.space, var.binding.as_ref()) else { continue };
@@ -334,9 +372,12 @@ fn renamed(macros: &mut HashMap<String, String>, name: &str, value: String) {
     macros.insert(name.to_string(), value);
 }
 
-fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures: &[Tex], metal: bool) -> String {
+/// One stage's text for Vulkan, without its draw block (`DRAW_MARK` where it goes), and the draw
+/// block's members it declares (`draw`: whether a uniform goes there), by name.
+fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures: &[Tex], metal: bool, draw: &dyn Fn(&str) -> bool) -> (String, Vec<(String, String)>) {
     let mut macros: HashMap<String, String> = ["highp", "mediump", "lowp"].iter().map(|w| (w.to_string(), String::new())).collect();
     let (mut block, mut joints, mut body) = (String::new(), String::new(), String::new());
+    let mut draws: Vec<(String, String)> = Vec::new();
     let mut eval_body = false;
     let mut wrapped = false;
     for line in src.lines() {
@@ -365,10 +406,15 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
                     renamed(&mut macros, name, format!("{ty}({name}_t, {name}_s)"));
                 }
                 "bool" => {
-                    block.push_str(&format!("    int {name}_b;\n"));
+                    if draw(name) {
+                        draws.push((name.to_string(), format!("int {name}_b;")));
+                    } else {
+                        block.push_str(&format!("    int {name}_b;\n"));
+                    }
                     renamed(&mut macros, name, format!("({name}_b != 0)"));
                 }
                 _ if name == "u_joints" => joints.push_str(&format!("    {decl}\n")),
+                _ if draw(name) => draws.push((name.to_string(), decl)),
                 _ => block.push_str(&format!("    {decl}\n")),
             }
             continue;
@@ -426,13 +472,14 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
     if !joints.is_empty() {
         out.push_str(&format!("layout(std140, set = 0, binding = {JOINTS}) uniform DuiJoints {{\n{joints}}};\n"));
     }
+    out.push_str(DRAW_MARK);
     out.push_str(&body);
     if wrapped {
         // Metal's first row is clip y = +1, GL's and Vulkan's (as drawn here) y = -1.
         let flip = if metal { "    gl_Position.y = -gl_Position.y;\n" } else { "" };
         out.push_str(&format!("void main() {{\n    dui_vk_main();\n    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n{flip}}}\n"));
     }
-    out
+    (out, draws)
 }
 
 /// `translate`, kept in `dir` by a hash of the texts and of this translator: a second launch reads
@@ -596,7 +643,7 @@ fn text(out: &mut Vec<u8>, t: &str) {
 }
 
 /// The blocks and the textures, after a program's code.
-fn encode_layout(out: &mut Vec<u8>, blocks: &[Block; 3], textures: &[Tex]) {
+fn encode_layout(out: &mut Vec<u8>, blocks: &[Block; 4], textures: &[Tex]) {
     for b in blocks {
         u(out, b.size);
         u(out, b.members.len() as u32);
@@ -635,8 +682,8 @@ impl Reader<'_> {
         let n = self.u()? as usize;
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
-    fn layout(&mut self) -> Option<([Block; 3], Vec<Tex>)> {
-        let mut blocks: [Block; 3] = Default::default();
+    fn layout(&mut self) -> Option<([Block; 4], Vec<Tex>)> {
+        let mut blocks: [Block; 4] = Default::default();
         for b in &mut blocks {
             b.size = self.u()?;
             for _ in 0..self.u()? {
@@ -736,8 +783,24 @@ const int n = DUI_SHADOWS;
         assert_eq!(t.blocks[VS_BLOCK].get("u_m").map(|m| (m.offset, m.columns)), Some((0, 4)));
         assert!(t.blocks[VS_BLOCK].get("u_on").is_some_and(|m| m.int && m.offset == 64));
         assert_eq!(t.blocks[FS_BLOCK].get("u_color").map(|m| (m.count, m.stride)), Some((2, 16)));
-        let text = vulkanize(&preprocess(vs), true, &varyings(&preprocess(vs), &preprocess(fs)), &t.textures, false);
+        let (text, _) = vulkanize(&preprocess(vs), true, &varyings(&preprocess(vs), &preprocess(fs)), &t.textures, false, &|_| false);
         assert!(text.contains("layout(location = 0) out vec3 v_a;") && text.contains("layout(location = 1) out vec2 v_b;"));
         assert!(text.contains("gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w)"));
+    }
+
+    #[test]
+    fn an_objects_surface_values_share_one_draw_block() {
+        let vs = "#version 300 es\nlayout(location=0) in vec3 a_pos;\nuniform mat4 u_model;\nuniform mat4 u_view_proj;\nuniform bool u_instanced;\nvoid main() { gl_Position = u_instanced ? vec4(0.0) : u_view_proj * u_model * vec4(a_pos, 1.0); }";
+        let fs = "#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nuniform vec3 u_light;\nuniform bool u_instanced;\nout vec4 o_color;\nvoid main() { o_color = u_instanced ? u_color : vec4(u_light, 1.0); }";
+        let t = translate(vs, fs).expect("compiles");
+        for name in ["u_model", "u_instanced", "u_color"] {
+            assert!(t.blocks[DRAW].get(name).is_some(), "{name}");
+        }
+        assert!(t.blocks[VS_BLOCK].get("u_view_proj").is_some() && t.blocks[VS_BLOCK].get("u_model").is_none());
+        assert!(t.blocks[FS_BLOCK].get("u_light").is_some() && t.blocks[FS_BLOCK].get("u_color").is_none());
+        // A program that draws no object keeps every value in its stage's block.
+        let t = translate(&vs.replace("u_model", "u_m"), fs).expect("compiles");
+        assert_eq!(t.blocks[DRAW].size, 0);
+        assert!(t.blocks[FS_BLOCK].get("u_color").is_some());
     }
 }

@@ -28,7 +28,7 @@ use glam::{Mat4, Vec3};
 
 use super::super::scene::{Scene, Texture3D};
 use super::super::shaders::{Slot, Slots};
-use super::vk_glsl::{self, FS_BLOCK, JOINTS, VS_BLOCK};
+use super::vk_glsl::{self, DRAW, FS_BLOCK, JOINTS, VS_BLOCK};
 use super::{Item, MAX_CASTERS, PickOutcome, PickRequest, Shadows, Style};
 
 /// Joint matrices a skinned mesh may use: 16 KB of them, the uniform range Vulkan guarantees.
@@ -136,7 +136,7 @@ enum Pass {
 /// A program on the device: its two shaders, its uniform blocks and textures (`vk_glsl`), the layout
 /// of its textures (set 1), and its pipelines as they are asked for.
 struct Program {
-    blocks: [vk_glsl::Block; 3],
+    blocks: [vk_glsl::Block; 4],
     textures: Vec<vk_glsl::Tex>,
     modules: [vk::ShaderModule; 2],
     set_layout: vk::DescriptorSetLayout,
@@ -212,7 +212,7 @@ impl Program {
         let relaxed = super::debug_flag("mediump") && fs.contains("precision mediump float;");
         let vs = &vs.replacen("#version 300 es", &format!("#version 300 es\n#define DUI_MAX_JOINTS {MAX_JOINTS}"), 1);
         let t = vk_glsl::translate_cached(vs, fs, cache_dir(), relaxed)?;
-        if t.blocks[VS_BLOCK].size as u64 > BLOCK_RANGE || t.blocks[FS_BLOCK].size as u64 > BLOCK_RANGE {
+        if [VS_BLOCK, FS_BLOCK, DRAW].iter().any(|&k| t.blocks[k].size as u64 > BLOCK_RANGE) {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
         }
         let device = &dev.device;
@@ -1160,7 +1160,7 @@ impl Context {
 
     /// A set of the uniforms' layout (set 0), from a pool of its own.
     fn uniforms_set(&mut self) -> Option<vk::DescriptorSet> {
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 3 }];
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 }];
         let layouts = [self.prep.dev.uniforms_layout];
         unsafe {
             let pool = self.device().create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
@@ -1169,13 +1169,13 @@ impl Context {
         }
     }
 
-    /// Points the slot's uniforms set at its buffer: each stage's block and the joints.
+    /// Points the slot's uniforms set at its buffer: each stage's block, the joints and the draw block.
     fn write_uniforms_set(&self, index: usize) {
         let s = &self.slots[index];
         let info = |range| [vk::DescriptorBufferInfo { buffer: s.uniforms.buffer, offset: 0, range }];
-        let (vs, fs, joints) = (info(BLOCK_RANGE), info(BLOCK_RANGE), info(JOINT_BYTES));
+        let (vs, fs, joints, draw) = (info(BLOCK_RANGE), info(BLOCK_RANGE), info(JOINT_BYTES), info(BLOCK_RANGE));
         let write = |binding: usize, info| vk::WriteDescriptorSet::default().dst_set(s.set).dst_binding(binding as u32).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(info);
-        let writes = [write(VS_BLOCK, &vs), write(FS_BLOCK, &fs), write(JOINTS, &joints)];
+        let writes = [write(VS_BLOCK, &vs), write(FS_BLOCK, &fs), write(JOINTS, &joints), write(DRAW, &draw)];
         // SAFETY: the set is not in use (a new or finished slot).
         unsafe { self.device().update_descriptor_sets(&writes, &[]) };
     }
@@ -1482,7 +1482,7 @@ impl Prepared {
             let filter = if features(shadow_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
             let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
             let uniform = |b: usize| vk::DescriptorSetLayoutBinding::default().binding(b as u32).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(stages);
-            let bindings = [uniform(VS_BLOCK), uniform(FS_BLOCK), uniform(JOINTS)];
+            let bindings = [uniform(VS_BLOCK), uniform(FS_BLOCK), uniform(JOINTS), uniform(DRAW)];
             let uniforms_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
             // The pipelines an earlier launch built (the driver ignores data of another device or driver).
             let saved = cache_dir().and_then(|d| std::fs::read(d.join(PIPELINES)).ok()).unwrap_or_default();
@@ -1782,14 +1782,25 @@ pub(in super::super) fn waiting() -> bool {
     WAITING.get()
 }
 
-/// Writes a GL uniform into a program's blocks (each stage that declares it).
-fn put(p: &Program, vs: &mut [u8], fs: &mut [u8], name: &str, values: &[f32]) {
-    if let Some(m) = p.blocks[VS_BLOCK].get(name) {
-        vk_glsl::write(vs, m, values);
+/// A program's vertex, fragment and draw blocks, zeroed.
+fn blocks_of(p: &Program) -> [Vec<u8>; 3] {
+    [VS_BLOCK, FS_BLOCK, DRAW].map(|k| vec![0u8; p.blocks[k].size as usize])
+}
+
+/// Writes a GL uniform into a program's blocks (each one that declares it).
+fn put(p: &Program, b: &mut [Vec<u8>; 3], name: &str, values: &[f32]) {
+    for (k, out) in [VS_BLOCK, FS_BLOCK, DRAW].into_iter().zip(b.iter_mut()) {
+        if let Some(m) = p.blocks[k].get(name) {
+            vk_glsl::write(out, m, values);
+        }
     }
-    if let Some(m) = p.blocks[FS_BLOCK].get(name) {
-        vk_glsl::write(fs, m, values);
-    }
+}
+
+/// A draw's dynamic offsets: its blocks appended to the staging bytes, the joints at `joints` (a
+/// program without a draw block binds offset 0 there, never read).
+fn push_blocks(staging: &mut Vec<u8>, b: &[Vec<u8>; 3], joints: u32, align_to: u64) -> [u32; 4] {
+    let draw = if b[2].is_empty() { 0 } else { push(staging, &b[2], align_to) };
+    [push(staging, &b[0], align_to), push(staging, &b[1], align_to), joints, draw]
 }
 
 /// Appends `data` to the staging bytes at the next offset a uniform buffer may be bound at.
@@ -1839,7 +1850,7 @@ struct Draw<'a> {
     pass: Pass,
     blend: bool,
     cull: vk::CullModeFlags,
-    offsets: [u32; 3],
+    offsets: [u32; 4],
     /// Its textures: `(view, layout, sampler)` per texture of the program, in its order.
     textures: std::ops::Range<usize>,
     mesh: Option<&'a Primitive>,
@@ -1861,7 +1872,7 @@ struct PostDraw {
     level: bool,
     frame: vk::Framebuffer,
     size: ISize,
-    offsets: [u32; 3],
+    offsets: [u32; 4],
     textures: std::ops::Range<usize>,
 }
 
@@ -2235,21 +2246,20 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             crate::Fog::Exp2 { color, density } => (2, lin(color), [density, 0.0]),
         };
         let image_size = shaders.images.iter().find(|(n, _)| n == "iImage1").map_or(shaders.size, |(_, i)| [i.0.1 as f32, i.0.2 as f32]);
-        let shadow_values = |p: &Program, vs: &mut [u8], fs: &mut [u8], on: bool| {
-            put(p, vs, fs, "u_shadow_count", &[if on { casters.len().min(MAX_CASTERS) as f32 } else { 0.0 }]);
+        let shadow_values = |p: &Program, b: &mut [Vec<u8>; 3], on: bool| {
+            put(p, b, "u_shadow_count", &[if on { casters.len().min(MAX_CASTERS) as f32 } else { 0.0 }]);
             if let (true, Some(s)) = (on, shadows) {
                 let vp: Vec<f32> = casters.iter().flat_map(|c| c.view_proj.to_cols_array()).collect();
-                put(p, vs, fs, "u_shadow_vp", &vp);
-                put(p, vs, fs, "u_shadow_light", &casters.iter().map(|c| c.light as f32).collect::<Vec<_>>());
-                put(p, vs, fs, "u_shadow_bias", &casters.iter().map(|c| c.bias).collect::<Vec<_>>());
-                put(p, vs, fs, "u_shadow_soft", &[s.soft]);
+                put(p, b, "u_shadow_vp", &vp);
+                put(p, b, "u_shadow_light", &casters.iter().map(|c| c.light as f32).collect::<Vec<_>>());
+                put(p, b, "u_shadow_bias", &casters.iter().map(|c| c.bias).collect::<Vec<_>>());
+                put(p, b, "u_shadow_soft", &[s.soft]);
             }
         };
         // What a program reads for one pass (GL's `use_program`), made once per program and pass.
-        let template = |p: &Program, r: &Render| -> (Vec<u8>, Vec<u8>) {
-            let mut vs = vec![0u8; p.blocks[VS_BLOCK].size as usize];
-            let mut fs = vec![0u8; p.blocks[FS_BLOCK].size as usize];
-            let mut set = |name: &str, v: &[f32]| put(p, &mut vs, &mut fs, name, v);
+        let template = |p: &Program, r: &Render| -> [Vec<u8>; 3] {
+            let mut b = blocks_of(p);
+            let mut set = |name: &str, v: &[f32]| put(p, &mut b, name, v);
             set("u_pick", &[r.pick as f32]);
             set("u_outline_pass", &[r.outline as i32 as f32]);
             set("u_outline", &[if r.outline { style.outline } else { 0.0 }]);
@@ -2278,10 +2288,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             for (name, v) in shaders.uniforms.iter().filter(|(n, _)| !STANDARD.contains(&n.as_str())) {
                 set(name, v);
             }
-            shadow_values(p, &mut vs, &mut fs, r.pick == 0);
-            (vs, fs)
+            shadow_values(p, &mut b, r.pick == 0);
+            b
         };
-        let mut templates: HashMap<(usize, usize), (Vec<u8>, Vec<u8>)> = HashMap::new();
+        // Per program and pass: its blocks, and where its stage blocks went once a surface used them.
+        let mut templates: HashMap<(usize, usize), ([Vec<u8>; 3], Option<[u32; 2]>)> = HashMap::new();
         // More lights than a surface reads: each surface takes the ones that light it most.
         let many = super::many_lights(shaders.lights);
         let mut picks = super::LightPicks::default();
@@ -2402,8 +2413,20 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             continue;
                         }
                         let key = (Rc::as_ptr(&program) as usize, r);
-                        let (mut vs, mut fs) = templates.entry(key).or_insert_with(|| template(&program, render)).clone();
-                        let mut set = |name: &str, v: &[f32]| put(&program, &mut vs, &mut fs, name, v);
+                        let (t, pushed) = templates.entry(key).or_insert_with(|| (template(&program, render), None));
+                        // The surface's draw block; its own stage blocks only when it changes them (picked lights).
+                        let mut draw = t[2].clone();
+                        let mut own: Option<[Vec<u8>; 2]> = None;
+                        let mut set = |name: &str, v: &[f32]| {
+                            if let Some(m) = program.blocks[DRAW].get(name) {
+                                vk_glsl::write(&mut draw, m, v);
+                            }
+                            for k in [VS_BLOCK, FS_BLOCK] {
+                                if let Some(m) = program.blocks[k].get(name) {
+                                    vk_glsl::write(&mut own.get_or_insert_with(|| [t[0].clone(), t[1].clone()])[k], m, v);
+                                }
+                            }
+                        };
                         set("u_instanced", &[instanced as i32 as f32]);
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => view_of(image),
@@ -2456,7 +2479,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             surfaces.push((item.key, i, pi));
                             set("u_pick_id", &[surfaces.len() as f32]);
                         }
-                        let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), joints];
+                        let [vs_at, fs_at] = match own {
+                            Some([vs, fs]) => [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to)],
+                            None => *pushed.get_or_insert_with(|| [push(&mut staging, &t[0], align_to), push(&mut staging, &t[1], align_to)]),
+                        };
+                        let offsets = [vs_at, fs_at, joints, if draw.is_empty() { 0 } else { push(&mut staging, &draw, align_to) }];
                         // The textures the program declares, from what this surface has.
                         let start = images.len();
                         for x in &program.textures {
@@ -2505,13 +2532,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0) {
             let g = context.ground.clone();
-            let mut vs = vec![0u8; g.blocks[VS_BLOCK].size as usize];
-            let mut fs = vec![0u8; g.blocks[FS_BLOCK].size as usize];
-            put(&g, &mut vs, &mut fs, "u_view_proj", &view_proj.to_cols_array());
-            put(&g, &mut vs, &mut fs, "u_ground_to_world", &s.ground_to_world.to_cols_array());
-            put(&g, &mut vs, &mut fs, "u_ground", &[s.ground]);
-            shadow_values(&g, &mut vs, &mut fs, true);
-            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            let mut b = blocks_of(&g);
+            put(&g, &mut b, "u_view_proj", &view_proj.to_cols_array());
+            put(&g, &mut b, "u_ground_to_world", &s.ground_to_world.to_cols_array());
+            put(&g, &mut b, "u_ground", &[s.ground]);
+            shadow_values(&g, &mut b, true);
+            let offsets = push_blocks(&mut staging, &b, no_joints, align_to);
             // GL's fan 0 1 2 3 as a strip.
             let q = &s.ground_quad;
             let corners: Vec<f32> = [q[0], q[1], q[3], q[2]].iter().flat_map(|v| v.to_array()).collect();
@@ -2527,26 +2553,24 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty()) {
             let g = context.blob.clone();
-            let mut vs = vec![0u8; g.blocks[VS_BLOCK].size as usize];
-            let mut fs = vec![0u8; g.blocks[FS_BLOCK].size as usize];
-            put(&g, &mut vs, &mut fs, "u_view_proj", &view_proj.to_cols_array());
-            put(&g, &mut vs, &mut fs, "u_ground_to_world", &b.ground_to_world.to_cols_array());
-            put(&g, &mut vs, &mut fs, "u_blob_z", &[b.z]);
-            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            let mut v = blocks_of(&g);
+            put(&g, &mut v, "u_view_proj", &view_proj.to_cols_array());
+            put(&g, &mut v, "u_ground_to_world", &b.ground_to_world.to_cols_array());
+            put(&g, &mut v, "u_blob_z", &[b.z]);
+            let offsets = push_blocks(&mut staging, &v, no_joints, align_to);
             let corners = push(&mut staging, bytes(&b.strip), 16);
             let start = images.len();
             draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0) });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
-            let mut vs = vec![0u8; b.blocks[VS_BLOCK].size as usize];
-            let mut fs = vec![0u8; b.blocks[FS_BLOCK].size as usize];
-            put(&b, &mut vs, &mut fs, "u_env_look", &e.look());
-            put(&b, &mut vs, &mut fs, "u_inverse", &view_proj.inverse().to_cols_array());
-            put(&b, &mut vs, &mut fs, "u_hdr", &[hdr as i32 as f32]);
-            put(&b, &mut vs, &mut fs, "u_tone", &[(style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32]);
-            put(&b, &mut vs, &mut fs, "u_exposure", &[style.tone.1]);
-            let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+            let mut v = blocks_of(&b);
+            put(&b, &mut v, "u_env_look", &e.look());
+            put(&b, &mut v, "u_inverse", &view_proj.inverse().to_cols_array());
+            put(&b, &mut v, "u_hdr", &[hdr as i32 as f32]);
+            put(&b, &mut v, "u_tone", &[(style.tone.0 == crate::ToneMapping::AcesFilmic) as i32 as f32]);
+            put(&b, &mut v, "u_exposure", &[style.tone.1]);
+            let offsets = push_blocks(&mut staging, &v, no_joints, align_to);
             let corners: [f32; 12] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
             let corners = push(&mut staging, bytes(&corners), 16);
             let start = images.len();
@@ -2562,12 +2586,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         if let (Some([down, up, last]), Some(p)) = (post_programs.as_ref(), t.post.as_ref()) {
             let linear = context.prep.child_sampler;
             let mut pass = |name: &'static str, program: &Rc<Program>, level: bool, frame: vk::Framebuffer, at: ISize, values: &[(&str, &[f32])], textures: &[(&str, vk::ImageView)]| {
-                let mut vs = vec![0u8; program.blocks[VS_BLOCK].size as usize];
-                let mut fs = vec![0u8; program.blocks[FS_BLOCK].size as usize];
+                let mut b = blocks_of(program);
                 for (name, v) in values {
-                    put(program, &mut vs, &mut fs, name, v);
+                    put(program, &mut b, name, v);
                 }
-                let offsets = [push(&mut staging, &vs, align_to), push(&mut staging, &fs, align_to), no_joints];
+                let offsets = push_blocks(&mut staging, &b, no_joints, align_to);
                 let start = images.len();
                 for x in &program.textures {
                     let view = textures.iter().find(|(n, _)| x.name == *n).map_or(blank.0, |t| t.1);

@@ -4087,7 +4087,7 @@ mod sample_tests {
 #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod vk_tests {
     use super::super::shaders::{Slot, Slots};
-    use super::vk_glsl::{FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
+    use super::vk_glsl::{DRAW, FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
 
     fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {
         let mut s = Slots::default();
@@ -4141,7 +4141,8 @@ mod vk_tests {
             let (vs, fs, _) = super::gl::slot_texts(s);
             let t = translate(&vs, &fs).unwrap_or_else(|e| panic!("{s:?}: {e}"));
             assert!(t.blocks[JOINTS].get("u_joints").is_some_and(|m| m.count == 64), "{s:?}");
-            assert!(t.blocks[FS_BLOCK].get("u_color").is_some());
+            // An object's program keeps what each surface sets in the draw block, not in the stage blocks.
+            assert!(t.blocks[DRAW].get("u_color").is_some() && t.blocks[FS_BLOCK].get("u_color").is_none(), "{s:?}");
             assert!(t.textures.iter().any(|x| x.name == "u_shadow1" && x.shadow));
             if s.1 {
                 assert!(t.blocks[FS_BLOCK].members.keys().any(|k| k.starts_with("iLight")), "lights read their uniforms");
@@ -4151,7 +4152,7 @@ mod vk_tests {
             let m = translate_msl(&vs, &fs).unwrap_or_else(|e| panic!("metal {s:?}: {e}"));
             let names = |x: &[super::vk_glsl::Tex]| x.iter().filter(|x| x.name != "u_joint_rows").map(|x| (x.name.clone(), x.shadow)).collect::<Vec<_>>();
             assert_eq!((names(&m.textures), m.blocks[FS_BLOCK].size), (names(&t.textures), t.blocks[FS_BLOCK].size), "{s:?}");
-            assert!(t.textures.iter().any(|x| x.name == "u_joint_rows") && t.blocks[VS_BLOCK].get("u_instanced_b").is_some(), "{s:?}: Vulkan draws instanced");
+            assert!(t.textures.iter().any(|x| x.name == "u_joint_rows") && t.blocks[DRAW].get("u_instanced_b").is_some(), "{s:?}: Vulkan draws instanced");
             assert!(t.textures.len() <= 16, "{s:?}: {} textures", t.textures.len());
             assert!(m.vs.contains(&m.vs_entry) && m.fs.contains("sample_compare"), "{s:?}");
             if let Ok(dir) = std::env::var("DUI_MSL_DUMP") {
