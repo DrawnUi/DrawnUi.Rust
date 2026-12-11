@@ -2231,7 +2231,13 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                                     2 => Some(Particles3D::rain(2500).wind(-60.0, 0.0)),
                                     3 => Some(Particles3D::confetti(700).wind(-8.0, 0.0)),
                                     // on the middle of the ground band, the mobs walking through it
-                                    4 => Some(Particles3D::fire(700).area([478.0, 0.0, 218.0], [522.0, 300.0, 242.0]).wind(-24.0, 0.0)),
+                                    4 => Some(
+                                        Particles3D::fire(700)
+                                            .area([478.0, 0.0, 218.0], [522.0, 300.0, 242.0])
+                                            .wind(-24.0, 0.0)
+                                            // its smoke rising over it
+                                            .and(Particles3D::smoke(120).area([470.0, 240.0, 212.0], [530.0, 560.0, 248.0]).wind(-30.0, 0.0)),
+                                    ),
                                     _ => None,
                                 });
                             }
