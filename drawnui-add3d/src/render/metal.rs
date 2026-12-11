@@ -479,8 +479,10 @@ static FsOut dui_out(constant Frame& f, VOut in, float4 color) {
         int mode = dui_blend ? 0 : f.velocity;
         float2 move = (in.clip.xy / in.clip.w - in.before.xy / in.before.w) * 0.5;
         // 1 - z in two half floats: the value cut to 8 bits, and what was cut times 256 over it.
+        // Cut in the float's own bits (8 of its mantissa bits are exact in a half): the slots'
+        // prelude maps `half` to float, so no half type may be spelled here.
         float far = 1.0 - in.position.z;
-        float far_hi = float(as_type<half>(ushort(as_type<ushort>(half(far)) & ushort(0xFFFC))));
+        float far_hi = as_type<float>(as_type<uint>(far) & 0xFFFF8000u);
         float2 depth = float2(far_hi, far_hi > 0.0 ? (far - far_hi) / far_hi * 256.0 : 0.0);
         out.velocity = mode == 0 ? float4(0.0) : mode == 1 ? float4(move, 0.0, 1.0) : mode == 2 ? float4(depth, 0.0, 1.0) : float4(move, depth);
     }
