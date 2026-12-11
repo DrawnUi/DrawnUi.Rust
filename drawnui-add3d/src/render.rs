@@ -2678,7 +2678,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         last: (u32, [i32; 11]),
         blur: (u32, [i32; 6]),
         ao: (u32, [i32; 5]),
-        ao_blur: (u32, [i32; 2]),
+        ao_blur: (u32, [i32; 3]),
         tiles: (u32, [i32; 6]),
         near: (u32, [i32; 1]),
         env: (u32, [i32; 6]),
@@ -2758,7 +2758,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
             last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao"]).try_into().expect("11")),
             ao: (ao, locs(ao, &["u_depth", "u_inverse", "u_radius", "u_intensity", "u_ba"]).try_into().expect("5")),
-            ao_blur: (ao_blur, locs(ao_blur, &["u_ao", "u_apart"]).try_into().expect("2")),
+            ao_blur: (ao_blur, locs(ao_blur, &["u_ao", "u_apart", "u_dir"]).try_into().expect("3")),
             blur: (blur, locs(blur, &["u_scene", "u_velocity", "u_near", "u_shutter", "u_samples", "u_size"]).try_into().expect("6")),
             tiles: (tiles, locs(tiles, &["u_velocity", "u_scale", "u_size", "u_tile", "u_step", "u_max"]).try_into().expect("6")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
@@ -2864,15 +2864,19 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glUniform1f(radius_at, radius);
                     glUniform1f(intensity, a.intensity.max(0.0));
                     glDrawArrays(TRIANGLES, 0, 3);
-                    let (prog, [src, apart]) = pp.ao_blur;
+                    // Along the rows into `blurred`, then along its columns back into `raw`.
+                    let (prog, [src, apart, dir]) = pp.ao_blur;
                     timer_pass("ao blur");
                     glUseProgram(prog);
-                    draw_into(&blurred);
-                    bind(0, raw.texture);
                     glUniform1i(src, 0);
                     glUniform1f(apart, radius * 0.5);
-                    glDrawArrays(TRIANGLES, 0, 3);
-                    Some(blurred.texture)
+                    for (from, into, d) in [(&raw, &blurred, [1.0, 0.0]), (&blurred, &raw, [0.0, 1.0])] {
+                        draw_into(into);
+                        bind(0, from.texture);
+                        glUniform2f(dir, d[0], d[1]);
+                        glDrawArrays(TRIANGLES, 0, 3);
+                    }
+                    Some(raw.texture)
                 }
                 _ => None,
             };
