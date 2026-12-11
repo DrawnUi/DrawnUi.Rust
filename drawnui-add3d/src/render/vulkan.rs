@@ -2210,11 +2210,18 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         for (o, item) in items.iter().enumerate() {
             for (i, node) in item.scene.nodes.iter().enumerate() {
                 let Some(skin) = node.skin.and_then(|s| item.scene.skins.get(s)).filter(|_| node.mesh.is_some()) else { continue };
-                let mut matrices = [Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
-                for (j, (joint, ibm)) in skin.joints.iter().zip(&skin.inverse_bind).take(MAX_JOINTS).enumerate() {
-                    matrices[j] = (item.pose[*joint] * *ibm).to_cols_array();
+                // Only the skin's joints, written in place: glTF's joint indices stay below the skin's
+                // count, so the rest of the bound range is never read.
+                let at = align(staging.len() as u64, align_to) as usize;
+                staging.resize(at, 0);
+                for j in 0..skin.joints.len().min(MAX_JOINTS) {
+                    let m = match skin.inverse_bind.get(j) {
+                        Some(ibm) => item.pose[skin.joints[j]] * *ibm,
+                        None => Mat4::IDENTITY,
+                    };
+                    staging.extend_from_slice(bytes(&m.to_cols_array()));
                 }
-                joint_offsets.insert((o, i), push(&mut staging, bytes(&matrices), align_to));
+                joint_offsets.insert((o, i), at as u32);
             }
         }
         let light = Vec3::from(super::OWN_LIGHT).normalize().to_array();
