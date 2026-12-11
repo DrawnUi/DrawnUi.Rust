@@ -61,9 +61,20 @@ pub(super) struct Block {
 }
 
 impl Block {
-    /// The member a GL uniform became.
+    /// The member a GL uniform became. Asked per uniform per program every frame: no allocation.
     pub(super) fn get(&self, name: &str) -> Option<&Member> {
-        self.members.get(name).or_else(|| self.members.get(&format!("{name}_b")))
+        if let Some(m) = self.members.get(name) {
+            return Some(m);
+        }
+        // `<name>_b` built on the stack
+        let mut buffer = [0u8; 128];
+        let n = name.len();
+        if n + 2 > buffer.len() {
+            return self.members.get(&format!("{name}_b"));
+        }
+        buffer[..n].copy_from_slice(name.as_bytes());
+        buffer[n..n + 2].copy_from_slice(b"_b");
+        std::str::from_utf8(&buffer[..n + 2]).ok().and_then(|b| self.members.get(b))
     }
 }
 

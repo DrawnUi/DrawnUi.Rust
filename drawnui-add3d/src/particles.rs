@@ -449,17 +449,17 @@ impl Particles3D {
 
 /// Builds every set of `p` into `built` (kept per place while it fits), then `ready` on each.
 pub(super) fn build_sets(built: &mut Vec<BuiltParticles>, p: &Particles3D, bounds: impl Fn(usize) -> (Vec3, Vec3), mut ready: impl FnMut(&mut BuiltParticles)) {
-    let sets: Vec<&Particles3D> = p.sets().collect();
-    if p.more.len() + 1 > MAX_PARTICLE_KINDS && built.len() != sets.len() {
+    // every frame: nothing allocated once `built` has its sets
+    let n = p.sets().count();
+    if p.more.len() + 1 > MAX_PARTICLE_KINDS && built.len() != n {
         crate::log_line(&format!("add3d: {} particle kinds on one control, {MAX_PARTICLE_KINDS} are drawn", p.more.len() + 1));
     }
-    built.truncate(sets.len());
-    let mut old: Vec<Option<BuiltParticles>> = built.drain(..).map(Some).collect();
-    old.resize_with(sets.len(), || None);
-    for (i, (s, o)) in sets.iter().zip(old).enumerate() {
-        let mut b = s.build(bounds(i), o, i);
+    built.truncate(n);
+    for (i, s) in p.sets().enumerate() {
+        let old = (i < built.len()).then(|| built.remove(i));
+        let mut b = s.build(bounds(i), old, i);
         ready(&mut b);
-        built.push(b);
+        built.insert(i, b);
     }
 }
 
