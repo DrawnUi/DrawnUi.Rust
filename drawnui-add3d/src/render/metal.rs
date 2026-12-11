@@ -1368,6 +1368,8 @@ struct Hdr {
     second: u8,
     /// Ambient occlusion: the light reaching each pixel at half size, and the blur's other half.
     ao: Option<[(Texture, ISize); 2]>,
+    /// Light shafts: the sun's light along each ray at a quarter of the size, then smoothed along it.
+    shafts: Option<[(Texture, ISize); 2]>,
     /// The scene blurred along the move, at half size, and the largest move per block, per tile
     /// and per tile's neighbourhood (McGuire 2012).
     motion: Option<Motion>,
@@ -1699,9 +1701,10 @@ impl Context {
     /// The target's half-float frame and bloom chain, made again when the size or the sample count
     /// changed. `None` only when a texture could not be made: every Metal device draws into
     /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
-    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool) -> Option<()> {
-        let second = super::second_format(motion_on, ao_on, 1u8, 2u8);
-        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on) {
+    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool, shafts_on: bool) -> Option<()> {
+        let second = super::second_format(motion_on, ao_on || shafts_on, 1u8, 2u8);
+        let same = |h: &Hdr| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on && h.ao.is_some() == ao_on && h.shafts.is_some() == shafts_on;
+        if t.hdr.as_ref().is_some_and(same) {
             return Some(());
         }
         let device = self.device();
@@ -1748,6 +1751,10 @@ impl Context {
             true => Some([level(HDR_FORMAT, half)?, level(HDR_FORMAT, half)?]),
             false => None,
         };
+        let shafts = match shafts_on {
+            true => Some([level(HDR_FORMAT, super::shafts_size(size))?, level(HDR_FORMAT, super::shafts_size(size))?]),
+            false => None,
+        };
         t.hdr = Some(Hdr {
             size,
             samples,
@@ -1758,6 +1765,7 @@ impl Context {
             velocity_msaa,
             second,
             ao,
+            shafts,
             motion,
             down,
             up,
@@ -2420,15 +2428,16 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.target(target, size, samples)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
         // frame cannot be made the control still draws, without the glow.
-        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some();
+        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some();
         let motion_on = style.motion_blur.is_some() && style.before.is_some();
-        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), motion_on, style.ambient_occlusion.is_some()).is_some();
+        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), motion_on, style.ambient_occlusion.is_some(), style.light_shafts.is_some()).is_some();
         // Motion blur draws a velocity image beside the colour: only with a frame before to
         // measure against, and only in the half-float frame it rides on. Ambient occlusion draws
         // the depth there too.
         let velocity = hdr && motion_on;
         let ao = hdr && style.ambient_occlusion.is_some();
-        let second = super::second_format(velocity, ao, 1u8, 2u8);
+        let shafts = hdr && style.light_shafts.is_some();
+        let second = super::second_format(velocity, ao || shafts, 1u8, 2u8);
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {
             let t = target.as_ref()?;
@@ -2522,7 +2531,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             hdr: hdr as i32,
             // The move only where a velocity image is drawn (there was a frame before to measure
             // against), the depth with ambient occlusion.
-            velocity: super::second_out(velocity, ao),
+            velocity: super::second_out(velocity, ao || shafts),
             // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
             env_on: env.is_some() as i32,
             env_look: env.map_or([0.0; 4], |e| e.look()),
@@ -2617,7 +2626,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // only where the scene was drawn without multisampling.
         if hdr && let Some(h) = target.as_ref().and_then(|t| t.hdr.as_ref()) {
             let ao = style.ambient_occlusion.filter(|_| ao).map(|a| (a, view_proj.inverse()));
-            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), ao, style.tone, samples <= 1);
+            let shafts = style.light_shafts.filter(|s| shafts && s.seen);
+            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), ao, shafts, style.tone, samples <= 1);
         }
         commands.commit();
 
@@ -2884,6 +2894,7 @@ struct Post {
     blur: PostProgram,
     ao: PostProgram,
     ao_blur: PostProgram,
+    shafts: PostProgram,
 }
 
 impl Post {
@@ -2910,6 +2921,7 @@ impl Post {
             blur: program!("post_blur_fs")?,
             ao: program!("post_ao_fs")?,
             ao_blur: program!("post_ao_blur_fs")?,
+            shafts: program!("post_shafts_fs")?,
         })
     }
 }
@@ -2979,6 +2991,7 @@ impl Context {
         bloom: Option<crate::Bloom>,
         blur: Option<crate::MotionBlur>,
         ao: Option<((crate::AmbientOcclusion, f32), Mat4)>,
+        shafts: Option<super::Shafts>,
         tone: (crate::ToneMapping, f32),
         aa: bool,
     ) -> Option<()> {
@@ -3086,6 +3099,27 @@ impl Context {
             }
             _ => None,
         };
+        // Light shafts: the sun's light along each ray toward it, then smoothed along the ray.
+        let shafts_view = match (shafts, &hdr.shafts, &hdr.velocity) {
+            (Some(s), Some([raw, smooth]), Some(second)) => {
+                let aspect = hdr.size.width as f32 / hdr.size.height.max(1) as f32;
+                // The passes' first row is the top of the scene here: the sun's y the other way.
+                let sun = [s.sun[0], 1.0 - s.sun[1]];
+                let ba = hdr.motion.is_some() as i32 as f32;
+                for (into, from, index) in [(raw, second, 0.0), (smooth, &raw.0, 1.0)] {
+                    pass(commands, device, &post.shafts, &self.post_sampler, (&into.0, into.1), HDR_FORMAT, &[("u_depth", second), ("u_src", from)], |p, b| {
+                        p.set(b, "u_ba", &[ba]);
+                        p.set(b, "u_sun", &sun);
+                        p.set(b, "u_disc", &[s.disc]);
+                        p.set(b, "u_aspect", &[aspect]);
+                        p.set(b, "u_length", &[s.length]);
+                        p.set(b, "u_pass", &[index]);
+                    })?;
+                }
+                Some((&smooth.0, s.color))
+            }
+            _ => None,
+        };
         if n >= 2 {
             for i in 0..n {
                 let (from, size) = if i == 0 { (&hdr.scene, hdr.size) } else { (&hdr.down[i - 1].0, hdr.down[i - 1].1) };
@@ -3125,6 +3159,7 @@ impl Context {
                 ("u_blurred", blurred.map_or(&hdr.scene, |(b, _)| b)),
                 ("u_near", blurred.map_or(&self.blank_child, |(_, n)| n)),
                 ("u_ao", ao_view.unwrap_or(&self.blank_child)),
+                ("u_shafts", shafts_view.map_or(&self.blank_child, |s| s.0)),
             ],
             |p, b| {
                 p.set(b, "u_strength", &[strength]);
@@ -3133,6 +3168,8 @@ impl Context {
                 p.set(b, "u_blur", &[blurred.is_some() as i32 as f32]);
                 p.set(b, "u_aa", &[aa as i32 as f32]);
                 p.set(b, "u_ao_on", &[if ao_view.is_none() { 0.0 } else if super::debug_flag("aoshow") { 2.0 } else { 1.0 }]);
+                p.set(b, "u_shafts_on", &[if shafts_view.is_none() { 0.0 } else if super::debug_flag("shaftsshow") { 2.0 } else { 1.0 }]);
+                p.set(b, "u_shafts_color", &shafts_view.map_or([0.0; 3], |s| s.1));
             },
         )?;
         Some(())
