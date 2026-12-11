@@ -2190,6 +2190,8 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                     .accessibility_role(Aria::IMG).accessibility_label("3D mobs on a 2D field, 3D view")
                     .model_url("slime", MOB)
                     .tilt(30.0)
+                    // Shadows on the ground: map shadows on desktop, round blob shadows on phones.
+                    .shadows(true)
                     .fill()
                     .assign(&mut app.field)
                     .on_tapped_3d(|me, app: &mut App, _cx, hit| {
