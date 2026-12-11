@@ -4277,5 +4277,14 @@ mod vk_tests {
             let t = translate(super::gl::POST_VS, fs).expect("a motion blur pass");
             assert!(!t.textures.is_empty());
         }
+        // Ambient occlusion: the shade (a 4 x 4 matrix among its uniforms) and the blur, on both.
+        for fs in [super::gl::POST_AO_FS, super::gl::POST_AO_BLUR_FS] {
+            let t = translate(super::gl::POST_VS, fs).expect("an ambient occlusion pass");
+            let m = translate_msl(super::gl::POST_VS, fs).expect("an ambient occlusion pass on Metal");
+            assert_eq!(t.textures.len(), 1);
+            assert_eq!(m.blocks[FS_BLOCK].size, t.blocks[FS_BLOCK].size);
+        }
+        let m = translate_msl(super::gl::POST_VS, super::gl::POST_AO_FS).expect("checked");
+        assert!(m.blocks[FS_BLOCK].get("u_inverse").is_some_and(|u| u.rows * u.columns == 16));
     }
 }

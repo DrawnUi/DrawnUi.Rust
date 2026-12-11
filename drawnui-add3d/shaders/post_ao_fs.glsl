@@ -11,6 +11,8 @@ uniform mat4 u_inverse;
 // How far a surface darkens its neighbours, in world units, and how dark.
 uniform float u_radius;
 uniform float u_intensity;
+// 1 where the passes' first row is the top of the scene's clip space (Metal), 0 the bottom.
+uniform int u_y_down;
 // .r = how much light reaches the point (1 = all), .g = its distance along the view for the
 // blur, .b = 1 where a surface is.
 out vec4 o_color;
@@ -35,8 +37,9 @@ void main() {
     if (z >= 1.0) { o_color = vec4(1.0, 0.0, 0.0, 1.0); return; }
     // Clip space is linear in the pixel and the depth: a point's world position is the center's
     // plus steps along these (then the divide).
-    vec4 h = u_inverse * vec4(v_uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0);
-    vec4 hx = u_inverse[0] * (2.0 / size.x), hy = u_inverse[1] * (2.0 / size.y), hz = u_inverse[2] * 2.0;
+    float fy = u_y_down != 0 ? -1.0 : 1.0;
+    vec4 h = u_inverse * vec4(v_uv.x * 2.0 - 1.0, (v_uv.y * 2.0 - 1.0) * fy, z * 2.0 - 1.0, 1.0);
+    vec4 hx = u_inverse[0] * (2.0 / size.x), hy = u_inverse[1] * (2.0 * fy / size.y), hz = u_inverse[2] * 2.0;
     vec3 c = h.xyz / h.w;
     vec4 hn = h - hz * z;
     vec3 ray = normalize(c - hn.xyz / hn.w);

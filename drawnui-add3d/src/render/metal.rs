@@ -20,7 +20,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice, MTLCullMode,
     MTLDataType, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLWinding,
 };
 
@@ -102,7 +102,8 @@ struct Frame {
     /// 1 = the frame is the half-float one: light out linear, no tone mapping and no gamma, and
     /// the fog mixed in linear. The last pass tone maps instead, as three.js OutputPass does.
     int hdr;
-    /// 1 = this pass measures the move; 0 = it writes none (a blended surface, the shadow floor).
+    /// What the opaque surfaces write into the second target: 1 the move, 2 the depth (ambient
+    /// occlusion), 3 both; 0 none. Blended ones and the shadow floor write none.
     int velocity;
     /// 1 = a panorama lights this frame; the lights' sky is off and the SH light replaces the fill.
     int env_on;
@@ -171,13 +172,18 @@ struct VOut {
     float4 before;
 };
 
-/// Set when the frame draws a velocity image beside its colour. A function constant rather than a
-/// second shader source: one library, two pipelines, no second compile.
+/// Set when the frame draws a second target beside its colour (motion blur's velocity, ambient
+/// occlusion's depth). A function constant rather than a second shader source: one library, its
+/// pipelines specialised, no second compile.
 constant bool dui_velocity [[function_constant(0)]];
+/// Set in the blended pipelines: their second target blends, and they write nothing into it, so
+/// what is under a blended surface stays (as GL and Vulkan draw it).
+constant bool dui_blend [[function_constant(1)]];
 
 struct FsOut {
     float4 color [[color(0)]];
-    /// The screen move since the frame before, in uv units; declared only in the velocity variant.
+    /// The screen move since the frame before, in uv units, and/or the depth (`Frame::velocity`);
+    /// declared only in the variant with a second target.
     float4 velocity [[color(1), function_constant(dui_velocity)]];
 };
 
@@ -463,14 +469,20 @@ vertex VOut vs(uint vid [[vertex_id]],
     return out;
 }
 
-/// The fragment's colour, and with the velocity variant the screen move since the frame before,
-/// in uv units: exactly what the GL path writes into `o_velocity`. A surface the frame does not
-/// measure (a blended one, the shadow floor) leaves zero, so nothing smears over what is behind it.
+/// The fragment's colour, and with a second target what the GL path writes into `o_velocity`:
+/// the screen move since the frame before in uv units, the depth, or both. A blended surface
+/// writes nothing there (zero, blended away), so what is behind it stays.
 static FsOut dui_out(constant Frame& f, VOut in, float4 color) {
     FsOut out;
     out.color = color;
     if (dui_velocity) {
-        out.velocity = f.velocity == 1 ? float4((in.clip.xy / in.clip.w - in.before.xy / in.before.w) * 0.5, 0.0, 1.0) : float4(0.0);
+        int mode = dui_blend ? 0 : f.velocity;
+        float2 move = (in.clip.xy / in.clip.w - in.before.xy / in.before.w) * 0.5;
+        // 1 - z in two half floats: the value cut to 8 bits, and what was cut times 256 over it.
+        float far = 1.0 - in.position.z;
+        float far_hi = float(as_type<half>(ushort(as_type<ushort>(half(far)) & ushort(0xFFFC))));
+        float2 depth = float2(far_hi, far_hi > 0.0 ? (far - far_hi) / far_hi * 256.0 : 0.0);
+        out.velocity = mode == 0 ? float4(0.0) : mode == 1 ? float4(move, 0.0, 1.0) : mode == 2 ? float4(depth, 0.0, 1.0) : float4(move, depth);
     }
     return out;
 }
@@ -873,9 +885,9 @@ struct Program {
     max: usize,
     pipelines: Pipelines,
     /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count.
-    ground: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
-    blob: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
-    env: RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>,
+    ground: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
+    blob: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
+    env: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -883,8 +895,9 @@ struct Program {
 struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
-    /// Per sample count, half-float frame and velocity image: [opaque, blended, pick, shadow map].
-    sets: RefCell<HashMap<(usize, bool, bool), [Option<Pipeline>; 4]>>,
+    /// Per sample count, half-float frame and second target (`second_format`): [opaque, blended,
+    /// pick, shadow map].
+    sets: RefCell<HashMap<(usize, bool, u8), [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -905,8 +918,34 @@ const HDR_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 /// What a control hands to Skia.
 const COLOR_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
 /// Motion blur's second target: how far each pixel's surface moved since the frame before, in uv
-/// units. Two half floats, as on Vulkan.
+/// units. Two half floats, as on Vulkan; ambient occlusion's depth alone takes the same, both
+/// together four (`HDR_FORMAT`).
 const VELOCITY_FORMAT: MTLPixelFormat = MTLPixelFormat::RG16Float;
+
+/// The second target's format by kind: 1 two half floats, 2 four (`super::second_format`).
+fn second_format(second: u8) -> MTLPixelFormat {
+    if second == 2 { HDR_FORMAT } else { VELOCITY_FORMAT }
+}
+
+/// The fragment function with its constants: a second target, blended.
+fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+    let constants = MTLFunctionConstantValues::new();
+    // SAFETY: two bools at indices 0 and 1, as the shader declares them.
+    unsafe {
+        constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
+        constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
+    }
+    library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
+}
+
+/// Blending as every blended surface draws, premultiplied.
+fn blend_over(a: &MTLRenderPipelineColorAttachmentDescriptor) {
+    a.setBlendingEnabled(true);
+    a.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    a.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    a.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    a.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+}
 
 impl Pipelines {
     /// The source compiled, with the single-sampled pipelines ready; `Err` = what the compiler
@@ -917,37 +956,39 @@ impl Pipelines {
             return Err("the shaders have no vs".to_string());
         };
         let me = Pipelines { library, vs, sets: RefCell::new(HashMap::new()) };
-        match me.make(device, 1, false, false) {
+        match me.make(device, 1, false, 0) {
             Some(set) if set[0].is_some() => Ok(me),
             _ => Err("the shaders made no pipeline".to_string()),
         }
     }
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
-    fn make(&self, device: &Device, samples: usize, hdr: bool, velocity: bool) -> Option<[Option<Pipeline>; 4]> {
-        if let Some(set) = self.sets.borrow().get(&(samples, hdr, velocity)) {
+    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8) -> Option<[Option<Pipeline>; 4]> {
+        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second)) {
             return Some(set.clone());
         }
-        // `dui_velocity` decides whether the fragment declares its second output at all, so the
-        // function is specialised rather than the source compiled twice.
-        let constants = MTLFunctionConstantValues::new();
-        let on = velocity;
-        // SAFETY: one bool at index 0, as the shader declares it.
-        unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&on).cast(), MTLDataType::Bool, 0) };
-        let fs = self.library.newFunctionWithName_constantValues_error(&NSString::from_str("fs"), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()?;
+        // `dui_velocity` decides whether the fragment declares its second output at all and
+        // `dui_blend` whether it writes it, so the function is specialised rather than the source
+        // compiled again.
+        let on = second != 0;
+        let (fs, fs_blend) = (specialised(&self.library, "fs", on, false)?, specialised(&self.library, "fs", on, true)?);
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&self.vs));
             // A shadow map keeps the fragment stage for what cut slots and masks cut away; it
             // writes no color.
-            d.setFragmentFunction(Some(&fs));
+            d.setFragmentFunction(Some(if blend { &fs_blend } else { &fs }));
             // SAFETY: index 0 always exists.
             let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-            // The velocity image is written by the frame only: a pick and a shadow map have one
+            // The second target is written by the frame only: a pick and a shadow map have one
             // target of their own.
-            if velocity && !pick && !shadow {
+            if on && !pick && !shadow {
                 // SAFETY: index 1 is within the eight Metal allows.
-                unsafe { d.colorAttachments().objectAtIndexedSubscript(1) }.setPixelFormat(VELOCITY_FORMAT);
+                let target = unsafe { d.colorAttachments().objectAtIndexedSubscript(1) };
+                target.setPixelFormat(second_format(second));
+                if blend {
+                    blend_over(&target);
+                }
             }
             color.setPixelFormat(if shadow {
                 MTLPixelFormat::Invalid
@@ -959,11 +1000,7 @@ impl Pipelines {
                 COLOR_FORMAT
             });
             if blend {
-                color.setBlendingEnabled(true);
-                color.setSourceRGBBlendFactor(MTLBlendFactor::One);
-                color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-                color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-                color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                blend_over(&color);
             }
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(if pick || shadow { 1 } else { samples });
@@ -974,21 +1011,21 @@ impl Pipelines {
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
         let set = [one(false, false, false), one(true, false, false), (samples == 1).then(|| one(false, true, false)).flatten(), (samples == 1).then(|| one(false, false, true)).flatten()];
-        self.sets.borrow_mut().insert((samples, hdr, velocity), set.clone());
+        self.sets.borrow_mut().insert((samples, hdr, second), set.clone());
         Some(set)
     }
 
     /// The pipeline for this pass, at this sample count.
-    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        self.make(device, samples, hdr, velocity)?[pipeline_index(blend)].clone()
+    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        self.make(device, samples, hdr, second)?[pipeline_index(blend)].clone()
     }
 
     fn pick(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1, false, false)?[PICK_PIPELINE].clone()
+        self.make(device, 1, false, 0)?[PICK_PIPELINE].clone()
     }
 
     fn shadow(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1, false, false)?[SHADOW_PIPELINE].clone()
+        self.make(device, 1, false, 0)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -1000,53 +1037,47 @@ impl Program {
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
-    fn ground(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        self.floor(&self.ground, "ground", samples, hdr, velocity)
+    fn ground(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        self.floor(&self.ground, "ground", samples, hdr, second)
     }
 
     /// The blob shadows' pipeline, as the floor's.
-    fn blob(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        self.floor(&self.blob, "blob", samples, hdr, velocity)
+    fn blob(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        self.floor(&self.blob, "blob", samples, hdr, second)
     }
 
     /// The environment behind the scene, as the floor's (it covers what is there).
-    fn env(&self, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        self.floor(&self.env, "env", samples, hdr, velocity)
+    fn env(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        self.floor(&self.env, "env", samples, hdr, second)
     }
 
     /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
-    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, bool), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, velocity: bool) -> Option<Pipeline> {
-        if let Some(p) = made_ones.borrow().get(&(samples, hdr, velocity)) {
+    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
+        if let Some(p) = made_ones.borrow().get(&(samples, hdr, second)) {
             return p.clone();
         }
         let library = &self.pipelines.library;
         let made = (|| {
             let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
-            let constants = MTLFunctionConstantValues::new();
-            let on = velocity;
-            // SAFETY: one bool at index 0, as the shader declares it.
-            unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&on).cast(), MTLDataType::Bool, 0) };
-            let fs = library.newFunctionWithName_constantValues_error(&NSString::from_str(&format!("{name}_fs")), &constants).ok()?;
+            let fs = specialised(library, &format!("{name}_fs"), second != 0, true)?;
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             d.setFragmentFunction(Some(&fs));
             // SAFETY: index 0 always exists.
             let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
             color.setPixelFormat(if hdr { HDR_FORMAT } else { COLOR_FORMAT });
-            if velocity {
+            if second != 0 {
                 // SAFETY: index 1 is within the eight Metal allows.
-                unsafe { d.colorAttachments().objectAtIndexedSubscript(1) }.setPixelFormat(VELOCITY_FORMAT);
+                let target = unsafe { d.colorAttachments().objectAtIndexedSubscript(1) };
+                target.setPixelFormat(second_format(second));
+                blend_over(&target);
             }
-            color.setBlendingEnabled(true);
-            color.setSourceRGBBlendFactor(MTLBlendFactor::One);
-            color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-            color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-            color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            blend_over(&color);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
             self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
         })();
-        made_ones.borrow_mut().insert((samples, hdr, velocity), made.clone());
+        made_ones.borrow_mut().insert((samples, hdr, second), made.clone());
         made
     }
 }
@@ -1327,10 +1358,14 @@ struct Hdr {
     scene: Texture,
     depth: Texture,
     msaa: Option<(Texture, Texture)>,
-    /// With motion blur: the move since the frame before, resolved like the colour, and the
-    /// multisampled one it resolves from.
+    /// The second target, resolved like the colour, and the multisampled one it resolves from:
+    /// motion blur's move since the frame before, ambient occlusion's depth, or both
+    /// (`second`: `super::second_format`, 0 = none).
     velocity: Option<Texture>,
     velocity_msaa: Option<Texture>,
+    second: u8,
+    /// Ambient occlusion: the light reaching each pixel at half size, and the blur's other half.
+    ao: Option<[(Texture, ISize); 2]>,
     /// The scene blurred along the move, at half size, and the largest move per block, per tile
     /// and per tile's neighbourhood (McGuire 2012).
     motion: Option<Motion>,
@@ -1662,8 +1697,9 @@ impl Context {
     /// The target's half-float frame and bloom chain, made again when the size or the sample count
     /// changed. `None` only when a texture could not be made: every Metal device draws into
     /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
-    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool) -> Option<()> {
-        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples && h.velocity.is_some() == motion_on) {
+    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool) -> Option<()> {
+        let second = super::second_format(motion_on, ao_on, 1u8, 2u8);
+        if t.hdr.as_ref().is_some_and(|h| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on) {
             return Some(());
         }
         let device = self.device();
@@ -1684,15 +1720,15 @@ impl Context {
             .take(down.len().saturating_sub(1))
             .map(|(_, s)| render_texture(device, HDR_FORMAT, *s, 1, true).map(|t| (t, *s)))
             .collect::<Option<_>>()?;
-        let (velocity, velocity_msaa) = match motion_on {
-            true => (
-                Some(render_texture(device, VELOCITY_FORMAT, size, 1, true)?),
+        let (velocity, velocity_msaa) = match second {
+            0 => (None, None),
+            _ => (
+                Some(render_texture(device, second_format(second), size, 1, true)?),
                 match samples > 1 {
-                    true => Some(render_texture(device, VELOCITY_FORMAT, size, samples, false)?),
+                    true => Some(render_texture(device, second_format(second), size, samples, false)?),
                     false => None,
                 },
             ),
-            false => (None, None),
         };
         let half = ISize::new((size.width / 2).max(1), (size.height / 2).max(1));
         let tiles_size = super::blocks(size, super::BLUR_TILE);
@@ -1706,6 +1742,10 @@ impl Context {
             }),
             false => None,
         };
+        let ao = match ao_on {
+            true => Some([level(HDR_FORMAT, half)?, level(HDR_FORMAT, half)?]),
+            false => None,
+        };
         t.hdr = Some(Hdr {
             size,
             samples,
@@ -1714,6 +1754,8 @@ impl Context {
             msaa,
             velocity,
             velocity_msaa,
+            second,
+            ao,
             motion,
             down,
             up,
@@ -1899,8 +1941,8 @@ struct Pass<'a> {
     /// The frame is the half-float one bloom or motion blur draws into: the surfaces light it
     /// linearly and the last pass tone maps, so their pipelines write `HDR_FORMAT`.
     hdr: bool,
-    /// The frame draws a velocity image beside its colour, for motion blur.
-    velocity: bool,
+    /// The frame's second target (`super::second_format`: 0 none, 1 two half floats, 2 four).
+    second: u8,
     /// Per item: its program is still being built, so it is not drawn this frame.
     waiting: Vec<bool>,
     /// The shadow maps the frame reads (0 = no shadows).
@@ -2003,7 +2045,7 @@ impl<'a> Pass<'a> {
         let pipeline_of = |set: &Pipelines, blend: bool| match pick {
             3 => set.shadow(device),
             1 | 2 => set.pick(device),
-            _ => set.get(device, blend, samples, self.hdr, self.velocity),
+            _ => set.get(device, blend, samples, self.hdr, self.second),
         };
         for &(outline_pass, pass_blend) in passes {
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
@@ -2376,11 +2418,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.target(target, size, samples)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
         // frame cannot be made the control still draws, without the glow.
-        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some();
-        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), style.motion_blur.is_some() && style.before.is_some()).is_some();
+        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some();
+        let motion_on = style.motion_blur.is_some() && style.before.is_some();
+        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), motion_on, style.ambient_occlusion.is_some()).is_some();
         // Motion blur draws a velocity image beside the colour: only with a frame before to
-        // measure against, and only in the half-float frame it rides on.
-        let velocity = hdr && style.motion_blur.is_some() && style.before.is_some();
+        // measure against, and only in the half-float frame it rides on. Ambient occlusion draws
+        // the depth there too.
+        let velocity = hdr && motion_on;
+        let ao = hdr && style.ambient_occlusion.is_some();
+        let second = super::second_format(velocity, ao, 1u8, 2u8);
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {
             let t = target.as_ref()?;
@@ -2442,7 +2488,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
         let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(&slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
         let lod = (style.lod && !super::debug_flag("nolod"), view_proj, size);
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, velocity, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, second, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
@@ -2472,9 +2518,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             tone: (style.tone.0 == crate::ToneMapping::AcesFilmic) as i32,
             fog,
             hdr: hdr as i32,
-            // Measured only where a velocity image is drawn, and only when there was a frame
-            // before to measure against.
-            velocity: (velocity && style.before.is_some()) as i32,
+            // The move only where a velocity image is drawn (there was a frame before to measure
+            // against), the depth with ambient occlusion.
+            velocity: super::second_out(velocity, ao),
             // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
             env_on: env.is_some() as i32,
             env_look: env.map_or([0.0; 4], |e| e.look()),
@@ -2497,7 +2543,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 encoder.endEncoding();
             }
         }
-        let velocity_pair = match (velocity, target.as_ref().and_then(|t| t.hdr.as_ref())) {
+        let velocity_pair = match (second != 0, target.as_ref().and_then(|t| t.hdr.as_ref())) {
             (true, Some(h)) => h.velocity.as_ref().map(|v| (v, h.velocity_msaa.as_ref())),
             _ => None,
         };
@@ -2505,7 +2551,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
         // The environment behind everything: first in the frame, no depth written.
         if let (true, Some((panorama, _))) = (env.is_some_and(|e| e.background), pass.env)
-            && let Some(pipeline) = context.program.env(samples.max(1), hdr, velocity)
+            && let Some(pipeline) = context.program.env(samples.max(1), hdr, second)
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -2523,7 +2569,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)]);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
-            && let Some(pipeline) = context.program.ground(samples.max(1), hdr, velocity)
+            && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second)
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -2548,7 +2594,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         // ponytail: a new buffer per frame (a few KB per hundred blobs); a reused ring if it shows in profiles.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty())
-            && let Some(pipeline) = context.program.blob(samples.max(1), hdr, velocity)
+            && let Some(pipeline) = context.program.blob(samples.max(1), hdr, second)
             && let Some(strip) = buffer(&context.program.device, bytes(&b.strip))
         {
             encoder.setRenderPipelineState(&pipeline);
@@ -2568,7 +2614,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The glow, then the scene and its glow tone mapped into the texture Skia takes. FXAA runs
         // only where the scene was drawn without multisampling.
         if hdr && let Some(h) = target.as_ref().and_then(|t| t.hdr.as_ref()) {
-            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), style.tone, samples <= 1);
+            let ao = style.ambient_occlusion.filter(|_| ao).map(|a| (a, view_proj.inverse()));
+            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), ao, style.tone, samples <= 1);
         }
         commands.commit();
 
@@ -2745,7 +2792,7 @@ mod tests {
         assert!(pipelines.get(&device, false, 1, true, false).is_some(), "a half-float pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
-        assert!(pipelines.get(&device, false, 1, true, true).is_some(), "a velocity pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 1).is_some(), "a velocity pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 2, "the velocity set is kept apart too");
     }
 
@@ -2833,6 +2880,8 @@ struct Post {
     tiles: PostProgram,
     near: PostProgram,
     blur: PostProgram,
+    ao: PostProgram,
+    ao_blur: PostProgram,
 }
 
 impl Post {
@@ -2857,6 +2906,8 @@ impl Post {
             tiles: program!("post_tiles_fs")?,
             near: program!("post_near_fs")?,
             blur: program!("post_blur_fs")?,
+            ao: program!("post_ao_fs")?,
+            ao_blur: program!("post_ao_blur_fs")?,
         })
     }
 }
@@ -2925,6 +2976,7 @@ impl Context {
         output: &Texture,
         bloom: Option<crate::Bloom>,
         blur: Option<crate::MotionBlur>,
+        ao: Option<((crate::AmbientOcclusion, f32), Mat4)>,
         tone: (crate::ToneMapping, f32),
         aa: bool,
     ) -> Option<()> {
@@ -3008,6 +3060,30 @@ impl Context {
             }
             _ => None,
         };
+        // Ambient occlusion from the depth in the second target (`.ba` after the velocity), then
+        // blurred along the rows into the other level and along its columns back.
+        let ao_view = match (ao, &hdr.ao, &hdr.velocity) {
+            (Some(((a, radius), inverse)), Some([raw, other]), Some(second)) => {
+                let radius = radius.max(1e-6);
+                let (inverse, ba) = (inverse.to_cols_array(), hdr.motion.is_some() as i32 as f32);
+                pass(commands, device, &post.ao, &self.post_sampler, (&raw.0, raw.1), HDR_FORMAT, &[("u_depth", second)], |p, b| {
+                    p.set(b, "u_inverse", &inverse);
+                    p.set(b, "u_radius", &[radius]);
+                    p.set(b, "u_intensity", &[a.intensity.max(0.0)]);
+                    p.set(b, "u_ba", &[ba]);
+                    // The passes' first row is the top of the scene's clip space here.
+                    p.set(b, "u_y_down", &[1.0]);
+                })?;
+                for (from, into, dir) in [(raw, other, [1.0, 0.0]), (other, raw, [0.0, 1.0])] {
+                    pass(commands, device, &post.ao_blur, &self.post_sampler, (&into.0, into.1), HDR_FORMAT, &[("u_ao", &from.0)], |p, b| {
+                        p.set(b, "u_apart", &[radius * 0.5]);
+                        p.set(b, "u_dir", &dir);
+                    })?;
+                }
+                Some(&raw.0)
+            }
+            _ => None,
+        };
         if n >= 2 {
             for i in 0..n {
                 let (from, size) = if i == 0 { (&hdr.scene, hdr.size) } else { (&hdr.down[i - 1].0, hdr.down[i - 1].1) };
@@ -3046,6 +3122,7 @@ impl Context {
                 ("u_bloom", glow),
                 ("u_blurred", blurred.map_or(&hdr.scene, |(b, _)| b)),
                 ("u_near", blurred.map_or(&self.blank_child, |(_, n)| n)),
+                ("u_ao", ao_view.unwrap_or(&self.blank_child)),
             ],
             |p, b| {
                 p.set(b, "u_strength", &[strength]);
@@ -3053,6 +3130,7 @@ impl Context {
                 p.set(b, "u_exposure", &[exposure]);
                 p.set(b, "u_blur", &[blurred.is_some() as i32 as f32]);
                 p.set(b, "u_aa", &[aa as i32 as f32]);
+                p.set(b, "u_ao_on", &[if ao_view.is_none() { 0.0 } else if super::debug_flag("aoshow") { 2.0 } else { 1.0 }]);
             },
         )?;
         Some(())
