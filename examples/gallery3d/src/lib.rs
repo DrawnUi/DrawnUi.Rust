@@ -445,6 +445,8 @@ struct App {
     pin_names: [Handle<SkiaShape>; 6],
     open_pin: Option<usize>,
     spin_paused: bool,
+    /// The sun rising behind the Earth, its light streaming past the rim (light shafts).
+    sunrise: bool,
     /// The city picked in the list (its button lit).
     city: Option<usize>,
     /// Turning the globe to a city: from (yaw, pitch), to, seconds into it.
@@ -1139,6 +1141,25 @@ fn place_pins(app: &App, cx: &mut Cx, model: Option<&SkiaModel3D>) {
     place(cx, on_screen, &app.pins, &app.pin_names, app.open_pin, PIN_ANCHOR, CALLOUT.0, CALLOUT_RISE);
 }
 
+/// The light shafts of the globe's sunrise.
+const SUNRISE: LightShafts = LightShafts { strength: 0.6, length: 0.8, sun_size: 0.06 };
+
+/// The sunrise's lights for a view (yaw, pitch in degrees): the sun stays just behind the Earth's
+/// upper right rim as the globe turns, a dim sky lights the side facing the viewer.
+fn sunrise_lights(yaw: f32, pitch: f32) -> [Light; 2] {
+    let (yaw, pitch) = (yaw.to_radians(), pitch.to_radians());
+    // The lights' space: x right, y toward the model's front, z up. The camera is at `eye`.
+    let eye = glam::Vec3::new(yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin());
+    let right = glam::Vec3::new(yaw.cos(), -yaw.sin(), 0.0);
+    let up = (-eye).cross(right);
+    let sun = (-eye + right * 0.19 + up * 0.16).normalize();
+    [
+        Light::Sky { top: Color::from_rgb(70, 80, 110), bottom: Color::from_rgb(10, 12, 24) },
+        // The rays travel from the sun toward the viewer.
+        Light::Directional { direction: (-sun).to_array(), color: Color::from_rgb(255, 222, 186), intensity: 2.6 },
+    ]
+}
+
 fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
     let stage = sunk(left_column(SkiaShape::new(), VIEW.0, VIEW.1).corner_radius(14).background_color(Color::from_rgb(8, 10, 22)).is_clipped_to_bounds(true)).children((
         SkiaModel3D::from_model(&globe())
@@ -1156,7 +1177,13 @@ fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
             .material_image("earth", Texture3D::decode(EARTH).expect("the Earth picture"))
             .fill()
             .assign(&mut app.globe)
-            .on_view_changed(|me, app: &mut App, cx| place_pins(app, cx, Some(me.control_mut()))),
+            .on_view_changed(|me, app: &mut App, cx| {
+                if app.sunrise {
+                    let (yaw, pitch, _) = me.control_mut().view();
+                    me.set_lights(&sunrise_lights(yaw, pitch));
+                }
+                place_pins(app, cx, Some(me.control_mut()))
+            }),
         // The pins, then their labels over every pin.
         SkiaLayout::new().fill().children((
             (0..CITIES.len())
@@ -1198,6 +1225,20 @@ fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
                         me.set_on(!app.spin_paused);
                         if let Some(mut globe) = cx.get_mut(app.globe) {
                             globe.set_auto_rotate(if app.spin_paused { 0.0 } else { 10.0 });
+                        }
+                    }),
+                )),
+                // The sun rising behind the Earth: off from the start.
+                SkiaLayout::row().spacing(10).children((
+                    SkiaLabel::new("Sunrise").font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+                    Switch3D::new(false, "Sunrise").vertical_options(LayoutOptions::Center).accessibility_hint("The sun rises behind the Earth").on_tapped(|me, app: &mut App, cx| {
+                        app.sunrise = !app.sunrise;
+                        me.set_on(app.sunrise);
+                        if let Some(mut globe) = cx.get_mut(app.globe) {
+                            let (yaw, pitch, _) = globe.control_mut().view();
+                            let lights = sunrise_lights(yaw, pitch);
+                            globe.set_lights(if app.sunrise { &lights[..] } else { &[] });
+                            globe.set_light_shafts(app.sunrise.then_some(SUNRISE));
                         }
                     }),
                 )),

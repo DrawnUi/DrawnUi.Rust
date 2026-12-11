@@ -51,7 +51,9 @@ void main() {
     vec2 uv = v_uv + step * (bayer[p.x + p.y * 4] / 16.0);
     float light = 0.0, weight = 1.0;
     for (int i = 0; i < STEPS; i++) {
-        light += dui_sky(uv) * weight;
+        // The ray's far end fades out: where it stops short of the sun, the light ends softly instead
+        // of in an edge around the sun.
+        light += dui_sky(uv) * weight * (1.0 - smoothstep(0.5, 1.0, float(i) / float(STEPS)));
         weight *= 0.95;
         uv += step;
     }
