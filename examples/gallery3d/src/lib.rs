@@ -492,6 +492,8 @@ struct App {
     mobs_drawn: bool,
     /// The weather over the mobs: 0 clear, 1 snow, 2 rain.
     mobs_weather: usize,
+    /// Ambient occlusion on the mobs' field.
+    mobs_ao: bool,
     random: Random,
 }
 
@@ -2244,6 +2246,19 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                         })
                     }).collect::<Vec<_>>(),
                 ),
+                // Ambient occlusion on or off: a toggle button, filled while on (same in DrawnUI for .NET).
+                Button3D::new("Ambient occlusion", QUIET, None)
+                    .accessibility_role(Aria::BUTTON)
+                    .observe(|me, app: &App| {
+                        me.set_fill(if app.mobs_ao { ACCENT } else { QUIET });
+                        me.set_accessibility_is_pressed(Some(app.mobs_ao));
+                    })
+                    .on_tapped(|_me, app: &mut App, cx| {
+                        app.mobs_ao = !app.mobs_ao;
+                        if let Some(mut field) = cx.get_mut(app.field) {
+                            field.set_ambient_occlusion(app.mobs_ao.then_some(AmbientOcclusion { radius: 0.02, intensity: 1.2 }));
+                        }
+                    }),
             )),
         ),
     );
@@ -2406,6 +2421,37 @@ mod tests {
         assert!(nodes.iter().any(|n| n.role == Aria::LIST && n.label == "Products"), "the list is named Products");
         let items: Vec<_> = nodes.iter().filter(|n| n.role == Aria::LIST_ITEM).collect();
         assert!(!items.is_empty() && items.iter().all(|n| n.label.is_empty()), "shop rows: unnamed list items");
+    }
+
+    /// The mobs' Ambient occlusion button: a button, not pressed at start; a tap turns it on and
+    /// says so to a screen reader, a second tap turns it off (same in the .NET gallery).
+    #[test]
+    fn the_ambient_occlusion_button_toggles() {
+        let ui = Ui::new(App::default(), build).default_accessibility_role::<SkiaLabel>(Aria::TEXT).default_accessibility_role::<SkiaButton>(Aria::BUTTON);
+        let mut host = Headless::new(ui, 1280, 16000, 1.0);
+        host.ui.set_accessibility_enabled(true);
+        for _ in 0..6 {
+            host.frame_after(16.0);
+        }
+        fn button(host: &mut Headless<App>) -> drawnui::AccessibilityNode {
+            host.ui.accessibility_nodes().into_iter().find(|n| n.label == "Ambient occlusion").expect("the Ambient occlusion button").clone()
+        }
+        let node = button(&mut host);
+        assert_eq!(node.role, Aria::BUTTON);
+        assert_eq!(node.is_pressed, Some(false));
+        let (x, y) = (node.rect.center_x(), node.rect.center_y());
+        // Down and up by hand: the gallery's animations never settle, as Headless::tap waits for.
+        for on in [true, false] {
+            let t = host.time_ms();
+            host.ui.pointer(drawnui::PointerKind::Down, x, y, t);
+            host.frame_after(16.0);
+            let t = host.time_ms();
+            host.ui.pointer(drawnui::PointerKind::Up, x, y, t);
+            // the screen reader's snapshot follows within a second
+            host.frame_after(1100.0);
+            assert_eq!(host.ui.state.mobs_ao, on);
+            assert_eq!(button(&mut host).is_pressed, Some(on));
+        }
     }
 
     /// The confetti falls whenever some of its tile is on screen, at any window width (the tiles in
