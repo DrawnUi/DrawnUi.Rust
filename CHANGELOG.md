@@ -11,6 +11,11 @@ written for the version before it. Commits in parentheses.
 - More room for GPU caches: the automatic budget is 12 screens on desktop and mobile, the budget
   Android's own UI uses, so scenes with many cached controls draw without re-uploading them.
 
+### Fixed
+
+- A page opened from a link in the browser (`#/page/subpage`) goes back one page at a time with the
+  shell's Back, down to the root screen.
+
 ## 1.8.3 (crates.io, 2026-12-10)
 
 ### Changed
