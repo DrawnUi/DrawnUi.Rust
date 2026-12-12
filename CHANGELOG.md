@@ -4,7 +4,7 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## Unreleased
+## 1.8.4 (crates.io, 2026-12-12)
 
 ### Changed
 
@@ -13,8 +13,7 @@ written for the version before it. Commits in parentheses.
 
 ### Fixed
 
-- A page opened from a link in the browser (`#/page/subpage`) goes back one page at a time with the
-  shell's Back, down to the root screen.
+- Links that open a screen directly lead back step by step with Back, down to the first screen.
 
 ## 1.8.3 (crates.io, 2026-12-10)
 
