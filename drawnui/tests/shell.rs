@@ -620,7 +620,11 @@ fn a_deep_link_opens_its_pages() {
     // Routes that are not registered are left out; the pages are built without animation or Navigating.
     assert_eq!(stack(&host), ["a", "b?id=7"]);
     assert_eq!(host.ui.state.built, ["a", "b?id=7"]);
-    assert_eq!(host.take_history(), [HistoryOp::Replace { depth: 2, hash: Some("#/a/b%3Fid%3D7".into()) }]);
+    // The entry it opened in becomes the root and every page gets an entry: Back walks down.
+    assert_eq!(
+        host.take_history(),
+        [HistoryOp::Replace { depth: 0, hash: Some(String::new()) }, push(1, Some("#/a")), push(2, Some("#/a/b%3Fid%3D7"))]
+    );
     assert_eq!(taken(&mut host), ["RouteChanged 'b?id=7'"]);
     assert_eq!(host.pixel(200, 150), Color::GREEN);
     // Without a browser history the hash is not looked at, and Back pops at once.
@@ -979,6 +983,33 @@ fn a_typed_hash_on_a_page_opens_that_page() {
     assert_eq!(stack(&host), ["a"]);
     browse(&mut host, "", 0);
     assert_eq!(stack(&host), Vec::<String>::new());
+}
+
+/// A deep link in a new tab: the shell's Back, answered by the browser as it would, walks down
+/// one page at a time to the root (cpc.drawnui.net opened at #/code: Back did nothing).
+#[test]
+fn back_from_a_deep_link_walks_down_to_the_root() {
+    let mut host = browser("#/a/b%3Fid%3D7");
+    let id = host.ui.state.shell;
+    host.take_history();
+    for (depth, hash, left) in [(1, "#/a", vec!["a"]), (0, "", vec![])] {
+        host.ui.tree.cx().go_back(id, false);
+        host.settle();
+        assert_eq!(host.take_history(), [HistoryOp::Back]);
+        browse(&mut host, hash, depth);
+        assert_eq!(stack(&host), left);
+    }
+    // A typed two-level hash: the same, its pages get an entry each.
+    let mut host = browser("");
+    host.take_history();
+    browse(&mut host, "#/a/b%3Fid%3D7", 0);
+    assert_eq!(stack(&host), ["a", "b?id=7"]);
+    assert_eq!(
+        host.take_history(),
+        [HistoryOp::Replace { depth: 1, hash: Some("#/a".into()) }, push(2, Some("#/a/b%3Fid%3D7"))]
+    );
+    browse(&mut host, "#/a", 1);
+    assert_eq!(stack(&host), ["a"]);
 }
 
 /// A popup that blocks the gestures below it: the page's buttons under its background take no

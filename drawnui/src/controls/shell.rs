@@ -1323,8 +1323,7 @@ fn start(cx: &mut Cx, id: ControlId, state: &mut dyn Any) {
         let initial = parse_hash(s, &hash);
         if !initial.is_empty() {
             s.history = vec![HistoryKind::Page; initial.len()];
-            let op = HistoryOp::Replace { depth: initial.len() as u32, hash: Some(hash_for(initial.iter().map(String::as_str))) };
-            cx.history(op);
+            seed_history(cx, &initial, true);
             rebuild(cx, id, state, &initial);
         }
     }
@@ -1600,8 +1599,36 @@ fn history_moved(cx: &mut Cx, id: ControlId, state: &mut dyn Any, depth: u32, ha
         return;
     }
     s.history = vec![HistoryKind::Page; target.len()];
-    cx.history(HistoryOp::Replace { depth: target.len() as u32, hash: Some(hash_for(target.iter().map(String::as_str))) });
+    if depth == 0 {
+        // A new entry the browser made for a typed hash or a link: it becomes the first page, and
+        // every page above it gets an entry of its own, so Back walks down one page at a time.
+        seed_history(cx, &target, false);
+    } else {
+        // An entry of ours (Forward): the browser already has the ones below it.
+        cx.history(HistoryOp::Replace { depth: target.len() as u32, hash: Some(hash_for(target.iter().map(String::as_str))) });
+    }
     rebuild(cx, id, state, &target);
+}
+
+/// Browser entries for a stack the shell builds at once, one per page, so every page it counts
+/// has an entry under it. `root`: the current entry becomes the root (no hash) and every page is
+/// pushed (a deep link in a new tab, where Back must reach the root); else the current entry
+/// becomes the first page.
+fn seed_history(cx: &mut Cx, routes: &[String], root: bool) {
+    let hash = |n: usize| hash_for(routes[..n].iter().map(String::as_str));
+    let first = if root {
+        cx.history(HistoryOp::Replace { depth: 0, hash: Some(String::new()) });
+        1
+    } else if routes.is_empty() {
+        cx.history(HistoryOp::Replace { depth: 0, hash: Some(String::new()) });
+        return;
+    } else {
+        cx.history(HistoryOp::Replace { depth: 1, hash: Some(hash(1)) });
+        2
+    };
+    for n in first..=routes.len() {
+        cx.history(HistoryOp::Push { depth: n as u32, hash: Some(hash(n)) });
+    }
 }
 
 fn set_overlay_history(tree: &mut Tree, id: ControlId, wrapper: ControlId, history: bool) {
