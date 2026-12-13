@@ -65,8 +65,7 @@ DrawnUI is MIT licensed in every language and on every platform: desktop, mobile
   scroll or an animation. Caches keep finished parts of the screen as pictures or GPU textures and
   draw them again instead of repainting them.
 - **Fast on the web.** Your code and Skia live in one WebAssembly module and talk directly, with no
-  JavaScript in between: up to 1.6 times less CPU per frame than CanvasKit driven from JavaScript
-  (see [Benchmarks](#benchmarks)).
+  JavaScript in between.
 - **Fluent and familiar.** Builders in the style of DrawnUI's C# fluent API: compose, `observe` your
   state, handle a tap in one line.
 - **Accessible.** Screen readers on every platform, keyboard navigation with a focus ring, values a
@@ -242,19 +241,7 @@ build with its link flags and web page, Android, icons, accessibility.
 - **DrawnUI framework skill** (controls, layouts, caching across all DrawnUI engines):
   https://drawnui.net/llms.txt
 
-## Benchmarks
-
-The same draw list, N rounded rectangles per frame, 1609x1163 canvas, Chrome on Windows, WebGL2:
-
-| Draw calls | DrawnUI for Rust (Rust + Skia in one wasm module) | CanvasKit 0.42 driven from JS |
-|---|---|---|
-| 2,000 | 59.9 FPS, 2.8 ms CPU | 60.0 FPS, 3.7 ms CPU |
-| 5,000 | 60.0 FPS, 5.1 ms CPU | 59.8 FPS, 7.4 ms CPU |
-| 20,000 | 59.7 FPS, 12.5 ms CPU | 47.8 FPS, 20.6 ms CPU |
-
-Windows desktop (OpenGL): 20,000 draw calls at 60 FPS, 10 to 12 ms CPU. MacBook Air M1 (Metal):
-20,000 draw calls at a steady 60 FPS, 10.3 ms CPU. SkMesh: 2,000 animated waves (a vertex program
-each, one draw call each) in 6.1 ms CPU on the M1, and at 60 FPS in 6.4 ms on a Windows desktop.
+## Web build size
 
 The web build links only the Skia code it uses:
 
@@ -264,7 +251,7 @@ The web build links only the Skia code it uses:
 | `gl` + text layout (ICU, HarfBuzz) + SVG | 7.39 MB | 2.27 MB |
 | CanvasKit 0.42 wasm, for scale | 7.32 MB | 2.28 MB |
 
-### Android: Vulkan by default
+## Android: Vulkan by default
 
 A phone with a Mali-G57 MC2, 1080x2408, a 90 Hz panel, the same release build on each API. **On
 heavy scenes Vulkan draws 21 to 35 % more frames; where both keep up with the panel, it needs 26 to
