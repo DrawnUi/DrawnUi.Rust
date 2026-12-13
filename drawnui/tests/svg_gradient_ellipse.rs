@@ -15,7 +15,6 @@ fn render(markup: &str) -> Headless<()> {
 }
 
 #[test]
-#[ignore = "Skia SVG module: SkSVGEllipse has no object bounding box, so objectBoundingBox gradients on an ellipse paint black"]
 fn a_radial_gradient_fills_an_ellipse_like_a_circle() {
     for shape in [r#"<circle cx="50" cy="50" r="40" fill="url(#g)"/>"#, r#"<ellipse cx="50" cy="50" rx="40" ry="30" fill="url(#g)"/>"#] {
         let mut host = render(&svg(shape));

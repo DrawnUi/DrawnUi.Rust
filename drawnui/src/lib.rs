@@ -126,6 +126,7 @@ mod image_disk_cache;
 mod ios_scene;
 #[cfg(target_os = "emscripten")]
 mod host_web;
+mod web_tz;
 #[cfg(feature = "hot-reload")]
 #[doc(hidden)]
 pub mod hot;
