@@ -10,6 +10,7 @@ Save under `~/.claude/skills/<name>/SKILL.md` (or your agent's skill folder) to 
 - [Porting .NET DrawnUI to Rust](https://hellorust.drawnui.net/skills/drawnui-port-net-to-rust/SKILL.md): porting an existing DrawnUI .NET app, page or custom control (C# or XAML) — the workflow, the C# to Rust mapping table, what replaces bindings, commands, ObservableCollection and async chains, custom controls with props!, a worked example
 - [Coming from Slint](https://hellorust.drawnui.net/skills/drawnui-from-slint/SKILL.md): Slint concepts mapped to DrawnUI for Rust (properties, callbacks, layouts, models, animations, timers) and the rules that differ
 - [Languages and a live language switch](https://hellorust.drawnui.net/skills/drawnui-localization-rust/SKILL.md): translating a DrawnUI for Rust app, the Language menu, switching while it runs, texts outside the drawn UI, threads, tests that keep every language complete
+- [App menu bar and drawer](https://hellorust.drawnui.net/skills/drawnui-rust-menu/SKILL.md): desktop menu bar with dropdowns when wide, hamburger drawer when narrow, submenus, switches, keyboard, screen readers, translated titles, tests
 - [DrawnUI framework skill](https://drawnui.net/skills/drawnui/SKILL.md): the engine itself — controls, layouts, caching, gestures, virtualization (the Rust engine keeps the same public contract)
 - Everything inlined: https://hellorust.drawnui.net/llms-full.txt
 

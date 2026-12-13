@@ -237,6 +237,10 @@ build with its link flags and web page, Android, icons, accessibility.
   https://hellorust.drawnui.net/skills/drawnui-localization-rust/SKILL.md: translating an app, the
   Language menu, switching while it runs, texts outside the drawn UI, and tests that keep every
   language complete.
+- **App menu bar and drawer:**
+  [`skills/drawnui-rust-menu/SKILL.md`](skills/drawnui-rust-menu/SKILL.md), also at
+  https://hellorust.drawnui.net/skills/drawnui-rust-menu/SKILL.md: menu bar when the window is wide,
+  hamburger drawer when narrow, submenus, keyboard, screen readers, and tests to copy.
 - **For any LLM:** https://hellorust.drawnui.net/llms.txt and
   https://hellorust.drawnui.net/llms-full.txt (every skill in one file).
 - **DrawnUI framework skill** (controls, layouts, caching across all DrawnUI engines):
