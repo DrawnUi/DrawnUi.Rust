@@ -18,6 +18,10 @@ on:
         description: Build the starter app from crates.io on every runner
         type: boolean
         default: false
+      rust_skia_ref:
+        description: DrawnUi/rust-skia branch or tag to build (default the pinned crate version's tag)
+        type: string
+        default: ""
 
 jobs:
   linux-arm64-archive:
@@ -39,8 +43,13 @@ jobs:
       - name: Sibling checkouts (README "Building this repository")
         run: |
           version=$(sed -n 's/.*package = "drawnui-skia-safe", version = "=\([0-9.]*\)".*/\1/p' DrawnUi.Rust/Cargo.toml)
-          git clone -q --depth 1 -b "$version" https://github.com/DrawnUi/rust-skia.git rust-skia
+          ref="${{ inputs.rust_skia_ref }}"
+          git clone -q --depth 1 -b "${ref:-$version}" https://github.com/DrawnUi/rust-skia.git rust-skia
           git -c advice.detachedHead=false -C rust-skia log --oneline -1
+          # The Skia sources with DrawnUI's Skia fixes (the SVG ellipse box): the fork does not
+          # carry them, and a plain download would build upstream m153 without them.
+          git clone -q --depth 1 -b drawnui-m153 https://github.com/taublast/skia.git rust-skia/skia-bindings/skia
+          git -C rust-skia/skia-bindings/skia log --oneline -1
           clone() {
             git init -q "$1" && cd "$1"
             git fetch -q --depth 1 "$2" "$3" && git checkout -q -b "$4" FETCH_HEAD
