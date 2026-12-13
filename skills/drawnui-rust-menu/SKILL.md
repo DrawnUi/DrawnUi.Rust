@@ -93,6 +93,7 @@ nothing changed. Crossing the width closes an open menu.
   a menu taller than the window scrolls. Width from the longest line's character count
   (`panel_width`, 260 to 480 points): Cx has no font to measure with.
 - **Lines:** `menu_line` = text left, at the right the shortcut, "On"/"Off" for switches
+- **Shortcut column on the web:** the shortcut label takes `.font_family_fallback("Arrows")` (a shipped arrows subset) as well as `.system_font_fallback(true)`: the browser has no system fonts, so ← → shortcuts draw as boxes without it (drawnui-rust skill, Emoji and symbols).
   (`MENU_ITEM_CHECKBOX` + `accessibility_is_pressed`) or "›" for submenus. Look in `observe`: keyboard
   place = `SELECTED` fill + `ACCENT` stroke; mouse = `HIGHLIGHT`.
 - **Submenu:** opens in its own popup window anchored to a 1 pt transparent mark at the line's top

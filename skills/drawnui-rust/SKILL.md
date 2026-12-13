@@ -400,6 +400,23 @@ cargo, so the exe's folder is the one holding `build`:
 (never a fixed `.nth(3)`); skip it when `CARGO_CFG_TARGET_OS` is `emscripten`, and emit
 `cargo:rerun-if-changed=assets`). A shipped app carries the same folder beside its exe.
 
+## SVG radial gradients on ellipses
+
+Skia's SVG module gives an `<ellipse>` an empty bounding box, so a radial gradient in the default
+`objectBoundingBox` units draws it black. Two ways that render right:
+
+- The browser look, where the gradient stretches with the shape: a `<circle>` flattened around
+  its center with the default gradient.
+- A round gradient is fine: keep the `<ellipse>` and put the gradient in user units.
+
+```xml
+<radialGradient id="glow"><stop offset="0" stop-color="#FF9A3C"/><stop offset="1" stop-color="#FF9A3C" stop-opacity="0"/></radialGradient>
+<circle cx="200" cy="180" r="120" fill="url(#glow)" transform="translate(0 180) scale(1 0.3) translate(0 -180)"/>
+
+<radialGradient id="round" gradientUnits="userSpaceOnUse" cx="200" cy="180" r="120"><stop offset="0" stop-color="#FF9A3C"/><stop offset="1" stop-color="#FF9A3C" stop-opacity="0"/></radialGradient>
+<ellipse cx="200" cy="180" rx="120" ry="36" fill="url(#round)"/>
+```
+
 ## Emoji and symbols
 
 A label draws a character only from its own fonts. A plain `SkiaLabel` with just the font
@@ -449,6 +466,14 @@ SkiaLabel::new("⚙ 4m").font_family_fallback("FontEmoji")
 
 Your font comes first, the system font fills the rest. This is the way to get a colored ⚙ on
 Windows: your font has the color gear, and Segoe UI Emoji has only the plain one.
+
+**Key names and shortcuts (← → ↑ ↓) in an app that also runs in the browser.** Open Sans and most
+text fonts have no arrows, and `system_font_fallback` finds nothing on the web: the arrows draw as
+boxes there while the desktop looks right. Ship a small subset with the symbols you show
+(`pyftsubset NotoSansMath-Regular.ttf --unicodes=U+2190-2193 --output-file=Arrows.ttf`), register it
+with `Ui::font_fallback("Arrows", ...)`, and give every label that can show a key name
+`.font_family_fallback("Arrows")`: menu shortcut columns, key-binding settings, keyboard hint lines.
+Keep `.system_font_fallback(true)` beside it for symbols only the desktop shows (⌘ ⌥ ⇧ on macOS).
 
 **Text shaping.** Text that needs it is shaped with HarfBuzz (the `harfrust` crate):
 - Arabic, Hebrew and the other right-to-left scripts: letters join, words run right to left, and a
