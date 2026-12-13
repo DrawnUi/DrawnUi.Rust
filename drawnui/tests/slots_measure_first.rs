@@ -32,7 +32,8 @@ fn binds_for_an_insert(strategy: MeasuringStrategy) -> (u32, f32) {
                     |app: &App| app.shown,
                     || {
                         let mut label = Handle::default();
-                        let cell = SkiaShape::new().fill_x().padding(8).children(SkiaLabel::new("").fill_x().assign(&mut label));
+                        // A fixed height: the rows bound ahead must not depend on the platform's font metrics.
+                        let cell = SkiaShape::new().fill_x().height_request(40).padding(8).children(SkiaLabel::new("").fill_x().assign(&mut label));
                         (cell, label)
                     },
                     move |label: &Handle<SkiaLabel>, _: &App, index, cx| {
