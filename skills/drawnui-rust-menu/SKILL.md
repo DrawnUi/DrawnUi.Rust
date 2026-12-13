@@ -170,6 +170,12 @@ Alt + letter as well). Test the narrow drawer at phone width in the browser.
    (`note_press`); so must the app window losing focus (`window_unfocused`).
 8. **The keys reached the app's main control while a menu was open** (Escape went to the CPC):
    `open_menu` takes the focus off it; `leave_bar` gives it back.
+8b. **Space reopened a menu after a line picked with the mouse.** When a popup closes, the library
+   gives the keyboard back to the control that opened it (right for a dropdown button, wrong for a
+   menu bar title: desktop menu bars never keep the focus). With keyboard navigation on (every
+   desktop host), the title then holds it and Space or Enter opens its menu instead of reaching the
+   app. `leave_bar` ends with `cx.keep_accessibility_focus()`. Test: pick a line with the mouse,
+   close what it opened, press Space, assert no menu is open.
 9. **A dialog opened from a line** showed under the menu: close the menu (`leave_bar`) BEFORE
    running the action.
 10. **Menus taller than the window** were cut: `SkiaScroll` inside the panel; the popup is cut to the
