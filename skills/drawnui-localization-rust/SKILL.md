@@ -2,7 +2,7 @@
 name: drawnui-localization-rust
 description: Translating a DrawnUI for Rust (`drawnui` crate) desktop app into several languages and switching the language while it runs - the i18n module (two patterns, English-text keys + JSON or Fluent .ftl ids), the language list and its order, the Language menu with System first, the switch (save, rebuild the window under the same root, keep the open screen), texts outside the DrawnUI tree (tray menu, tooltip, window title, OS dialogs, toasts), threads, and the tests that keep every language complete. Load before adding languages or a language switch to a Rust DrawnUI app.
 ---
-<!-- Copy of skills/drawnui-localization-rust in https://github.com/DrawnUi/skills: edit it there, this file is overwritten. -->
+<!-- Copy of skills/drawnui-localization-rust in https://github.com/DrawnUi/DrawnUi.Skills: edit it there, this file is overwritten. -->
 
 
 # Localization in DrawnUI for Rust apps

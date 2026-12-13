@@ -2,7 +2,7 @@
 name: drawnui-from-slint
 description: Coming to DrawnUI for Rust (the `drawnui` crate) from Slint — what changes (plain Rust builders instead of a `.slint` file, app state in your own struct, observers and handlers instead of bindings and callbacks), the same counter app in both, a concept-by-concept mapping table (properties, bindings, two-way bindings, callbacks, TouchArea, FocusScope, layouts, Rectangle, Text, Image, Flickable, `for` over models, VecModel and ModelNotify, `if`, named elements, `animate`, states, Timer, invoke_from_event_loop, std-widgets), the mappings people get wrong (observe is not dependency-tracked, explicit list change calls, no declarative states, Timer vs action_on_tick, layout and units), and what DrawnUI adds on top. Load when porting a Slint UI to DrawnUI for Rust or answering "how do I do X from Slint in drawnui"; load drawnui-rust too for build setup.
 ---
-<!-- Copy of skills/drawnui-from-slint in https://github.com/DrawnUi/skills: edit it there, this file is overwritten. -->
+<!-- Copy of skills/drawnui-from-slint in https://github.com/DrawnUi/DrawnUi.Skills: edit it there, this file is overwritten. -->
 
 
 # Coming from Slint

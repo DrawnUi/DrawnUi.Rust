@@ -2,7 +2,7 @@
 name: drawnui-port-net-to-rust
 description: Porting an existing DrawnUI for .NET app, screen or control (DrawnUi.Maui, DrawnUi.Net heads, Blazor; C# fluent code or XAML) to DrawnUI for Rust (the `drawnui` crate) — the workflow (the .NET code is the spec, port screen by screen, compare against the running original, keep a parity ledger), the C# to Rust mapping table (containers, properties, Assign, ObserveProperty, OnTapped, WithGestures, animations, ItemsSource / ItemTemplate, Super.*), what has no direct equivalent and what replaces it (bindings, commands, ObservableCollection, async sequences, native views, MAUI services), custom SkiaControl subclasses as Control impls with props!, and a worked example (a C# page and its Rust port). Load together with drawnui-rust (build setup per platform) before porting any .NET DrawnUI code to Rust.
 ---
-<!-- Copy of skills/drawnui-port-net-to-rust in https://github.com/DrawnUi/skills: edit it there, this file is overwritten. -->
+<!-- Copy of skills/drawnui-port-net-to-rust in https://github.com/DrawnUi/DrawnUi.Skills: edit it there, this file is overwritten. -->
 
 
 # Porting DrawnUI .NET code to DrawnUI for Rust

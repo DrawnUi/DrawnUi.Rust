@@ -89,15 +89,15 @@ try {
     }
 
     # Files for AI agents, when the example ships an llms.txt: the public skills (skills\, copies of the
-    # DrawnUi/skills hub) served under skills/, and llms-full.txt = llms.txt with every skill inlined.
+    # DrawnUi/DrawnUi.Skills hub) served under skills/, and llms-full.txt = llms.txt with every skill inlined.
     # Refuses anything that looks internal.
     if (Test-Path "$out\llms.txt") {
-        # The skills are copies of the DrawnUi/skills hub (edited there). With the hub next to this repo,
+        # The skills are copies of the DrawnUi/DrawnUi.Skills hub (edited there). With the hub next to this repo,
         # refuse to serve copies that differ from it.
         $hub = Join-Path (Split-Path $root -Parent) "DrawnUi.Skills\dev\sync-skills.mjs"
         if (Test-Path $hub) {
             node $hub
-            if ($LASTEXITCODE -ne 0) { throw "skills differ from the DrawnUi/skills hub" }
+            if ($LASTEXITCODE -ne 0) { throw "skills differ from the DrawnUi/DrawnUi.Skills hub" }
         }
         . "$PSScriptRoot\public-guard.ps1"
         $full = [IO.File]::ReadAllText("$out\llms.txt")
