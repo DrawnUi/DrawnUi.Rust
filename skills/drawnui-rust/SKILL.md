@@ -484,6 +484,25 @@ left after the button and wraps in it (measured: a 95-character label after a 12
 420 pt column ends at 685 pt plain, wraps in two lines inside 420 with `fill_x()`). Lists of
 "button + its name" lines need it on every name.
 
+A row aligns its children to the top by default (`LayoutOptions::Start`). A row that mixes font
+sizes, or an icon with text, needs `vertical_options(LayoutOptions::Center)` on each child, or the
+smaller one sits high (measured: a 20 pt icon beside a 16 pt name, 3.17 pt off; under 1 px with
+Center). Not `.center()`: it centers on both axes and undoes `fill_x()`.
+
+```rust
+SkiaRow::new().spacing(12).children((
+    SkiaLabel::new("○")
+        .font_size(20)
+        .font_family_fallback("FontSymbols,FontSymbols2")
+        .vertical_options(LayoutOptions::Center),
+    SkiaLabel::new("Read 10 pages, then note one thing worth keeping")
+        .font_size(16)
+        .fill_x()
+        .vertical_options(LayoutOptions::Center),
+    SkiaButton::new("Done").vertical_options(LayoutOptions::Center),
+))
+```
+
 ## A child wider than its parent
 
 A child gets at most the room its parent gives it: a `width_request` larger than that room is
