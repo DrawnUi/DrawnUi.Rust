@@ -2,8 +2,12 @@
 name: drawnui-rust
 description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via skia-safe) for Windows, macOS, Linux, iOS, Android and the browser (wasm) - adding drawnui to a project (crates.io, prebuilt Skia, the starter template), the browser build setup every app copies into its .cargo/config.toml (the 1 MB wasm stack and its overflow check, proving a wasm stack overflow, the web host page), the Linux build (clang 16+, X11 / Wayland), the Android app (GameActivity, Gradle, 16 KB pages, soft keyboard, TalkBack), iOS on Metal, transforms in 2D and 3D (rotation with perspective, depth, a card's back side, taps under 3D), popup windows (context menus and dropdowns past the window's edge), masonry feeds (SkiaMasonry, LoadMore), and sound with the drawnui-audio add-on (streams, mixer, browser autoplay). Load before building or debugging any Rust app that uses drawnui, especially its web or Android build, before transforming controls, and before opening menus or popups.
 ---
+<!-- Copy of skills/drawnui-rust in https://github.com/DrawnUi/skills: edit it there, this file is overwritten. -->
+
 
 # DrawnUI for Rust: building an app
+
+Works with: DrawnUI for Rust 1.8.4 (crate `drawnui`).
 
 Load `drawnui` too for engine semantics (layouts, caching, gestures): the Rust engine keeps the
 same public contract as DrawnUI for .NET and React. Porting an existing DrawnUI .NET app or control
@@ -81,6 +85,13 @@ rustflags = [
     "-C", "link-arg=-sERROR_ON_UNDEFINED_SYMBOLS=0",
 ]
 ```
+
+**Never list the engine's exports by hand.** No `-sEXPORTED_FUNCTIONS` with `_dui_*` names: rustc
+already exports every `#[no_mangle]` function of drawnui, and `drawnui_host.js` calls them. A fixed
+list misses every entry point a newer drawnui adds, and the page then fails with
+`module._dui_... is not a function`. A build that must name its exports (a hot-reload main module, a
+custom shell) generates the list from the drawnui version it builds, every `dui_*` of the crate
+(`grep -ho 'fn dui_[a-z0-9_]*' <drawnui>/src/*.rs | sed 's/^fn /_/'`), at each build.
 
 ### The wasm stack: never drop these two flags
 
@@ -164,6 +175,15 @@ to show panics and engine warnings. Canvas CSS: `width: 100vw; height: 100vh; he
 them on an iPhone), `display: block`,
 `touch-action: none`. Load large fallback fonts (emoji) through the font fallback so they never
 delay the first frame (see Emoji and symbols).
+
+**Saving a file the app made (export) on the web.** Desktop and Android browsers download a
+`blob:` link with a `download` name (`a.click()`), with their own download notice. iPhone and iPad
+Safari do not: an image blob opens in a tab, and an `application/octet-stream` blob is dropped with
+no download and no message, even inside the tap. There, hand the file to the share sheet,
+`navigator.share({ files: [new File([bytes], name, { type })] })` when `navigator.canShare({ files })`:
+the visitor picks Save to Files or Save Image. A tap on a drawn button runs the app's handler inside
+the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
+toast of your own after the share sheet: the sheet is the acknowledgement.
 
 ## Hot reload in the browser (feature `hot-reload`)
 
@@ -701,12 +721,13 @@ would make it late. A picture already loaded shows at once. `drawnui::set_image_
 sets the budget (default 2 ms; 0: every picture at once).
 
 GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
-3 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
-window is on, the browser's screen, a phone's screen without its system bars): 27 MB on a
-1080 x 2186 phone area, 42 MB on a 2560 x 1440 monitor. In the browser the automatic budget
-leaves Skia's own default. Measured on an Android phone with photo
-lists and feeds, 3 screens keep the same frames and placeholders as larger budgets with less GPU
-memory. What lies past the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
+12 screens of 4-byte pixels (the budget Android's own UI renderer uses), the screen being the
+largest area the app can draw in (the monitor its window is on, a phone's screen without its
+system bars): 108 MB on a 1080 x 2186 phone area, 169 MB on a 2560 x 1440 monitor (drawnui 1.8.4+;
+3 screens before). A scene whose caches go past the budget makes Skia upload every Image cache
+again each frame (2.5 ms per frame measured on a Mali phone at 3 screens), so the budget is set
+for speed. In the browser the automatic budget leaves Skia's own default (256 MB). What lies past
+the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
 Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
 ## Cache types
@@ -1012,6 +1033,14 @@ there is no room), as the Windows and macOS tooltips do; `offset_x` / `offset_y`
 would go. `cx.set_tooltip_style(style)` and `cx.set_tooltips_from_accessibility(on)` change them at
 run time (a theme switch), from the next tooltip shown.
 
+## Points in a control of your own
+
+`GestureCx::point` (in `on_gesture`) and the `local` point of `Control::cursor` are in the same
+space as `PaintCx::rect`: pixels, untransformed, but NOT measured from the control's left / top.
+`rect.left` is usually not 0 (padding, siblings), so hit tests against positions computed from 0
+land off by that much. Keep `rect.left` / `rect.top` from `paint` (a `Cell`) and subtract them, or
+compare with positions in `rect` space.
+
 ## Mouse cursor
 
 The engine shows the hand over anything with a tapped handler or `accessibility_can_interact`, and
@@ -1180,8 +1209,8 @@ SkiaModel3D::from_model(&medal).look(Look::Flat).outline(2.5, ink).orbit(false).
 // set_material_color per part, and the control's own scale_to / rotate_to / fade_to.
 ```
 
-`Mesh3D::extrude` takes any Skia path (y down), centered; each closed contour is a solid (no holes:
-use `torus` / `lathe` for rings). `lathe(&[(radius, height)], segments)` turns a side profile.
+`Mesh3D::extrude` takes any Skia path (y down), centered, and fills it the way Skia fills the path
+(nonzero or even-odd): text, logos and rings keep their holes, each with its own inner walls. `lathe(&[(radius, height)], segments)` turns a side profile.
 
 ## Sound (the drawnui-audio add-on)
 
@@ -1246,6 +1275,8 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   opens its audio inside that gesture, at 48000 Hz stereo, with a clean console; until then
   `is_running()` reads false. The add-on links emscripten's OpenAL (Web Audio) by itself: no flag in
   `.cargo/config.toml`. Music: prefer `Sample::streamed` (decoding happens on the page's thread).
+  iPhone and iPad Safari stop a page's audio on an app or tab switch: the output resumes it when the
+  page shows again or at the next tap (drawnui-audio 0.1.3+); the app needs no code for it.
 - Feature `files` (on by default) brings the decoders (about 650 KB in a browser build); an app that
   only pushes streams sets `default-features = false`.
 - Linux builds need the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
@@ -1413,6 +1444,47 @@ Fields: toast background, text color, font, weight, size and margins; the dim co
 open / close time of popups and modals; the tab bar's selected and other captions. The default
 toast is `#CC000000`: on a near-black page its slide up is hard to see, so a dark theme gives
 toasts a lighter surface here. `PopupOptions::background_color` still overrides the dim for one popup.
+
+## Fullscreen (drawnui 1.8.1+)
+
+`cx.set_fullscreen(true / false)` from a tap or key handler; `cx.is_fullscreen()` reads it;
+`Ui::on_fullscreen_changed(|app, on, cx| ...)` hears every change, the user's own included.
+
+- Desktop: borderless over the window's monitor, then back to the window's size and place. Esc stays
+  a normal key: give the app its own way out (Esc, F11, a button).
+- Browser: the page goes fullscreen. Browsers allow it only right after the user's input, so ask
+  from a tap or key handler, never from a timer or at start. The user leaves with Esc; the app hears
+  it through `on_fullscreen_changed`. A refused request (an iPhone, no input before it) also reports
+  the state the page kept.
+- Phones: nothing happens; use `Ui::mobile_fullscreen` for the system bars.
+
+## Your own nav bar and tab bar (drawnui 1.8.1+)
+
+The built-in bars are defaults, not a lock. Give `SkiaShell` your own bars with your fonts, colors,
+hover and layout:
+
+```rust
+SkiaShell::new()
+    .nav_bar_template(|app: &mut App, info: &ShellNavBarInfo| {
+        let shell = info.shell; // the shell, for the buttons
+        SkiaLayer::new().fill().children((
+            my_button("Back").on_tapped(move |_me, _: &mut App, cx| cx.go_back(shell, true)),
+            SkiaLabel::new(&info.title).center(),
+        ))
+    })
+    .tab_bar_template(|app: &mut App, info: &ShellTabBarInfo| my_tabs(info.shell, &info.tabs, info.selected_tab))
+    .on_tab_selected(|_me, app: &mut App, _cx, index| app.tab = index) // mark it in your bar
+```
+
+- The nav bar template runs for every pushed page (`info`: route, title, `can_go_back`, `is_root`).
+  The tab bar template runs once, on the shell's first frame; switch tabs with
+  `cx.select_tab(info.shell, i)` and follow `on_tab_selected`.
+- Your bar fills the `nav_bar_height` / `tab_bar_height` strip; the safe-area strip around it keeps
+  `nav_bar_color` / `tab_bar_color`, so set those to your bar's background.
+- `show_nav_bar(false)` / `show_tab_bar(false)`: no bar at all, pages keep the safe area; draw a
+  header inside the page instead.
+- Same names in DrawnUI for .NET (`NavBarTemplate`, `TabBarTemplate`, `TabSelected`, `ShowNavBar`,
+  `ShowTabBar`).
 
 ## Image effects: one color effect per picture, Recolor for themed art
 
