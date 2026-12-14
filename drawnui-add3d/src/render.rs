@@ -888,7 +888,7 @@ pub(super) fn gpu_times_on() -> bool {
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
 /// multisampling, `msaa4` = 4x even in HDR (Vulkan), `noaa` = no FXAA in the last pass, `noshadow` =
-/// no shadows, `taps4` = 4 shadow taps instead of 16, `map1024` = shadow maps at most 1024 px, `mediump` = surface fragments at GL ES mediump (Vulkan: RelaxedPrecision), `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
+/// no shadows, `taps4` = 4 shadow taps instead of 16 (the Android default; `taps16` = all 16 there), `map1024` = shadow maps at most 1024 px, `mediump` = surface fragments at GL ES mediump (Vulkan: RelaxedPrecision), `notiles` / `nogather` = motion blur without that pass (Vulkan). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -2664,9 +2664,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         shadow_taps(GROUND_FS)
     }
 
-    /// `fs` reading 4 shadow taps instead of 16 under the `taps4` flag (measurement only).
+    /// `fs` reading 4 compared shadow taps (each a hardware 2 x 2 filter) over the 16-tap footprint on
+    /// Android, as phone engines do (City on a Mali-G57: +27%); the `taps16` flag reads all 16
+    /// (measurement), `taps4` reads 4 on any platform.
     fn shadow_taps(fs: &str) -> String {
-        if super::debug_flag("taps4") { fs.replacen("#version 300 es\n", "#version 300 es\n#define DUI_SHADOW_TAPS4\n", 1) } else { fs.to_string() }
+        if (cfg!(target_os = "android") && !super::debug_flag("taps16")) || super::debug_flag("taps4") { fs.replacen("#version 300 es\n", "#version 300 es\n#define DUI_SHADOW_TAPS4\n", 1) } else { fs.to_string() }
     }
 
     /// The program of these slots, built on the frame's context now.

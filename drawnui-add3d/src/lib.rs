@@ -273,6 +273,35 @@ pub fn set_hdr_antialias(level: Antialias3D) {
     });
 }
 
+/// The resolution 3D controls without their own `pixel_ratio` draw at, as a share of their size
+/// in pixels, scaled up to fill it: 0.8 on Android, 1 elsewhere until the app sets another.
+#[cfg(target_os = "android")]
+const RENDER_SCALE_DEFAULT: f32 = 0.8;
+#[cfg(not(target_os = "android"))]
+const RENDER_SCALE_DEFAULT: f32 = 1.0;
+
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RENDER_SCALE_DEFAULT.to_bits());
+
+/// The resolution every 3D control without its own `pixel_ratio` draws at, as a share of its
+/// size in pixels (0.25 to 1), then scaled up to fill it: 0.8 on Android, 1 elsewhere. Fewer
+/// pixels to shade keep heavy scenes fluid on phones; 1 draws every pixel.
+pub fn render_scale() -> f32 {
+    f32::from_bits(RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets `render_scale` (clamped to 0.25 to 1); every 3D control redraws at it.
+pub fn set_render_scale(scale: f32) {
+    let scale = scale.clamp(0.25, 1.0);
+    if RENDER_SCALE.swap(scale.to_bits(), std::sync::atomic::Ordering::Relaxed) == scale.to_bits() {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
 /// Sets the smooth-edges level of every 3D control that does not set its own; they all redraw at
 /// the new level.
 pub fn set_antialias(level: Antialias3D) {
@@ -1621,8 +1650,10 @@ impl Control for SkiaModel3D {
 }
 
 /// The size a 3D control's frame is drawn at and its pixels per point: the control's `size` (device
-/// pixels, `scale` per point) at `pixel_ratio` pixels per point (`None` = `scale`, the density).
+/// pixels, `scale` per point) at `pixel_ratio` pixels per point (`None` = `scale` x `render_scale`).
 pub(crate) fn drawn_at(size: ISize, scale: f32, pixel_ratio: Option<f32>) -> (ISize, f32) {
+    // No ratio of its own: the app's render scale of the density.
+    let pixel_ratio = pixel_ratio.or_else(|| Some(scale * render_scale()));
     let Some(ratio) = pixel_ratio.filter(|r| *r > 0.0 && (*r - scale).abs() > 1e-3) else { return (size, scale) };
     let k = ratio / scale;
     (ISize::new(((size.width as f32 * k).round() as i32).max(1), ((size.height as f32 * k).round() as i32).max(1)), ratio)
