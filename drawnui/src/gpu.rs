@@ -19,6 +19,8 @@ static LAST_VULKAN: std::sync::Mutex<Option<VulkanHandles>> = std::sync::Mutex::
 pub struct Gpu {
     /// `None` = CPU raster (headless tests).
     ctx: Option<DirectContext>,
+    /// Controls already told their cache is past the GPU texture limit (`warn_big_cache`).
+    pub(crate) big_caches: std::collections::HashSet<crate::ControlId>,
     epoch: u32,
     /// Skia's resource cache budget applied to `ctx` (`set_gpu_resource_cache_bytes`); 0: none yet.
     cache_budget: u64,
@@ -206,6 +208,7 @@ impl Gpu {
     fn with(ctx: Option<DirectContext>, epoch: u32) -> Self {
         Self {
             ctx,
+            big_caches: Default::default(),
             epoch,
             cache_budget: 0,
             tracked: None,
@@ -293,6 +296,11 @@ impl Gpu {
         {
             ctx.set_resource_cache_limit(budget as usize);
         }
+    }
+
+    /// Drawn on the GPU (not the CPU raster of headless tests and CPU canvases).
+    pub(crate) fn is_gpu(&self) -> bool {
+        self.ctx.is_some()
     }
 
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {

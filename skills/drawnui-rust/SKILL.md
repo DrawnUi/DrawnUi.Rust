@@ -785,6 +785,12 @@ are painted live into its bitmap, post-render effects and backdrops are left out
 is made in the frame, as Image. A lost GPU / WebGL context is handled by the engine and its hosts:
 caches are made again, nothing to do in the app.
 
+Scroll content taller (or wider) than 8192 px caches as `Operations`, never as an image: many
+phones' GPUs take textures up to 8192 px a side, and a larger image cache can cost a whole frame to
+draw. Give the layouts inside it no image cache of their own either; the content's recording holds
+them. On a GPU canvas the engine logs one `[Cache] ... past the 8192 px GPU texture limit` line per
+control that does it.
+
 ## Transforms, 2D and 3D
 
 Applied at render around the arranged box: layout never changes, and the control's own cache stays

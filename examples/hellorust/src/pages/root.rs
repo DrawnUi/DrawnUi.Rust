@@ -64,7 +64,8 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                     .spacing(GAP)
                     .split(0)
                     .minimum_column_width(COLUMN_MINIMUM)
-                    .use_cache(CacheType::ImageComposite)
+                    // No cache of its own: the page content records it (Operations); an image of the
+                    // whole column would pass the 8192 px GPU texture limit of many phones.
                     .children(SAMPLES.iter().enumerate().map(|(i, sample)| card(i, sample)).collect::<Vec<_>>()),
                 // The React footer: one centered label, the repository fragment a colored span.
                 SkiaLabel::new("")

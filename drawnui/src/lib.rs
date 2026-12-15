@@ -114,6 +114,22 @@ pub mod prelude {
     };
 }
 
+/// A line for the developer: logcat (tag `drawnui`) on Android, the browser console on the web,
+/// stderr elsewhere.
+pub(crate) fn engine_log(text: &str) {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+        }
+        let text = std::ffi::CString::new(text.replace('\0', " ")).unwrap_or_default();
+        // SAFETY: two NUL-terminated strings that live through the call; 4 = ANDROID_LOG_INFO.
+        unsafe { __android_log_write(4, c"drawnui".as_ptr(), text.as_ptr()) };
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("drawnui: {text}");
+}
+
 #[cfg(not(target_os = "emscripten"))]
 mod host_access;
 #[cfg(not(target_os = "emscripten"))]
