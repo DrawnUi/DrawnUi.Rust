@@ -20,6 +20,12 @@ to fight: the same pixels everywhere, from a few lines of fluent Rust.
 </tr>
 </table>
 
+## Built with DrawnUI for Rust
+
+- [Net Connect (DrawnVpnClient)](https://github.com/taublast/DrawnVpnClient) shares one VPN interface across Android, iOS, macOS and Windows. DrawnUI draws the controls and Xray-core handles the tunnel.
+- [DrawnCut](https://drawncut.com/) lets you trim video in your browser or record part of your screen on Mac and Windows.
+- [DrawnUI Designer](https://github.com/DrawnUi/DrawnUi.Designer) uses DrawnUI for its own desktop interface. Pick a control in a running app and edit its properties live.
+
 - **Build with AI:** ready AI skill teaches your coding agent DrawnUI for Rust, see [AI skills](#ai-skills)
 - Crate: [`drawnui`](https://crates.io/crates/drawnui) · API docs: https://docs.rs/drawnui
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md) · Accessibility: [`ACCESSIBILITY.md`](ACCESSIBILITY.md)
