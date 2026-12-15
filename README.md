@@ -2,12 +2,18 @@
 
 ![DrawnUI for Rust: the Hello app on a desktop window, in a browser and on phones, and Dungeon Run](.github/images/banner.png)
 
-**Build rich, fluid UI by drawing it, from one Rust source, on every screen.** Every control is painted by Skia on
-one hardware-accelerated canvas: layouts, smooth lists, animations, shaders, 3D transforms, gestures, keyboard and
-screen readers, on Windows, macOS, Linux, iOS, Android and in the browser. No garbage collector, no native widgets
-to fight: the same pixels everywhere, from a few lines of fluent Rust.
+**High-performance cross-platform GUI framework for Rust.**
 
-**Try in browser:**
+Build desktop, mobile and web apps from one Rust codebase. DrawnUI uses GPU-accelerated Skia to draw
+controls, animations and custom shaders on Windows, macOS, Linux, Android, iOS and WebAssembly.
+Keyboard navigation and screen reader support are built in. MIT licensed.
+
+Choose how each control paints. Draw directly every frame by default, replay recorded drawing commands
+or reuse cached GPU textures. Mix all three on one screen.
+
+[Try in browser](https://hellorust.drawnui.net) · [Get started](#getting-started) · [API reference](https://docs.rs/drawnui)
+
+**Live demos**
 
 <table>
 <tr>
