@@ -229,9 +229,10 @@ fn header_and_footer_take_taps_where_they_are_drawn_and_a_pan_on_them_scrolls() 
     host.tap(150.0, 300.0);
     assert_eq!(host.ui.state.tapped, [0, 105]);
 
-    // A pan that starts on the header scrolls: 40 points, then the fling React ends at -193.929.
+    // A pan that starts on the header scrolls: 40 points, then the fling eases its slow tail onto a
+    // whole pixel at scale 1 (C# ScrollFlingAnimator) and ends at -182.
     host.fling((150.0, 80.0), (150.0, 40.0), 320.0, 8);
-    assert!((y(&host) + 193.929).abs() < 0.01, "{}", y(&host));
+    assert_eq!(y(&host), -182.0);
 
     // The footer at the end.
     scroll_to(&mut host, -100_000.0);

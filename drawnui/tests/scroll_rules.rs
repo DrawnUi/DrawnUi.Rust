@@ -115,7 +115,7 @@ fn flick(host: &mut Host, scale: f32) {
 // ---------------------------------------------------------------- physics against the C# engine
 
 #[test]
-fn a_fling_travels_and_lasts_as_in_react() {
+fn a_fling_travels_and_lasts_as_in_csharp() {
     let mut host = scene(3000.0, 1.0, true);
     flick(&mut host, 1.0);
     // The pan is smoothed: the content is 5.88 points behind the finger at the release.
@@ -123,36 +123,37 @@ fn a_fling_travels_and_lasts_as_in_react() {
     assert!(scroll(&host).is_animating() && !scroll(&host).is_user_panning());
     let trace = run(&mut host);
     assert_trace(&trace, &[(0, -256.448), (1, -315.852), (2, -372.468), (5, -526.866), (10, -739.508), (20, -1038.203)]);
-    assert_trace(&trace, &[(40, -1337.1), (60, -1451.38), (80, -1495.074), (100, -1511.78), (120, -1518.168), (160, -1521.544)]);
-    // The curve runs out after 163 frames, between pixels; the content is drawn on the nearest one.
-    assert!(trace.len() == 163 && close(y(&host), -1521.597), "{} {}", trace.len(), y(&host));
-    assert_eq!(pixels(&host), Point::new(0.0, -1522.0));
+    assert_trace(&trace, &[(40, -1337.1), (60, -1451.38), (80, -1495.074), (100, -1509.797)]);
+    // Below 1 px a frame (frame 88 here) the slow tail eases onto a whole pixel in 0.25 s (C#
+    // ScrollFlingAnimator, scale under 1.5): 104 frames, at rest on -1510.
+    assert!(trace.len() == 104 && y(&host) == -1510.0, "{} {}", trace.len(), y(&host));
+    assert_eq!(pixels(&host), Point::new(0.0, -1510.0));
 
     // A longer, slower drag: 400 points in 200 ms.
     let mut host = scene(3000.0, 1.0, true);
     host.pan((200.0, 520.0), (200.0, 120.0), 200.0, 12);
     assert!(close(y(&host), -394.118));
     let trace = run(&mut host);
-    assert!(trace.len() == 154 && close(y(&host), -1278.914), "{} {}", trace.len(), y(&host));
+    assert!(trace.len() == 95 && y(&host) == -1267.0, "{} {}", trace.len(), y(&host));
 }
 
 #[test]
 fn friction_and_velocity_factor_shape_the_fling() {
-    for (friction, change, rest, frames) in [(0.1, 1.33, -4180.373, 483), (0.9, 1.33, -635.319, 56), (0.3, 1.0, -1192.09, 157)] {
+    for (friction, change, rest, frames) in [(0.1, 1.33, -4130.0, 279), (0.9, 1.33, -636.0, 46), (0.3, 1.0, -1181.0, 98)] {
         let mut host = scene(30000.0, 1.0, true);
         let mut scroll = host.ui.tree.get_mut(host.ui.state.scroll).unwrap();
         scroll.set_friction_scrolled(friction);
         scroll.set_change_velocity_scrolled(change);
         flick(&mut host, 1.0);
         let length = run(&mut host).len();
-        assert!(length == frames && close(y(&host), rest), "friction {friction}, velocity factor {change}: {length} {}", y(&host));
+        assert!(length == frames && y(&host) == rest, "friction {friction}, velocity factor {change}: {length} {}", y(&host));
     }
 }
 
 #[test]
-fn a_fling_is_the_same_curve_at_every_scale() {
-    // React has no pixel-aware finish (C# eases the tail onto a pixel below scale 1.5): scale 2
-    // runs the same 163 frames to the same place, drawn on the nearest of its pixels.
+fn a_fling_keeps_its_curve_at_high_density() {
+    // The pixel-aware finish runs only below scale 1.5 (C# PixelAwareFlingFinishBelowScale): scale 2
+    // runs the whole curve, 163 frames to the same place, drawn on the nearest of its pixels.
     let mut host = scene(3000.0, 2.0, true);
     flick(&mut host, 2.0);
     let trace = run(&mut host);
@@ -275,12 +276,12 @@ fn a_horizontal_scroll_flings_the_same_and_ignores_a_vertical_pan() {
     host.pan((300.0, 300.0), (100.0, 300.0), 60.0, 6);
     assert!(close(scroll(&host).viewport_offset_x(), -194.118));
     host.settle();
-    assert!(close(scroll(&host).viewport_offset_x(), -1521.597));
-    assert_eq!(pixels(&host), Point::new(-1522.0, 0.0));
+    assert_eq!(scroll(&host).viewport_offset_x(), -1510.0);
+    assert_eq!(pixels(&host), Point::new(-1510.0, 0.0));
 
     host.pan((300.0, 500.0), (300.0, 300.0), 60.0, 6);
     host.settle();
-    assert!(close(scroll(&host).viewport_offset_x(), -1521.597));
+    assert_eq!(scroll(&host).viewport_offset_x(), -1510.0);
     assert_eq!(y(&host), 0.0);
 }
 
@@ -659,12 +660,12 @@ fn the_scroll_inside_gets_the_pan_first() {
     // Along the strip: the strip takes it (React asks the children first).
     host.pan((300.0, 100.0), (100.0, 100.0), 60.0, 6);
     host.settle();
-    assert!(close(inner_x(&host), -1521.597) && y(&host) == 0.0, "{} {}", inner_x(&host), y(&host));
+    assert!(inner_x(&host) == -1510.0 && y(&host) == 0.0, "{} {}", inner_x(&host), y(&host));
 
     // Straight down the page, starting on the strip: the strip has no speed along its axis and
     // leaves it, the page scrolls.
     host.pan((200.0, 150.0), (200.0, 50.0), 1200.0, 8);
-    assert!(close(inner_x(&host), -1521.597) && close(y(&host), -97.794), "{} {}", inner_x(&host), y(&host));
+    assert!(inner_x(&host) == -1510.0 && close(y(&host), -97.794), "{} {}", inner_x(&host), y(&host));
     host.settle();
     assert!(close(y(&host), -97.794));
 
@@ -672,7 +673,7 @@ fn the_scroll_inside_gets_the_pan_first() {
     scroll_to(&mut host, 0.0, 0.0);
     host.settle();
     host.pan((300.0, 150.0), (200.0, 100.0), 1200.0, 8);
-    assert!(close(inner_x(&host), -1610.388) && y(&host) == 0.0, "{} {}", inner_x(&host), y(&host));
+    assert!(close(inner_x(&host), -1604.241) && y(&host) == 0.0, "{} {}", inner_x(&host), y(&host));
 }
 
 #[test]
@@ -952,7 +953,7 @@ fn a_pan_over_a_list_inside_a_page_scrolls_the_list() {
     // The list inside gets the pan first and keeps it for the press while it can move that way
     // when the drag starts (React numbers); at its end in the drag's direction the page takes the
     // whole drag (scroll chaining, drawnui-cross 6bo), below.
-    for (list_at, up, up_rest, down, down_rest) in [(-200.0, -299.118, -414.0, -100.882, 0.0), (0.0, -99.118, -236.928, f32::NAN, 0.0), (-414.0, f32::NAN, -414.0, -314.882, -177.072)] {
+    for (list_at, up, up_rest, down, down_rest) in [(-200.0, -299.118, -414.0, -100.882, 0.0), (0.0, -99.118, -225.0, f32::NAN, 0.0), (-414.0, f32::NAN, -414.0, -314.882, -189.0)] {
         // Finger up 100 points over the list, in 320 ms.
         if !up.is_nan() {
             let mut host = page_with_a_list(1500.0);
@@ -980,7 +981,7 @@ fn a_pan_over_a_list_inside_a_page_scrolls_the_list() {
     host.pan((200.0, 280.0), (200.0, 180.0), 320.0, 20);
     assert!(close(y(&host), -99.118) && inner_y(&host) == -414.0, "page {} list {}", y(&host), inner_y(&host));
     host.settle();
-    assert!(close(y(&host), -236.928) && inner_y(&host) == -414.0, "page {}", y(&host));
+    assert!(y(&host) == -225.0 && inner_y(&host) == -414.0, "page {}", y(&host));
     // The list at its start, finger down: the page takes it, and at its own start pulls on its
     // rubber band (its own, sized by its viewport) and comes back.
     let mut host = page_with_a_list(1500.0);
@@ -1068,7 +1069,7 @@ fn the_scroll_page_of_the_sample_scrolls_the_scrolls_in_it() {
     // scroll under the pointer takes the pan and the wheel; the page never moves under a pan
     // that starts on one of them, and takes the wheel only where the inner one cannot move.
     // Card 1, the pointer in its middle (380, 222): the finger goes 60 up in 320 ms.
-    for (inner_at, after, rest) in [(0.0, -58.676, -141.143), (-100.0, -158.676, -241.143)] {
+    for (inner_at, after, rest) in [(0.0, -58.676, -129.0), (-100.0, -158.676, -229.0)] {
         let mut host = scroll_page(0);
         host.settle();
         assert_eq!(scroll(&host).content_size().height, 2129.0);
@@ -1084,7 +1085,7 @@ fn the_scroll_page_of_the_sample_scrolls_the_scrolls_in_it() {
     host.pan((380.0, 252.0), (380.0, 192.0), 320.0, 8);
     assert!(close(y(&host), -58.676) && inner_y(&host) == -534.0, "{} {}", y(&host), inner_y(&host));
     host.settle();
-    assert!(close(y(&host), -141.143) && inner_y(&host) == -534.0, "{}", y(&host));
+    assert!(y(&host) == -129.0 && inner_y(&host) == -534.0, "{}", y(&host));
     // 60 down, the inner scroll in its middle: it goes back to its start.
     let mut host = scroll_page(0);
     inner_to(&mut host, -100.0);
@@ -1109,10 +1110,10 @@ fn the_scroll_page_of_the_sample_scrolls_the_scrolls_in_it() {
     host.pan((380.0, 712.0), (380.0, 652.0), 320.0, 8);
     assert!(close(inner_y(&host), -58.676) && y(&host) == -1329.0, "{}", inner_y(&host));
     host.settle();
-    assert!(close(inner_y(&host), -141.143));
+    assert_eq!(inner_y(&host), -129.0);
     assert!(host.wheel(380.0, 682.0, -1.0));
     host.settle();
-    assert!(close(inner_y(&host), -291.143) && y(&host) == -1329.0, "{}", inner_y(&host));
+    assert!(inner_y(&host) == -279.0 && y(&host) == -1329.0, "{}", inner_y(&host));
     inner_to(&mut host, -100.0);
     host.pan((380.0, 652.0), (380.0, 712.0), 320.0, 8);
     assert!(close(inner_y(&host), -41.324) && y(&host) == -1329.0, "{}", inner_y(&host));
@@ -1127,17 +1128,17 @@ fn the_scroll_page_of_the_sample_scrolls_the_scrolls_in_it() {
     host.pan((410.0, 381.0), (350.0, 381.0), 320.0, 8);
     assert!(close(inner_x(&host), -58.676) && y(&host) == -900.0, "{}", inner_x(&host));
     host.settle();
-    assert!(close(inner_x(&host), -141.143));
+    assert_eq!(inner_x(&host), -129.0);
     let mut host = scroll_page(1);
     scroll_to(&mut host, -900.0, 0.0);
     host.settle();
     host.pan((380.0, 411.0), (380.0, 351.0), 320.0, 8);
     assert!(close(y(&host), -958.676) && inner_x(&host) == 0.0, "{}", y(&host));
     host.settle();
-    assert!(close(y(&host), -1041.143), "{}", y(&host));
+    assert_eq!(y(&host), -1029.0);
     assert!(host.wheel(380.0, 240.0, -1.0));
     host.settle();
-    assert!(close(y(&host), -1041.143) && inner_x(&host) == -150.0, "{} {}", y(&host), inner_x(&host));
+    assert!(y(&host) == -1029.0 && inner_x(&host) == -150.0, "{} {}", y(&host), inner_x(&host));
 }
 
 

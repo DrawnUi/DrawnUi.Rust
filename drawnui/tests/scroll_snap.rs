@@ -164,23 +164,23 @@ fn a_pan_reports_every_row_that_passes_the_tracked_point() {
     // The probe: 100 points up in 640 ms, then the fling.
     host.fling((150.0, 150.0), (150.0, 50.0), 640.0, 16);
     assert_eq!(host.ui.state.indexes, [Some(0), None, Some(1), None, Some(2), None, Some(3)]);
-    assert!(close(at(&host), -167.525), "{}", at(&host));
+    assert_eq!(at(&host), -156.0);
     assert_eq!(scroll(&host).current_index(), Some(3));
 }
 
 // ---------------------------------------------------------------- snapping
 
 #[test]
-fn a_slow_pan_lets_its_fling_end_and_then_centers_the_tile() {
+fn a_slow_pan_lets_its_fling_end_on_a_pixel_within_2_points_of_the_center() {
     let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
     slow_pan(&mut host);
     assert!(close(at(&host), -79.118), "{}", at(&host));
     let trace = run(&mut host);
-    // The fling runs out at -133.929 (frame 96), the snap starts the frame after: the center of
-    // tile 1 (320) goes to the center of the viewport over 600 ms.
-    assert!(close(trace[96], -133.929) && close(trace[97], -133.929), "{:?}", &trace[94..99]);
-    assert_ends(&trace, 136, &[-122.512, -122.265, -122.03, -121.805, -121.591, -121.388, -121.194, -121.008, -120.832, -120.664, -120.504, -120.351, -120.206, -120.067, -120.0]);
-    assert_eq!((at(&host), scroll(&host).current_index()), (-120.0, Some(1)));
+    // Below scale 1.5 the slow tail eases onto a whole pixel (C# ScrollFlingAnimator): at rest on
+    // -122 after 38 frames, 2 points from the center of tile 1, which no snap moves (C# snaps only
+    // past 2 pixels).
+    assert_ends(&trace, 38, &[-116.855, -117.583, -118.255, -118.872, -119.433, -119.938, -120.389, -120.784, -121.123, -121.407, -121.636, -121.809, -121.927, -121.989, -122.0]);
+    assert_eq!((at(&host), scroll(&host).current_index()), (-122.0, Some(1)));
     assert!(!host.ui.needs_frame());
 }
 
@@ -201,30 +201,30 @@ fn a_pan_released_without_a_fling_snaps_at_once() {
 
 #[test]
 fn a_fling_snaps_to_the_tile_it_ends_on() {
-    // The probe: flicks of 100 ms; frames, where the strip rests, the tile there. No snap where the
-    // fling ends between two tiles (120), or within 2 points of the place (180).
+    // The probe: flicks of 100 ms; frames, where the strip rests, the tile there. Below scale 1.5
+    // each fling ends on a whole pixel (C#), and the tile there is centered.
     for (distance, after, frames, rest, index) in [
-        (60.0, -57.883, 168, -332.0, Some(2)),
-        (90.0, -86.824, 177, -544.0, Some(3)),
-        (120.0, -115.765, 144, -646.443, None),
-        (150.0, -144.706, 187, -756.0, Some(4)),
-        (180.0, -173.648, 152, -969.915, Some(5)),
+        (60.0, -57.883, 109, -332.0, Some(2)),
+        (90.0, -86.824, 118, -544.0, Some(3)),
+        (120.0, -115.765, 124, -544.0, Some(3)),
+        (150.0, -144.706, 128, -756.0, Some(4)),
+        (180.0, -173.648, 132, -968.0, Some(5)),
     ] {
         let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
         host.pan((300.0, 60.0), (300.0 - distance, 60.0), 100.0, 5);
         assert!(close(at(&host), after), "flick {distance}: {}", at(&host));
         let trace = run(&mut host);
-        assert!(trace.len() == frames && close(at(&host), rest), "flick {distance}: {} frames, at {}", trace.len(), at(&host));
+        assert!(trace.len() == frames && at(&host) == rest, "flick {distance}: {} frames, at {}", trace.len(), at(&host));
         assert_eq!(scroll(&host).current_index(), index, "flick {distance}");
     }
-    // The flick of 200 in 60 ms from the rest at -120: 202 frames to the center of tile 8.
+    // The flick of 200 in 60 ms from the rest at -122: to the center of tile 8.
     let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
     host.fling((300.0, 60.0), (220.0, 60.0), 640.0, 16);
-    assert_eq!(at(&host), -120.0);
+    assert_eq!(at(&host), -122.0);
     host.pan((300.0, 60.0), (100.0, 60.0), 60.0, 6);
-    assert!(close(at(&host), -314.118), "{}", at(&host));
+    assert!(close(at(&host), -316.118), "{}", at(&host));
     let trace = run(&mut host);
-    assert_ends(&trace, 202, &[-1610.78, -1610.113, -1609.478, -1608.873, -1608.296, -1607.746, -1607.222, -1606.722, -1606.246, -1605.792, -1605.36, -1604.948, -1604.555, -1604.181, -1604.0]);
+    assert_ends(&trace, 143, &[-1609.049, -1608.553, -1608.08, -1607.629, -1607.199, -1606.79, -1606.399, -1606.027, -1605.673, -1605.335, -1605.013, -1604.706, -1604.413, -1604.134, -1604.0]);
     assert_eq!(scroll(&host).current_index(), Some(8));
 
     // The same flick from the start: every tile and gap that passes the center.
@@ -242,25 +242,26 @@ fn side_snaps_the_start_or_the_end_of_the_tile_to_the_tracked_point() {
     let mut host = strip(SnapToChildrenType::Side, RelativePositionType::Start, 1.0);
     slow_pan(&mut host);
     let trace = run(&mut host);
-    assert_ends(&trace, 136, &[-24.152, -21.778, -19.515, -17.358, -15.302, -13.343, -11.476, -9.697, -8.001, -6.385, -4.844, -3.376, -1.977, -0.643, 0.0]);
+    assert_ends(&trace, 77, &[-22.001, -19.838, -17.776, -15.812, -13.939, -12.155, -10.454, -8.833, -7.288, -5.816, -4.413, -3.075, -1.801, -0.586, 0.0]);
     assert_eq!(scroll(&host).current_index(), Some(0));
     // The flick of 200: tile 7 starts 8 points into the viewport.
     host.pan((300.0, 60.0), (100.0, 60.0), 60.0, 6);
     let trace = run(&mut host);
-    assert_ends(&trace, 202, &[-1490.78, -1490.113, -1489.478, -1488.873, -1488.296, -1487.746, -1487.222, -1486.722, -1486.246, -1485.792, -1485.36, -1484.948, -1484.555, -1484.181, -1484.0]);
+    assert_ends(&trace, 143, &[-1488.689, -1488.228, -1487.789, -1487.37, -1486.971, -1486.59, -1486.228, -1485.882, -1485.553, -1485.24, -1484.94, -1484.655, -1484.384, -1484.125, -1484.0]);
     assert_eq!(scroll(&host).current_index(), Some(7));
 
     // End: 392 into the viewport; the end of tile 2 goes there.
     let mut host = strip(SnapToChildrenType::Side, RelativePositionType::End, 1.0);
     slow_pan(&mut host);
     let trace = run(&mut host);
-    assert_ends(&trace, 136, &[-220.872, -222.752, -224.545, -226.253, -227.881, -229.432, -230.911, -232.32, -233.663, -234.943, -236.163, -237.326, -238.434, -239.491, -240.0]);
+    assert_ends(&trace, 77, &[-218.721, -220.813, -222.806, -224.707, -226.518, -228.244, -229.889, -231.456, -232.951, -234.375, -235.732, -237.026, -238.258, -239.433, -240.0]);
 
-    // Center with the point at the start: Center snaps the middle of the tile to the middle.
+    // Center with the point at the start: Center measures the middle of the tile from the middle,
+    // and -122 is within 2 points of it.
     let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Start, 1.0);
     slow_pan(&mut host);
     let trace = run(&mut host);
-    assert_ends(&trace, 136, &[-122.512, -122.265, -122.03, -121.805, -121.591, -121.388, -121.194, -121.008, -120.832, -120.664, -120.504, -120.351, -120.206, -120.067, -120.0]);
+    assert_ends(&trace, 38, &[-116.855, -117.583, -118.255, -118.872, -119.433, -119.938, -120.389, -120.784, -121.123, -121.407, -121.636, -121.809, -121.927, -121.989, -122.0]);
 }
 
 #[test]
@@ -306,8 +307,8 @@ fn a_pull_past_the_start_comes_back_to_the_start() {
 fn a_press_takes_the_content_from_a_snap() {
     let mut host = strip(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
     slow_pan(&mut host);
-    // During the fling (it runs to frame 96): a press stops it where it is.
-    for _ in 0..42 {
+    // During the fling (it runs to frame 38): a press stops it where it is.
+    for _ in 0..20 {
         host.frame_after(16.0);
     }
     let time = host.time_ms();
@@ -316,7 +317,7 @@ fn a_press_takes_the_content_from_a_snap() {
         host.frame_after(16.0);
     }
     let held = at(&host);
-    assert!(close(held, -127.104), "{held}");
+    assert!(close(held, -113.295), "{held}");
     // Let go without a move: nothing snaps.
     let time = host.time_ms();
     host.ui.pointer(drawnui::PointerKind::Up, 200.0, 60.0, time);
@@ -332,23 +333,24 @@ fn a_column_snaps_by_the_same_rules() {
         assert!(close(at(host), -29.669), "{}", at(host));
         run(host)
     };
-    // Side + Start: row 1 is 8 points into the viewport at the end of the fling; its start goes there.
+    // Side + Start: the fling ends on -38 (on a whole pixel, C#), row 0 under the point; its start
+    // goes there.
     let mut host = column(SnapToChildrenType::Side, RelativePositionType::Start, 1.0);
     let trace = pan(&mut host);
-    assert_ends(&trace, 115, &[-46.7, -46.631, -46.566, -46.503, -46.444, -46.387, -46.333, -46.281, -46.232, -46.185, -46.14, -46.098, -46.057, -46.019, -46.0]);
-    assert_eq!(scroll(&host).current_index(), Some(1));
+    assert_ends(&trace, 56, &[-6.853, -6.179, -5.537, -4.925, -4.342, -3.786, -3.256, -2.751, -2.27, -1.812, -1.374, -0.958, -0.561, -0.182, 0.0]);
+    assert_eq!(scroll(&host).current_index(), Some(0));
 
     // Side + End: 172 into the viewport; the end of row 4 goes there.
     let mut host = column(SnapToChildrenType::Side, RelativePositionType::End, 1.0);
     let trace = pan(&mut host);
-    assert_ends(&trace, 115, &[-58.175, -58.355, -58.526, -58.689, -58.844, -58.992, -59.133, -59.267, -59.396, -59.518, -59.634, -59.745, -59.851, -59.951, -60.0]);
+    assert_ends(&trace, 56, &[-56.033, -56.423, -56.794, -57.149, -57.486, -57.808, -58.115, -58.407, -58.686, -58.951, -59.204, -59.445, -59.675, -59.894, -60.0]);
 
-    // Center + Center: the fling ends with the middle of the viewport on the end of row 2, drawn on
-    // whole pixels: no row there, no snap.
+    // Center + Center: the fling ends on -30, row 2 in the middle of the viewport, within 2 points
+    // of its center: no snap.
     let mut host = column(SnapToChildrenType::Center, RelativePositionType::Center, 1.0);
     let trace = pan(&mut host);
-    assert!(trace.len() == 76 && close(at(&host), -49.882), "{} {}", trace.len(), at(&host));
-    assert_eq!(scroll(&host).current_index(), None);
+    assert!(trace.len() == 56 && at(&host) == -30.0, "{} {}", trace.len(), at(&host));
+    assert_eq!(scroll(&host).current_index(), Some(2));
 
     // A pull past the start ends at the start.
     let mut host = column(SnapToChildrenType::Side, RelativePositionType::Start, 1.0);

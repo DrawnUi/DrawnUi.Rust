@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.5 (crates.io, 2026-12-15)
+
+### Changed
+
+- Smoother fling endings on standard-density screens: the last slow part of a fling eases onto a
+  whole pixel in a quarter second, as DrawnUI for .NET does.
+
 ## 1.8.4 (crates.io, 2026-12-12)
 
 ### Changed

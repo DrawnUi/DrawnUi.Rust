@@ -165,7 +165,8 @@ fn a_pull_shows_the_indicator_and_past_the_limit_starts_a_refresh() {
     assert_eq!(column(&mut host, 1.0), "G0-50 B50-220 K220-300");
     // A pan moves it while it refreshes (React; C# holds it).
     host.fling((150.0, 150.0), (150.0, 50.0), 320.0, 8);
-    assert!(close(y(&host), -185.604), "{}", y(&host));
+    // The fling eases its slow tail onto a whole pixel at scale 1 (C# ScrollFlingAnimator).
+    assert_eq!(y(&host), -174.0);
 
     // Done: the content goes back to its start, the indicator leaves.
     set_refreshing(&mut host, false);
