@@ -322,7 +322,7 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
             true => base.rect,
             false => grow(base.rect, &effects_margin(cx, id)),
         };
-        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, true);
+        canvas.clip_rect(clip.with_offset(offset), ClipOp::Intersect, !canvas.local_to_device_as_3x3().rect_stays_rect());
     }
 
     render_content(cx, id, base, offset);
@@ -672,6 +672,7 @@ fn record(
         }
         CacheType::Image | CacheType::ImageDoubleBuffered => {
             let (w, h) = ((r.width().round() as i32).max(1), (r.height().round() as i32).max(1));
+            crate::PROBE[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut offscreen = cx.gpu.cache_surface(w, h)?;
             let canvas = offscreen.canvas();
             canvas.clear(Color::TRANSPARENT);

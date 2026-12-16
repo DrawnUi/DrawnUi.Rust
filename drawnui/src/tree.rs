@@ -1149,6 +1149,18 @@ impl Tree {
         false
     }
 
+    /// An ancestor has a cache: the control is drawn into it.
+    pub(crate) fn cached_above(&self, id: ControlId) -> bool {
+        let mut at = self.node(id).and_then(|n| n.parent);
+        while let Some(node) = at.and_then(|p| self.node(p)) {
+            if node.base.p.use_cache.resolved() != CacheType::None {
+                return true;
+            }
+            at = node.parent;
+        }
+        false
+    }
+
     /// The control or an ancestor is hidden (C# `!IsVisibleInViewTree`).
     pub(crate) fn hidden(&self, id: ControlId) -> bool {
         self.node(id).is_some_and(|n| !n.base.p.is_visible) || self.hidden_above(id)

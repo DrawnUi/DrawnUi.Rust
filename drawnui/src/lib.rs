@@ -541,6 +541,56 @@ pub fn image_upload_budget_ms() -> f32 {
     IMAGE_UPLOAD_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
 }
 
+// TEMP PROBE (never commit): logs each new rounded-rect draw combination once.
+pub(crate) fn probe_rrect(canvas: &skia_safe::Canvas, rr: &skia_safe::RRect, paint: &skia_safe::Paint, kind: &str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let m = canvas.local_to_device_as_3x3();
+    let dev = m.map_rect(rr.rect()).0;
+    let clip = canvas.device_clip_bounds().unwrap_or_default();
+    let inside = clip.left as f32 <= dev.left && clip.top as f32 <= dev.top && clip.right as f32 >= dev.right && clip.bottom as f32 >= dev.bottom;
+    let sig = format!(
+        "{kind} style={:?} sw={} a255={} shader={} aa={} simple={} matrix={:?} cliprect={} clipaa_full={} target={:?} type={:?} cf={} blend={:?}",
+        paint.style(), paint.stroke_width() > 0.0, paint.alpha() == 255, paint.shader().is_some(), paint.is_anti_alias(),
+        rr.is_simple() || rr.is_rect() || rr.is_oval(), m.get_type(), canvas.is_clip_rect(), inside,
+        canvas.base_layer_size(), rr.get_type(), paint.color_filter().is_some(), paint.as_blend_mode(),
+    );
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&sig) {
+        #[cfg(target_os = "android")]
+        crate::host_desktop::probe_log(&format!("RRSIG at {} {sig} dev={:?} clip={:?}", probe_ns(), dev, clip));
+        seen.push(sig);
+    }
+}
+
+// TEMP PROBE (never commit): CLOCK_MONOTONIC ns and per-frame counters.
+pub(crate) fn probe_ns() -> i64 {
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, ts: *mut [i64; 2]) -> i32;
+    }
+    let mut ts = [0i64; 2];
+    unsafe { clock_gettime(1, &mut ts) };
+    ts[0] * 1_000_000_000 + ts[1]
+}
+#[cfg(target_os = "android")]
+pub(crate) fn trace_begin(name: &std::ffi::CStr) {
+    unsafe extern "C" {
+        fn ATrace_beginSection(name: *const std::ffi::c_char);
+    }
+    unsafe { ATrace_beginSection(name.as_ptr()) }
+}
+#[cfg(target_os = "android")]
+pub(crate) fn trace_end() {
+    unsafe extern "C" {
+        fn ATrace_endSection();
+    }
+    unsafe { ATrace_endSection() }
+}
+pub(crate) static PROBE: [std::sync::atomic::AtomicI64; 20] = [const { std::sync::atomic::AtomicI64::new(0) }; 20];
+// 12 hits, 13 misses, 14 disk loads done, 15 net loads done, 16 visible images waiting, 17 loads held, 18 queued, 19 in flight
+// 5 res count before flush, 6 res bytes before, 7 count after, 8 bytes after, 9 image cache records, 10 purgeable after, 11 limit
+// 0 prepare us, 1 paint us, 2 images delivered, 3 layout us, 4 animators us, 5 unused
+
 static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// Pixels of the screen the app shows on, as the host last saw it; 0 = not known yet.
 static SCREEN_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

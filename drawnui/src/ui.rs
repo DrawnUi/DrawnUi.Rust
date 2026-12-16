@@ -348,6 +348,14 @@ pub enum SystemTheme {
     Dark,
 }
 
+/// The GPU warm-up of the first screen (`Ui::draw`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Warm {
+    Waiting,
+    Due,
+    Done,
+}
+
 pub struct Ui<S: 'static> {
     pub tree: Tree,
     pub state: S,
@@ -377,6 +385,8 @@ pub struct Ui<S: 'static> {
     font_urls: Vec<(String, String, i32, bool, bool)>,
     /// Registered fonts the host has not delivered yet. Nothing is laid out before they arrive.
     fonts_pending: usize,
+    /// The GPU warm-up of the first screen (see `draw`).
+    warm: Warm,
     scale: f32,
     fps: Fps,
     /// DrawnUI `Super.InsetsChanged`: the host reported another safe area.
@@ -588,6 +598,7 @@ impl<S: 'static> Ui<S> {
             state_dirty: true,
             font_urls: Vec::new(),
             fonts_pending: 0,
+            warm: Warm::Waiting,
             scale: 1.0,
             fps: Fps::default(),
             insets_handler: None,
@@ -2637,10 +2648,12 @@ impl<S: 'static> Ui<S> {
             }
             self.state_dirty = true;
         }
+        let probe_a = crate::probe_ns();
         self.flush_input();
         if animators::tick(&mut self.tree, &mut self.state, time_ms, false) {
             self.state_dirty = true;
         }
+        crate::PROBE[4].store((crate::probe_ns() - probe_a) / 1000, std::sync::atomic::Ordering::Relaxed);
         self.report_popups_closed();
         if self.state_dirty {
             self.state_dirty = false;
@@ -2669,8 +2682,10 @@ impl<S: 'static> Ui<S> {
 
         let root = self.tree.root;
         if let Some(root) = root {
+            let probe_l = crate::probe_ns();
             layout::measure(&mut self.tree, &self.fonts, &self.state, root, content.width(), content.height(), scale);
             layout::arrange(&mut self.tree, &self.fonts, &self.state, root, content, scale);
+            crate::PROBE[3].store((crate::probe_ns() - probe_l) / 1000, std::sync::atomic::Ordering::Relaxed);
             self.layout_popups(content, scale);
             // A popup in a window of its own takes the keyboard once its window is shown: before,
             // it has no place on the screen, so no node to focus.
@@ -2694,9 +2709,29 @@ impl<S: 'static> Ui<S> {
     /// Draws a frame at `time_ms`: `prepare`, unless the host ran it for this time already, then
     /// the paint.
     pub fn draw(&mut self, canvas: &Canvas, gpu: &mut Gpu, width: f32, height: f32, scale: f32, time_ms: f64) {
+        let probe_t0 = crate::probe_ns();
         if self.prepared.is_none_or(|p| p.0 != time_ms) {
             self.prepare(width, height, scale, time_ms);
         }
+        crate::PROBE[0].store((crate::probe_ns() - probe_t0) / 1000, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut waiting = 0;
+            for node in self.tree.nodes.iter().flatten() {
+                if let Some(img) = node.kind.as_deref().and_then(crate::control::part::<crate::controls::image::SkiaImage>)
+                    && !img.resolved.is_empty()
+                    && img.image.is_none()
+                    && !self.tree.hidden(node.id)
+                {
+                    waiting += 1;
+                }
+            }
+            let (held, queued, flying) = self.tree.images.probe_state();
+            for (i, v) in [(16, waiting), (17, held as i64), (18, queued as i64), (19, flying as i64)] {
+                crate::PROBE[i].store(v, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let probe_t1 = crate::probe_ns();
+        let _probe = ProbePaint(probe_t1);
         let Some((_, content, started, laid_out)) = self.prepared.take() else { return };
         // Caches replaced during the previous frame: that frame was submitted, they can go now.
         self.tree.drops.clear();
@@ -2704,6 +2739,86 @@ impl<S: 'static> Ui<S> {
         if gpu.epoch() != self.tree.gpu_epoch {
             self.tree.gpu_epoch = gpu.epoch();
             paint::gpu_changed(&mut self.tree);
+        }
+        // GPU warm-up (games compile their shaders while loading): the screen at rest is drawn
+        // where it was recorded, and a shader draw (a gradient, an image) moved for the first time,
+        // by a scroll, needs another GPU program, which the driver compiles in that frame (Mali:
+        // 8 to 12 ms, a dropped frame on the first fling). Once, when the first screen settled, it
+        // is drawn moved by a pixel under this frame and submitted, so the programs exist before
+        // the first scroll; the frame drawn over it covers every pixel.
+        if self.warm == Warm::Due
+            && laid_out
+            && let Some(root) = self.tree.root
+        {
+            self.warm = Warm::Done;
+            // Controls shown but out of view with an image cache not made yet, under no cached
+            // ancestor: the rows a list bound ahead of its viewport, which a fling shows first.
+            let ahead: Vec<ControlId> = self
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .filter(|n| matches!(n.base.p.use_cache.resolved(), crate::types::CacheType::Image | crate::types::CacheType::ImageComposite))
+                .filter(|n| self.tree.render[n.id.index as usize].cache.is_none() && !n.base.rect.is_empty())
+                .filter(|n| !self.tree.hidden(n.id) && !self.tree.cached_above(n.id))
+                .map(|n| n.id)
+                .collect();
+            #[cfg(target_os = "android")]
+            {
+                let t = &self.tree;
+                let imgs: Vec<_> = t.nodes.iter().flatten().filter(|n| matches!(n.base.p.use_cache.resolved(), crate::types::CacheType::Image | crate::types::CacheType::ImageComposite)).collect();
+                let nocache = imgs.iter().filter(|n| t.render[n.id.index as usize].cache.is_none()).count();
+                let hidden = imgs.iter().filter(|n| t.render[n.id.index as usize].cache.is_none() && t.hidden(n.id)).count();
+                let above = imgs.iter().filter(|n| t.render[n.id.index as usize].cache.is_none() && !t.hidden(n.id) && t.cached_above(n.id)).count();
+                let empty = imgs.iter().filter(|n| n.base.rect.is_empty()).count();
+                let rects: Vec<String> = imgs.iter().filter(|n| t.render[n.id.index as usize].cache.is_none() && !t.hidden(n.id)).take(6).map(|n| format!("{:?}", n.base.rect)).collect();
+                crate::host_desktop::probe_log(&format!("WARMPASS ahead {} image_caches {} nocache {} hidden {} cached_above {} empty {} rects {:?}", ahead.len(), imgs.len(), nocache, hidden, above, empty, rects));
+            }
+            let Tree { nodes, render, drops, animators, bakes, .. } = &mut self.tree;
+            let image_blits = std::cell::Cell::new(0);
+            canvas.save();
+            canvas.translate((0.0, 1.0));
+            let mut cx = PaintCx {
+                canvas,
+                rect: content,
+                scale,
+                id: root,
+                fonts: &self.fonts,
+                nodes,
+                animators,
+                render,
+                drops,
+                gpu,
+                bakes,
+                offthread: false,
+                target: None,
+                playback_distorted: false,
+                image_blits: &image_blits,
+            };
+            paint::render(&mut cx, root);
+            canvas.restore();
+            // TEMP PROBE: the moved root under anti-aliased clip bands (debug.drawnui.warm 1)
+            let on = std::process::Command::new("getprop").arg("debug.drawnui.warm").output().ok().is_some_and(|o| o.stdout.starts_with(b"1"));
+            if on {
+                let t = crate::probe_ns();
+                let size = canvas.base_layer_size();
+                let (w, h) = (size.width as f32, size.height as f32);
+                for band in 0..4 {
+                    let (top, bottom) = (h * band as f32 / 4.0 + 0.5, h * (band + 1) as f32 / 4.0 + 0.5);
+                    cx.canvas.save();
+                    cx.canvas.clip_rect(skia_safe::Rect::new(0.5, top, w - 0.5, bottom), None, true);
+                    cx.canvas.translate((0.0, 1.0));
+                    (cx.rect, cx.id) = (content, root);
+                    paint::render(&mut cx, root);
+                    cx.canvas.restore();
+                }
+                #[cfg(target_os = "android")]
+                crate::host_desktop::probe_log(&format!("WARMBANDS took_us {}", (crate::probe_ns() - t) / 1000));
+            }
+            // Submitted now: the full clear below drops the draws queued before it.
+            if let Some(mut context) = canvas.direct_context() {
+                context.flush_and_submit();
+            }
         }
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
@@ -4501,7 +4616,13 @@ impl<S: 'static> App for Ui<S> {
             frame.host.popup_windows.extend(self.popup_window_requests(frame.scale));
         }
         frame.host.wake_ms = self.wake_at();
-        self.needs_frame()
+        let more = self.needs_frame();
+        // The first screen settled: one more frame, with the GPU warm-up (`draw`). GPU canvases only.
+        if !more && self.warm == Warm::Waiting && self.fonts_pending == 0 && self.tree.root.is_some() {
+            self.warm = if frame.gpu.backend().is_some() { Warm::Due } else { Warm::Done };
+            return self.warm == Warm::Due;
+        }
+        more
     }
 
     fn popup_window_placed(&mut self, id: u32, width: f32, height: f32, scale: f32, offset: Point) {
@@ -4819,5 +4940,13 @@ mod page_font_tests {
             assert_eq!(family.as_deref(), Some("Inter"));
             assert_eq!(ui.fonts.default_alias(), own.then_some("Default"), "own fonts: {own}");
         }
+    }
+}
+
+// TEMP PROBE
+struct ProbePaint(i64);
+impl Drop for ProbePaint {
+    fn drop(&mut self) {
+        crate::PROBE[1].store((crate::probe_ns() - self.0) / 1000, std::sync::atomic::Ordering::Relaxed);
     }
 }

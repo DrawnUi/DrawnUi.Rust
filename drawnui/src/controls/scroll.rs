@@ -1775,7 +1775,11 @@ impl Control for SkiaScroll {
         let (content, header, footer) = (child(self.slots.content), child(self.slots.header), child(self.slots.footer));
         let order = if self.p.header_behind { [header, content, footer] } else { [content, footer, header] };
         cx.canvas.save();
-        cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, true);
+        // TEMP PROBE: debug.drawnui.noclip 1 = no viewport clip
+        static NOCLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*NOCLIP.get_or_init(|| std::process::Command::new("getprop").arg("debug.drawnui.noclip").output().ok().is_some_and(|o| o.stdout.starts_with(b"1"))) {
+            cx.canvas.clip_rect(cx.rect, ClipOp::Intersect, !cx.canvas.local_to_device_as_3x3().rect_stays_rect());
+        }
         for child in order.into_iter().flatten() {
             cx.paint_child(child);
         }
