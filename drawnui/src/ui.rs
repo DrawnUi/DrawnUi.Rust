@@ -4088,8 +4088,8 @@ impl Cx<'_> {
     }
 
     /// The GPU API the canvas draws with now (DrawnUI `DrawnUiWindow.ActualBackend`): `Angle` or
-    /// `OpenGl` on Windows (ANGLE fell back), `Vulkan` or `OpenGl` on Android, `OpenGl` on Linux;
-    /// `Auto` where the platform has one API only (Metal on Apple platforms, WebGL2, CPU canvases).
+    /// `OpenGl` on Windows (ANGLE fell back), `Vulkan` or `OpenGl` on Android, `OpenGl` on Linux,
+    /// `Metal` on Apple platforms, `WebGl` in the browser, `Cpu` for raster canvases. Never `Auto`.
     pub fn actual_gpu_backend(&self) -> crate::GpuBackend {
         crate::actual_gpu_backend()
     }

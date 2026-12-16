@@ -84,6 +84,13 @@ pub enum GpuBackend {
     /// same as `Auto`. The environment variable `DRAWNUI_GL` (`angle` or `native`) overrides the
     /// choice, for comparisons.
     Angle,
+    /// Metal (Apple platforms). Reported by `Cx::actual_gpu_backend`; as a request, as `Auto`.
+    Metal,
+    /// WebGL2 (the browser). Reported by `Cx::actual_gpu_backend`; as a request, as `Auto`.
+    WebGl,
+    /// No GPU: a raster canvas (`RenderingModeType::Default`, no WebGL2, headless). Reported by
+    /// `Cx::actual_gpu_backend`; as a request, as `Auto`.
+    Cpu,
 }
 
 /// What a control keeps between frames instead of painting again (DrawnUI SkiaCacheType).

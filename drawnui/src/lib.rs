@@ -666,16 +666,18 @@ pub fn set_android_app(app: AndroidApp) {
     host_desktop::set_android_app(app);
 }
 
-/// The GPU API the host made (`Cx::actual_gpu_backend`); `Auto` where the platform has one only.
+/// The GPU API the host made (`Cx::actual_gpu_backend`); a raster canvas until a host makes one.
 static ACTUAL_GPU_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[allow(dead_code)]
 pub(crate) fn set_actual_gpu_backend(backend: GpuBackend) {
     let n = match backend {
-        GpuBackend::Auto => 0,
+        GpuBackend::Auto | GpuBackend::Cpu => 0,
         GpuBackend::OpenGl => 1,
         GpuBackend::Vulkan => 2,
         GpuBackend::Angle => 3,
+        GpuBackend::Metal => 4,
+        GpuBackend::WebGl => 5,
     };
     ACTUAL_GPU_BACKEND.store(n, std::sync::atomic::Ordering::Relaxed);
 }
@@ -685,7 +687,9 @@ pub(crate) fn actual_gpu_backend() -> GpuBackend {
         1 => GpuBackend::OpenGl,
         2 => GpuBackend::Vulkan,
         3 => GpuBackend::Angle,
-        _ => GpuBackend::Auto,
+        4 => GpuBackend::Metal,
+        5 => GpuBackend::WebGl,
+        _ => GpuBackend::Cpu,
     }
 }
 

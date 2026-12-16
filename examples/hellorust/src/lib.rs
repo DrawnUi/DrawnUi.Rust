@@ -182,6 +182,9 @@ fn configure(ui: Ui<App>) -> Ui<App> {
             true
         })
         .on_canvas_resized(|app: &mut App, size, cx| {
+            // The GPU API in use, once at startup (ANGLE or its native OpenGL fallback on Windows).
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| eprintln!("hellorust: GPU {:?}", cx.actual_gpu_backend()));
             app_menu::resized(app, cx, size.width);
             // The shell follows the safe area by itself; the FPS counter is the app's (zero
             // unless mobile_fullscreen: the root is inside the safe area already).

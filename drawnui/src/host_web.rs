@@ -137,6 +137,7 @@ pub extern "C" fn dui_attach(s: *mut WebState, width: i32, height: i32, scale: f
     let s = state(s);
     let gpu = if gl != 0 { skia::gpu::gl::Interface::new_native().and_then(Gpu::new_gl) } else { None };
     s.cpu = gpu.is_none().then(Vec::new);
+    crate::set_actual_gpu_backend(if gpu.is_some() { crate::GpuBackend::WebGl } else { crate::GpuBackend::Cpu });
     s.gpu = gpu.unwrap_or_else(Gpu::raster);
     (s.width, s.height, s.scale) = (width, height, scale);
     s.surface = surface(&mut s.gpu, s.cpu.is_some(), width, height);

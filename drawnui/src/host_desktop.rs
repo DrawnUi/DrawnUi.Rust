@@ -442,6 +442,9 @@ impl Desktop {
         #[cfg(target_os = "android")]
         let size = window.inner_size();
         let cpu = (app.rendering_mode() == RenderingModeType::Default).then(|| CpuFrames { gpu: Gpu::raster(), surface: None });
+        if cpu.is_some() {
+            crate::set_actual_gpu_backend(crate::GpuBackend::Cpu);
+        }
 
         let image_loads = ImageLoads::default();
         let mut desktop = Desktop {
@@ -4847,6 +4850,7 @@ mod metal {
             #[cfg(not(target_os = "ios"))]
             let _ = background;
             let device = MTLCreateSystemDefaultDevice().expect("no Metal device");
+            crate::set_actual_gpu_backend(crate::GpuBackend::Metal);
             let queue = device.newCommandQueue().expect("no Metal command queue");
             let layer = CAMetalLayer::new();
             layer.setDevice(Some(&device));
