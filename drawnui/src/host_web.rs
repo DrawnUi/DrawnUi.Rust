@@ -175,8 +175,12 @@ pub extern "C" fn dui_frame(s: *mut WebState, time_ms: f64) -> i32 {
         time_ms,
         host: &mut s.host,
     };
+    // TEMP PROBE (never commit): per-frame work, batched into one line per 90 frames.
+    let t0 = std::time::Instant::now();
     let more = s.app.frame(&mut frame);
+    let t1 = std::time::Instant::now();
     s.gpu.end_frame(&mut s.surface);
+    probe_frame(time_ms, (t1 - t0).as_micros() as u32, t1.elapsed().as_micros() as u32);
     // The 2D context takes unpremultiplied RGBA (what CanvasKit's software surface hands it too).
     if let Some(pixels) = &mut s.cpu {
         let (w, h) = (s.width.max(1), s.height.max(1));
@@ -666,4 +670,25 @@ pub extern "C" fn dui_asset(s: *mut WebState, id: u32, ptr: *mut u8, len: usize)
     // A null pointer reports a failed load.
     let bytes = if ptr.is_null() { Vec::new() } else { unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec() };
     state(s).app.asset(id, bytes);
+}
+
+// TEMP PROBE (never commit)
+thread_local! {
+    static PROBE_LINE: std::cell::RefCell<(u32, String)> = const { std::cell::RefCell::new((0, String::new())) };
+}
+fn probe_frame(time_ms: f64, frame_us: u32, flush_us: u32) {
+    let surfaces = crate::gpu::PROBE_SURFACES.with(|c| c.replace(0));
+    PROBE_LINE.with(|l| {
+        let (n, line) = &mut *l.borrow_mut();
+        if *n == 0 && line.is_empty() {
+            println!("WPA start");
+        }
+        *n += 1;
+        use std::fmt::Write;
+        let _ = write!(line, " {time_ms:.1}:{frame_us}:{flush_us}:{surfaces}");
+        if *n % 90 == 0 {
+            println!("WPA{line}");
+            line.clear();
+        }
+    });
 }

@@ -296,6 +296,8 @@ impl Gpu {
     }
 
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
+        // TEMP PROBE (never commit): cache surfaces asked for in this frame.
+        PROBE_SURFACES.with(|c| c.set(c.get() + 1));
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
             return surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None);
@@ -693,4 +695,9 @@ impl Gpu {
             ctx.release_resources_and_abandon();
         }
     }
+}
+
+// TEMP PROBE (never commit)
+thread_local! {
+    pub(crate) static PROBE_SURFACES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
