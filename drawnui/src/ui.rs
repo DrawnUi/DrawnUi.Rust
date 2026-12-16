@@ -2649,10 +2649,12 @@ impl<S: 'static> Ui<S> {
             }
             self.state_dirty = true;
         }
+        let probe_a = crate::probe_ns();
         self.flush_input();
         if animators::tick(&mut self.tree, &mut self.state, time_ms, false) {
             self.state_dirty = true;
         }
+        crate::PROBE[4].store((crate::probe_ns() - probe_a) / 1000, std::sync::atomic::Ordering::Relaxed);
         self.report_popups_closed();
         if self.state_dirty {
             self.state_dirty = false;
@@ -2681,8 +2683,10 @@ impl<S: 'static> Ui<S> {
 
         let root = self.tree.root;
         if let Some(root) = root {
+            let probe_l = crate::probe_ns();
             layout::measure(&mut self.tree, &self.fonts, &self.state, root, content.width(), content.height(), scale);
             layout::arrange(&mut self.tree, &self.fonts, &self.state, root, content, scale);
+            crate::PROBE[3].store((crate::probe_ns() - probe_l) / 1000, std::sync::atomic::Ordering::Relaxed);
             self.layout_popups(content, scale);
             // A popup in a window of its own takes the keyboard once its window is shown: before,
             // it has no place on the screen, so no node to focus.
@@ -2706,9 +2710,29 @@ impl<S: 'static> Ui<S> {
     /// Draws a frame at `time_ms`: `prepare`, unless the host ran it for this time already, then
     /// the paint.
     pub fn draw(&mut self, canvas: &Canvas, gpu: &mut Gpu, width: f32, height: f32, scale: f32, time_ms: f64) {
+        let probe_t0 = crate::probe_ns();
         if self.prepared.is_none_or(|p| p.0 != time_ms) {
             self.prepare(width, height, scale, time_ms);
         }
+        crate::PROBE[0].store((crate::probe_ns() - probe_t0) / 1000, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut waiting = 0;
+            for node in self.tree.nodes.iter().flatten() {
+                if let Some(img) = node.kind.as_deref().and_then(crate::control::part::<crate::controls::image::SkiaImage>)
+                    && !img.resolved.is_empty()
+                    && img.image.is_none()
+                    && !self.tree.hidden(node.id)
+                {
+                    waiting += 1;
+                }
+            }
+            let (held, queued, flying) = self.tree.images.probe_state();
+            for (i, v) in [(16, waiting), (17, held as i64), (18, queued as i64), (19, flying as i64)] {
+                crate::PROBE[i].store(v, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let probe_t1 = crate::probe_ns();
+        let _probe = ProbePaint(probe_t1);
         let Some((_, content, started, laid_out)) = self.prepared.take() else { return };
         // Caches replaced during the previous frame: that frame was submitted, they can go now.
         self.tree.drops.clear();
@@ -4878,5 +4902,13 @@ mod page_font_tests {
             assert_eq!(family.as_deref(), Some("Inter"));
             assert_eq!(ui.fonts.default_alias(), own.then_some("Default"), "own fonts: {own}");
         }
+    }
+}
+
+// TEMP PROBE
+struct ProbePaint(i64);
+impl Drop for ProbePaint {
+    fn drop(&mut self) {
+        crate::PROBE[1].store((crate::probe_ns() - self.0) / 1000, std::sync::atomic::Ordering::Relaxed);
     }
 }
