@@ -501,6 +501,23 @@ impl Gpu {
         self.apply_cache_budget();
         let tracked = self.tracked.take();
         let Some(ctx) = &mut self.ctx else { return false };
+        {
+            let u = ctx.resource_cache_usage();
+            crate::PROBE[5].store(u.resource_count as i64, Ordering::Relaxed);
+            crate::PROBE[6].store(u.resource_bytes as i64, Ordering::Relaxed);
+        }
+        struct After<'a>(&'a mut DirectContext);
+        impl Drop for After<'_> {
+            fn drop(&mut self) {
+                let u = self.0.resource_cache_usage();
+                crate::PROBE[7].store(u.resource_count as i64, Ordering::Relaxed);
+                crate::PROBE[8].store(u.resource_bytes as i64, Ordering::Relaxed);
+                crate::PROBE[10].store(self.0.resource_cache_purgeable_bytes() as i64, Ordering::Relaxed);
+                crate::PROBE[11].store(self.0.resource_cache_limit() as i64, Ordering::Relaxed);
+            }
+        }
+        let after = After(ctx);
+        let ctx = &mut *after.0;
         let mut signal = [unsafe { gpu::backend_semaphores::make_vk(semaphore as gpu::vk::Semaphore) }];
         let info = flush_info(tracked, Some(&mut signal));
         let submitted = ctx.flush_surface_with_access(surface, surfaces::BackendSurfaceAccess::Present, &info);

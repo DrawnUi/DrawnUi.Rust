@@ -336,6 +336,11 @@ impl Images {
         (self.now_ms - bitmap.loaded_ms <= self.max_age.as_secs_f64() * 1000.0).then_some(&bitmap.image)
     }
 
+    // TEMP PROBE
+    pub(crate) fn probe_state(&self) -> (bool, usize, usize) {
+        (self.locked || !self.holds.is_empty(), self.queue.len(), self.flying.len())
+    }
+
     /// Bytes of decoded pixels the cache holds.
     pub fn memory_bytes(&self) -> usize {
         self.used
@@ -423,8 +428,10 @@ impl Images {
             (bitmap.image.clone(), bitmap.source_size)
         });
         if enough {
+            crate::PROBE[12].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return hit;
         }
+        crate::PROBE[13].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match &mut entry.loading {
             Some(loading) => {
                 // Its box grew while it waited: only the last one counts.
@@ -586,6 +593,7 @@ impl Images {
 /// a bigger one. A failure is not remembered: the waiting controls keep `has_error`, the next
 /// control asking starts a new load (as upstream).
 pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
+    crate::PROBE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let images = &mut tree.images;
     let Some(source) = images.flying.remove(&id) else { return };
     let Some(entry) = images.entries.get_mut(&source) else { return };
