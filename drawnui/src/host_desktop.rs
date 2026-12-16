@@ -323,12 +323,13 @@ pub fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>) {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
+        let app = make();
         #[cfg(not(target_os = "macos"))]
-        let (window, presenter) = Presenter::new(&event_loop, attributes);
+        let (window, presenter) = Presenter::new(&event_loop, attributes, app.gpu_backend());
         #[cfg(target_os = "macos")]
         #[allow(deprecated)]
         let (window, presenter) = Presenter::new(event_loop.create_window(attributes).expect("no window"), skia::Color::TRANSPARENT);
-        let mut desktop = Desktop::new(window, presenter, make(), event_loop.create_proxy());
+        let mut desktop = Desktop::new(window, presenter, app, event_loop.create_proxy());
         event_loop.run_app(&mut desktop).expect("event loop failed");
     }
 }
@@ -4408,7 +4409,34 @@ mod gl {
 
     impl Presenter {
         #[cfg(not(target_os = "android"))]
-        pub(super) fn new(event_loop: &EventLoop<Arrived>, attributes: WindowAttributes) -> (Window, Self) {
+        pub(super) fn new(event_loop: &EventLoop<Arrived>, attributes: WindowAttributes, backend: crate::GpuBackend) -> (Window, Self) {
+            #[cfg(target_os = "windows")]
+            if angle_wanted(backend) {
+                // EGL first: ANGLE's libEGL.dll next to the executable. Without it glutin falls
+                // back to WGL on the same window.
+                match DisplayBuilder::new()
+                    .with_preference(glutin_winit::ApiPreference::PreferEgl)
+                    .with_window_attributes(Some(attributes.clone()))
+                    .build(event_loop, ConfigTemplateBuilder::new().with_alpha_size(8).with_stencil_size(8), |configs| {
+                        configs.reduce(|best, c| if c.num_samples() < best.num_samples() { c } else { best }).unwrap()
+                    }) {
+                    Ok((Some(window), gl_config)) if is_egl(&gl_config) => {
+                        if angle_works(&gl_config, &window) {
+                            eprintln!("drawnui: OpenGL ES through ANGLE (Direct3D 11)");
+                            return Self::with(Some(window), gl_config);
+                        }
+                        eprintln!("drawnui: ANGLE made no OpenGL ES 3 context, native OpenGL instead");
+                    }
+                    Ok((Some(window), gl_config)) => {
+                        eprintln!("drawnui: ANGLE not loaded (libEGL.dll, libGLESv2.dll next to the executable), native OpenGL instead");
+                        return Self::with(Some(window), gl_config);
+                    }
+                    Ok((None, _)) => eprintln!("drawnui: ANGLE made no window, native OpenGL instead"),
+                    Err(e) => eprintln!("drawnui: ANGLE failed ({e}), native OpenGL instead"),
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = backend;
             let (window, gl_config) = display!(event_loop, attributes);
             Self::with(window, gl_config)
         }
@@ -4586,10 +4614,54 @@ mod gl {
         unsafe { gl_config.display().create_window_surface(gl_config, &surface_attributes).expect("no GL surface") }
     }
 
+    /// `GpuBackend::Angle`, or `DRAWNUI_GL=angle`; `DRAWNUI_GL=native` keeps native OpenGL.
+    #[cfg(target_os = "windows")]
+    fn angle_wanted(backend: crate::GpuBackend) -> bool {
+        match std::env::var("DRAWNUI_GL").map(|v| v.to_ascii_lowercase()).as_deref() {
+            Ok("angle") => true,
+            Ok("native" | "gl" | "opengl") => false,
+            _ => backend == crate::GpuBackend::Angle,
+        }
+    }
+
+    /// An EGL display: on Windows, ANGLE.
+    fn is_egl(gl_config: &GlConfigHandle) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+        if matches!(gl_config.display(), glutin::display::Display::Egl(_)) {
+            return cfg!(target_os = "windows");
+        }
+        let _ = gl_config;
+        false
+    }
+
+    /// ANGLE gives a GLES 3 context and a surface on the window (tried, then dropped).
+    #[cfg(target_os = "windows")]
+    fn angle_works(gl_config: &GlConfigHandle, window: &Window) -> bool {
+        let Ok(handle) = window.window_handle() else { return false };
+        let attributes = ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(Some(glutin::context::Version::new(3, 0)))).build(Some(handle.as_raw()));
+        let (width, height): (u32, u32) = window.inner_size().into();
+        let surface = SurfaceAttributesBuilder::<WindowSurface>::new().build(handle.as_raw(), NonZeroU32::new(width.max(1)).unwrap(), NonZeroU32::new(height.max(1)).unwrap());
+        // SAFETY: the window outlives both; they are dropped before returning.
+        unsafe {
+            let Ok(context) = gl_config.display().create_context(gl_config, &attributes) else { return false };
+            let Ok(surface) = gl_config.display().create_window_surface(gl_config, &surface) else { return false };
+            let ok = context.make_current(&surface).is_ok();
+            ok
+        }
+    }
+
     /// A GL context for the window. It asks to be told of a GPU reset (the context is then lost and
     /// made again, see `Desktop::recreate_gpu`); a driver without that gives a plain one, then GLES.
+    /// On ANGLE: GLES 3.
     fn gl_context_for(gl_config: &GlConfigHandle, raw_handle: raw_window_handle::RawWindowHandle) -> NotCurrentContext {
         let display = gl_config.display();
+        if is_egl(gl_config) {
+            let gles3 = ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(Some(glutin::context::Version::new(3, 0)))).build(Some(raw_handle));
+            // SAFETY: as below.
+            if let Ok(context) = unsafe { display.create_context(gl_config, &gles3) } {
+                return context;
+            }
+        }
         let robust = ContextAttributesBuilder::new().with_robustness(Robustness::RobustLoseContextOnReset).build(Some(raw_handle));
         let plain = ContextAttributesBuilder::new().build(Some(raw_handle));
         let gles = ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(None)).build(Some(raw_handle));
@@ -4682,10 +4754,11 @@ mod gl {
         let robust = ContextAttributesBuilder::new().with_sharing(share).with_robustness(Robustness::RobustLoseContextOnReset).build(None);
         let plain = ContextAttributesBuilder::new().with_sharing(share).build(None);
         let gles = ContextAttributesBuilder::new().with_sharing(share).with_context_api(ContextApi::Gles(None)).build(None);
+        let gles3 = ContextAttributesBuilder::new().with_sharing(share).with_context_api(ContextApi::Gles(Some(glutin::context::Version::new(3, 0)))).build(None);
         // SAFETY: no window behind the context; it lives on the worker's thread.
         let context = unsafe {
-            display
-                .create_context(gl_config, &robust)
+            (if is_egl(gl_config) { display.create_context(gl_config, &gles3) } else { Err(glutin::error::ErrorKind::NotSupported("").into()) })
+                .or_else(|_| display.create_context(gl_config, &robust))
                 .or_else(|_| display.create_context(gl_config, &plain))
                 .or_else(|_| display.create_context(gl_config, &gles))
         }

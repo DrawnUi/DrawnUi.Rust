@@ -10,7 +10,7 @@ readme = "../README.md"
 keywords = ["gui", "ui", "skia", "cross-platform", "mobile"]
 categories = ["gui", "rendering", "graphics", "wasm"]
 # The crate is its code and the browser page script; tests and examples read files of the repository.
-include = ["Cargo.toml", "src/**", "web/**"]
+include = ["Cargo.toml", "build.rs", "src/**", "web/**", "angle/**"]
 
 [features]
 default = ["svg"]

@@ -742,7 +742,8 @@ impl<S: 'static> Ui<S> {
 
     /// The GPU API: Auto (the default) is Vulkan on Android with OpenGL ES where Vulkan cannot
     /// be made, the platform's own elsewhere. On Android the system property `debug.drawnui.gpu`
-    /// (`gl` or `vulkan`, `adb shell setprop`) overrides it, for tests and benchmarks.
+    /// (`gl` or `vulkan`, `adb shell setprop`) overrides it, for tests and benchmarks; on Windows
+    /// the environment variable `DRAWNUI_GL` (`angle` or `native`).
     pub fn gpu_backend(mut self, backend: GpuBackend) -> Self {
         self.gpu_backend = backend;
         self

@@ -78,6 +78,10 @@ pub enum GpuBackend {
     OpenGl,
     /// Vulkan where the platform has it (Android), else as `Auto`.
     Vulkan,
+    /// Windows x64: OpenGL ES through ANGLE on Direct3D 11 (the crate puts its DLLs next to the
+    /// executable), native OpenGL when ANGLE cannot be loaded; elsewhere as `Auto`. The environment
+    /// variable `DRAWNUI_GL` (`angle` or `native`) overrides the choice, for comparisons.
+    Angle,
 }
 
 /// What a control keeps between frames instead of painting again (DrawnUI SkiaCacheType).
