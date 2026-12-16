@@ -21,7 +21,8 @@ uniform highp int u_pick;
 uniform highp mat4 u_field_one;
 #define u_field (u_instanced ? mat4(u_field_one[0], u_field_one[1], u_field_one[2], vec4(a_i_field, 1.0)) : u_field_one)
 #else
-uniform highp mat4 u_field;
+uniform highp mat4 u_field_one;
+#define u_field u_field_one
 #endif
 // Motion blur: the frame before's camera times the node's matrix then (skinned meshes: its camera).
 uniform highp mat4 u_before;

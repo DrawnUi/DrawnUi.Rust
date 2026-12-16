@@ -2190,14 +2190,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
         let version = if es { "#version 300 es" } else { "#version 330" };
-        // Without it the field matrix keeps the name the program's uniforms look up.
-        let copies = if instancing { "#define DUI_INSTANCING\n" } else { "#define u_field u_field_one\n" };
+        let copies = if instancing { "#define DUI_INSTANCING\n" } else { "" };
         source.replacen("#version 300 es", &format!("{version}\n{copies}#define DUI_MAX_JOINTS {}", max_joints()), 1).into()
     }
 
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
     fn compile(kind: u32, source: &str) -> u32 {
-        let source = self::source(source, true);
+        // Slot programs arrive already prepared (`slot_sources`), with or without the per-copy inputs.
+        let source = if source.contains("#define DUI_MAX_JOINTS") { source.into() } else { self::source(source, true) };
         // SAFETY: GL calls on the current context, with valid pointers.
         unsafe {
             let s = glCreateShader(kind);

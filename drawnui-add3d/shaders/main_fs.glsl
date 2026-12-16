@@ -41,7 +41,8 @@ uniform vec4 u_outline_color;
 uniform highp mat4 u_field_one;
 #define u_field (u_instanced ? mat4(u_field_one[0], u_field_one[1], u_field_one[2], vec4(v_ifield, 1.0)) : u_field_one)
 #else
-uniform highp mat4 u_field;
+uniform highp mat4 u_field_one;
+#define u_field u_field_one
 #endif
 uniform highp int u_pick;
 uniform float u_pick_id;
