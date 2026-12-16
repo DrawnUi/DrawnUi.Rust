@@ -4087,6 +4087,13 @@ impl Cx<'_> {
         self.tree.canvas_size
     }
 
+    /// The GPU API the canvas draws with now (DrawnUI `DrawnUiWindow.ActualBackend`): `Angle` or
+    /// `OpenGl` on Windows (ANGLE fell back), `Vulkan` or `OpenGl` on Android, `OpenGl` on Linux;
+    /// `Auto` where the platform has one API only (Metal on Apple platforms, WebGL2, CPU canvases).
+    pub fn actual_gpu_backend(&self) -> crate::GpuBackend {
+        crate::actual_gpu_backend()
+    }
+
     /// The safe area the platform reported, points (DrawnUI `Super.Screen` Top/Bottom/Left/
     /// RightInset; React Super.Insets: the browser's `env(safe-area-inset-*)`); zero on the
     /// desktop. Reported in both `Ui::mobile_fullscreen` modes.

@@ -666,6 +666,29 @@ pub fn set_android_app(app: AndroidApp) {
     host_desktop::set_android_app(app);
 }
 
+/// The GPU API the host made (`Cx::actual_gpu_backend`); `Auto` where the platform has one only.
+static ACTUAL_GPU_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn set_actual_gpu_backend(backend: GpuBackend) {
+    let n = match backend {
+        GpuBackend::Auto => 0,
+        GpuBackend::OpenGl => 1,
+        GpuBackend::Vulkan => 2,
+        GpuBackend::Angle => 3,
+    };
+    ACTUAL_GPU_BACKEND.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn actual_gpu_backend() -> GpuBackend {
+    match ACTUAL_GPU_BACKEND.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => GpuBackend::OpenGl,
+        2 => GpuBackend::Vulkan,
+        3 => GpuBackend::Angle,
+        _ => GpuBackend::Auto,
+    }
+}
+
 pub fn run(title: &str, make: fn() -> Box<dyn App>) {
     run_sized(title, 1000.0, 700.0, make);
 }

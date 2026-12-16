@@ -3713,6 +3713,7 @@ mod android_gpu {
             match vulkan::Presenter::new(&window) {
                 Ok(presenter) => {
                     android::log(&format!("drawnui: Vulkan {}", presenter.describe()));
+                    crate::set_actual_gpu_backend(GpuBackend::Vulkan);
                     (window, Self::Vulkan(presenter))
                 }
                 Err(e) => {
@@ -4423,7 +4424,9 @@ mod gl {
                     Ok((Some(window), gl_config)) if is_egl(&gl_config) => {
                         if angle_works(&gl_config, &window) {
                             eprintln!("drawnui: OpenGL ES through ANGLE (Direct3D 11)");
-                            return Self::with(Some(window), gl_config);
+                            let made = Self::with(Some(window), gl_config);
+                            crate::set_actual_gpu_backend(crate::GpuBackend::Angle);
+                            return made;
                         }
                         eprintln!("drawnui: ANGLE made no OpenGL ES 3 context, native OpenGL instead");
                     }
@@ -4460,6 +4463,7 @@ mod gl {
         }
 
         fn with(window: Option<Window>, gl_config: GlConfigHandle) -> (Window, Self) {
+            crate::set_actual_gpu_backend(crate::GpuBackend::OpenGl);
             let window = window.expect("no window");
             let raw_handle = window.window_handle().expect("no window handle").as_raw();
             let context = gl_context_for(&gl_config, raw_handle);
@@ -4614,13 +4618,14 @@ mod gl {
         unsafe { gl_config.display().create_window_surface(gl_config, &surface_attributes).expect("no GL surface") }
     }
 
-    /// `GpuBackend::Angle`; `DRAWNUI_GL` (`angle` / `native`) overrides the app.
+    /// ANGLE unless the app asks for `GpuBackend::OpenGl`; `DRAWNUI_GL` (`angle` / `native`)
+    /// overrides the app.
     #[cfg(target_os = "windows")]
     fn angle_wanted(backend: crate::GpuBackend) -> bool {
         match std::env::var("DRAWNUI_GL").map(|v| v.to_ascii_lowercase()).as_deref() {
             Ok("angle") => true,
             Ok("native" | "gl" | "opengl") => false,
-            _ => backend == crate::GpuBackend::Angle,
+            _ => backend != crate::GpuBackend::OpenGl,
         }
     }
 

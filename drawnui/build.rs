@@ -1,5 +1,5 @@
 //! Windows (x64, ARM64, x86): puts ANGLE (libEGL.dll, libGLESv2.dll) next to the app's
-//! executable, for `GpuBackend::Angle` (native OpenGL is the default and the fallback).
+//! executable; Windows draws through it by default, native OpenGL is the fallback.
 //! Direct3D's shader compiler (d3dcompiler_47.dll) comes with Windows. License:
 //! angle/LICENSE.ANGLE.txt.
 //!
