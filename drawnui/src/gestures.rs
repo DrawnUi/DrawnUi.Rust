@@ -277,6 +277,16 @@ const VELOCITY_MIN_MS: f64 = 4.0;
 /// Moves closer than this came in one burst: they are one position, at the burst's first time.
 const BURST_MS: f64 = 1.0;
 
+/// When a pointer event happened, on the clock of `handled_ms` (the time the event loop got to it):
+/// `handled_ms` minus the event's age, `now_ns - event_ns` on the platform's monotonic clock. A busy
+/// frame holds moves back and hands them over in a burst; stamped with when they were handled, a
+/// fling's release velocity changes with the frame's cost. An age that is negative or above a
+/// second is not a time of this event: `handled_ms` then.
+pub(crate) fn event_time_ms(handled_ms: f64, now_ns: i64, event_ns: i64) -> f64 {
+    let age_ms = now_ns.saturating_sub(event_ns) as f64 / 1e6;
+    if event_ns > 0 && (0.0..=1000.0).contains(&age_ms) { handled_ms - age_ms } else { handled_ms }
+}
+
 /// The last positions of a press with their times. Measured only against the previous move,
 /// irregular delivery made the velocity worthless: WSLg hands the app moves in clumps (two 0.01 ms
 /// apart every 15 ms, then uneven gaps), which gave millions of px/s, a fling at the 3000 pt/s
@@ -605,6 +615,53 @@ mod tests {
         }
         let release = accumulator.final_velocity(time + 5.0, 0.0);
         assert!((release.y - 1000.0).abs() < 2.0, "{release:?}");
+    }
+
+    /// The release velocity of a drag whose moves the event loop handled late, in bursts behind
+    /// busy frames.
+    fn release_after_late_moves(stamp: impl Fn(f64, f64) -> f64) -> Point {
+        let (mut recognizer, mut accumulator) = (Recognizer::default(), VelocityAccumulator::default());
+        // A finger at 1 px per ms, a move every 10 ms. The loop handles them late: each move waits
+        // for the frame in progress, so they come out unevenly, some 2-4 ms apart.
+        let handled_late = [0.0, 3.0, 9.0, 2.0, 12.0, 4.0, 11.0, 3.0, 13.0, 2.0];
+        recognizer.feed(PointerKind::Down, MouseButton::Left, true, Point::default(), stamp(0.0, 0.0), 1.0);
+        let mut last = 0.0;
+        for (i, late) in handled_late.iter().enumerate() {
+            let happened = (i + 1) as f64 * 10.0;
+            let handled = (happened + late).max(last + 0.01);
+            last = handled;
+            let time = stamp(happened, handled);
+            if let [Some(gesture), _] = recognizer.feed(PointerKind::Move, MouseButton::Left, true, Point::new(0.0, happened as f32), time, 1.0) {
+                accumulator.capture(gesture.velocity, time);
+            }
+        }
+        accumulator.final_velocity(stamp(105.0, last + 1.0), 0.0)
+    }
+
+    /// Moves handled late but stamped with when they happened (the OS event time, through
+    /// `event_time_ms`) release at the finger's speed, as moves handled on time do; stamped with
+    /// when they were handled, the same drag releases at another speed.
+    #[test]
+    fn late_moves_stamped_with_their_event_time_release_as_on_time() {
+        let on_time = release_after_late_moves(|happened, _| happened);
+        let now_ns = 5_000_000_000_i64;
+        let event_stamped = release_after_late_moves(|happened, handled| {
+            // The platform's clock now, at `handled`; the event was stamped at `happened`.
+            let (handled_ns, event_ns) = (now_ns + (handled * 1e6) as i64, now_ns + (happened * 1e6) as i64);
+            event_time_ms(handled, handled_ns, event_ns)
+        });
+        let handled_stamped = release_after_late_moves(|_, handled| handled);
+        assert!((on_time.y - 1000.0).abs() < 1.0, "{on_time:?}");
+        assert!((event_stamped.y - on_time.y).abs() < 1.0, "{event_stamped:?} vs {on_time:?}");
+        assert!((handled_stamped.y - on_time.y).abs() > 50.0, "the test sees the burst: {handled_stamped:?}");
+    }
+
+    #[test]
+    fn an_event_time_from_another_clock_is_not_used() {
+        assert_eq!(event_time_ms(100.0, 10_000_000, 12_000_000), 100.0, "event after now");
+        assert_eq!(event_time_ms(100.0, 5_000_000_000, 1_000_000_000), 100.0, "4 s old");
+        assert_eq!(event_time_ms(100.0, 10_000_000, 0), 100.0, "no event time");
+        assert_eq!(event_time_ms(100.0, 10_000_000, 7_000_000), 97.0);
     }
 }
 

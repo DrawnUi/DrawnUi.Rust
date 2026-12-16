@@ -681,6 +681,7 @@ fn record(
         }
         CacheType::Image | CacheType::ImageDoubleBuffered => {
             let (w, h) = ((r.width().round() as i32).max(1), (r.height().round() as i32).max(1));
+            crate::PROBE[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut offscreen = cx.gpu.cache_surface(w, h)?;
             let canvas = offscreen.canvas();
             canvas.clear(Color::TRANSPARENT);

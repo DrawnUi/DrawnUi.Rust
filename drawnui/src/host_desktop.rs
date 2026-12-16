@@ -600,6 +600,7 @@ impl Desktop {
         // Android: the frame waits for the next vsync (Choreographer), as C# Super.Android does.
         #[cfg(target_os = "android")]
         {
+            android::log(&format!("PR at {} posted {} wanted {}", crate::probe_ns(), self.frame_posted, self.frame_wanted));
             self.frame_wanted = true;
             if !self.frame_posted && !self.suspended {
                 self.frame_posted = android::post_frame(&self.proxy);
@@ -822,7 +823,10 @@ pub(crate) fn load_image(path: &str, dropped: &dyn Fn() -> bool, decode: impl Fn
     #[cfg(feature = "http")]
     if web && let Some(bytes) = crate::image_disk_cache::load(path) {
         match decode(&bytes) {
-            Some(decoded) => return (Some(decoded), None),
+            Some(decoded) => {
+                crate::PROBE[14].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return (Some(decoded), None);
+            }
             None => crate::image_disk_cache::forget(path),
         }
     }
@@ -831,6 +835,7 @@ pub(crate) fn load_image(path: &str, dropped: &dyn Fn() -> bool, decode: impl Fn
         Ok(_) if dropped() => (None, None),
         Ok(bytes) => {
             let decoded = decode(&bytes);
+            crate::PROBE[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let save = (web && decoded.is_some()).then_some(bytes);
             (decoded, save)
         }
@@ -968,6 +973,11 @@ impl Desktop {
     }
 
     fn draw(&mut self) {
+        #[cfg(target_os = "android")]
+        let _trace = {
+            crate::trace_begin(c"dui draw");
+            TraceEnd
+        };
         // A tool asked for a frame while the window shows none: drawn off screen, not shown.
         #[cfg(feature = "designer")]
         if self.occluded && self.app.take_hidden_frame_request() {
@@ -1013,6 +1023,11 @@ impl Desktop {
         // one period), not with the time this frame happens to start: scheduling noise would be
         // movement jitter (C# Super.Android VsyncFrameTimeNanos).
         #[cfg(target_os = "android")]
+        let probe_vsync = self.vsync_ns.unwrap_or(0);
+        #[cfg(not(target_os = "android"))]
+        let probe_vsync = 0i64;
+        let probe_t0 = crate::probe_ns();
+        #[cfg(target_os = "android")]
         let time_ms = self.vsync_ns.take().map_or(time_ms, |ns| self.vsync.frame_ms(ns, time_ms));
         let (width, height, scale) = (size.width as f32, size.height as f32, self.window.scale_factor() as f32);
         let more = match &mut self.cpu {
@@ -1026,7 +1041,15 @@ impl Desktop {
                 more
             }
         };
+        #[cfg(target_os = "android")]
+        let probe_t1 = crate::probe_ns();
+        #[cfg(target_os = "android")]
+        crate::trace_begin(c"dui flush");
         self.presenter.end_frame(&mut self.gpu, &mut self.surface);
+        #[cfg(target_os = "android")]
+        crate::trace_end();
+        #[cfg(target_os = "android")]
+        let probe_t2 = crate::probe_ns();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.draw_popups(time_ms);
         // A new accessibility snapshot (built only while a screen reader is connected).
@@ -1049,7 +1072,25 @@ impl Desktop {
             self.redraw();
             return;
         }
+        #[cfg(target_os = "android")]
+        crate::trace_begin(c"dui present");
         self.presenter.present(&mut self.surface);
+        #[cfg(target_os = "android")]
+        crate::trace_end();
+        #[cfg(target_os = "android")]
+        {
+            let t3 = crate::probe_ns();
+            let p = |i: usize| crate::PROBE[i].load(std::sync::atomic::Ordering::Relaxed);
+            android::log(&format!(
+                "PF vsync {probe_vsync} start {probe_t0} frame_us {} prep_us {} anim_us {} layout_us {} paint_us {} flush_us {} present_us {} delivered {} more {more} res_before {} kb_before {} res_after {} kb_after {} records {} purgeable_kb {} limit_kb {} hits {} misses {} disk {} net {} waiting {} held {} queued {} flying {}",
+                (probe_t1 - probe_t0) / 1000, p(0), p(4), p(3), p(1), (probe_t2 - probe_t1) / 1000, (t3 - probe_t2) / 1000,
+                crate::PROBE[2].swap(0, std::sync::atomic::Ordering::Relaxed),
+                p(5), p(6) / 1024, p(7), p(8) / 1024, crate::PROBE[9].swap(0, std::sync::atomic::Ordering::Relaxed), p(10) / 1024, p(11) / 1024,
+                crate::PROBE[12].swap(0, std::sync::atomic::Ordering::Relaxed), crate::PROBE[13].swap(0, std::sync::atomic::Ordering::Relaxed),
+                crate::PROBE[14].swap(0, std::sync::atomic::Ordering::Relaxed), crate::PROBE[15].swap(0, std::sync::atomic::Ordering::Relaxed),
+                p(16), p(17), p(18), p(19)
+            ));
+        }
         self.deliver_assets();
         self.apply_input_requests();
         #[cfg(feature = "designer")]
@@ -1603,7 +1644,41 @@ mod android {
         fn AChoreographer_postFrameCallback(choreographer: *mut AChoreographer, callback: unsafe extern "C" fn(c_long, *mut c_void), data: *mut c_void);
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+
+    #[repr(C)]
+    struct DlInfo {
+        file: *const c_char,
+        base: *mut c_void,
+        symbol: *const c_char,
+        address: *mut c_void,
+    }
+
+    /// When the touch being handled happened (`crate::gestures::event_time_ms`), from the motion
+    /// event's time the DrawnUI winit fork exports (`winit_android_motion_event_time_ns`, the
+    /// `System.nanoTime()` base). Other winit builds have no such symbol: `handled_ms` then.
+    pub(super) fn touch_time_ms(handled_ms: f64) -> f64 {
+        type EventTime = extern "C" fn() -> i64;
+        static EVENT_TIME: OnceLock<Option<EventTime>> = OnceLock::new();
+        // SAFETY: this library's own file, opened again only to look a symbol up in it (no load);
+        // the symbol, when there, is the fork's `extern "C" fn() -> i64`.
+        let event_time = *EVENT_TIME.get_or_init(|| unsafe {
+            let mut info = DlInfo { file: std::ptr::null(), base: std::ptr::null_mut(), symbol: std::ptr::null(), address: std::ptr::null_mut() };
+            if dladdr(touch_time_ms as *const c_void, &mut info) == 0 || info.file.is_null() {
+                return None;
+            }
+            // RTLD_NOW | RTLD_NOLOAD: the library is loaded already.
+            let library = dlopen(info.file, 2 | 4);
+            let symbol = if library.is_null() { std::ptr::null_mut() } else { dlsym(library, c"winit_android_motion_event_time_ns".as_ptr()) };
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, EventTime>(symbol))
+        });
+        let Some(event_time) = event_time else { return handled_ms };
+        let mut now = Timespec { seconds: 0, nanoseconds: 0 };
+        // SAFETY: CLOCK_MONOTONIC (1), System.nanoTime()'s clock, into a local.
+        unsafe { clock_gettime(1, &mut now) };
+        crate::gestures::event_time_ms(handled_ms, now.seconds as i64 * 1_000_000_000 + now.nanoseconds as i64, event_time())
     }
 
     thread_local! {
@@ -1614,6 +1689,9 @@ mod android {
     }
 
     fn on_vsync(nanos: i64) {
+        crate::trace_begin(c"dui choreographer cb");
+        log(&format!("PV cb {nanos} at {}", crate::probe_ns()));
+        crate::trace_end();
         PROXY.with(|proxy| {
             if let Some(proxy) = proxy.get() {
                 let _ = proxy.send_event(super::Arrived::Vsync(nanos));
@@ -1654,6 +1732,14 @@ mod android {
     pub(super) fn post_frame(proxy: &EventLoopProxy<super::Arrived>) -> bool {
         static POST64: OnceLock<Option<Post64>> = OnceLock::new();
         // SAFETY: dlsym of a libandroid function of this signature (API 29+); absent before.
+        crate::trace_begin(c"dui post_frame");
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                crate::trace_end();
+            }
+        }
+        let _end = End;
         let post64 = *POST64.get_or_init(|| unsafe {
             let library = dlopen(c"libandroid.so".as_ptr(), 2);
             let symbol = if library.is_null() { std::ptr::null_mut() } else { dlsym(library, c"AChoreographer_postFrameCallback64".as_ptr()) };
@@ -2543,6 +2629,9 @@ impl ApplicationHandler<Arrived> for Desktop {
             // its callback chain: a frame that ends after the next vsync still draws at the one
             // after it. With no frame wanted the chain stops; this event never asks for one.
             Arrived::Vsync(ns) => {
+                android::log(&format!("PH vsync {ns} at {} wanted {} posted {}", crate::probe_ns(), self.frame_wanted, self.frame_posted));
+                crate::trace_begin(c"dui vsync event");
+                crate::trace_end();
                 self.frame_posted = false;
                 if !self.suspended && self.frame_wanted {
                     // Under `set_max_fps`: the vsyncs between two frames pass (a whole number of
@@ -2812,7 +2901,13 @@ impl ApplicationHandler<Arrived> for Desktop {
             // (`App::pointer_finger`).
             #[cfg(any(target_os = "ios", target_os = "android"))]
             WindowEvent::Touch(touch) => {
+                #[cfg(target_os = "android")]
+                android::log(&format!("PT {:?} at {} ev {} y {}", touch.phase, crate::probe_ns(), crate::probe_event_ns(), touch.location.y));
                 use winit::event::TouchPhase;
+                // On Android the time the touch happened, not when the loop got to it (fling velocity).
+                #[cfg(target_os = "android")]
+                let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, android::touch_time_ms(self.now_ms()));
+                #[cfg(not(target_os = "android"))]
                 let (x, y, now) = (touch.location.x as f32, touch.location.y as f32, self.now_ms());
                 let kind = match touch.phase {
                     TouchPhase::Started if self.touch.is_none() => {
@@ -5279,5 +5374,15 @@ mod image_source_tests {
         #[cfg(feature = "http")]
         assert!(web.is_err(), "no such host");
         assert!(read_image_source("no-such-file.png", &|| false).is_err());
+    }
+}
+
+// TEMP PROBE
+#[cfg(target_os = "android")]
+struct TraceEnd;
+#[cfg(target_os = "android")]
+impl Drop for TraceEnd {
+    fn drop(&mut self) {
+        crate::trace_end();
     }
 }
