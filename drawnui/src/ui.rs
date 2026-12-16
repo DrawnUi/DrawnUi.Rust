@@ -2758,6 +2758,13 @@ impl<S: 'static> Ui<S> {
         canvas.clear(self.background);
         let (Some(root), true) = (self.tree.root, laid_out) else { return };
         let full = content;
+        // Image caches of list rows (`paint::defer_record`): one a frame while the frame is in the
+        // first half of its time; any number under a synthetic clock.
+        let period = std::time::Duration::from_secs_f32(1.0 / crate::display_refresh_rate().max(1.0));
+        paint::allow_records(match self.tree.synthetic_clock {
+            true => u32::MAX,
+            false => u32::from(started.elapsed() < period / 2),
+        });
 
         let Tree { nodes, render, drops, animators, bakes, popups, .. } = &mut self.tree;
         let fonts = &self.fonts;
@@ -2786,6 +2793,10 @@ impl<S: 'static> Ui<S> {
                 (cx.id, cx.rect) = (p.root, p.rect);
                 paint::render(&mut cx, p.root);
             }
+        }
+        // List rows still painted live: the next frame records the next cache.
+        if paint::records_waiting() {
+            self.tree.needs_frame = true;
         }
         // Shader files and textures paint found missing are fetched; arrived ones reach their effects.
         crate::effects::after_paint(&mut self.tree);

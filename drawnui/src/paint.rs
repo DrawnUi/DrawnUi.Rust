@@ -386,6 +386,14 @@ fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
     let missing = if baked {
         double_buffered(cx, id, base, r, margin)
     } else {
+        if stale && defer_record(cx, id, base, cache_type, post) {
+            // Drawn live this frame; its cache comes in a later one (`defer_record`).
+            if let Some(old) = cx.render[slot].cache.take() {
+                cx.drops.push(old);
+            }
+            paint_content(cx, id, cx.canvas, rect);
+            return;
+        }
         if stale {
             record_stale(cx, id, base, cache_type, r, margin, offset);
         }
@@ -397,6 +405,45 @@ fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
         _ => r,
     };
     draw_cache(cx, id, base, rect, r, offset, post, missing);
+}
+
+/// Image caches of list rows the frame may still record (`allow_records`).
+static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// A list row was painted live while its image cache waits: another frame records it.
+static RECORDS_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many list rows may record their image cache in this frame: set by the frame before it
+/// paints, 0 when it has no time left.
+pub(crate) fn allow_records(count: u32) {
+    RECORDS.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether list rows were left without their image cache in the frame just painted.
+pub(crate) fn records_waiting() -> bool {
+    RECORDS_WAITING.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A list row (a recycled cell) whose image cache is missing or stale is painted live in the
+/// frame it comes on screen or gets another item, and records its cache from the next frame on,
+/// one row a frame while the frame has time (Flutter's raster cache waits for a picture to be
+/// drawn in a few frames). A row entering in a fling then costs a live paint in its first frame
+/// instead of an offscreen surface, its recording and its flush. Rows with post effects (which
+/// read the cache) record at once.
+fn defer_record(cx: &mut PaintCx, id: ControlId, base: &Base, cache_type: CacheType, post: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if cache_type != CacheType::Image || post || cx.offthread || cx.target.is_some() || base.context_index.is_none() {
+        return false;
+    }
+    let slot = &mut cx.render[id.index as usize];
+    let seen = slot.live_epoch == Some(base.content_epoch);
+    if seen && RECORDS.load(Relaxed) > 0 {
+        RECORDS.fetch_sub(1, Relaxed);
+        slot.live_epoch = None;
+        return false;
+    }
+    slot.live_epoch = Some(base.content_epoch);
+    RECORDS_WAITING.store(true, Relaxed);
+    true
 }
 
 /// A new cache for a stale one; a failed ImageDoubleBuffered record keeps the last one.
