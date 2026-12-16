@@ -1013,6 +1013,10 @@ pub(super) use metal::Target;
 /// programs leave the mirror's code out: its `discard`, even never reached, turns off the early
 /// depth test on many GPUs, and every hidden pixel of a crowd is then shaded in full.
 pub(super) const MIRROR_VARIANT: u8 = 0x80;
+/// The bit in `Slots`' shadow count of a GL program built without the per-copy inputs
+/// (`DUI_INSTANCING`), for surfaces drawn one at a time: ANGLE (D3D11) fetches every declared
+/// input for each vertex, even a disabled one, so a draw of one object paid for them per vertex.
+pub(super) const NOINST_VARIANT: u8 = 0x40;
 
 mod gl {
     use std::cell::RefCell;
@@ -2178,7 +2182,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// A shader in the context's language: WebGL2 and GL ES take the sources as they are, desktop
     /// GL takes them as GLSL 3.30 (the same language there).
-    fn source(source: &str) -> std::borrow::Cow<'_, str> {
+    fn source(source: &str, instancing: bool) -> std::borrow::Cow<'_, str> {
         // SAFETY: GL_VERSION is a NUL-terminated string the GL keeps.
         let es = unsafe {
             let version = glGetString(0x1F02);
@@ -2186,12 +2190,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
         let version = if es { "#version 300 es" } else { "#version 330" };
-        source.replacen("#version 300 es", &format!("{version}\n#define DUI_INSTANCING\n#define DUI_MAX_JOINTS {}", max_joints()), 1).into()
+        // Without it the field matrix keeps the name the program's uniforms look up.
+        let copies = if instancing { "#define DUI_INSTANCING\n" } else { "#define u_field u_field_one\n" };
+        source.replacen("#version 300 es", &format!("{version}\n{copies}#define DUI_MAX_JOINTS {}", max_joints()), 1).into()
     }
 
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
     fn compile(kind: u32, source: &str) -> u32 {
-        let source = self::source(source);
+        let source = self::source(source, true);
         // SAFETY: GL calls on the current context, with valid pointers.
         unsafe {
             let s = glCreateShader(kind);
@@ -2647,7 +2653,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn slot_sources(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let (vs, fs, decls) = slot_texts(slots);
         let fs = if slots.4 & super::MIRROR_VARIANT != 0 { fs } else { without_mirror(&fs) };
-        (source(&vs).into_owned(), source(&fs).into_owned(), decls)
+        let instancing = slots.4 & super::NOINST_VARIANT == 0;
+        (source(&vs, instancing).into_owned(), source(&fs, instancing).into_owned(), decls)
     }
 
 
@@ -2664,7 +2671,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let fs = match slots.4 & !super::MIRROR_VARIANT {
+        let fs = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT) {
             0 => fs,
             n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
         };
@@ -2851,6 +2858,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The program of these slots asked for: on the GL worker when there is one, else built now.
     fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) {
+        // Each program comes with its twin for surfaces drawn one at a time, built ahead with it.
+        if slots.4 & super::NOINST_VARIANT == 0 {
+            request_slots(gpu, context, &Slots(slots.0.clone(), slots.1, slots.2, slots.3, slots.4 | super::NOINST_VARIANT));
+        }
         if slots.is_empty() || context.slotted.contains_key(slots) || context.building.contains_key(slots) {
             return;
         }
@@ -3715,6 +3726,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             };
             let programs = programs_of(maps);
             let programs_mirror = if style.mirror.is_some() { programs_of(mirror_maps) } else { Vec::new() };
+            // Their twins without the per-copy inputs, for surfaces drawn one at a time.
+            let single = super::NOINST_VARIANT;
+            let base_one = (slotted(&shaders.slots.variant(false, maps | single)), slotted(&shaders.slots.variant(true, maps | single)));
+            let base_one_mirror = (slotted(&shaders.slots.variant(false, mirror_maps | single)), slotted(&shaders.slots.variant(true, mirror_maps | single)));
+            let programs_one = programs_of(maps | single);
+            let programs_one_mirror = if style.mirror.is_some() { programs_of(mirror_maps | single) } else { Vec::new() };
             // The mirror pass waits for its own programs (the plain ones have no fade and no cut).
             let mirror_ready = base_mirror.0.is_some() && (!any_skins || base_mirror.1.is_some()) && programs_mirror.iter().all(|p| p.0.is_some() && (!any_skins || p.1.is_some()));
             let starts = own.as_ref().map(|(_, s)| s);
@@ -3782,6 +3799,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // floor, the camera before mirrored too, the fade on.
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
                 let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else { (base, &programs) };
+                let (base_one, programs_one) = if mirror.is_some() { (base_one_mirror, &programs_one_mirror) } else { (base_one, &programs_one) };
                 let planes = super::frustum(vp);
                 let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
@@ -3906,6 +3924,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 if lead == Some(None) {
                                     continue;
                                 }
+                                // Drawn alone: its twin without the per-copy inputs, once built.
+                                let program = if lead.is_none() {
+                                    let (plain, skinned, _) = p.material.and_then(|m| programs_one.get(first + m)).copied().unwrap_or((base_one.0, base_one.1, 0.0));
+                                    if skin.is_some() && !p.joints.is_empty() { skinned } else { plain }.or(program)
+                                } else {
+                                    program
+                                };
                                 let id = program.map_or(context.program, |p| p.program);
                                 if current != Some(id) {
                                     current = Some(id);
