@@ -1262,6 +1262,8 @@ impl SkiaScroll {
         let released = if gesture.cancelled { Point::default() } else { speed };
         self.accumulator.clear();
         let velocity = released * self.p.change_velocity_scrolled;
+        #[cfg(target_os = "android")]
+        crate::probe_log(&format!("PV vy {} at {} tree_ms {}", velocity.y, crate::probe_ns(), cx.tree.time_ms));
 
         if !over.is_zero() {
             for (horizontal, over, velocity) in [(true, over.x, velocity.x), (false, over.y, velocity.y)] {

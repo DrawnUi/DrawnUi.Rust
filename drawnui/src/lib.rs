@@ -540,6 +540,48 @@ pub fn set_image_upload_budget_ms(ms: f32) {
 pub fn image_upload_budget_ms() -> f32 {
     IMAGE_UPLOAD_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
 }
+// TEMP PROBE (never commit): CLOCK_MONOTONIC ns and per-frame counters.
+#[cfg(target_os = "android")]
+pub(crate) fn probe_event_ns() -> i64 {
+    unsafe extern "C" {
+        fn winit_android_motion_event_time_ns() -> i64;
+    }
+    unsafe { winit_android_motion_event_time_ns() }
+}
+#[cfg(target_os = "android")]
+pub(crate) fn probe_log(text: &str) {
+    unsafe extern "C" {
+        fn __android_log_write(priority: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+    }
+    let text = std::ffi::CString::new(text).unwrap_or_default();
+    unsafe { __android_log_write(4, c"drawnui".as_ptr(), text.as_ptr()) };
+}
+pub(crate) fn probe_ns() -> i64 {
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, ts: *mut [i64; 2]) -> i32;
+    }
+    let mut ts = [0i64; 2];
+    unsafe { clock_gettime(1, &mut ts) };
+    ts[0] * 1_000_000_000 + ts[1]
+}
+#[cfg(target_os = "android")]
+pub(crate) fn trace_begin(name: &std::ffi::CStr) {
+    unsafe extern "C" {
+        fn ATrace_beginSection(name: *const std::ffi::c_char);
+    }
+    unsafe { ATrace_beginSection(name.as_ptr()) }
+}
+#[cfg(target_os = "android")]
+pub(crate) fn trace_end() {
+    unsafe extern "C" {
+        fn ATrace_endSection();
+    }
+    unsafe { ATrace_endSection() }
+}
+pub(crate) static PROBE: [std::sync::atomic::AtomicI64; 20] = [const { std::sync::atomic::AtomicI64::new(0) }; 20];
+// 12 hits, 13 misses, 14 disk loads done, 15 net loads done, 16 visible images waiting, 17 loads held, 18 queued, 19 in flight
+// 5 res count before flush, 6 res bytes before, 7 count after, 8 bytes after, 9 image cache records, 10 purgeable after, 11 limit
+// 0 prepare us, 1 paint us, 2 images delivered, 3 layout us, 4 animators us, 5 unused
 
 static GPU_RESOURCE_CACHE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// Pixels of the screen the app shows on, as the host last saw it; 0 = not known yet.
