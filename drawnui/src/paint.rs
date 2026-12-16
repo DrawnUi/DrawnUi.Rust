@@ -416,6 +416,22 @@ fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
     {
         stale = true;
     }
+    // DELAY PROBE (never commit): an Image cache is recorded only once its content stayed the same
+    // for 3 painted frames (Flutter raster cache threshold); live paint meanwhile.
+    if stale && cache_type == CacheType::Image {
+        let d = &mut cx.render[slot].delay;
+        if d.0 != base.content_epoch {
+            *d = (base.content_epoch, 0);
+        }
+        d.1 += 1;
+        if d.1 < 3 {
+            paint_content(cx, id, cx.canvas, rect);
+            if post {
+                effects::post_render(cx, id, base, rect, None);
+            }
+            return;
+        }
+    }
     let missing = if baked {
         double_buffered(cx, id, base, r, margin)
     } else {

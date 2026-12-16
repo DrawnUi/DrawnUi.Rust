@@ -228,6 +228,8 @@ pub(crate) struct RenderSlot {
     pub effects: Option<(u32, f32, Thickness)>,
     /// Shaders, paths and filters the control's paint reuses between frames.
     pub paints: Option<Box<PaintCache>>,
+    /// DELAY PROBE: content epoch an Image cache waits on, and the frames it was painted live.
+    pub delay: (u32, u32),
 }
 
 // ---------------------------------------------------------------- write access
