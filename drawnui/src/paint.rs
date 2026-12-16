@@ -298,7 +298,8 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
     }
 
     let mut saved = false;
-    if p.opacity < 1.0 {
+    // TEMP EXPERIMENT (never commit): DUI_NO_OPACITY_LAYER at build time skips opacity layers (measuring only).
+    if p.opacity < 1.0 && option_env!("DUI_NO_OPACITY_LAYER").is_none() {
         let mut layer = Paint::default();
         layer.set_alpha_f(p.opacity.clamp(0.0, 1.0));
         canvas.save_layer(&SaveLayerRec::default().paint(&layer));
@@ -356,7 +357,8 @@ pub(crate) fn allow_ahead(count: u32) {
 /// cacheExtent, RecyclerView prefetch). A row bound to another item since is made again.
 fn prepare_ahead(cx: &mut PaintCx, id: ControlId) {
     use std::sync::atomic::Ordering::Relaxed;
-    if cx.offthread || cx.target.is_some() {
+    // TEMP EXPERIMENT (never commit): DUI_NO_CACHE_AHEAD at build time turns caching ahead off.
+    if cx.offthread || cx.target.is_some() || option_env!("DUI_NO_CACHE_AHEAD").is_some() {
         return;
     }
     let node_of = |id: ControlId| cx.nodes.get(id.index as usize).and_then(|n| n.as_ref()).filter(|n| n.id == id);

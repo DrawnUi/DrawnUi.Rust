@@ -166,6 +166,7 @@ fn state<'a>(state: *mut WebState) -> &'a mut WebState {
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_frame(s: *mut WebState, time_ms: f64) -> i32 {
     let s = state(s);
+    let r0 = s.gpu.probe_resources();
     let mut frame = Frame {
         surface: &mut s.surface,
         gpu: &mut s.gpu,
@@ -175,8 +176,15 @@ pub extern "C" fn dui_frame(s: *mut WebState, time_ms: f64) -> i32 {
         time_ms,
         host: &mut s.host,
     };
+    let t0 = std::time::Instant::now();
     let more = s.app.frame(&mut frame);
+    let t1 = std::time::Instant::now();
     s.gpu.end_frame(&mut s.surface);
+    if option_env!("DUI_WPA").is_some() {
+        let r1 = s.gpu.probe_resources();
+        let sizes = crate::gpu::PROBE_SURFACES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        println!("WPA t {time_ms:.1} frame_us {} flush_us {} surfaces {} new_res {} bytes_kb {} purgeable_kb {} sizes {:?}", (t1 - t0).as_micros(), t1.elapsed().as_micros(), sizes.len(), r1.0 - r0.0, (r1.1 as i64 - r0.1 as i64) / 1024, r1.2 / 1024, sizes);
+    }
     // The 2D context takes unpremultiplied RGBA (what CanvasKit's software surface hands it too).
     if let Some(pixels) = &mut s.cpu {
         let (w, h) = (s.width.max(1), s.height.max(1));

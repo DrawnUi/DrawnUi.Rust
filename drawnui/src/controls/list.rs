@@ -482,7 +482,7 @@ impl Items {
     /// of its viewport and makes their caches before they show: DrawnUI UsePreparedViews, on for
     /// MeasureVisible lists.
     pub(crate) fn prepares_ahead(&self) -> bool {
-        self.list && !self.slotted && self.key.is_some_and(|k| k.2 == MeasuringStrategy::MeasureVisible)
+        option_env!("DUI_NO_AHEAD").is_none() && self.list && !self.slotted && self.key.is_some_and(|k| k.2 == MeasuringStrategy::MeasureVisible)
     }
 
     fn recycles(&self) -> bool {

@@ -296,6 +296,8 @@ impl Gpu {
     }
 
     pub(crate) fn cache_surface(&mut self, width: i32, height: i32) -> Option<Surface> {
+        // TEMP PROBE (never commit): cache surfaces asked for in this frame.
+        PROBE_SURFACES.with(|v| v.borrow_mut().push((width, height)));
         let max = self.ctx.as_mut().map_or(i32::MAX, |ctx| ctx.max_render_target_size());
         if width > max || height > max {
             return surfaces::raster(&ImageInfo::new_n32_premul((width, height), None), None, None);
@@ -340,6 +342,14 @@ impl Gpu {
                 ctx.submit(gpu::SubmitInfo::default());
             }
         }
+    }
+
+    /// TEMP PROBE (never commit): Skia's resource count and bytes, and the purgeable bytes.
+    pub(crate) fn probe_resources(&mut self) -> (i32, usize, usize) {
+        self.ctx.as_mut().map_or((0, 0, 0), |ctx| {
+            let usage = ctx.resource_cache_usage();
+            (usage.resource_count as i32, usage.resource_bytes, ctx.resource_cache_purgeable_bytes())
+        })
     }
 
     /// Changes when the context is recreated; caches made under an older epoch are dead.
@@ -693,4 +703,9 @@ impl Gpu {
             ctx.release_resources_and_abandon();
         }
     }
+}
+
+// TEMP PROBE (never commit)
+thread_local! {
+    pub(crate) static PROBE_SURFACES: std::cell::RefCell<Vec<(i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
