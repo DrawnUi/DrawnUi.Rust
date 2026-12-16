@@ -10,7 +10,7 @@ readme = "../README.md"
 keywords = ["gui", "ui", "skia", "cross-platform", "mobile"]
 categories = ["gui", "rendering", "graphics", "wasm"]
 # The crate is its code and the browser page script; tests and examples read files of the repository.
-include = ["Cargo.toml", "build.rs", "src/**", "web/**", "angle/**"]
+include = ["Cargo.toml", "build.rs", "src/**", "web/**", "angle/LICENSE.ANGLE.txt"]
 
 [features]
 default = ["svg"]
@@ -28,6 +28,10 @@ designer = []
 # `from_url`, an SVG, a Lottie) is downloaded on a thread of its own. The browser fetches them
 # with or without it.
 http = ["dep:ureq"]
+
+[build-dependencies]
+# build.rs checks the ANGLE download it puts next to Windows executables.
+sha2 = "0.10"
 
 [dependencies]
 skia-safe = { workspace = true }
