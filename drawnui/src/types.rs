@@ -70,9 +70,8 @@ pub enum GesturesMode {
 /// The GPU API the canvas draws with (DrawnUi.Rust; DrawnUI picks per platform itself).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GpuBackend {
-    /// Vulkan on Android, OpenGL ES where Vulkan cannot be made; on Windows OpenGL ES through
-    /// ANGLE (Direct3D 11), native OpenGL where ANGLE cannot be loaded; OpenGL on Linux, Metal on
-    /// Apple platforms, WebGL2 in the browser.
+    /// Vulkan on Android, OpenGL ES where Vulkan cannot be made; OpenGL on Windows and Linux,
+    /// Metal on Apple platforms, WebGL2 in the browser.
     #[default]
     Auto,
     /// OpenGL (ES on Android) where the platform has a choice: native OpenGL on Windows.
@@ -80,9 +79,8 @@ pub enum GpuBackend {
     /// Vulkan where the platform has it (Android), else as `Auto`.
     Vulkan,
     /// Windows: OpenGL ES through ANGLE on Direct3D 11 (the crate puts its DLLs next to the
-    /// executable), native OpenGL when ANGLE cannot be loaded; elsewhere as `Auto`. On Windows the
-    /// same as `Auto`. The environment variable `DRAWNUI_GL` (`angle` or `native`) overrides the
-    /// choice, for comparisons.
+    /// executable), native OpenGL when ANGLE cannot be loaded; elsewhere as `Auto`. The environment
+    /// variable `DRAWNUI_GL` (`angle` or `native`) overrides the choice, for comparisons.
     Angle,
 }
 

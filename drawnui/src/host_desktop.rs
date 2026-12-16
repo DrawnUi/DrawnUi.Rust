@@ -4614,14 +4614,13 @@ mod gl {
         unsafe { gl_config.display().create_window_surface(gl_config, &surface_attributes).expect("no GL surface") }
     }
 
-    /// ANGLE unless the app asks for `GpuBackend::OpenGl`; `DRAWNUI_GL` (`angle` / `native`)
-    /// overrides the app.
+    /// `GpuBackend::Angle`; `DRAWNUI_GL` (`angle` / `native`) overrides the app.
     #[cfg(target_os = "windows")]
     fn angle_wanted(backend: crate::GpuBackend) -> bool {
         match std::env::var("DRAWNUI_GL").map(|v| v.to_ascii_lowercase()).as_deref() {
             Ok("angle") => true,
             Ok("native" | "gl" | "opengl") => false,
-            _ => backend != crate::GpuBackend::OpenGl,
+            _ => backend == crate::GpuBackend::Angle,
         }
     }
 

@@ -1,5 +1,5 @@
 //! Windows (x64, ARM64, x86): puts ANGLE (libEGL.dll, libGLESv2.dll) next to the app's
-//! executable; the host draws through it by default and falls back to native OpenGL without it.
+//! executable, for `GpuBackend::Angle` (native OpenGL is the default and the fallback).
 //! Direct3D's shader compiler (d3dcompiler_47.dll) comes with Windows. License:
 //! angle/LICENSE.ANGLE.txt.
 //!
@@ -49,7 +49,8 @@ fn main() {
     // cargo: the executables are in <profile>, examples in <profile>/examples, tests in <profile>/deps.
     let Some(profile) = out.ancestors().find(|d| d.file_name().is_some_and(|n| n == "build")).and_then(|b| b.parent()) else { return };
     for dir in [profile.to_path_buf(), profile.join("examples"), profile.join("deps")] {
-        if !dir.is_dir() {
+        // On a clean target these folders come later in the same build: made now.
+        if std::fs::create_dir_all(&dir).is_err() {
             continue;
         }
         for file in ANGLE_FILES {
