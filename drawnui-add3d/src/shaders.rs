@@ -92,6 +92,8 @@ pub(super) struct ShaderState {
     /// they need (`Slots::variant`) are built ahead with the others.
     skinned: bool,
     shadow_maps: u8,
+    /// A mirror floor is drawn: its pass's programs are built ahead too.
+    mirror: bool,
     /// Objects with blob shadows: the variant reading no map is built too (`set_variants`).
     blobs: bool,
 }
@@ -109,6 +111,7 @@ impl Default for ShaderState {
             ready: Cell::new(false),
             skinned: false,
             shadow_maps: 0,
+            mirror: false,
             blobs: false,
         }
     }
@@ -130,9 +133,10 @@ impl ShaderState {
     /// (`render::shadow_maps`): the program variants they need are built ahead.
     /// With `blobs` (objects with blob shadows) both counts are built: the last light caster
     /// turning into a blob switches the surfaces to the program reading no map, never compiled then.
-    pub(super) fn set_variants(&mut self, skinned: bool, shadow_maps: u8, blobs: bool) {
-        if (skinned, shadow_maps, blobs) != (self.skinned, self.shadow_maps, self.blobs) {
-            (self.skinned, self.shadow_maps, self.blobs) = (skinned, shadow_maps, blobs);
+    /// With `mirror` (a mirror floor) the mirror pass's programs too.
+    pub(super) fn set_variants(&mut self, skinned: bool, shadow_maps: u8, blobs: bool, mirror: bool) {
+        if (skinned, shadow_maps, blobs, mirror) != (self.skinned, self.shadow_maps, self.blobs, self.mirror) {
+            (self.skinned, self.shadow_maps, self.blobs, self.mirror) = (skinned, shadow_maps, blobs, mirror);
             self.changed();
         }
     }
@@ -194,9 +198,11 @@ impl ShaderState {
         for (s, label) in std::iter::once((Slots::default(), None)).chain(all) {
             for &skinned in skins {
                 for maps in if self.blobs && self.shadow_maps > 0 { vec![self.shadow_maps, 0] } else { vec![self.shadow_maps] } {
-                    let v = s.variant(skinned, maps);
-                    if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
-                        variants.push((v, label.clone()));
+                    for maps in if self.mirror { vec![maps, maps | super::render::MIRROR_VARIANT] } else { vec![maps] } {
+                        let v = s.variant(skinned, maps);
+                        if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
+                            variants.push((v, label.clone()));
+                        }
                     }
                 }
             }

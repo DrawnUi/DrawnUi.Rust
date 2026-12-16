@@ -1009,6 +1009,11 @@ use metal::{draw as backend_draw, start_program as backend_start};
 pub(super) use metal::Target;
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+/// The bit of `Slots`' shadow count that asks for the mirror floor pass's program (GL). The other
+/// programs leave the mirror's code out: its `discard`, even never reached, turns off the early
+/// depth test on many GPUs, and every hidden pixel of a crowd is then shaded in full.
+pub(super) const MIRROR_VARIANT: u8 = 0x80;
+
 mod gl {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -2536,7 +2541,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
         // SAFETY: as `compile`; creating, compiling and linking change no binding.
         unsafe {
-            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, FS));
+            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(&shadow_taps(FS))));
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);
@@ -2549,7 +2554,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // SAFETY: as `compile`.
         unsafe {
             let (program, vs, fs) = STARTED.take().unwrap_or_else(|| {
-                let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, FS));
+                let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(&shadow_taps(FS))));
                 let program = glCreateProgram();
                 glAttachShader(program, vs);
                 glAttachShader(program, fs);
@@ -2641,7 +2646,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// they declare.
     fn slot_sources(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let (vs, fs, decls) = slot_texts(slots);
+        let fs = if slots.4 & super::MIRROR_VARIANT != 0 { fs } else { without_mirror(&fs) };
         (source(&vs).into_owned(), source(&fs).into_owned(), decls)
+    }
+
+
+    /// `fs` without the mirror floor's fade and cut (`main_fs.glsl`): for every pass but the mirror's.
+    fn without_mirror(fs: &str) -> String {
+        fs.replacen("if (u_mirror_fade.x > 0.0)", "if (false)", 1)
     }
 
     /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
@@ -2652,7 +2664,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let fs = match slots.4 {
+        let fs = match slots.4 & !super::MIRROR_VARIANT {
             0 => fs,
             n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
         };
@@ -3605,10 +3617,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let slots = style.shaders.slots;
             // Each program in the variants drawn: skinned meshes, the shadow maps read.
             let skins: &[bool] = if items.iter().any(|i| !i.scene.skins.is_empty()) { &[false, true] } else { &[false] };
+            let variants: &[u8] = if style.mirror.is_some() { &[maps, maps | super::MIRROR_VARIANT] } else { &[maps] };
             for &skinned in skins {
-                request_slots(gpu, context, &slots.variant(skinned, maps));
-                for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-                    request_slots(gpu, context, &key.variant(skinned, maps));
+                for &maps in variants {
+                    request_slots(gpu, context, &slots.variant(skinned, maps));
+                    for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
+                        request_slots(gpu, context, &key.variant(skinned, maps));
+                    }
                 }
             }
             for (_, image) in style.shaders.images {
@@ -3666,6 +3681,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let casters = style.shadows.as_ref().map_or(&[][..], |s| &s.casters[..]);
             let slotted = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok());
             let base = (slotted(&shaders.slots.variant(false, maps)), slotted(&shaders.slots.variant(true, maps)));
+            let mirror_maps = maps | super::MIRROR_VARIANT;
+            let base_mirror = (slotted(&shaders.slots.variant(false, mirror_maps)), slotted(&shaders.slots.variant(true, mirror_maps)));
             // Objects whose programs the worker is still building are left out until they are.
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
             let all_wait = building(&shaders.slots.variant(false, maps));
@@ -3687,13 +3704,19 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             // and its cut. Empty when every surface takes the control's program.
             // The skinned variant beside each: `None` where no object has skinned meshes.
             let any_skins = items.iter().any(|i| !i.scene.skins.is_empty());
-            let programs: Vec<(Option<&SlotProgram>, Option<&SlotProgram>, f32)> = own.as_ref().map_or_else(Vec::new, |(keys, _)| {
-                keys.iter()
-                    .map(|(k, cut)| {
-                        (slotted(&k.variant(false, maps)), if any_skins { slotted(&k.variant(true, maps)) } else { None }, *cut)
-                    })
-                    .collect()
-            });
+            let programs_of = |maps: u8| -> Vec<(Option<&SlotProgram>, Option<&SlotProgram>, f32)> {
+                own.as_ref().map_or_else(Vec::new, |(keys, _)| {
+                    keys.iter()
+                        .map(|(k, cut)| {
+                            (slotted(&k.variant(false, maps)), if any_skins { slotted(&k.variant(true, maps)) } else { None }, *cut)
+                        })
+                        .collect()
+                })
+            };
+            let programs = programs_of(maps);
+            let programs_mirror = if style.mirror.is_some() { programs_of(mirror_maps) } else { Vec::new() };
+            // The mirror pass waits for its own programs (the plain ones have no fade and no cut).
+            let mirror_ready = base_mirror.0.is_some() && (!any_skins || base_mirror.1.is_some()) && programs_mirror.iter().all(|p| p.0.is_some() && (!any_skins || p.1.is_some()));
             let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
             let slotted_draw = !shaders.slots.is_empty() || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| !k.is_empty()));
@@ -3758,6 +3781,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // `mirror`: the mirror floor's pass (`vp` already mirrored): the camera seen in the
                 // floor, the camera before mirrored too, the fade on.
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
+                let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else { (base, &programs) };
                 let planes = super::frustum(vp);
                 let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
@@ -3818,6 +3842,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 for &(outline_pass, pass_blend) in passes {
                     // The first surface of the pass puts its program in use.
                     let mut current = None::<u32>;
+                    // What the previous surface of this pass set, so a run of equal surfaces (a crowd of one
+                    // model) sends only what changes: the program's values while it stays in use, and the
+                    // context's bindings and fixed attributes.
+                    let mut seen = Seen::default();
                     let mut u = &context.uniforms;
                     // The many-lights values the program in use holds now.
                     let mut lights_set: Option<Rc<super::LightValues>> = None;
@@ -3885,12 +3913,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     use_program(program, u, outline_pass);
                                     node_set = false;
                                     lights_set = None;
+                                    seen = Seen::default();
                                 }
                                 // Many lights: this surface's own (the program's first ones were the control's).
                                 if let (true, Some(sp)) = (many && pick == 0, program) {
                                     let values = picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], scene.sphere(m, pi));
                                     if lights_set.as_ref().is_none_or(|v| !Rc::ptr_eq(v, &values)) {
                                         write_values(sp, &values.uniforms);
+                                        seen = Seen::default();
                                         if !values.shadow_light.is_empty() {
                                             glUniform1iv(u.shadow_light, values.shadow_light.len() as i32, values.shadow_light.as_ptr());
                                         }
@@ -3919,33 +3949,37 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                             None => vp * model,
                                         };
                                         glUniformMatrix4fv(u.before, 1, 0, before.to_cols_array().as_ptr());
-                                        glUniform1i(u.velocity, if pass_blend { 0 } else { second_out });
-                                    } else {
-                                        // Ambient occlusion alone: opaque surfaces write their depth.
-                                        glUniform1i(u.velocity, if pick == 0 && !pass_blend && second_out == super::DEPTH_OUT { second_out } else { 0 });
                                     }
-                                    if u.mouse >= 0 {
+                                    // Ambient occlusion alone: opaque surfaces write their depth.
+                                    let velocity = if motion && pick == 0 { if pass_blend { 0 } else { second_out } } else if pick == 0 && !pass_blend && second_out == super::DEPTH_OUT { second_out } else { 0 };
+                                    if seen.velocity != Some(velocity) { seen.velocity = Some(velocity); glUniform1i(u.velocity, velocity); }
+                                    if u.mouse >= 0 && seen.mouse != Some(item.mouse) {
+                                        seen.mouse = Some(item.mouse);
                                         glUniform4fv(u.mouse, 1, item.mouse.as_ptr());
                                     }
-                                    if u.field >= 0 {
+                                    if u.field >= 0 && seen.field != Some(item.field) {
+                                        seen.field = Some(item.field);
                                         glUniformMatrix4fv(u.field, 1, 0, item.field.to_cols_array().as_ptr());
                                     }
                                 }
                                 let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
-                                glUniform1f(u.rough, changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness)));
-                                glUniform1f(u.cut, cut);
+                                let rough = changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness));
+                                if seen.rough != Some(rough) { seen.rough = Some(rough); glUniform1f(u.rough, rough); }
+                                if seen.cut != Some(cut) { seen.cut = Some(cut); glUniform1f(u.cut, cut); }
                                 let texture = match changed.and_then(|c| c.image.as_ref()) {
                                     Some(image) => context.images.get(&(Rc::as_ptr(&image.0) as usize)).map(|e| &e.1),
                                     None => material.and_then(|m| m.texture).and_then(|t| gl.textures.get(t)),
                                 };
-                                if material.is_some_and(|m| m.double_sided) && !outline_pass { glDisable(CULL_FACE) } else { glEnable(CULL_FACE) }
-                                glUniform4fv(u.color, 1, color.as_ptr());
+                                let cull = !(material.is_some_and(|m| m.double_sided) && !outline_pass);
+                                if seen.cull != Some(cull) { seen.cull = Some(cull); if cull { glEnable(CULL_FACE) } else { glDisable(CULL_FACE) } }
+                                if seen.color != Some(color) { seen.color = Some(color); glUniform4fv(u.color, 1, color.as_ptr()); }
                                 if pick == 1 {
                                     ids.push((item.key, i, pi));
                                     glUniform1f(u.pick_id, ids.len() as f32);
                                 }
                                 if u.material >= 0 {
-                                    glUniform1i(u.material, p.material.map_or(-1, |m| m as i32));
+                                    let v = p.material.map_or(-1, |m| m as i32);
+                                    if seen.material != Some(v) { seen.material = Some(v); glUniform1i(u.material, v); }
                                 }
                                 if u.material_image >= 0 {
                                     // The material's base texture, else a 1 x 1 of its color (sRGB, as images are).
@@ -3955,19 +3989,27 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                             Some(image) => (image.0.1, image.0.2),
                                             None => material.and_then(|m| m.texture).and_then(|t| item.scene.images.get(t)).map_or((1, 1), |i| (i.1, i.2)),
                                         };
-                                        glUniform2f(u.material_image_resolution, size.0 as f32, size.1 as f32);
+                                        let size = (size.0 as f32, size.1 as f32);
+                                        if seen.image_size != Some(size) { seen.image_size = Some(size); glUniform2f(u.material_image_resolution, size.0, size.1); }
                                     }
-                                    glActiveTexture(TEXTURE0 + 2 + units);
-                                    bind_sampler(2 + units, context.child_sampler);
-                                    glBindTexture(TEXTURE_2D, own);
-                                    glActiveTexture(TEXTURE0);
+                                    if seen.own != Some(own) {
+                                        seen.own = Some(own);
+                                        glActiveTexture(TEXTURE0 + 2 + units);
+                                        bind_sampler(2 + units, context.child_sampler);
+                                        glBindTexture(TEXTURE_2D, own);
+                                        glActiveTexture(TEXTURE0);
+                                    }
                                 }
                                 let maps = material.map_or_else(Default::default, |m| m.maps);
-                                let map = |unit: u32, image: Option<usize>| -> i32 {
+                                let mut map = |unit: u32, image: Option<usize>| -> i32 {
                                     let t = image.and_then(|i| gl.textures.get(i)).copied();
-                                    if t.is_some() {
-                                        glActiveTexture(TEXTURE0 + MAP_UNIT + unit);
-                                        glBindTexture(TEXTURE_2D, t.unwrap_or(0));
+                                    if let Some(t) = t {
+                                        if seen.maps_bound[unit as usize] != Some(t) {
+                                            seen.maps_bound[unit as usize] = Some(t);
+                                            glActiveTexture(TEXTURE0 + MAP_UNIT + unit);
+                                            glBindTexture(TEXTURE_2D, t);
+                                            glActiveTexture(TEXTURE0);
+                                        }
                                     }
                                     (t.is_some() as i32) << unit
                                 };
@@ -3976,28 +4018,40 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 } else {
                                     0
                                 };
-                                glActiveTexture(TEXTURE0);
-                                glUniform1i(u.maps, on);
-                                glUniform1f(u.normal_scale, maps.normal.map_or(1.0, |n| n.1));
-                                glUniform1f(u.metal, maps.metallic);
-                                glUniform3fv(u.emissive, 1, maps.emissive.as_ptr());
-                                glUniform1f(u.occlusion_strength, maps.occlusion.map_or(1.0, |o| o.1));
-                                glUniform1i(u.textured, texture.is_some() as i32);
-                                glBindTexture(TEXTURE_2D, texture.copied().unwrap_or(0));
-                                glBindVertexArray(*vao);
+                                let values = (on, maps.normal.map_or(1.0, |n| n.1), maps.metallic, maps.emissive, maps.occlusion.map_or(1.0, |o| o.1), texture.is_some() as i32);
+                                if seen.values != Some(values) {
+                                    seen.values = Some(values);
+                                    glUniform1i(u.maps, values.0);
+                                    glUniform1f(u.normal_scale, values.1);
+                                    glUniform1f(u.metal, values.2);
+                                    glUniform3fv(u.emissive, 1, values.3.as_ptr());
+                                    glUniform1f(u.occlusion_strength, values.4);
+                                    glUniform1i(u.textured, values.5);
+                                }
+                                let tex0 = texture.copied().unwrap_or(0);
+                                if seen.tex0 != Some(tex0) { seen.tex0 = Some(tex0); glBindTexture(TEXTURE_2D, tex0); }
+                                let new_vao = seen.vao != Some(*vao);
+                                if new_vao { seen.vao = Some(*vao); glBindVertexArray(*vao); }
                                 let level = match lead {
                                     Some(Some((_, _, level))) => level,
                                     _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), pick == 3),
                                 };
                                 let (offset, count) = level_indices(scene, m, pi, prim_gl, level);
-                                if p.tangents.is_empty() {
+                                if p.tangents.is_empty() && !seen.no_tangents {
+                                    seen.no_tangents = true;
                                     glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
                                 }
                                 if p.joints.is_empty() {
-                                    glDisableVertexAttribArray(3);
-                                    glDisableVertexAttribArray(4);
-                                    glVertexAttrib4f(3, 0.0, 0.0, 0.0, 0.0);
-                                    glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
+                                    // Array state is the vertex array's own, the fixed values the context's.
+                                    if new_vao {
+                                        glDisableVertexAttribArray(3);
+                                        glDisableVertexAttribArray(4);
+                                    }
+                                    if !seen.no_joints {
+                                        seen.no_joints = true;
+                                        glVertexAttrib4f(3, 0.0, 0.0, 0.0, 0.0);
+                                        glVertexAttrib4f(4, 1.0, 0.0, 0.0, 0.0);
+                                    }
                                 }
                                 match lead {
                                     Some(Some((start, copies, _))) => {
@@ -4019,6 +4073,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                         }
                                         glBindBuffer(ARRAY_BUFFER, 0);
                                         glUniform1i(u.instanced, 0);
+                                        seen.vao = None;
                                     }
                                     _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, offset),
                                 }
@@ -4080,7 +4135,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 // The mirror floor first: the scene mirrored across the floor (its turn flips the
                 // triangles' winding), faded, over nothing; the camera above the floor sees it
                 // behind everything that stands on the floor.
-                let mirror = style.mirror.as_ref().and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
+                let mirror = style.mirror.as_ref().filter(|_| mirror_ready).and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
                 if let Some((m, vp)) = mirror {
                     glFrontFace(CW);
                     run(vp, 0, &mut Vec::new(), Some(m));
@@ -4671,4 +4726,26 @@ mod vk_tests {
         let m = translate_msl(super::gl::POST_VS, super::gl::POST_AO_FS).expect("checked");
         assert!(m.blocks[FS_BLOCK].get("u_inverse").is_some_and(|u| u.rows * u.columns == 16));
     }
+}
+
+
+/// What the previous surface of a pass set (see the pass loop): `None` = unknown, send it.
+#[derive(Default)]
+struct Seen {
+    rough: Option<f32>,
+    cut: Option<f32>,
+    cull: Option<bool>,
+    color: Option<[f32; 4]>,
+    material: Option<i32>,
+    image_size: Option<(f32, f32)>,
+    own: Option<u32>,
+    maps_bound: [Option<u32>; 4],
+    values: Option<(i32, f32, f32, [f32; 3], f32, i32)>,
+    tex0: Option<u32>,
+    vao: Option<u32>,
+    no_tangents: bool,
+    no_joints: bool,
+    velocity: Option<i32>,
+    mouse: Option<[f32; 4]>,
+    field: Option<Mat4>,
 }
