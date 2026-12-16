@@ -89,14 +89,15 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     orientation / set_orientation: ScrollOrientation = ScrollOrientation::Vertical, MEASURE;
     /// The content can be pulled past its edges and springs back.
     bounces / set_bounces: bool = true, NONE;
-    /// How fast a fling slows down: 0.1 and up, lower = longer.
-    friction_scrolled / set_friction_scrolled: f32 = 0.3, NONE;
+    /// How fast a fling slows down: 0.1 and up, lower = longer. 0.2 slows by 0.998 per millisecond,
+    /// a native iOS list's normal rate.
+    friction_scrolled / set_friction_scrolled: f32 = 0.2, NONE;
     /// Multiplies the release velocity of a fling.
     change_velocity_scrolled / set_change_velocity_scrolled: f32 = 1.33, NONE;
     /// Multiplies the distance a pan moves the content.
     change_distance_panned / set_change_distance_panned: f32 = 1.0, NONE;
-    /// Limit of the release velocity, points per second.
-    max_velocity / set_max_velocity: f32 = 3000.0, NONE;
+    /// Limit of the release velocity, points per second (8000: Android's limit for a fling).
+    max_velocity / set_max_velocity: f32 = 8000.0, NONE;
     /// Limit of the velocity a bounce starts with, points per second.
     max_bounce_velocity / set_max_bounce_velocity: f32 = 500.0, NONE;
     /// How far the content can be pulled past an edge: higher = further. It stretches over the

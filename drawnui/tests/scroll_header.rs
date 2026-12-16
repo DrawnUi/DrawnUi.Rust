@@ -1,6 +1,9 @@
 //! Header and Footer of SkiaScroll: in the flow, sticky, behind the content, with parallax. The
 //! expected pictures are read from the C# engine: a probe on DrawnUi.Net's headless host with the
 //! same scene, scanning one column of pixels after each scroll.
+//!
+//! The scrolls here keep the earlier fling values (friction 0.3, 3000 points per second): the
+//! positions were measured with them; the defaults have their own test (scroll_props).
 
 use drawnui::PointerKind;
 use drawnui::prelude::*;
@@ -27,7 +30,7 @@ fn scene(header: bool, footer: bool, setup: impl FnOnce(Build<SkiaScroll>) -> Bu
                 row.on_tapped(move |_me, app: &mut App, _cx| app.tapped.push(100 + i))
             })
             .collect();
-        let mut scroll = SkiaScroll::new().fill_x().height_request(400).margin((0, 50, 0, 0)).background_color(Color::WHITE);
+        let mut scroll = SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill_x().height_request(400).margin((0, 50, 0, 0)).background_color(Color::WHITE);
         if header {
             let red = SkiaShape::new().fill_x().height_request(70).background_color(Color::RED);
             scroll = scroll.header(red.on_tapped(|_me, app: &mut App, _cx| app.tapped.push(0)));
@@ -254,7 +257,7 @@ fn header_and_footer_take_taps_where_they_are_drawn_and_a_pan_on_them_scrolls() 
 fn a_horizontal_scroll_has_its_header_and_footer_on_the_horizontal_axis() {
     let ui = Ui::new(App::default(), |app: &mut App| {
         let cells: Vec<Build<SkiaShape>> = (0..10).map(|_| SkiaShape::new().width_request(100).fill_y().background_color(Color::BLUE)).collect();
-        SkiaScroll::new()
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0)
             .orientation(ScrollOrientation::Horizontal)
             .fill()
             .header_sticky(true)

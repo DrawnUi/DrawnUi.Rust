@@ -1,6 +1,9 @@
 //! SkiaCarousel with the numbers of a probe on the React engine (DrawnUi.React `dist` in node: its
 //! Canvas frame loop and pointer handling copied, the robot of `Headless`, 16 ms frames). Scene: a
 //! 400 x 300 canvas, a carousel 200 tall filling the width, four slides.
+//!
+//! The scrolls here keep the earlier fling values (friction 0.3, 3000 points per second): the
+//! positions were measured with them; the defaults have their own test (scroll_props).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -350,7 +353,7 @@ fn a_dynamic_size_follows_the_selected_slide() {
     let ui = Ui::new(App::default(), |app: &mut App| {
         let slides: Vec<Build<SkiaShape>> = [80.0, 160.0, 110.0].iter().map(|h| SkiaShape::new().height_request(*h).background_color(Color::RED)).collect();
         let carousel = SkiaCarousel::new().dynamic_size(true).bounces(true).children(slides).assign(&mut app.carousel);
-        SkiaScroll::new().fill().content(SkiaLayout::column().children((carousel,)))
+        SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().content(SkiaLayout::column().children((carousel,)))
     });
     let mut host = Headless::new(ui, 400, 300, 1.0);
     host.settle();
@@ -370,7 +373,7 @@ fn inside_a_scroll_the_carousel_takes_its_axis_and_leaves_the_other() {
         let ui = Ui::new(App::default(), |app: &mut App| {
             let carousel = SkiaCarousel::new().height_request(200).children(slides()).assign(&mut app.carousel);
             let below = SkiaShape::new().fill_x().height_request(1000);
-            SkiaScroll::new().fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((carousel, below)))
+            SkiaScroll::new().friction_scrolled(0.3).max_velocity(3000.0).fill().assign(&mut app.scroll).content(SkiaLayout::column().spacing(0).children((carousel, below)))
         });
         let mut host = Headless::new(ui, 400, 300, 1.0);
         host.frame_after(16.0);
