@@ -24,7 +24,7 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
         write(&kept, &built);
     }
     let template = strip(&std::fs::read_to_string(&kept).expect("index.template.html"));
-    let site = std::env::var("DRAWNUI_SITE_URL").ok().map(|s| format!("{}/", s.trim_end_matches('/')));
+    let site = std::env::var("DRAWNUI_SITE_URL").ok().filter(|s| !s.trim().is_empty()).map(|s| format!("{}/", s.trim_end_matches('/')));
     let (w, h) = (size.0.round() as i32, size.1.round() as i32);
 
     let (nodes, routes) = render(make, w, h, "");
