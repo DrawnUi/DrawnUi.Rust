@@ -12,6 +12,7 @@ use crate::{AccessibilityNode, App, Aria, Frame, Gpu, Host};
 
 const START: &str = "<!--dui-static-->";
 const END: &str = "<!--/dui-static-->";
+const SITEMAP_MARK: &str = "<!-- drawnui prerender -->";
 
 pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out: PathBuf) {
     crate::PRERENDER.set(true);
@@ -43,7 +44,9 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
     }
     if let Some(site) = &site {
         let urls: String = sitemap.iter().map(|p| format!("  <url><loc>{}</loc></url>\n", esc(&format!("{site}{p}")))).collect();
-        write(&out.join("sitemap.xml"), &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{urls}</urlset>\n"));
+        // A site's own sitemap stays; ours goes next to it for the site to list or merge.
+        let name = if out.join("sitemap.xml").is_file() && !std::fs::read_to_string(out.join("sitemap.xml")).unwrap_or_default().contains(SITEMAP_MARK) { "sitemap-pages.xml" } else { "sitemap.xml" };
+        write(&out.join(name), &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{SITEMAP_MARK}\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{urls}</urlset>\n"));
     }
     println!("drawnui prerender: {} pages in {}", routes.len() + 1, out.display());
 }
@@ -106,7 +109,9 @@ fn esc(s: &str) -> String {
 /// The page's HTML: the head gets title, description, canonical (and for a route page its base
 /// and route), the body starts with the content and links to every route.
 fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<&str>, site: Option<&str>) -> String {
-    let mut body = String::from("<div id=\"dui-static\" style=\"position:absolute;left:0;top:0;width:100%;z-index:-1\">\n<main>\n");
+    // A page with its own <main> (a site around the canvas) keeps it the only one.
+    let (open, close) = if template.contains("<main") { ("<div>", "</div>") } else { ("<main>", "</main>") };
+    let mut body = format!("<div id=\"dui-static\" style=\"position:absolute;left:0;top:0;width:100%;z-index:-1\">\n{open}\n");
     let mut heading = false;
     let mut last = "";
     let mut description = String::new();
@@ -136,7 +141,8 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
         body.push_str(&line);
         body.push('\n');
     }
-    body.push_str("</main>\n<nav>\n");
+    body.push_str(close);
+    body.push_str("\n<nav>\n");
     body.push_str(&format!("<a href=\"{prefix}\">Home</a>\n"));
     for (r, t) in routes {
         body.push_str(&format!("<a href=\"{prefix}{r}/\">{}</a>\n", esc(t)));
