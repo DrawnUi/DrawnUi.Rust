@@ -185,6 +185,38 @@ the visitor picks Save to Files or Save Image. A tap on a drawn button runs the 
 the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
 toast of your own after the share sheet: the sheet is the acknowledgement.
 
+## Search engines: a page per screen (static pre-render)
+
+A drawn app's text lives in the canvas, so crawlers see an empty page. The pre-render writes each
+screen's text as plain HTML that the browser shows behind the canvas until the app is up:
+
+- Run the app's DESKTOP build once after the web build, from the app's folder (assets load from
+  there), with `DRAWNUI_PRERENDER=<web output folder>` and optionally
+  `DRAWNUI_SITE_URL=https://your.site/`. Instead of opening a window it draws the app headless at its
+  `run_sized` size, once per `SkiaShell` route, and exits.
+- Output: `index.html` and `<page>/index.html` per route with the screen's whole text (headings,
+  paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
+  `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
+  and `robots.txt`. Each page is only its own screen's text (a few KB): first loads stay as fast.
+- Addresses and titles: `SkiaShell::page_meta([(route, address, search title), ...])`; route `""` is
+  the home page. Without it the address is made from the nav bar title ("Tooltips & Menus":
+  `tooltips-menus/`) and the title is the nav bar title, both followed by the app's title.
+- A visitor from a search result lands on that screen: the page loads the same wasm, the app starts
+  on its route, the static copy is removed at the first live accessibility snapshot, and the address
+  becomes the app's own `/#/route`. Nothing runs per frame for it.
+- **Crawlers must skip the wasm.** Rendering megabytes of wasm makes Google's renderer give up
+  ("Something went wrong", "URL is not available to Google"). The pre-render writes
+  `robots.txt` with `Disallow: /*.wasm` (and the sitemap line); crawlers then read the HTML text,
+  which is the whole page for them. A site that ships its own `robots.txt` must add that line itself:
+  the pre-render never replaces a site's own robots.txt or sitemap.xml (its list then goes to
+  `sitemap-pages.xml`).
+- Run it on every publish (the web build overwrites `index.html`); a second run on its own output
+  replaces the first one's content.
+- Limits: recycled lists hold only the rows on screen; routes that need arguments give a near-empty
+  page; an app whose web UI differs from its desktop UI gets the desktop's text.
+- Check after publishing: Search Console URL Inspection, "Test live URL" (the real Googlebot), and
+  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got).
+
 ## Hot reload in the browser (feature `hot-reload`)
 
 The app is built as an emscripten side module and swapped into the running engine (`dui_hot_swap`);
