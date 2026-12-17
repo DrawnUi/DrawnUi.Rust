@@ -1255,7 +1255,7 @@ fn dock_icon() {
 /// from the app's base folder (an app started from Explorer or a shortcut has another working
 /// folder), then the working folder (`cargo run` from the app's folder).
 #[cfg(not(target_os = "android"))]
-fn read_app_file(path: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_app_file(path: &str) -> std::io::Result<Vec<u8>> {
     let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(path)));
     match beside_exe {
         Some(file) if file.is_file() => std::fs::read(file),

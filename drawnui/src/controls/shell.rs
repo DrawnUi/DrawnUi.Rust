@@ -581,6 +581,11 @@ impl SkiaShell {
         self.selected
     }
 
+    /// Every registered route with its nav bar title.
+    pub(crate) fn route_titles(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.routes.iter().map(|(r, _)| (r.clone(), self.title(r)))
+    }
+
     fn title(&self, name: &str) -> String {
         self.titles.iter().find(|(r, _)| r == name).map_or(name, |(_, t)| t.as_str()).to_owned()
     }

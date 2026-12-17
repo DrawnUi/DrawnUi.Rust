@@ -3001,7 +3001,14 @@ impl<S: 'static> Ui<S> {
             let role = match &*p.accessibility_role {
                 "" => std::borrow::Cow::Borrowed(
                     kind.and_then(|k| type_role(&self.accessibility_roles, k).or_else(|| k.accessibility_role()))
-                        .unwrap_or(if is_modal { Aria::DIALOG } else { "" }),
+                        .unwrap_or(if is_modal {
+                            Aria::DIALOG
+                        } else if crate::PRERENDER.get() && kind.and_then(|k| k.accessibility_label()).is_some_and(|l| !l.trim().is_empty()) {
+                            // A static pre-render keeps every text, also those the app gave no role.
+                            Aria::TEXT
+                        } else {
+                            ""
+                        }),
                 ),
                 _ => p.accessibility_role.clone(),
             };
@@ -3011,7 +3018,7 @@ impl<S: 'static> Ui<S> {
             let children_look = inside_look || children_presentational(&role);
             if !role.is_empty() && role != Aria::PRESENTATION && !look {
                 let rect = matrix.map_rect(node.base.rect).0;
-                let outside = !popup && (rect.right < -width || rect.bottom < -height || rect.left > 2.0 * width || rect.top > 2.0 * height);
+                let outside = !popup && !crate::PRERENDER.get() && (rect.right < -width || rect.bottom < -height || rect.left > 2.0 * width || rect.top > 2.0 * height);
                 if rect.width() > 0.0 && rect.height() > 0.0 && !outside {
                     let label = match p.accessibility_label.as_str() {
                         "" => kind.and_then(|k| k.accessibility_label()).map(|l| l.into_owned()).unwrap_or_default(),
@@ -4292,6 +4299,12 @@ impl<S: 'static> App for Ui<S> {
 
     fn image(&mut self, id: u32, decoded: Option<Decoded>) {
         images::deliver(&mut self.tree, id, decoded);
+    }
+
+    fn page_routes(&self) -> Vec<(String, String)> {
+        let tree = &self.tree;
+        let shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
+        shells.flat_map(|s| s.route_titles()).collect()
     }
 
     fn asset(&mut self, id: u32, bytes: Vec<u8>) {

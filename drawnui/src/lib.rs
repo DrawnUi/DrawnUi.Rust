@@ -129,6 +129,13 @@ mod host_web;
 #[cfg(feature = "hot-reload")]
 #[doc(hidden)]
 pub mod hot;
+#[cfg(not(any(target_os = "emscripten", target_os = "android", target_os = "ios")))]
+mod prerender;
+thread_local! {
+    /// Set while a static pre-render runs: the accessibility snapshot keeps the whole page, not
+    /// only what is near the screen. Per thread: tests run side by side.
+    pub(crate) static PRERENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[cfg(feature = "designer")]
 pub mod designer;
 
@@ -484,6 +491,11 @@ pub trait App {
     fn wheel(&mut self, _x: f32, _y: f32, _delta: f32, _horizontal: bool, _time_ms: f64) -> bool {
         false
     }
+    /// The routes the app's shells can show, with their titles: the pages a static pre-render
+    /// writes (`DRAWNUI_PRERENDER`).
+    fn page_routes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// The bytes of a fetched asset; empty when it could not be loaded.
     fn asset(&mut self, _id: u32, _bytes: Vec<u8>) {}
     /// The picture of a `Host::fetch_image` request; `None` when it could not be loaded or decoded.
@@ -672,6 +684,11 @@ pub fn run(title: &str, make: fn() -> Box<dyn App>) {
 
 /// `run` with the desktop window's first size in points; the web canvas keeps the page's size.
 pub fn run_sized(title: &str, width: f64, height: f64, make: fn() -> Box<dyn App>) {
+    #[cfg(not(any(target_os = "emscripten", target_os = "android", target_os = "ios")))]
+    if let Some(out) = std::env::var_os("DRAWNUI_PRERENDER") {
+        prerender::run(title, (width, height), make, out.into());
+        return;
+    }
     #[cfg(not(target_os = "emscripten"))]
     host_desktop::run(title, (width, height), make);
     #[cfg(target_os = "emscripten")]
