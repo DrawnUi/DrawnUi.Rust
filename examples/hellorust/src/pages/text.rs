@@ -42,10 +42,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self {
-            tapped: "nothing yet".to_owned(),
-            link: "none".to_owned(),
-        }
+        Self { tapped: "nothing yet".to_owned(), link: "none".to_owned() }
     }
 }
 
@@ -255,21 +252,16 @@ pub fn build(_app: &mut App) -> Build<SkiaLayout> {
 
 /// A titled card, the React page's Card component: one bitmap each.
 fn card(title: &str, content: impl IntoChildren) -> Build<SkiaShape> {
-    SkiaShape::new()
-        .corner_radius(8)
-        .background_color(hex(0x2B3035))
-        .fill_x()
-        .use_cache(CacheType::Image)
-        .children(
-            SkiaStack::new().spacing(8).padding((16, 12)).children((
-                SkiaLabel::new(title)
-                    .font_size(12)
-                    .text_color(hex(0x6EA8FE))
-                    .font_attributes(FontAttributes::Bold)
-                    .text_transform(TextTransform::Uppercase),
-                content,
-            )),
-        )
+    SkiaShape::new().corner_radius(8).background_color(hex(0x2B3035)).fill_x().use_cache(CacheType::Image).children(
+        SkiaStack::new().spacing(8).padding((16, 12)).children((
+            SkiaLabel::new(title)
+                .font_size(12)
+                .text_color(hex(0x6EA8FE))
+                .font_attributes(FontAttributes::Bold)
+                .text_transform(TextTransform::Uppercase),
+            content,
+        )),
+    )
 }
 
 fn aligned(text: &str, alignment: TextAlignment) -> Build<SkiaLabel> {
@@ -295,20 +287,11 @@ fn boxed(text: &str, vertical: TextAlignment) -> Build<SkiaLabel> {
 
 /// The 32 pt bold text of the stroke / shadow card.
 fn big(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text)
-        .font_size(32)
-        .font_family("FontTextBold")
+    SkiaLabel::new(text).font_size(32).font_family("FontTextBold")
 }
 
 /// The time of day, UTC, as HH:MM:SS.
 fn clock() -> String {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format!(
-        "{:02}:{:02}:{:02} UTC",
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
-    )
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("{:02}:{:02}:{:02} UTC", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
 }

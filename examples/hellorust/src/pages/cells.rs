@@ -9,6 +9,7 @@ use crate::{App, hex};
 
 const STATUS_HEIGHT: i32 = 36;
 
+
 /// Huge data source: 100 000 items. Item `i` of the C# list is the number `i + 1`.
 const ITEMS: usize = 100_000;
 
@@ -32,10 +33,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
             .horizontal_options(LayoutOptions::Center)
             .margin((0, 10, 0, 0))
             .observe(|me, app: &App| {
-                let tapped = app
-                    .cells
-                    .last_tapped
-                    .map_or("-".to_owned(), |item| item.to_string());
+                let tapped = app.cells.last_tapped.map_or("-".to_owned(), |item| item.to_string());
                 me.set_text(format!("100 000 recycled cells · last tapped: {tapped}"));
             }),
         // Neither the scroll nor the list is cached: each cell is its own bitmap.
@@ -62,31 +60,11 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
             .horizontal_options(LayoutOptions::Center)
             .vertical_options(LayoutOptions::End)
             .children((
-                jump_button("HOME", |app, cx| {
-                    jump(app, cx, 0, RelativePositionType::Start)
-                }),
-                jump_button("BACKWARD", |app, cx| {
-                    jump(
-                        app,
-                        cx,
-                        first_visible(app, cx).saturating_sub(5),
-                        RelativePositionType::Start,
-                    )
-                }),
-                jump_button("MIDDLE", |app, cx| {
-                    jump(app, cx, ITEMS / 2, RelativePositionType::Start)
-                }),
-                jump_button("FORWARD", |app, cx| {
-                    jump(
-                        app,
-                        cx,
-                        first_visible(app, cx) + 5,
-                        RelativePositionType::Start,
-                    )
-                }),
-                jump_button("END", |app, cx| {
-                    jump(app, cx, ITEMS, RelativePositionType::End)
-                }),
+                jump_button("HOME", |app, cx| jump(app, cx, 0, RelativePositionType::Start)),
+                jump_button("BACKWARD", |app, cx| jump(app, cx, first_visible(app, cx).saturating_sub(5), RelativePositionType::Start)),
+                jump_button("MIDDLE", |app, cx| jump(app, cx, ITEMS / 2, RelativePositionType::Start)),
+                jump_button("FORWARD", |app, cx| jump(app, cx, first_visible(app, cx) + 5, RelativePositionType::Start)),
+                jump_button("END", |app, cx| jump(app, cx, ITEMS, RelativePositionType::End)),
             )),
         // The React page's debug line: the list's DebugString and the canvas frame time / FPS.
         SkiaLabel::new("")
@@ -104,10 +82,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 
 /// The debug line: the list's DebugString, the frame time and the frames per second.
 fn refresh(app: &mut App, cx: &mut Cx) {
-    let list = cx
-        .find::<SkiaLayout>(app.cells.feed)
-        .map(|feed| feed.debug_string())
-        .unwrap_or_default();
+    let list = cx.find::<SkiaLayout>(app.cells.feed).map(|feed| feed.debug_string()).unwrap_or_default();
     let stats = cx.frame_stats();
     app.cells.debug = format!("{list} · {:.1} ms · {} fps", stats.frame_time_ms, stats.fps);
 }
@@ -125,9 +100,7 @@ fn jump(app: &App, cx: &mut Cx, index: usize, position: RelativePositionType) {
 }
 
 fn first_visible(app: &App, cx: &Cx) -> usize {
-    cx.find::<SkiaLayout>(app.cells.feed)
-        .and_then(|feed| feed.visible_items())
-        .map_or(0, |rows| rows.0)
+    cx.find::<SkiaLayout>(app.cells.feed).and_then(|feed| feed.visible_items()).map_or(0, |rows| rows.0)
 }
 
 /// The labels of one cell that a bind writes.
@@ -166,29 +139,12 @@ fn contact_cell() -> (Build<SkiaLayout>, ContactHandles) {
                 .lock_ratio(1)
                 .vertical_options(LayoutOptions::Center)
                 .background_color(hex(0x1F2937))
-                .children(
-                    SkiaLabel::new("")
-                        .font_size(14)
-                        .text_color(hex(0x67E8F9))
-                        .center()
-                        .assign(&mut handles.initials),
-                ),
+                .children(SkiaLabel::new("").font_size(14).text_color(hex(0x67E8F9)).center().assign(&mut handles.initials)),
             // Avatar 42 + gap 12. The labels get the remaining width, so MaxLines can truncate.
-            SkiaStack::new()
-                .spacing(3)
-                .vertical_options(LayoutOptions::Center)
-                .margin((54, 0, 0, 0))
-                .children((
-                    SkiaLabel::new("")
-                        .font_size(15)
-                        .text_color(Color::WHITE)
-                        .assign(&mut handles.title),
-                    SkiaLabel::new("")
-                        .font_size(12)
-                        .text_color(hex(0x94A3B8))
-                        .max_lines(1)
-                        .assign(&mut handles.subtitle),
-                )),
+            SkiaStack::new().spacing(3).vertical_options(LayoutOptions::Center).margin((54, 0, 0, 0)).children((
+                SkiaLabel::new("").font_size(15).text_color(Color::WHITE).assign(&mut handles.title),
+                SkiaLabel::new("").font_size(12).text_color(hex(0x94A3B8)).max_lines(1).assign(&mut handles.subtitle),
+            )),
         ));
     (cell, handles)
 }
@@ -200,9 +156,5 @@ fn bind_contact(cell: &ContactHandles, _app: &App, index: usize, cx: &mut Cx) {
     }
     set_text(cx, cell.initials, (i % 100).to_string());
     set_text(cx, cell.title, format!("Contact {i}"));
-    set_text(
-        cx,
-        cell.subtitle,
-        format!("Recycled drawn cell #{i} — scroll me fast"),
-    );
+    set_text(cx, cell.subtitle, format!("Recycled drawn cell #{i} — scroll me fast"));
 }

@@ -24,10 +24,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self {
-            last: "interact with any control".to_owned(),
-            live: 0,
-        }
+        Self { last: "interact with any control".to_owned(), live: 0 }
     }
 }
 
@@ -76,16 +73,8 @@ fn card(title: &'static str, style: PrebuiltControlStyle, live: bool) -> Build<S
     // The group of the radio buttons is the card: the live one keeps its own name.
     let group = if live { "Live" } else { title };
     // Every control of the live card takes the picked style.
-    fn follow<T: Control>(
-        build: Build<T>,
-        live: bool,
-        set: fn(&mut Mut<'_, T>, PrebuiltControlStyle),
-    ) -> Build<T> {
-        if live {
-            build.observe(move |me, app: &App| set(me, STYLES[app.looks.live]))
-        } else {
-            build
-        }
+    fn follow<T: Control>(build: Build<T>, live: bool, set: fn(&mut Mut<'_, T>, PrebuiltControlStyle)) -> Build<T> {
+        if live { build.observe(move |me, app: &App| set(me, STYLES[app.looks.live])) } else { build }
     }
     // Written into "Last" as the React page's log.
     let log = move |app: &mut App, what: String| app.looks.last = format!("{title} {what}");
@@ -95,95 +84,70 @@ fn card(title: &'static str, style: PrebuiltControlStyle, live: bool) -> Build<S
         .padding((18, 14))
         .fill_x()
         .use_cache(CacheType::Image)
-        .children(
-            SkiaStack::new().spacing(14).fill_x().children((
+        .children(SkiaStack::new().spacing(14).fill_x().children((
+            follow(
+                SkiaLabel::new(title).font_size(16).font_attributes(FontAttributes::Bold).text_color(hex(0x111827)),
+                live,
+                |me, style| me.set_text(format!("Live — {}", name(style))),
+            ),
+            SkiaRow::new().spacing(16).fill_x().children((
                 follow(
-                    SkiaLabel::new(title)
-                        .font_size(16)
-                        .font_attributes(FontAttributes::Bold)
-                        .text_color(hex(0x111827)),
-                    live,
-                    |me, style| me.set_text(format!("Live — {}", name(style))),
-                ),
-                SkiaRow::new().spacing(16).fill_x().children((
-                    follow(
-                        SkiaSwitch::new()
-                            .control_style(style)
-                            .accessibility_label("Wi-Fi")
-                            .is_toggled(true)
-                            .vertical_options(LayoutOptions::Center)
-                            .on_toggled(move |_me, app: &mut App, _cx, on| {
-                                log(app, format!("switch: {on}"))
-                            }),
-                        live,
-                        |me, style| me.set_control_style(style),
-                    ),
-                    follow(
-                        SkiaCheckbox::new()
-                            .control_style(style)
-                            .accessibility_label("Remember me")
-                            .is_toggled(true)
-                            .vertical_options(LayoutOptions::Center)
-                            .on_toggled(move |_me, app: &mut App, _cx, on| {
-                                log(app, format!("checkbox: {on}"))
-                            }),
-                        live,
-                        |me, style| me.set_control_style(style),
-                    ),
-                    radio("One", group, style, true, live, log),
-                    radio("Two", group, style, false, live, log),
-                )),
-                follow(
-                    SkiaButton::new("Button")
+                    SkiaSwitch::new()
                         .control_style(style)
-                        .horizontal_options(LayoutOptions::Start)
-                        .on_tapped(move |_me, app: &mut App, _cx| {
-                            log(app, "button tapped".to_owned())
-                        }),
+                        .accessibility_label("Wi-Fi")
+                        .is_toggled(true)
+                        .vertical_options(LayoutOptions::Center)
+                        .on_toggled(move |_me, app: &mut App, _cx, on| log(app, format!("switch: {on}"))),
                     live,
                     |me, style| me.set_control_style(style),
                 ),
                 follow(
-                    SkiaProgress::new()
+                    SkiaCheckbox::new()
                         .control_style(style)
-                        .accessibility_label("Download")
-                        .value(65)
-                        .fill_x(),
+                        .accessibility_label("Remember me")
+                        .is_toggled(true)
+                        .vertical_options(LayoutOptions::Center)
+                        .on_toggled(move |_me, app: &mut App, _cx, on| log(app, format!("checkbox: {on}"))),
                     live,
                     |me, style| me.set_control_style(style),
                 ),
-                follow(
-                    SkiaSlider::new()
-                        .control_style(style)
-                        .accessibility_label("Volume")
-                        .end(65)
-                        .fill_x()
-                        .on_end_changed(move |_me, app: &mut App, _cx, value| {
-                            log(app, format!("slider: {value:.0}"))
-                        }),
-                    live,
-                    |me, style| me.set_control_style(style),
-                ),
-                // Range mode: two thumbs.
-                follow(
-                    SkiaSlider::new()
-                        .control_style(style)
-                        .accessibility_label("Price range")
-                        .enable_range(true)
-                        .start(20)
-                        .end(80)
-                        .fill_x()
-                        .on_start_changed(move |_me, app: &mut App, _cx, value| {
-                            log(app, format!("range start: {value:.0}"))
-                        })
-                        .on_end_changed(move |_me, app: &mut App, _cx, value| {
-                            log(app, format!("range end: {value:.0}"))
-                        }),
-                    live,
-                    |me, style| me.set_control_style(style),
-                ),
+                radio("One", group, style, true, live, log),
+                radio("Two", group, style, false, live, log),
             )),
-        )
+            follow(
+                SkiaButton::new("Button")
+                    .control_style(style)
+                    .horizontal_options(LayoutOptions::Start)
+                    .on_tapped(move |_me, app: &mut App, _cx| log(app, "button tapped".to_owned())),
+                live,
+                |me, style| me.set_control_style(style),
+            ),
+            follow(SkiaProgress::new().control_style(style).accessibility_label("Download").value(65).fill_x(), live, |me, style| me.set_control_style(style)),
+            follow(
+                SkiaSlider::new()
+                    .control_style(style)
+                    .accessibility_label("Volume")
+                    .end(65)
+                    .fill_x()
+                    .on_end_changed(move |_me, app: &mut App, _cx, value| log(app, format!("slider: {value:.0}"))),
+                live,
+                |me, style| me.set_control_style(style),
+            ),
+            // Range mode: two thumbs.
+            follow(
+                SkiaSlider::new()
+                    .control_style(style)
+                    .accessibility_label("Price range")
+                    .enable_range(true)
+                    .start(20)
+                    .end(80)
+                    .fill_x()
+                    .on_start_changed(move |_me, app: &mut App, _cx, value| log(app, format!("range start: {value:.0}")))
+                    .on_end_changed(move |_me, app: &mut App, _cx, value| log(app, format!("range end: {value:.0}"))),
+                live,
+                |me, style| me.set_control_style(style),
+            ),
+        )))
 }
 
 fn radio(
@@ -204,9 +168,5 @@ fn radio(
                 log(app, format!("radio: {text}"));
             }
         });
-    if live {
-        radio.observe(|me, app: &App| me.set_control_style(STYLES[app.looks.live]))
-    } else {
-        radio
-    }
+    if live { radio.observe(|me, app: &App| me.set_control_style(STYLES[app.looks.live])) } else { radio }
 }
