@@ -20,6 +20,13 @@ navigation, popup windows, settings that persist on desktop and web, tool screen
 editor, selectable text), an on-screen keyboard with a phone layout, sound through drawnui-audio, a
 web build with stamped file addresses and a CORS helper, and accessibility throughout.
 
+**Sound: always drawnui-audio.** Any sound an app plays (effects, voices, music, sound made in
+code) goes through the `drawnui-audio` crate, one code path on Windows, macOS, Linux, iOS, Android
+and the browser. Never write per-platform players (PlaySound, Android AAudio, Web Audio by hand, AVFoundation):
+one crate gives sound on every platform. Sound made in code:
+`Sample::from_frames(frames, Layout::Mono, rate)` and `audio.play(&sample, Note::default())`.
+Details: "Sound (the drawnui-audio add-on)" below.
+
 ## Add drawnui to a project
 
 The repository's `templates/app` is a complete starter (every file below, an icon, a web build
@@ -185,7 +192,7 @@ the visitor picks Save to Files or Save Image. A tap on a drawn button runs the 
 the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
 toast of your own after the share sheet: the sheet is the acknowledgement.
 
-## Search engines: a page per screen (static pre-render)
+## Search engines: a page per screen (static pre-render, drawnui 1.8.6+)
 
 A drawn app's text lives in the canvas, so crawlers see an empty page. The pre-render writes each
 screen's text as plain HTML that the browser shows behind the canvas until the app is up:
@@ -198,9 +205,25 @@ screen's text as plain HTML that the browser shows behind the canvas until the a
   paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
   `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
   and `robots.txt`. Each page is only its own screen's text (a few KB): first loads stay as fast.
-- Addresses and titles: `SkiaShell::page_meta([(route, address, search title), ...])`; route `""` is
-  the home page. Without it the address is made from the nav bar title ("Tooltips & Menus":
-  `tooltips-menus/`) and the title is the nav bar title, both followed by the app's title.
+- Address, title, description and link preview picture per screen:
+
+  ```rust
+  SkiaShell::new(/* ... */).page_meta([
+      ("", PageMeta::default().title("Cross-platform Rust GUI demo")),
+      ("pong", PageMeta::new("rust-pong-game")
+          .title("Pong game in Rust GUI")
+          .description("Pong written in Rust with DrawnUI, plays on desktop, phone and in the browser")
+          .image("assets/og/pong.jpg")),
+  ])
+  ```
+
+  Route `""` is the home page. Each part is optional: the address defaults to one made from the nav
+  bar title ("Tooltips & Menus": `tooltips-menus/`), the title to the nav bar title (both followed by
+  the app's title), the description to the screen's first long text (the home page keeps the site's
+  own), the picture to the page's own `og:image`. A relative picture becomes absolute with the site
+  URL (1200 x 630 suits every preview). Each page gets `og:title`, `og:description`, `og:url`,
+  `og:image` and the `twitter:` ones, replacing the site's copies, so a shared link to a screen shows
+  that screen's card.
 - A visitor from a search result lands on that screen: the page loads the same wasm, the app starts
   on its route, the static copy is removed at the first live accessibility snapshot, and the address
   becomes the app's own `/#/route`. Nothing runs per frame for it.
@@ -215,7 +238,9 @@ screen's text as plain HTML that the browser shows behind the canvas until the a
 - Limits: recycled lists hold only the rows on screen; routes that need arguments give a near-empty
   page; an app whose web UI differs from its desktop UI gets the desktop's text.
 - Check after publishing: Search Console URL Inspection, "Test live URL" (the real Googlebot), and
-  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got).
+  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got); a link
+  crawler such as xml-sitemaps.com started at the home page reaches every screen page; a share
+  preview checker such as opengraph.xyz shows each screen's card.
 
 ## Hot reload in the browser (feature `hot-reload`)
 
