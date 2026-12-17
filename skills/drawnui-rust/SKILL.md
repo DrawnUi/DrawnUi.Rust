@@ -2,8 +2,12 @@
 name: drawnui-rust
 description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via skia-safe) for Windows, macOS, Linux, iOS, Android and the browser (wasm) - adding drawnui to a project (crates.io, prebuilt Skia, the starter template), the browser build setup every app copies into its .cargo/config.toml (the 1 MB wasm stack and its overflow check, proving a wasm stack overflow, the web host page), the Linux build (clang 16+, X11 / Wayland), the Android app (GameActivity, Gradle, 16 KB pages, soft keyboard, TalkBack), iOS on Metal, transforms in 2D and 3D (rotation with perspective, depth, a card's back side, taps under 3D), popup windows (context menus and dropdowns past the window's edge), masonry feeds (SkiaMasonry, LoadMore), and sound with the drawnui-audio add-on (streams, mixer, browser autoplay). Load before building or debugging any Rust app that uses drawnui, especially its web or Android build, before transforming controls, and before opening menus or popups.
 ---
+<!-- Copy of skills/drawnui-rust in https://github.com/DrawnUi/DrawnUi.Skills: edit it there, this file is overwritten. -->
+
 
 # DrawnUI for Rust: building an app
+
+Works with: DrawnUI for Rust 1.8.4 (crate `drawnui`).
 
 Load `drawnui` too for engine semantics (layouts, caching, gestures): the Rust engine keeps the
 same public contract as DrawnUI for .NET and React. Porting an existing DrawnUI .NET app or control
@@ -81,6 +85,13 @@ rustflags = [
     "-C", "link-arg=-sERROR_ON_UNDEFINED_SYMBOLS=0",
 ]
 ```
+
+**Never list the engine's exports by hand.** No `-sEXPORTED_FUNCTIONS` with `_dui_*` names: rustc
+already exports every `#[no_mangle]` function of drawnui, and `drawnui_host.js` calls them. A fixed
+list misses every entry point a newer drawnui adds, and the page then fails with
+`module._dui_... is not a function`. A build that must name its exports (a hot-reload main module, a
+custom shell) generates the list from the drawnui version it builds, every `dui_*` of the crate
+(`grep -ho 'fn dui_[a-z0-9_]*' <drawnui>/src/*.rs | sed 's/^fn /_/'`), at each build.
 
 ### The wasm stack: never drop these two flags
 
@@ -164,6 +175,65 @@ to show panics and engine warnings. Canvas CSS: `width: 100vw; height: 100vh; he
 them on an iPhone), `display: block`,
 `touch-action: none`. Load large fallback fonts (emoji) through the font fallback so they never
 delay the first frame (see Emoji and symbols).
+
+**Saving a file the app made (export) on the web.** Desktop and Android browsers download a
+`blob:` link with a `download` name (`a.click()`), with their own download notice. iPhone and iPad
+Safari do not: an image blob opens in a tab, and an `application/octet-stream` blob is dropped with
+no download and no message, even inside the tap. There, hand the file to the share sheet,
+`navigator.share({ files: [new File([bytes], name, { type })] })` when `navigator.canShare({ files })`:
+the visitor picks Save to Files or Save Image. A tap on a drawn button runs the app's handler inside
+the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
+toast of your own after the share sheet: the sheet is the acknowledgement.
+
+## Search engines: a page per screen (static pre-render, drawnui 1.8.6+)
+
+A drawn app's text lives in the canvas, so crawlers see an empty page. The pre-render writes each
+screen's text as plain HTML that the browser shows behind the canvas until the app is up:
+
+- Run the app's DESKTOP build once after the web build, from the app's folder (assets load from
+  there), with `DRAWNUI_PRERENDER=<web output folder>` and optionally
+  `DRAWNUI_SITE_URL=https://your.site/`. Instead of opening a window it draws the app headless at its
+  `run_sized` size, once per `SkiaShell` route, and exits.
+- Output: `index.html` and `<page>/index.html` per route with the screen's whole text (headings,
+  paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
+  `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
+  and `robots.txt`. Each page is only its own screen's text (a few KB): first loads stay as fast.
+- Address, title, description and link preview picture per screen:
+
+  ```rust
+  SkiaShell::new(/* ... */).page_meta([
+      ("", PageMeta::default().title("Cross-platform Rust GUI demo")),
+      ("pong", PageMeta::new("rust-pong-game")
+          .title("Pong game in Rust GUI")
+          .description("Pong written in Rust with DrawnUI, plays on desktop, phone and in the browser")
+          .image("assets/og/pong.jpg")),
+  ])
+  ```
+
+  Route `""` is the home page. Each part is optional: the address defaults to one made from the nav
+  bar title ("Tooltips & Menus": `tooltips-menus/`), the title to the nav bar title (both followed by
+  the app's title), the description to the screen's first long text (the home page keeps the site's
+  own), the picture to the page's own `og:image`. A relative picture becomes absolute with the site
+  URL (1200 x 630 suits every preview). Each page gets `og:title`, `og:description`, `og:url`,
+  `og:image` and the `twitter:` ones, replacing the site's copies, so a shared link to a screen shows
+  that screen's card.
+- A visitor from a search result lands on that screen: the page loads the same wasm, the app starts
+  on its route, the static copy is removed at the first live accessibility snapshot, and the address
+  becomes the app's own `/#/route`. Nothing runs per frame for it.
+- **Crawlers must skip the wasm.** Rendering megabytes of wasm makes Google's renderer give up
+  ("Something went wrong", "URL is not available to Google"). The pre-render writes
+  `robots.txt` with `Disallow: /*.wasm` (and the sitemap line); crawlers then read the HTML text,
+  which is the whole page for them. A site that ships its own `robots.txt` must add that line itself:
+  the pre-render never replaces a site's own robots.txt or sitemap.xml (its list then goes to
+  `sitemap-pages.xml`).
+- Run it on every publish (the web build overwrites `index.html`); a second run on its own output
+  replaces the first one's content.
+- Limits: recycled lists hold only the rows on screen; routes that need arguments give a near-empty
+  page; an app whose web UI differs from its desktop UI gets the desktop's text.
+- Check after publishing: Search Console URL Inspection, "Test live URL" (the real Googlebot), and
+  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got); a link
+  crawler such as xml-sitemaps.com started at the home page reaches every screen page; a share
+  preview checker such as opengraph.xyz shows each screen's card.
 
 ## Hot reload in the browser (feature `hot-reload`)
 
@@ -380,6 +450,23 @@ cargo, so the exe's folder is the one holding `build`:
 (never a fixed `.nth(3)`); skip it when `CARGO_CFG_TARGET_OS` is `emscripten`, and emit
 `cargo:rerun-if-changed=assets`). A shipped app carries the same folder beside its exe.
 
+## SVG radial gradients on ellipses
+
+Skia's SVG module gives an `<ellipse>` an empty bounding box, so a radial gradient in the default
+`objectBoundingBox` units draws it black. Two ways that render right:
+
+- The browser look, where the gradient stretches with the shape: a `<circle>` flattened around
+  its center with the default gradient.
+- A round gradient is fine: keep the `<ellipse>` and put the gradient in user units.
+
+```xml
+<radialGradient id="glow"><stop offset="0" stop-color="#FF9A3C"/><stop offset="1" stop-color="#FF9A3C" stop-opacity="0"/></radialGradient>
+<circle cx="200" cy="180" r="120" fill="url(#glow)" transform="translate(0 180) scale(1 0.3) translate(0 -180)"/>
+
+<radialGradient id="round" gradientUnits="userSpaceOnUse" cx="200" cy="180" r="120"><stop offset="0" stop-color="#FF9A3C"/><stop offset="1" stop-color="#FF9A3C" stop-opacity="0"/></radialGradient>
+<ellipse cx="200" cy="180" rx="120" ry="36" fill="url(#round)"/>
+```
+
 ## Emoji and symbols
 
 A label draws a character only from its own fonts. A plain `SkiaLabel` with just the font
@@ -430,6 +517,14 @@ SkiaLabel::new("⚙ 4m").font_family_fallback("FontEmoji")
 Your font comes first, the system font fills the rest. This is the way to get a colored ⚙ on
 Windows: your font has the color gear, and Segoe UI Emoji has only the plain one.
 
+**Key names and shortcuts (← → ↑ ↓) in an app that also runs in the browser.** Open Sans and most
+text fonts have no arrows, and `system_font_fallback` finds nothing on the web: the arrows draw as
+boxes there while the desktop looks right. Ship a small subset with the symbols you show
+(`pyftsubset NotoSansMath-Regular.ttf --unicodes=U+2190-2193 --output-file=Arrows.ttf`), register it
+with `Ui::font_fallback("Arrows", ...)`, and give every label that can show a key name
+`.font_family_fallback("Arrows")`: menu shortcut columns, key-binding settings, keyboard hint lines.
+Keep `.system_font_fallback(true)` beside it for symbols only the desktop shows (⌘ ⌥ ⇧ on macOS).
+
 **Text shaping.** Text that needs it is shaped with HarfBuzz (the `harfrust` crate):
 - Arabic, Hebrew and the other right-to-left scripts: letters join, words run right to left, and a
   line mixing right-to-left and left-to-right text is ordered by the Unicode bidirectional rules.
@@ -463,6 +558,25 @@ end and is cut there, it never wraps. Give the label `fill_x()`: it then takes w
 left after the button and wraps in it (measured: a 95-character label after a 120 pt button in a
 420 pt column ends at 685 pt plain, wraps in two lines inside 420 with `fill_x()`). Lists of
 "button + its name" lines need it on every name.
+
+A row aligns its children to the top by default (`LayoutOptions::Start`). A row that mixes font
+sizes, or an icon with text, needs `vertical_options(LayoutOptions::Center)` on each child, or the
+smaller one sits high (measured: a 20 pt icon beside a 16 pt name, 3.17 pt off; under 1 px with
+Center). Not `.center()`: it centers on both axes and undoes `fill_x()`.
+
+```rust
+SkiaRow::new().spacing(12).children((
+    SkiaLabel::new("○")
+        .font_size(20)
+        .font_family_fallback("FontSymbols,FontSymbols2")
+        .vertical_options(LayoutOptions::Center),
+    SkiaLabel::new("Read 10 pages, then note one thing worth keeping")
+        .font_size(16)
+        .fill_x()
+        .vertical_options(LayoutOptions::Center),
+    SkiaButton::new("Done").vertical_options(LayoutOptions::Center),
+))
+```
 
 ## A child wider than its parent
 
@@ -701,12 +815,13 @@ would make it late. A picture already loaded shows at once. `drawnui::set_image_
 sets the budget (default 2 ms; 0: every picture at once).
 
 GPU memory: Skia keeps uploaded pictures, cache surfaces and other GPU resources up to a budget of
-3 screens of 4-byte pixels, the screen being the largest area the app can draw in (the monitor its
-window is on, the browser's screen, a phone's screen without its system bars): 27 MB on a
-1080 x 2186 phone area, 42 MB on a 2560 x 1440 monitor. In the browser the automatic budget
-leaves Skia's own default. Measured on an Android phone with photo
-lists and feeds, 3 screens keep the same frames and placeholders as larger budgets with less GPU
-memory. What lies past the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
+12 screens of 4-byte pixels (the budget Android's own UI renderer uses), the screen being the
+largest area the app can draw in (the monitor its window is on, a phone's screen without its
+system bars): 108 MB on a 1080 x 2186 phone area, 169 MB on a 2560 x 1440 monitor (drawnui 1.8.4+;
+3 screens before). A scene whose caches go past the budget makes Skia upload every Image cache
+again each frame (2.5 ms per frame measured on a Mali phone at 3 screens), so the budget is set
+for speed. In the browser the automatic budget leaves Skia's own default (256 MB). What lies past
+the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
 Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
 ## Cache types
@@ -719,6 +834,12 @@ first frame shows a placeholder (the background color or a faint gray); caches o
 are painted live into its bitmap, post-render effects and backdrops are left out. In the browser it
 is made in the frame, as Image. A lost GPU / WebGL context is handled by the engine and its hosts:
 caches are made again, nothing to do in the app.
+
+Scroll content taller (or wider) than 8192 px caches as `Operations`, never as an image: many
+phones' GPUs take textures up to 8192 px a side, and a larger image cache can cost a whole frame to
+draw. Give the layouts inside it no image cache of their own either; the content's recording holds
+them. On a GPU canvas the engine logs one `[Cache] ... past the 8192 px GPU texture limit` line per
+control that does it.
 
 ## Transforms, 2D and 3D
 
@@ -1012,6 +1133,14 @@ there is no room), as the Windows and macOS tooltips do; `offset_x` / `offset_y`
 would go. `cx.set_tooltip_style(style)` and `cx.set_tooltips_from_accessibility(on)` change them at
 run time (a theme switch), from the next tooltip shown.
 
+## Points in a control of your own
+
+`GestureCx::point` (in `on_gesture`) and the `local` point of `Control::cursor` are in the same
+space as `PaintCx::rect`: pixels, untransformed, but NOT measured from the control's left / top.
+`rect.left` is usually not 0 (padding, siblings), so hit tests against positions computed from 0
+land off by that much. Keep `rect.left` / `rect.top` from `paint` (a `Cell`) and subtract them, or
+compare with positions in `rect` space.
+
 ## Mouse cursor
 
 The engine shows the hand over anything with a tapped handler or `accessibility_can_interact`, and
@@ -1180,8 +1309,8 @@ SkiaModel3D::from_model(&medal).look(Look::Flat).outline(2.5, ink).orbit(false).
 // set_material_color per part, and the control's own scale_to / rotate_to / fade_to.
 ```
 
-`Mesh3D::extrude` takes any Skia path (y down), centered; each closed contour is a solid (no holes:
-use `torus` / `lathe` for rings). `lathe(&[(radius, height)], segments)` turns a side profile.
+`Mesh3D::extrude` takes any Skia path (y down), centered, and fills it the way Skia fills the path
+(nonzero or even-odd): text, logos and rings keep their holes, each with its own inner walls. `lathe(&[(radius, height)], segments)` turns a side profile.
 
 ## Sound (the drawnui-audio add-on)
 
@@ -1246,6 +1375,8 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
   opens its audio inside that gesture, at 48000 Hz stereo, with a clean console; until then
   `is_running()` reads false. The add-on links emscripten's OpenAL (Web Audio) by itself: no flag in
   `.cargo/config.toml`. Music: prefer `Sample::streamed` (decoding happens on the page's thread).
+  iPhone and iPad Safari stop a page's audio on an app or tab switch: the output resumes it when the
+  page shows again or at the next tap (drawnui-audio 0.1.3+); the app needs no code for it.
 - Feature `files` (on by default) brings the decoders (about 650 KB in a browser build); an app that
   only pushes streams sets `default-features = false`.
 - Linux builds need the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
@@ -1413,6 +1544,47 @@ Fields: toast background, text color, font, weight, size and margins; the dim co
 open / close time of popups and modals; the tab bar's selected and other captions. The default
 toast is `#CC000000`: on a near-black page its slide up is hard to see, so a dark theme gives
 toasts a lighter surface here. `PopupOptions::background_color` still overrides the dim for one popup.
+
+## Fullscreen (drawnui 1.8.1+)
+
+`cx.set_fullscreen(true / false)` from a tap or key handler; `cx.is_fullscreen()` reads it;
+`Ui::on_fullscreen_changed(|app, on, cx| ...)` hears every change, the user's own included.
+
+- Desktop: borderless over the window's monitor, then back to the window's size and place. Esc stays
+  a normal key: give the app its own way out (Esc, F11, a button).
+- Browser: the page goes fullscreen. Browsers allow it only right after the user's input, so ask
+  from a tap or key handler, never from a timer or at start. The user leaves with Esc; the app hears
+  it through `on_fullscreen_changed`. A refused request (an iPhone, no input before it) also reports
+  the state the page kept.
+- Phones: nothing happens; use `Ui::mobile_fullscreen` for the system bars.
+
+## Your own nav bar and tab bar (drawnui 1.8.1+)
+
+The built-in bars are defaults, not a lock. Give `SkiaShell` your own bars with your fonts, colors,
+hover and layout:
+
+```rust
+SkiaShell::new()
+    .nav_bar_template(|app: &mut App, info: &ShellNavBarInfo| {
+        let shell = info.shell; // the shell, for the buttons
+        SkiaLayer::new().fill().children((
+            my_button("Back").on_tapped(move |_me, _: &mut App, cx| cx.go_back(shell, true)),
+            SkiaLabel::new(&info.title).center(),
+        ))
+    })
+    .tab_bar_template(|app: &mut App, info: &ShellTabBarInfo| my_tabs(info.shell, &info.tabs, info.selected_tab))
+    .on_tab_selected(|_me, app: &mut App, _cx, index| app.tab = index) // mark it in your bar
+```
+
+- The nav bar template runs for every pushed page (`info`: route, title, `can_go_back`, `is_root`).
+  The tab bar template runs once, on the shell's first frame; switch tabs with
+  `cx.select_tab(info.shell, i)` and follow `on_tab_selected`.
+- Your bar fills the `nav_bar_height` / `tab_bar_height` strip; the safe-area strip around it keeps
+  `nav_bar_color` / `tab_bar_color`, so set those to your bar's background.
+- `show_nav_bar(false)` / `show_tab_bar(false)`: no bar at all, pages keep the safe area; draw a
+  header inside the page instead.
+- Same names in DrawnUI for .NET (`NavBarTemplate`, `TabBarTemplate`, `TabSelected`, `ShowNavBar`,
+  `ShowTabBar`).
 
 ## Image effects: one color effect per picture, Recolor for themed art
 

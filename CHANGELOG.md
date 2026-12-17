@@ -4,6 +4,17 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.6 (crates.io, 2026-12-17)
+
+### Added
+
+- Search engines can read web apps: run the desktop build once with `DRAWNUI_PRERENDER=<web output
+  folder>` (and `DRAWNUI_SITE_URL`) and every `SkiaShell` screen gets its own HTML page with its text,
+  title, description, links to the other screens, canonical link, `sitemap.xml` and a `robots.txt`
+  that keeps crawlers on the text. Visitors from a search result land on that screen.
+- `SkiaShell::page_meta` with `PageMeta`: page address, search title, description and link preview
+  picture per screen, so a shared link shows that screen's own card.
+
 ## 1.8.5 (crates.io, 2026-12-15)
 
 ### Changed
