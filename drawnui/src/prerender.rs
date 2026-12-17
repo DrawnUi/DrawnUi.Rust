@@ -59,8 +59,16 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
     let site = std::env::var("DRAWNUI_SITE_URL").ok().filter(|s| !s.trim().is_empty()).map(|s| format!("{}/", s.trim().trim_end_matches('/')));
     // An absolute base names the app's folder for every page: it must be the site's.
     if let (Some(site), Some(href)) = (&site, found.iter().find(|t| t.name == "base").and_then(|t| t.attr("href")).filter(|h| absolute(h))) {
-        let same = if href.contains("://") { format!("{}/", href.trim_end_matches('/')) == *site } else { format!("{}/", href.trim_end_matches('/')) == site_path(site) };
-        if !same {
+        // Resolved as a browser does: a protocol-relative base takes the site's scheme, a path the
+        // site's origin; without the last "/" a browser resolves "page/" next to the folder, not in it.
+        let resolved = if let Some(rest) = href.strip_prefix("//") {
+            format!("{}//{rest}", site.split("://").next().unwrap_or("https").to_owned() + ":")
+        } else if href.contains("://") {
+            href.to_owned()
+        } else {
+            format!("{}{href}", origin(site).trim_end_matches('/'))
+        };
+        if !resolved.ends_with('/') || resolved != *site {
             return Err(format!("{}: <base href=\"{href}\"> is not the folder of DRAWNUI_SITE_URL {site}; publish with <base href=\"{}\"> or set the real site URL", index.display(), site_path(site)));
         }
     }
@@ -88,7 +96,9 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
             errors.push(format!("route \"{}\": address \"{slug}/\" is already route \"{}\"'s; set another, e.g. PageMeta::new(\"{}\")", p.route, other.route, suggest()));
         } else {
             let file = out.join(&slug).join("index.html");
-            if file.is_file() && !read(&file)?.contains(GENERATOR) {
+            if out.join(&slug).is_file() {
+                errors.push(format!("route \"{}\": {} is a file, the page needs a folder there; set another address, e.g. PageMeta::new(\"{}-page\")", p.route, out.join(&slug).display(), slug));
+            } else if file.is_file() && !read(&file)?.contains(GENERATOR) {
                 errors.push(format!("route \"{}\": {} is not a pre-rendered page; set another address, e.g. PageMeta::new(\"{}-page\")", p.route, file.display(), slug));
             } else {
                 chosen.push((p.clone(), slug));
@@ -765,6 +775,13 @@ mod tests {
         let e = run_at("", &out, mine).unwrap_err();
         assert!(e.contains("route \"a\"") && e.contains("docs-page"), "{e}");
         assert_eq!(read(out.join("docs/index.html")), "<html>the site's own docs</html>");
+        // A file where the page's folder must go: stopped before the home page is written.
+        std::fs::remove_dir_all(out.join("docs")).unwrap();
+        std::fs::write(out.join("docs"), "a file").unwrap();
+        let before = read(out.join("index.html"));
+        let e = run_at("", &out, mine).unwrap_err();
+        assert!(e.contains("route \"a\"") && e.contains("is a file"), "{e}");
+        assert_eq!(read(out.join("index.html")), before);
         std::fs::remove_dir_all(&out).ok();
     }
 
@@ -855,6 +872,12 @@ mod tests {
         let e = at("/", "https://example.org/app/").unwrap_err();
         assert!(e.contains("<base href=\"/app/\">"), "{e}");
         at("/app/", "https://example.org/app").unwrap();
+        // Without the last "/" a browser resolves "pong/" to /pong/.
+        assert!(at("/app", "https://example.org/app/").is_err());
+        assert!(at("https://example.org/app", "https://example.org/app/").is_err());
+        // Protocol-relative: its origin counts.
+        assert!(at("//other.org/app/", "https://example.org/app/").is_err());
+        at("//example.org/app/", "https://example.org/app/").unwrap();
         at("https://example.org/app/", "https://example.org/app/").unwrap();
         assert!(at("https://cdn.example.net/app/", "https://example.org/app/").is_err());
         at("/", "https://example.org/").unwrap();
