@@ -92,16 +92,8 @@ pub fn key(app: &mut App, event: &KeyEvent) -> bool {
             }
         }
         KeyKind::Down | KeyKind::Up => {
-            let phase = if event.kind == KeyKind::Down {
-                "down"
-            } else {
-                "up"
-            };
-            let key = if event.key.is_empty() {
-                "Unknown"
-            } else {
-                event.key
-            };
+            let phase = if event.kind == KeyKind::Down { "down" } else { "up" };
+            let key = if event.key.is_empty() { "Unknown" } else { event.key };
             let keyboard = event.keyboard;
             page.hero = "Keyboard probe live";
             page.last = format!("Last key: {phase} {key}");

@@ -38,16 +38,9 @@ pub fn build(_app: &mut App) -> Build<SkiaLayout> {
 }
 
 fn heading(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text)
-        .font_size(20)
-        .text_color(Color::WHITE)
-        .horizontal_options(LayoutOptions::Center)
-        .margin((0, 12, 0, 0))
+    SkiaLabel::new(text).font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center).margin((0, 12, 0, 0))
 }
 
 fn caption(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text)
-        .font_size(12)
-        .text_color(CAPTION)
-        .horizontal_options(LayoutOptions::Center)
+    SkiaLabel::new(text).font_size(12).text_color(CAPTION).horizontal_options(LayoutOptions::Center)
 }

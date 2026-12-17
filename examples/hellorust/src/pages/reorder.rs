@@ -13,9 +13,7 @@ use drawnui::prelude::*;
 use super::set_text;
 use crate::{App, hex};
 
-const COLORS: [u32; 7] = [
-    0x0D6EFD, 0x6610F2, 0xD63384, 0xFD7E14, 0x20C997, 0x0DCAF0, 0xFFC107,
-];
+const COLORS: [u32; 7] = [0x0D6EFD, 0x6610F2, 0xD63384, 0xFD7E14, 0x20C997, 0x0DCAF0, 0xFFC107];
 
 /// Android's language preferences, in their own name and locale tag. Latin, Cyrillic and Greek
 /// only: the app registers OpenSans and nothing else for them.
@@ -96,12 +94,7 @@ fn initial() -> Vec<Item> {
     LANGUAGES
         .iter()
         .enumerate()
-        .map(|(i, (title, tag))| Item {
-            id: i + 1,
-            title,
-            tag,
-            color: hex(COLORS[i % COLORS.len()]),
-        })
+        .map(|(i, (title, tag))| Item { id: i + 1, title, tag, color: hex(COLORS[i % COLORS.len()]) })
         .collect()
 }
 
@@ -248,10 +241,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 }
 
 fn button(caption: &str, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
-    SkiaButton::new(caption)
-        .font_size(13)
-        .background_color(hex(0x495057))
-        .on_tapped(move |_me, app: &mut App, cx| action(app, cx))
+    SkiaButton::new(caption).font_size(13).background_color(hex(0x495057)).on_tapped(move |_me, app: &mut App, cx| action(app, cx))
 }
 
 /// The three grip bars, shared by a row and by the ghost that stands in for it.
@@ -264,21 +254,18 @@ fn grip(color: Color) -> Build<SkiaLayout> {
         .vertical_options(LayoutOptions::Fill)
         .margin((10, 0, 0, 0))
         .children(
-            SkiaStack::new()
-                .spacing(3)
-                .vertical_options(LayoutOptions::Center)
-                .children(
-                    (0..3)
-                        .map(|_| {
-                            SkiaShape::new()
-                                .corner_radius(1)
-                                .height_request(2)
-                                .width_request(16)
-                                .background_color(color)
-                                .horizontal_options(LayoutOptions::Center)
-                        })
-                        .collect::<Vec<_>>(),
-                ),
+            SkiaStack::new().spacing(3).vertical_options(LayoutOptions::Center).children(
+                (0..3)
+                    .map(|_| {
+                        SkiaShape::new()
+                            .corner_radius(1)
+                            .height_request(2)
+                            .width_request(16)
+                            .background_color(color)
+                            .horizontal_options(LayoutOptions::Center)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
         )
 }
 
@@ -303,33 +290,26 @@ fn row() -> (Build<SkiaLayout>, RowHandles) {
         .assign(&mut handles.cell);
     let row = handles.cell;
     let cell = cell.children((
-        SkiaShape::new()
-            .corner_radius(8)
-            .fill()
-            .background_color(hex(0x111827))
-            .stroke_width(1)
-            .assign(&mut handles.frame),
-        // The drag lives on the grip: it takes the press, so the list's scroll never sees this pan.
-        grip(hex(0x94A3B8))
-            .accessibility_role(Aria::BUTTON)
-            .assign(&mut handles.grip)
-            .consume_gestures(move |me, app: &mut App, cx, gesture| {
-                drag(app, cx, row, me.base().scale, gesture)
-            }),
-        SkiaLabel::new("")
-            .font_size(14)
-            .text_color(Color::WHITE)
-            .vertical_options(LayoutOptions::Center)
-            .margin((46, 0, 60, 0))
-            .assign(&mut handles.title),
-        SkiaLabel::new("")
-            .font_size(12)
-            .text_color(hex(0x94A3B8))
-            .horizontal_options(LayoutOptions::End)
-            .vertical_options(LayoutOptions::Center)
-            .margin((0, 0, 14, 0))
-            .assign(&mut handles.badge),
-    ));
+            SkiaShape::new().corner_radius(8).fill().background_color(hex(0x111827)).stroke_width(1).assign(&mut handles.frame),
+            // The drag lives on the grip: it takes the press, so the list's scroll never sees this pan.
+            grip(hex(0x94A3B8))
+                .accessibility_role(Aria::BUTTON)
+                .assign(&mut handles.grip)
+                .consume_gestures(move |me, app: &mut App, cx, gesture| drag(app, cx, row, me.base().scale, gesture)),
+            SkiaLabel::new("")
+                .font_size(14)
+                .text_color(Color::WHITE)
+                .vertical_options(LayoutOptions::Center)
+                .margin((46, 0, 60, 0))
+                .assign(&mut handles.title),
+            SkiaLabel::new("")
+                .font_size(12)
+                .text_color(hex(0x94A3B8))
+                .horizontal_options(LayoutOptions::End)
+                .vertical_options(LayoutOptions::Center)
+                .margin((0, 0, 14, 0))
+                .assign(&mut handles.badge),
+        ));
     (cell, handles)
 }
 
@@ -345,11 +325,7 @@ fn bind(row: &RowHandles, app: &App, index: usize, cx: &mut Cx) {
     }
     // The ghost stands in for this row: it leaves the gap the ghost drops into.
     if let Some(mut cell) = cx.get_mut(row.cell) {
-        cell.set_opacity(if app.reorder.dragging == Some(item.id) {
-            0
-        } else {
-            1
-        });
+        cell.set_opacity(if app.reorder.dragging == Some(item.id) { 0 } else { 1 });
     }
 }
 
@@ -366,42 +342,22 @@ fn move_item(app: &mut App, cx: &mut Cx, from: usize, to: usize) -> bool {
 }
 
 fn report(app: &mut App, cx: &mut Cx, what: &str) {
-    let offset = cx
-        .find::<SkiaScroll>(app.reorder.scroll)
-        .map_or(0.0, |scroll| scroll.viewport_offset_y());
-    let tags = app
-        .reorder
-        .items
-        .iter()
-        .take(5)
-        .map(|item| item.tag)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let offset = cx.find::<SkiaScroll>(app.reorder.scroll).map_or(0.0, |scroll| scroll.viewport_offset_y());
+    let tags = app.reorder.items.iter().take(5).map(|item| item.tag).collect::<Vec<_>>().join(", ");
     app.reorder.status = format!("{what} · offset {offset:.0} pt · {tags}…");
 }
 
 /// Pixels per point, and the overlay's top-left in canvas pixels: where the ghost is laid out.
 fn overlay_space(app: &App, cx: &Cx) -> (f32, Point) {
-    cx.base(app.reorder.overlay)
-        .map_or((1.0, Point::default()), |b| {
-            (b.scale.max(0.1), Point::new(b.rect.left, b.rect.top))
-        })
+    cx.base(app.reorder.overlay).map_or((1.0, Point::default()), |b| (b.scale.max(0.1), Point::new(b.rect.left, b.rect.top)))
 }
 
 /// The grip's gestures (React ConsumeGestures): Down lifts the row of the cell, Panning carries
 /// it, Up drops it. True = taken.
-fn drag(
-    app: &mut App,
-    cx: &mut Cx,
-    cell: Handle<SkiaLayout>,
-    scale: f32,
-    gesture: &Gesture,
-) -> bool {
+fn drag(app: &mut App, cx: &mut Cx, cell: Handle<SkiaLayout>, scale: f32, gesture: &Gesture) -> bool {
     match gesture.kind {
         GestureKind::Down => {
-            let Some(index) = cx.base(cell).and_then(|b| b.context_index) else {
-                return false;
-            };
+            let Some(index) = cx.base(cell).and_then(|b| b.context_index) else { return false };
             lift(app, cx, index, gesture.location.y);
             app.reorder.drag.is_some()
         }
@@ -425,9 +381,7 @@ fn lift(app: &mut App, cx: &mut Cx, index: usize, pointer_y: f32) {
         cx.stop_animation(glide);
         land(app, cx, at);
     }
-    let Some(rect) = cx.item_rect(app.reorder.rows, index) else {
-        return;
-    };
+    let Some(rect) = cx.item_rect(app.reorder.rows, index) else { return };
     let (scale, origin) = overlay_space(app, cx);
     let item = app.reorder.items[index];
     let page = &mut app.reorder;
@@ -444,9 +398,7 @@ fn lift(app: &mut App, cx: &mut Cx, index: usize, pointer_y: f32) {
     }
     // Blanks the row the ghost now stands in for.
     cx.items_changed(page.rows, index);
-    let last_offset = cx
-        .find::<SkiaScroll>(page.scroll)
-        .map_or(0.0, |scroll| scroll.viewport_offset_y());
+    let last_offset = cx.find::<SkiaScroll>(page.scroll).map_or(0.0, |scroll| scroll.viewport_offset_y());
     // The pan is the grip's for the whole drag.
     if let Some(mut scroll) = cx.get_mut(page.scroll) {
         scroll.set_responds_to_gestures(false);
@@ -475,12 +427,8 @@ fn pan(app: &mut App, pointer_y: f32, delta_points: f32) {
 /// The pointer was released at (x, y), canvas pixels (the grip's Up): outside the list the row
 /// goes back to where it was picked up; the ghost glides into the slot.
 fn release(app: &mut App, cx: &mut Cx, x: f32, y: f32) {
-    let Some(drag) = app.reorder.drag.take() else {
-        return;
-    };
-    let outside = cx.base(app.reorder.scroll).is_some_and(|b| {
-        x < b.rect.left || x > b.rect.right || y < b.rect.top || y > b.rect.bottom
-    });
+    let Some(drag) = app.reorder.drag.take() else { return };
+    let outside = cx.base(app.reorder.scroll).is_some_and(|b| x < b.rect.left || x > b.rect.right || y < b.rect.top || y > b.rect.bottom);
     let mut index = drag.index;
     if outside && index != drag.start && move_item(app, cx, index, drag.start) {
         index = drag.start;
@@ -493,18 +441,12 @@ fn release(app: &mut App, cx: &mut Cx, x: f32, y: f32) {
     let (scale, origin) = overlay_space(app, cx);
     // Eased out, so it lands rather than stops. The slot is read every frame: the list may still
     // be catching up with the last move.
-    let glide = cx.start_animator(
-        ghost,
-        ValueAnimator::new(0.0, 1.0, DROP_MS, easing::cubic_out),
-        move |progress, cx| {
-            let to = cx
-                .item_rect(rows, index)
-                .map_or(from, |rect| (rect.top - origin.y) / scale);
-            if let Some(mut ghost) = cx.get_mut(ghost) {
-                ghost.set_top(from + (to - from) * progress);
-            }
-        },
-    );
+    let glide = cx.start_animator(ghost, ValueAnimator::new(0.0, 1.0, DROP_MS, easing::cubic_out), move |progress, cx| {
+        let to = cx.item_rect(rows, index).map_or(from, |rect| (rect.top - origin.y) / scale);
+        if let Some(mut ghost) = cx.get_mut(ghost) {
+            ghost.set_top(from + (to - from) * progress);
+        }
+    });
     cx.on_finished(glide, move |app: &mut App, cx| {
         app.reorder.glide = None;
         land(app, cx, index);
@@ -527,9 +469,7 @@ fn land(app: &mut App, cx: &mut Cx, index: usize) {
 fn tick(app: &mut App, cx: &mut Cx) {
     let (scale, origin) = overlay_space(app, cx);
     let (scroll, ghost) = (app.reorder.scroll, app.reorder.ghost);
-    let Some(drag) = app.reorder.drag.as_mut() else {
-        return;
-    };
+    let Some(drag) = app.reorder.drag.as_mut() else { return };
     if let Some(viewport) = cx.base(scroll).map(|b| b.rect) {
         let zone = EDGE_ZONE * scale;
         let direction = if drag.pointer_y < viewport.top + zone {
@@ -539,10 +479,7 @@ fn tick(app: &mut App, cx: &mut Cx) {
         } else {
             0.0
         };
-        let offset_of = |cx: &Cx| {
-            cx.find::<SkiaScroll>(scroll)
-                .map_or(0.0, |scroll| scroll.viewport_offset_y())
-        };
+        let offset_of = |cx: &Cx| cx.find::<SkiaScroll>(scroll).map_or(0.0, |scroll| scroll.viewport_offset_y());
         if direction != 0.0 {
             let offset = offset_of(cx);
             cx.scroll_to(scroll, 0.0, offset + direction * EDGE_STEP, 0);
@@ -557,17 +494,13 @@ fn tick(app: &mut App, cx: &mut Cx) {
         ghost.set_top(top);
     }
     loop {
-        let Some(drag) = app.reorder.drag.as_ref() else {
-            return;
-        };
+        let Some(drag) = app.reorder.drag.as_ref() else { return };
         if drag.stride <= 0.0 || drag.travel.abs() < drag.stride {
             break;
         }
         let step: isize = if drag.travel > 0.0 { 1 } else { -1 };
         let (from, stride) = (drag.index, drag.stride);
-        let moved = from
-            .checked_add_signed(step)
-            .is_some_and(|to| move_item(app, cx, from, to));
+        let moved = from.checked_add_signed(step).is_some_and(|to| move_item(app, cx, from, to));
         let drag = app.reorder.drag.as_mut().expect("the drag");
         if !moved {
             // Hit an end.

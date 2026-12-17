@@ -108,31 +108,20 @@ fn card(index: usize, sample: &'static Sample) -> Build<SkiaShape> {
         })
         .on_tapped(move |_me, app: &mut App, cx| {
             // A left click or a touch opens the page; the other buttons do not (React checks the button).
-            if cx
-                .gesture()
-                .is_none_or(|gesture| gesture.button == MouseButton::Left)
-            {
+            if cx.gesture().is_none_or(|gesture| gesture.button == MouseButton::Left) {
                 cx.go_to(app.shell, sample.route, true);
             }
         })
         .children((
-            SkiaStack::new()
-                .spacing(6)
-                .padding((24, 20, 48, 20))
-                .children((
-                    SkiaLabel::new(sample.title)
-                        .font_size(22)
-                        .font_family("FontTextBold")
-                        .text_color(Color::WHITE)
-                        .fill_gradient(
-                            SkiaGradient::new(GradientType::Linear, [from, to]).angle(0.0),
-                        )
-                        .accessibility_role(Aria::PRESENTATION),
-                    SkiaLabel::new(sample.text)
-                        .font_size(13)
-                        .text_color(hex(0xADB5BD))
-                        .accessibility_role(Aria::PRESENTATION),
-                )),
+            SkiaStack::new().spacing(6).padding((24, 20, 48, 20)).children((
+                SkiaLabel::new(sample.title)
+                    .font_size(22)
+                    .font_family("FontTextBold")
+                    .text_color(Color::WHITE)
+                    .fill_gradient(SkiaGradient::new(GradientType::Linear, [from, to]).angle(0.0))
+                    .accessibility_role(Aria::PRESENTATION),
+                SkiaLabel::new(sample.text).font_size(13).text_color(hex(0xADB5BD)).accessibility_role(Aria::PRESENTATION),
+            )),
             SkiaLabel::new("›")
                 .font_size(28)
                 .text_color(hex(0x6EA8FE))

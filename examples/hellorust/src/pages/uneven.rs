@@ -9,40 +9,14 @@ use crate::{App, hex};
 
 const STATUS_HEIGHT: i32 = 36;
 
+
 const WORDS: [&str; 28] = [
-    "drawn",
-    "ui",
-    "renders",
-    "every",
-    "pixel",
-    "itself",
-    "skia",
-    "canvas",
-    "recycled",
-    "cells",
-    "measure",
-    "visible",
-    "estimates",
-    "the",
-    "rest",
-    "and",
-    "refines",
-    "in",
-    "idle",
-    "time",
-    "uneven",
-    "rows",
-    "news",
-    "feed",
-    "social",
-    "timeline",
-    "product",
-    "catalog",
+    "drawn", "ui", "renders", "every", "pixel", "itself", "skia", "canvas", "recycled", "cells", "measure", "visible",
+    "estimates", "the", "rest", "and", "refines", "in", "idle", "time", "uneven", "rows", "news", "feed", "social",
+    "timeline", "product", "catalog",
 ];
 
-const PALETTE: [u32; 7] = [
-    0x0D6EFD, 0x6610F2, 0xD63384, 0xFD7E14, 0x20C997, 0x0DCAF0, 0xFFC107,
-];
+const PALETTE: [u32; 7] = [0x0D6EFD, 0x6610F2, 0xD63384, 0xFD7E14, 0x20C997, 0x0DCAF0, 0xFFC107];
 
 /// One post in the uneven feed.
 pub struct FeedItem {
@@ -129,10 +103,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 
 /// The debug line: the list's DebugString, the frame time and the frames per second.
 fn refresh(app: &mut App, cx: &mut Cx) {
-    let list = cx
-        .find::<SkiaLayout>(app.uneven.feed)
-        .map(|feed| feed.debug_string())
-        .unwrap_or_default();
+    let list = cx.find::<SkiaLayout>(app.uneven.feed).map(|feed| feed.debug_string()).unwrap_or_default();
     let stats = cx.frame_stats();
     app.uneven.debug = format!("{list} · {:.1} ms · {} fps", stats.frame_time_ms, stats.fps);
 }
@@ -155,12 +126,7 @@ pub(super) fn make_item(id: i32) -> FeedItem {
     }
     body[..1].make_ascii_uppercase();
     body.push('.');
-    FeedItem {
-        id,
-        title: format!("Post {id}"),
-        body,
-        color: hex(PALETTE[id.rem_euclid(PALETTE.len() as i32) as usize]),
-    }
+    FeedItem { id, title: format!("Post {id}"), body, color: hex(PALETTE[id.rem_euclid(PALETTE.len() as i32) as usize]) }
 }
 
 fn jump_button(caption: &str, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
@@ -181,11 +147,7 @@ fn load_more(app: &mut App, cx: &mut Cx, scroll: ControlId, top: bool) {
     if std::mem::replace(&mut app.uneven.busy, true) {
         return;
     }
-    app.uneven.loading = if top {
-        "loading history…"
-    } else {
-        "loading next page…"
-    };
+    app.uneven.loading = if top { "loading history…" } else { "loading next page…" };
     // C# awaits Task.Delay(400) here.
     cx.after(scroll, 400, move |app: &mut App, cx| {
         let items = &mut app.uneven.items;
@@ -223,26 +185,11 @@ fn feed_cell() -> (Build<SkiaLayout>, FeedHandles) {
         // The previous bitmap shows while a cell is recorded again.
         .use_cache(CacheType::ImageDoubleBuffered)
         .children((
-            SkiaShape::new()
-                .corner_radius(3)
-                .width_request(6)
-                .fill_y()
-                .assign(&mut handles.stripe),
+            SkiaShape::new().corner_radius(3).width_request(6).fill_y().assign(&mut handles.stripe),
             SkiaStack::new().spacing(6).margin((18, 0, 0, 0)).children((
-                SkiaLabel::new("")
-                    .font_size(15)
-                    .font_family("FontTextBold")
-                    .text_color(Color::WHITE)
-                    .assign(&mut handles.title),
-                SkiaLabel::new("")
-                    .font_size(13)
-                    .text_color(hex(0xCBD5E1))
-                    .fill_x()
-                    .assign(&mut handles.body),
-                SkiaLabel::new("")
-                    .font_size(11)
-                    .text_color(hex(0x64748B))
-                    .assign(&mut handles.footer),
+                SkiaLabel::new("").font_size(15).font_family("FontTextBold").text_color(Color::WHITE).assign(&mut handles.title),
+                SkiaLabel::new("").font_size(13).text_color(hex(0xCBD5E1)).fill_x().assign(&mut handles.body),
+                SkiaLabel::new("").font_size(11).text_color(hex(0x64748B)).assign(&mut handles.footer),
             )),
         ));
     (cell, handles)
@@ -255,9 +202,5 @@ fn bind_feed(cell: &FeedHandles, app: &App, index: usize, cx: &mut Cx) {
     }
     set_text(cx, cell.title, item.title.as_str());
     set_text(cx, cell.body, item.body.as_str());
-    set_text(
-        cx,
-        cell.footer,
-        format!("#{} · {} chars", item.id, item.body.len()),
-    );
+    set_text(cx, cell.footer, format!("#{} · {} chars", item.id, item.body.len()));
 }

@@ -40,19 +40,11 @@ struct HitBox {
 
 impl HitBox {
     fn of(left: f32, top: f32, width: f32, height: f32) -> Self {
-        Self {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        }
+        Self { left, top, right: left + width, bottom: top + height }
     }
     /// SkiaSharp SKRect.IntersectsWith.
     fn intersects(&self, other: &HitBox) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
+        self.left < other.right && other.left < self.right && self.top < other.bottom && other.top < self.bottom
     }
     fn mid_x(&self) -> f32 {
         (self.left + self.right) / 2.0
@@ -91,9 +83,7 @@ impl Ball {
             return;
         }
         self.history = [Some(self.angle), self.history[0], self.history[1]];
-        let [Some(h1), Some(h2), Some(h3)] = self.history else {
-            return;
-        };
+        let [Some(h1), Some(h2), Some(h3)] = self.history else { return };
         let tolerance = 0.01;
         if (h1 - h3).abs() < tolerance && (h2 - h1).abs() > tolerance {
             self.oscillations += 1;
@@ -133,11 +123,7 @@ fn clamp_angle_from_horizontal(angle: f32) -> f32 {
         return normalized;
     }
     let sign = if normalized < 0.0 { -1.0 } else { 1.0 };
-    if near_zero {
-        sign * min
-    } else {
-        sign * (PI - min)
-    }
+    if near_zero { sign * min } else { sign * (PI - min) }
 }
 
 /// Math.random for the game: xorshift, seeded from the clock.
@@ -145,9 +131,7 @@ struct Random(u64);
 
 impl Default for Random {
     fn default() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         Self(nanos | 1)
     }
 }
@@ -225,106 +209,84 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
     page.ai.decision_change_interval = DECISION_INTERVAL;
     reset_ai(page);
     let ball = (page.ball.left, page.ball.top);
-    SkiaLayer::new()
-        .background_color(hex(0x0A0F1E))
-        .fill()
-        .children((
-            SkiaLabel::new("← → or drag to move, tap / Space to serve · first to 7")
-                .font_family_fallback("FontSymbols,FontSymbols2")
-                .font_size(13)
-                .text_color(hex(0xADB5BD))
+    SkiaLayer::new().background_color(hex(0x0A0F1E)).fill().children((
+        SkiaLabel::new("← → or drag to move, tap / Space to serve · first to 7")
+            .font_family_fallback("FontSymbols,FontSymbols2")
+            .font_size(13)
+            .text_color(hex(0xADB5BD))
+            .horizontal_options(LayoutOptions::Center)
+            .margin((12, 8, 12, 0)),
+        SkiaLayer::new().fill().margin((0, 36, 0, 0)).children(RescalingLayout::new(WIDTH, HEIGHT).children(
+            DrawnGame::new()
+                .width_request(WIDTH)
+                .height_request(HEIGHT)
                 .horizontal_options(LayoutOptions::Center)
-                .margin((12, 8, 12, 0)),
-            SkiaLayer::new().fill().margin((0, 36, 0, 0)).children(
-                RescalingLayout::new(WIDTH, HEIGHT).children(
-                    DrawnGame::new()
-                        .width_request(WIDTH)
-                        .height_request(HEIGHT)
+                .vertical_options(LayoutOptions::Center)
+                // Colors.DarkGreen
+                .background_color(hex(0x006400))
+                .assign(&mut page.game)
+                .start_loop(0.0)
+                .on_game_loop(|_me, app: &mut App, cx, delta| game_loop(app, cx, delta))
+                // Keys the canvas's keyboard navigation used (a focused button's Space) are not the game's.
+                .on_key_down(|_me, app: &mut App, cx, event| !event.handled && key_down(app, cx, event.key))
+                .on_key_up(|_me, app: &mut App, _cx, event| key_up(app, event.key))
+                // The field takes its presses: a pan steers the paddle, a tap serves.
+                .consume_gestures(|me, app: &mut App, cx, gesture| match gesture.kind {
+                    GestureKind::Panning => {
+                        let velocity = gesture.velocity.x / me.base().scale.max(0.1);
+                        app.pong.player_movement = if velocity.abs() > 5.0 { velocity.signum() } else { 0.0 };
+                        true
+                    }
+                    GestureKind::Up => {
+                        app.pong.player_movement = 0.0;
+                        true
+                    }
+                    GestureKind::Tapped => {
+                        serve(app, cx, false);
+                        false
+                    }
+                    _ => false,
+                })
+                .children((
+                    SkiaShape::new()
+                        .background_color(Color::TRANSPARENT)
+                        .stroke_color(hex(0xFEFEFE))
+                        .stroke_width(2)
+                        .fill(),
+                    paddle(0xFF2222).left(page.ai_left).top(PADDLE_MARGIN).assign(&mut page.ai_view),
+                    paddle(0x4CC9F0).left(page.player_left).top(HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT).assign(&mut page.player_view),
+                    SkiaShape::new()
+                        .shape_type(ShapeType::Circle)
+                        .height_request(BALL_SIZE)
+                        .lock_ratio(1)
+                        .stroke_color(Color::WHITE)
+                        .stroke_width(2)
+                        .background_color(hex(0xFFFF00))
+                        .bevel_type(BevelType::Bevel)
+                        .bevel(SkiaBevel::new(3).light_color(Color::WHITE).shadow_color(hex(0x333333)).opacity(0.33))
+                        .use_cache(CacheType::Image)
+                        .left(ball.0)
+                        .top(ball.1)
+                        .assign(&mut page.ball_view),
+                    SkiaLabel::new("0 : 0")
+                        .font_family("FontGame")
+                        .font_size(28)
+                        .text_color(Color::WHITE)
                         .horizontal_options(LayoutOptions::Center)
-                        .vertical_options(LayoutOptions::Center)
-                        // Colors.DarkGreen
-                        .background_color(hex(0x006400))
-                        .assign(&mut page.game)
-                        .start_loop(0.0)
-                        .on_game_loop(|_me, app: &mut App, cx, delta| game_loop(app, cx, delta))
-                        // Keys the canvas's keyboard navigation used (a focused button's Space) are not the game's.
-                        .on_key_down(|_me, app: &mut App, cx, event| {
-                            !event.handled && key_down(app, cx, event.key)
-                        })
-                        .on_key_up(|_me, app: &mut App, _cx, event| key_up(app, event.key))
-                        // The field takes its presses: a pan steers the paddle, a tap serves.
-                        .consume_gestures(|me, app: &mut App, cx, gesture| match gesture.kind {
-                            GestureKind::Panning => {
-                                let velocity = gesture.velocity.x / me.base().scale.max(0.1);
-                                app.pong.player_movement = if velocity.abs() > 5.0 {
-                                    velocity.signum()
-                                } else {
-                                    0.0
-                                };
-                                true
-                            }
-                            GestureKind::Up => {
-                                app.pong.player_movement = 0.0;
-                                true
-                            }
-                            GestureKind::Tapped => {
-                                serve(app, cx, false);
-                                false
-                            }
-                            _ => false,
-                        })
-                        .children((
-                            SkiaShape::new()
-                                .background_color(Color::TRANSPARENT)
-                                .stroke_color(hex(0xFEFEFE))
-                                .stroke_width(2)
-                                .fill(),
-                            paddle(0xFF2222)
-                                .left(page.ai_left)
-                                .top(PADDLE_MARGIN)
-                                .assign(&mut page.ai_view),
-                            paddle(0x4CC9F0)
-                                .left(page.player_left)
-                                .top(HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT)
-                                .assign(&mut page.player_view),
-                            SkiaShape::new()
-                                .shape_type(ShapeType::Circle)
-                                .height_request(BALL_SIZE)
-                                .lock_ratio(1)
-                                .stroke_color(Color::WHITE)
-                                .stroke_width(2)
-                                .background_color(hex(0xFFFF00))
-                                .bevel_type(BevelType::Bevel)
-                                .bevel(
-                                    SkiaBevel::new(3)
-                                        .light_color(Color::WHITE)
-                                        .shadow_color(hex(0x333333))
-                                        .opacity(0.33),
-                                )
-                                .use_cache(CacheType::Image)
-                                .left(ball.0)
-                                .top(ball.1)
-                                .assign(&mut page.ball_view),
-                            SkiaLabel::new("0 : 0")
-                                .font_family("FontGame")
-                                .font_size(28)
-                                .text_color(Color::WHITE)
-                                .horizontal_options(LayoutOptions::Center)
-                                .margin((0.0, HEIGHT / 2.0 - 24.0, 0.0, 0.0))
-                                .horizontal_text_alignment(TextAlignment::Center)
-                                .assign(&mut page.score_label),
-                            SkiaLabel::new("TAP TO SERVE")
-                                .font_family("FontGame")
-                                .font_size(14)
-                                .text_color(Color::new(0xCCFFFFFF))
-                                .horizontal_options(LayoutOptions::Center)
-                                .margin((0.0, HEIGHT / 2.0 + 12.0, 0.0, 0.0))
-                                .horizontal_text_alignment(TextAlignment::Center)
-                                .assign(&mut page.message_label),
-                        )),
-                ),
-            ),
-        ))
+                        .margin((0.0, HEIGHT / 2.0 - 24.0, 0.0, 0.0))
+                        .horizontal_text_alignment(TextAlignment::Center)
+                        .assign(&mut page.score_label),
+                    SkiaLabel::new("TAP TO SERVE")
+                        .font_family("FontGame")
+                        .font_size(14)
+                        .text_color(Color::new(0xCCFFFFFF))
+                        .horizontal_options(LayoutOptions::Center)
+                        .margin((0.0, HEIGHT / 2.0 + 12.0, 0.0, 0.0))
+                        .horizontal_text_alignment(TextAlignment::Center)
+                        .assign(&mut page.message_label),
+                )),
+        )),
+    ))
 }
 
 /// A paddle sprite: 80 x 16, rounded, with a bevel. Its own bitmap, moved by `left`.
@@ -337,12 +299,7 @@ fn paddle(color: u32) -> Build<SkiaShape> {
         .stroke_color(hex(0xCCCCFF))
         .stroke_width(2)
         .bevel_type(BevelType::Bevel)
-        .bevel(
-            SkiaBevel::new(4)
-                .light_color(Color::WHITE)
-                .shadow_color(hex(0x333333))
-                .opacity(0.33),
-        )
+        .bevel(SkiaBevel::new(4).light_color(Color::WHITE).shadow_color(hex(0x333333)).opacity(0.33))
         .use_cache(CacheType::Image)
 }
 
@@ -376,18 +333,10 @@ fn key_up(app: &mut App, key: &str) -> bool {
 
 fn reset_ball(page: &mut State, player_serves: bool) {
     page.ball.left = (WIDTH - BALL_SIZE) / 2.0;
-    page.ball.top = if player_serves {
-        HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT - BALL_SIZE
-    } else {
-        PADDLE_MARGIN + PADDLE_HEIGHT - 1.0
-    };
+    page.ball.top = if player_serves { HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT - BALL_SIZE } else { PADDLE_MARGIN + PADDLE_HEIGHT - 1.0 };
     page.ball.moving = false;
     let spread = (page.random.next() - 0.5) * 0.6;
-    let angle = if player_serves {
-        PI / 2.0 + spread
-    } else {
-        -PI / 2.0 + spread
-    };
+    let angle = if player_serves { PI / 2.0 + spread } else { -PI / 2.0 + spread };
     page.ball.set_angle(angle, &mut page.random);
 }
 
@@ -401,11 +350,7 @@ fn set_message(cx: &mut Cx, page: &State, text: &str) {
 }
 
 fn update_score(cx: &mut Cx, page: &State) {
-    super::set_text(
-        cx,
-        page.score_label,
-        format!("{} : {}", page.ai_score, page.player_score),
-    );
+    super::set_text(cx, page.score_label, format!("{} : {}", page.ai_score, page.player_score));
 }
 
 fn serve(app: &mut App, cx: &mut Cx, by_ai: bool) {
@@ -437,10 +382,7 @@ fn serve_page(page: &mut State, cx: &mut Cx, by_ai: bool) {
 fn game_loop(app: &mut App, cx: &mut Cx, delta: f32) {
     step(&mut app.pong, cx, delta);
     let page = &app.pong;
-    for (view, left) in [
-        (page.player_view, page.player_left),
-        (page.ai_view, page.ai_left),
-    ] {
+    for (view, left) in [(page.player_view, page.player_left), (page.ai_view, page.ai_left)] {
         if let Some(mut paddle) = cx.get_mut(view) {
             paddle.set_left(left);
         }
@@ -481,11 +423,7 @@ fn step(page: &mut State, cx: &mut Cx, delta: f32) {
             if page.phase_timer <= 0.0 {
                 if page.player_score >= WIN_SCORE || page.ai_score >= WIN_SCORE {
                     page.phase = Phase::GameOver;
-                    let text = if page.player_score >= WIN_SCORE {
-                        "YOU WIN!\nTAP TO RESTART"
-                    } else {
-                        "AI WINS!\nTAP TO RESTART"
-                    };
+                    let text = if page.player_score >= WIN_SCORE { "YOU WIN!\nTAP TO RESTART" } else { "AI WINS!\nTAP TO RESTART" };
                     set_message(cx, page, text);
                 } else {
                     let player_serves = page.last_scorer_player;
@@ -520,18 +458,10 @@ fn step(page: &mut State, cx: &mut Cx, delta: f32) {
     let max_deviation = PI * 0.27;
     let max_speed = BALL_SPEED * 2.0;
 
-    let player_hit = HitBox::of(
-        page.player_left,
-        HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT,
-        PADDLE_WIDTH,
-        PADDLE_HEIGHT,
-    );
+    let player_hit = HitBox::of(page.player_left, HEIGHT - PADDLE_MARGIN - PADDLE_HEIGHT, PADDLE_WIDTH, PADDLE_HEIGHT);
     if ball_hit.intersects(&player_hit) && page.ball.angle > 0.0 {
         let hit = (ball_hit.mid_x() - player_hit.left) / player_hit.width();
-        page.ball.set_angle(
-            -PI / 2.0 + (hit - 0.5) * max_deviation * 2.0,
-            &mut page.random,
-        );
+        page.ball.set_angle(-PI / 2.0 + (hit - 0.5) * max_deviation * 2.0, &mut page.random);
         if page.ball.angle.sin() > 0.0 {
             let angle = -page.ball.angle;
             page.ball.set_angle(angle, &mut page.random);
@@ -543,10 +473,7 @@ fn step(page: &mut State, cx: &mut Cx, delta: f32) {
     let ai_hit = HitBox::of(page.ai_left, PADDLE_MARGIN, PADDLE_WIDTH, PADDLE_HEIGHT);
     if ball_hit.intersects(&ai_hit) && page.ball.angle < 0.0 {
         let hit = (ball_hit.mid_x() - ai_hit.left) / ai_hit.width();
-        page.ball.set_angle(
-            PI / 2.0 + (hit - 0.5) * max_deviation * 2.0,
-            &mut page.random,
-        );
+        page.ball.set_angle(PI / 2.0 + (hit - 0.5) * max_deviation * 2.0, &mut page.random);
         if page.ball.angle.sin() < 0.0 {
             let angle = -page.ball.angle;
             page.ball.set_angle(angle, &mut page.random);
@@ -694,8 +621,7 @@ fn update_ai(page: &mut State, delta: f32) {
     let ball = &page.ball;
     let coming_up = ball.angle.sin() < 0.0;
     if coming_up && page.ai.reaction_timer <= 0.0 {
-        let (velocity_x, velocity_y) =
-            (ball.angle.cos() * ball.speed, ball.angle.sin() * ball.speed);
+        let (velocity_x, velocity_y) = (ball.angle.cos() * ball.speed, ball.angle.sin() * ball.speed);
         // The hit box is in field space, the same origin as Left / Top.
         let paddle_center_y = PADDLE_MARGIN + PADDLE_HEIGHT / 2.0;
         let time_to_intersect = (paddle_center_y - ball.hit_box().mid_y()) / velocity_y;

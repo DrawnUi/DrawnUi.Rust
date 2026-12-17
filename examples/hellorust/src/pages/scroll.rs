@@ -6,9 +6,7 @@ use drawnui::prelude::*;
 use super::{column, scrolling};
 use crate::{App, hex};
 
-const PALETTE: [u32; 8] = [
-    0x0F3460, 0x533483, 0x1B4332, 0x7B2D26, 0x495057, 0x0D6EFD, 0xD63384, 0x2D6A4F,
-];
+const PALETTE: [u32; 8] = [0x0F3460, 0x533483, 0x1B4332, 0x7B2D26, 0x495057, 0x0D6EFD, 0xD63384, 0x2D6A4F];
 
 const WELL: Color = hex(0x212529);
 
@@ -212,12 +210,7 @@ fn band(height: i32, color: u32, text: &str, size: i32) -> Build<SkiaLayout> {
     SkiaLayer::new()
         .height_request(height)
         .background_color(hex(color))
-        .children(
-            SkiaLabel::new(text)
-                .font_size(size)
-                .text_color(Color::WHITE)
-                .center(),
-        )
+        .children(SkiaLabel::new(text).font_size(size).text_color(Color::WHITE).center())
 }
 
 fn rows(count: usize, prefix: &str) -> Build<SkiaLayout> {
@@ -257,10 +250,5 @@ fn card(title: Build<SkiaLabel>, content: impl IntoChildren) -> Build<SkiaShape>
         .background_color(hex(0x2B3035))
         .fill_x()
         .use_cache(CacheType::None)
-        .children(
-            SkiaStack::new()
-                .spacing(10)
-                .padding((16, 12))
-                .children((title, content)),
-        )
+        .children(SkiaStack::new().spacing(10).padding((16, 12)).children((title, content)))
 }
