@@ -99,7 +99,11 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                 ("pong", "rust-pong-game", "Pong game in Rust GUI"),
                 ("a11y", "rust-gui-accessibility", "Accessible Rust GUI: keyboard and screen readers"),
             ]
-            .map(|(route, address, title)| (route, PageMeta::new(address).title(title))),
+            .map(|(route, address, title)| {
+                let meta = PageMeta::new(address).title(title);
+                // One screen with its own link preview picture, the rest use the site's banner.
+                (route, if route == "pong" { meta.image("assets/og/pong.jpg") } else { meta })
+            }),
         )
         .on_navigating(|_me, app: &mut App, _cx, e| {
             if e.source == NavigationSource::Push && !e.cancel {
