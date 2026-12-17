@@ -1009,6 +1009,8 @@ window.DrawnUi = {
       }
     };
     const renderAccessibility = (message) => {
+      // The pre-rendered copy of the page is for crawlers until the live overlay exists.
+      document.getElementById("dui-static")?.remove();
       const stretch = [];
       const [head, ...rows] = message.split("\n");
       const nodes = rows.map((line) => line.split("\t"));
@@ -1070,7 +1072,8 @@ window.DrawnUi = {
     // The browser's history and URL hash (React SkiaShell UseBrowserHistory): the hash at start,
     // then every back / forward with the depth its entry was pushed with.
     const sendLocation = (popped) => {
-      const bytes = encoder.encode(window.location.hash);
+      // A pre-rendered page (DRAWNUI_PRERENDER) names the route it shows when the URL has no hash.
+      const bytes = encoder.encode(window.location.hash || (popped < 0 && window.duiRoute) || "");
       const ptr = bytes.length ? module._dui_alloc(bytes.length) : 0;
       if (ptr) module.HEAPU8.set(bytes, ptr);
       module._dui_location(app, ptr, bytes.length, popped);

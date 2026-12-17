@@ -1,0 +1,220 @@
+//! Static pre-render of a web app for search engines: `DRAWNUI_PRERENDER=<web folder>` makes
+//! `run` / `run_sized` draw the app headless once per shell route and write each page's
+//! accessibility tree as plain HTML into the built web page (`<folder>/index.html` and
+//! `<folder>/<route>/index.html`). The browser shows the canvas over it and removes it once the
+//! live overlay exists, so a running app pays nothing for it.
+//! `DRAWNUI_SITE_URL=https://example.com/app/` adds canonical links and a `sitemap.xml`.
+
+use std::path::PathBuf;
+
+use crate::skia::surfaces;
+use crate::{AccessibilityNode, App, Aria, Frame, Gpu, Host};
+
+const START: &str = "<!--dui-static-->";
+const END: &str = "<!--/dui-static-->";
+
+pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out: PathBuf) {
+    crate::PRERENDER.set(true);
+    let page = out.join("index.html");
+    // The built page as it was before the first pre-render: every run starts from it. A page
+    // without pre-rendered content is a fresh build and becomes the template.
+    let kept = out.join("index.template.html");
+    let built = std::fs::read_to_string(&page).unwrap_or_else(|e| panic!("DRAWNUI_PRERENDER: {}: {e}", page.display()));
+    if !built.contains(START) || !kept.is_file() {
+        write(&kept, &built);
+    }
+    let template = strip(&std::fs::read_to_string(&kept).expect("index.template.html"));
+    let site = std::env::var("DRAWNUI_SITE_URL").ok().map(|s| format!("{}/", s.trim_end_matches('/')));
+    let (w, h) = (size.0.round() as i32, size.1.round() as i32);
+
+    let (nodes, routes) = render(make, w, h, "");
+    // Only routes that can be a folder name.
+    let routes: Vec<_> = routes.into_iter().filter(|(r, _)| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).collect();
+    let mut sitemap = Vec::new();
+    write(&page, &fill(&template, title, &nodes, &routes, "", None, site.as_deref()));
+    sitemap.push(String::new());
+    for (route, route_title) in &routes {
+        let (nodes, _) = render(make, w, h, &format!("#/{route}"));
+        let dir = out.join(route);
+        std::fs::create_dir_all(&dir).expect("route folder");
+        let title = format!("{route_title} - {title}");
+        write(&dir.join("index.html"), &fill(&template, &title, &nodes, &routes, "../", Some(route), site.as_deref()));
+        sitemap.push(format!("{route}/"));
+    }
+    if let Some(site) = &site {
+        let urls: String = sitemap.iter().map(|p| format!("  <url><loc>{}</loc></url>\n", esc(&format!("{site}{p}")))).collect();
+        write(&out.join("sitemap.xml"), &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{urls}</urlset>\n"));
+    }
+    println!("drawnui prerender: {} pages in {}", routes.len() + 1, out.display());
+}
+
+fn write(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+}
+
+/// Draws a fresh app at `hash` for five seconds of frames (fonts in, page transitions done) and
+/// answers its last accessibility snapshot and its routes.
+fn render(make: fn() -> Box<dyn App>, w: i32, h: i32, hash: &str) -> (Vec<AccessibilityNode>, Vec<(String, String)>) {
+    let mut app = make();
+    let mut host = Host { accessibility_on: true, history_on: true, ..Host::default() };
+    app.init(&mut host);
+    app.location(hash, None);
+    let mut surface = surfaces::raster_n32_premul((w.max(1), h.max(1))).expect("raster surface");
+    let mut gpu = Gpu::raster();
+    let mut nodes = Vec::new();
+    for i in 0..300 {
+        for (id, url) in std::mem::take(&mut host.requests) {
+            // Remote files and missing ones arrive empty: the text is what counts here.
+            app.asset(id, crate::host_desktop::read_app_file(&url).unwrap_or_default());
+        }
+        // Pictures are not needed for the text; left unanswered they stay quiet.
+        host.images.clear();
+        host.image_cancels.clear();
+        host.bakes.clear();
+        let mut frame = Frame { surface: &mut surface, gpu: &mut gpu, width: w as f32, height: h as f32, scale: 1.0, time_ms: i as f64 * 1000.0 / 60.0, host: &mut host };
+        app.frame(&mut frame);
+        if let Some(n) = host.accessibility.take() {
+            nodes = n;
+        }
+    }
+    (nodes, app.page_routes())
+}
+
+/// The template without an earlier pre-render (the script can run on its own output).
+fn strip(page: &str) -> String {
+    let mut s = page.to_owned();
+    while let (Some(a), Some(b)) = (s.find(START), s.find(END)) {
+        if b < a {
+            break;
+        }
+        s.replace_range(a..b + END.len(), "");
+    }
+    s
+}
+
+/// Removes the tag that holds `needle` (`<meta ... needle ...>`), if any.
+fn remove_tag(page: &mut String, needle: &str) {
+    let Some(at) = page.find(needle) else { return };
+    let (Some(a), Some(b)) = (page[..at].rfind('<'), page[at..].find('>').map(|b| at + b + 1)) else { return };
+    page.replace_range(a..b, "");
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The page's HTML: the head gets title, description, canonical (and for a route page its base
+/// and route), the body starts with the content and links to every route.
+fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<&str>, site: Option<&str>) -> String {
+    let mut body = String::from("<div id=\"dui-static\" style=\"position:absolute;left:0;top:0;width:100%;z-index:-1\">\n<main>\n");
+    let mut heading = false;
+    let mut last = "";
+    let mut description = String::new();
+    for n in nodes {
+        let label = n.label.trim();
+        if label.is_empty() || label == last {
+            continue;
+        }
+        last = label;
+        let text = esc(label);
+        let line = match &*n.role {
+            r if r == Aria::HEADING && !heading => {
+                heading = true;
+                format!("<h1>{text}</h1>")
+            }
+            r if r == Aria::HEADING => format!("<h2>{text}</h2>"),
+            r if r == Aria::IMG => format!("<p role=\"img\" aria-label=\"{text}\"></p>"),
+            r if r == Aria::BUTTON || r == Aria::LINK || r == Aria::TAB || r == Aria::MENU_ITEM => format!("<button type=\"button\">{text}</button>"),
+            r if r == Aria::TEXT_BOX || r == Aria::SEARCH_BOX || r == Aria::SCROLL_BAR || r == Aria::SLIDER => continue,
+            _ => {
+                if description.is_empty() && label.len() > 40 {
+                    description = label.chars().take(160).collect();
+                }
+                format!("<p>{text}</p>")
+            }
+        };
+        body.push_str(&line);
+        body.push('\n');
+    }
+    body.push_str("</main>\n<nav>\n");
+    body.push_str(&format!("<a href=\"{prefix}\">Home</a>\n"));
+    for (r, t) in routes {
+        body.push_str(&format!("<a href=\"{prefix}{r}/\">{}</a>\n", esc(t)));
+    }
+    body.push_str("</nav>\n</div>\n");
+
+    let mut head = String::new();
+    if route.is_some() {
+        head.push_str(&format!("<base href=\"{prefix}\">\n"));
+    }
+    if !description.is_empty() {
+        head.push_str(&format!("<meta name=\"description\" content=\"{}\">\n", esc(&description)));
+    }
+    if let Some(site) = site {
+        head.push_str(&format!("<link rel=\"canonical\" href=\"{}\">\n", esc(&format!("{site}{}", route.map_or(String::new(), |r| format!("{r}/"))))));
+    }
+    if let Some(r) = route {
+        head.push_str(&format!("<script>window.duiRoute = \"#/{r}\";</script>\n"));
+    }
+
+    let mut page = template.to_owned();
+    // The template's own description and canonical give way to the page's.
+    if !description.is_empty() {
+        remove_tag(&mut page, "name=\"description\"");
+    }
+    if site.is_some() {
+        remove_tag(&mut page, "rel=\"canonical\"");
+    }
+    // The title: replaced, else added.
+    let title_tag = format!("<title>{}</title>", esc(title));
+    match (page.find("<title>"), page.find("</title>")) {
+        (Some(a), Some(b)) if a < b => page.replace_range(a..b + "</title>".len(), &title_tag),
+        _ => head.push_str(&title_tag),
+    }
+    if let Some(at) = page.find("<head>").map(|a| a + "<head>".len()) {
+        page.insert_str(at, &format!("\n{START}\n{head}{END}"));
+    }
+    if let Some(at) = page.find("<body").and_then(|a| page[a..].find('>').map(|b| a + b + 1)) {
+        page.insert_str(at, &format!("\n{START}\n{body}{END}"));
+    }
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    fn make() -> Box<dyn crate::App> {
+        Box::new(Ui::new((), |_: &mut ()| {
+            SkiaShell::new()
+                .titles([("about", "About us")])
+                .route("about", |_: &mut (), _| SkiaLayout::column().children((SkiaLabel::new("About page text, long enough to be the page description."),)))
+                .root(SkiaLayout::column().children((SkiaLabel::new("Welcome").accessibility_role(Aria::HEADING), SkiaLabel::new("Home <text> & more"))))
+        }))
+    }
+
+    #[test]
+    fn writes_a_page_per_route_with_text_links_and_sitemap() {
+        let out = std::env::temp_dir().join(format!("dui-prerender-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("index.html"), "<html><head><title>x</title><meta\n name=\"description\" content=\"old\" /><link rel=\"canonical\" href=\"https://old/\" /></head><body><canvas></canvas></body></html>").unwrap();
+        // SAFETY: only this test reads it, on this thread.
+        unsafe { std::env::set_var("DRAWNUI_SITE_URL", "https://example.com/app") };
+        for _ in 0..2 {
+            // Twice: a second run replaces the first one's content.
+            super::run("Demo", (400.0, 300.0), make, out.clone());
+        }
+        let home = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let about = std::fs::read_to_string(out.join("about/index.html")).unwrap();
+        let sitemap = std::fs::read_to_string(out.join("sitemap.xml")).unwrap();
+        std::fs::remove_dir_all(&out).ok();
+        assert_eq!(home.matches("dui-static\"").count(), 1, "{home}");
+        assert!(home.contains("<h1>Welcome</h1>") && home.contains("<p>Home &lt;text&gt; &amp; more</p>"), "{home}");
+        assert!(home.contains("<a href=\"about/\">About us</a>") && home.contains("<title>Demo</title>"), "{home}");
+        assert!(about.contains("<p>About page text, long enough to be the page description.</p>"), "{about}");
+        assert!(about.contains("<base href=\"../\">") && about.contains("window.duiRoute = \"#/about\"") && about.contains("<title>About us - Demo</title>"), "{about}");
+        assert!(about.contains("<link rel=\"canonical\" href=\"https://example.com/app/about/\">"), "{about}");
+        assert!(!about.contains("https://old/") && !about.contains("\"old\""), "{about}");
+        assert!(sitemap.contains("<loc>https://example.com/app/</loc>") && sitemap.contains("<loc>https://example.com/app/about/</loc>"), "{sitemap}");
+    }
+}
