@@ -1071,9 +1071,35 @@ window.DrawnUi = {
 
     // The browser's history and URL hash (React SkiaShell UseBrowserHistory): the hash at start,
     // then every back / forward with the depth its entry was pushed with.
+    // Pre-rendered pages (DRAWNUI_PRERENDER): routes with a page of their own get its clean address
+    // ("<app>/pong/" instead of "#/pong"); the app's folder is where "./" leads from the page's base.
+    const pageOf = (() => {
+      try {
+        return JSON.parse(document.getElementById("dui-pages")?.textContent || "{}");
+      } catch {
+        return {};
+      }
+    })();
+    const routeOf = Object.fromEntries(Object.entries(pageOf).map(([route, slug]) => [slug, route]));
+    const appFolder = new URL("./", document.baseURI).href;
+    const routeHere = () => {
+      if (window.location.hash) return window.location.hash;
+      const here = window.location.origin + window.location.pathname;
+      if (!here.startsWith(appFolder)) return "";
+      const slug = here.slice(appFolder.length).replace(/(^|\/)index\.html$/, "").replace(/\/$/, "");
+      if (slug in routeOf) return "#/" + routeOf[slug];
+      // A page the map does not know (an older build) still names its route.
+      const named = slug && document.querySelector('meta[name="dui-route"]')?.content;
+      return named ? "#/" + named : "";
+    };
+    const addressOf = (hash) => {
+      if (hash === "#") return appFolder + window.location.search;
+      const route = hash.startsWith("#/") ? hash.slice(2) : null;
+      if (route !== null && route in pageOf) return appFolder + pageOf[route] + "/";
+      return Object.keys(pageOf).length ? appFolder + hash : hash;
+    };
     const sendLocation = (popped) => {
-      // A pre-rendered page (DRAWNUI_PRERENDER) names the route it shows when the URL has no hash.
-      const bytes = encoder.encode(window.location.hash || (popped < 0 && window.duiRoute) || "");
+      const bytes = encoder.encode(routeHere());
       const ptr = bytes.length ? module._dui_alloc(bytes.length) : 0;
       if (ptr) module.HEAPU8.set(bytes, ptr);
       module._dui_location(app, ptr, bytes.length, popped);
@@ -1163,7 +1189,7 @@ window.DrawnUi = {
             const [op, depth, ...hash] = rest.split(" ");
             // "#" alone: the URL without a hash (React: pathname + search when the stack is empty).
             const joined = hash.join(" ");
-            const url = joined === "#" ? window.location.pathname + window.location.search : joined || undefined;
+            const url = !joined ? undefined : Object.keys(pageOf).length ? addressOf(joined) : joined === "#" ? window.location.pathname + window.location.search : joined;
             if (op === "back") history.back();
             else history[op === "push" ? "pushState" : "replaceState"]({ drawnui: Number(depth) }, "", url);
             break;

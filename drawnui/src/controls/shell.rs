@@ -587,8 +587,9 @@ impl SkiaShell {
     /// Every registered route with its title and pre-render address, the home page ("") first
     /// when the app gave it a search title.
     pub(crate) fn route_titles(&self) -> impl Iterator<Item = crate::PageRoute> + '_ {
-        let meta = |r: &str| self.page_meta.iter().find(|(m, _)| m == r).map(|(_, m)| m.clone()).unwrap_or_default();
-        let home = self.page_meta.iter().filter(|(r, _)| r.is_empty()).map(|(_, m)| crate::PageRoute { meta: m.clone(), ..Default::default() });
+        // A route given meta more than once: the last one counts.
+        let meta = |r: &str| self.page_meta.iter().rfind(|(m, _)| m == r).map(|(_, m)| m.clone()).unwrap_or_default();
+        let home = self.page_meta.iter().rfind(|(r, _)| r.is_empty()).map(|(_, m)| crate::PageRoute { meta: m.clone(), ..Default::default() }).into_iter();
         home.chain(self.routes.iter().map(move |(r, _)| crate::PageRoute { route: r.clone(), title: self.title(r), meta: meta(r) }))
     }
 

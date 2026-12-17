@@ -4302,9 +4302,17 @@ impl<S: 'static> App for Ui<S> {
     }
 
     fn page_routes(&self) -> Vec<crate::PageRoute> {
+        // The first shell's routes: an app with more shells pre-renders its first one.
         let tree = &self.tree;
-        let shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
-        shells.flat_map(|s| s.route_titles()).collect()
+        let mut shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
+        shells.next().map(|s| s.route_titles().collect()).unwrap_or_default()
+    }
+
+    fn page_shell(&self) -> (usize, Option<String>) {
+        let tree = &self.tree;
+        let shells: Vec<_> = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id)).collect();
+        let current = shells.first().and_then(|s| s.navigation_stack().last().map(str::to_owned));
+        (shells.len(), current)
     }
 
     fn asset(&mut self, id: u32, bytes: Vec<u8>) {

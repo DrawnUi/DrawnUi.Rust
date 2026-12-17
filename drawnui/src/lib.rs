@@ -141,7 +141,7 @@ pub mod designer;
 
 /// What a pre-rendered web page (`DRAWNUI_PRERENDER`) tells search engines and link previews
 /// (`SkiaShell::page_meta`). Every part is optional; an empty one takes its default.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PageMeta {
     /// The page's folder; default: made from the nav bar title ("Tooltips & Menus": `tooltips-menus`).
     pub address: String,
@@ -152,6 +152,17 @@ pub struct PageMeta {
     /// The link preview picture (og:image), absolute or relative to the site; default: the web
     /// page's own og:image.
     pub image: String,
+    /// The picture's text for screen readers (og:image:alt, twitter:image:alt); default: the title.
+    pub image_alt: String,
+    /// Whether the route gets a page at all; `false` leaves it out of the pages, links and sitemap
+    /// (routes that need an argument, private or transient screens).
+    pub export: bool,
+}
+
+impl Default for PageMeta {
+    fn default() -> Self {
+        Self { address: String::new(), title: String::new(), description: String::new(), image: String::new(), image_alt: String::new(), export: true }
+    }
 }
 
 impl PageMeta {
@@ -168,6 +179,15 @@ impl PageMeta {
     }
     pub fn image(mut self, image: &str) -> Self {
         image.clone_into(&mut self.image);
+        self
+    }
+    pub fn image_alt(mut self, alt: &str) -> Self {
+        alt.clone_into(&mut self.image_alt);
+        self
+    }
+    /// `false`: no page for this route.
+    pub fn export(mut self, export: bool) -> Self {
+        self.export = export;
         self
     }
 }
@@ -538,6 +558,12 @@ pub trait App {
     fn page_routes(&self) -> Vec<PageRoute> {
         Vec::new()
     }
+    /// For a static pre-render: how many shells are mounted, and the route the first one shows
+    /// (`None`: its root page).
+    #[doc(hidden)]
+    fn page_shell(&self) -> (usize, Option<String>) {
+        (0, None)
+    }
     /// The bytes of a fetched asset; empty when it could not be loaded.
     fn asset(&mut self, _id: u32, _bytes: Vec<u8>) {}
     /// The picture of a `Host::fetch_image` request; `None` when it could not be loaded or decoded.
@@ -728,7 +754,11 @@ pub fn run(title: &str, make: fn() -> Box<dyn App>) {
 pub fn run_sized(title: &str, width: f64, height: f64, make: fn() -> Box<dyn App>) {
     #[cfg(not(any(target_os = "emscripten", target_os = "android", target_os = "ios")))]
     if let Some(out) = std::env::var_os("DRAWNUI_PRERENDER") {
-        prerender::run(title, (width, height), make, out.into());
+        // A page the run cannot write correctly stops it with an error that names the route.
+        if let Err(e) = prerender::run(title, (width, height), make, out.into()) {
+            eprintln!("drawnui prerender: error: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     #[cfg(not(target_os = "emscripten"))]
