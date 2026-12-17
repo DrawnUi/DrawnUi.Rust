@@ -40,11 +40,28 @@ half4 main(float2 fragCoord) {
 const STRENGTHS: [f32; 4] = [0.0, 0.005, 0.01, 0.03];
 
 const TRANSITIONS: [&str; 14] = [
-    "cube", "fade", "swirl", "doorway", "bounce", "waterdrop", "pixelize", "windowslice", "crosszoom", "pagecurl", "morph", "heart",
-    "kaleidoscope", "wind",
+    "cube",
+    "fade",
+    "swirl",
+    "doorway",
+    "bounce",
+    "waterdrop",
+    "pixelize",
+    "windowslice",
+    "crosszoom",
+    "pagecurl",
+    "morph",
+    "heart",
+    "kaleidoscope",
+    "wind",
 ];
 
-const PHOTOS: [&str; 4] = ["assets/images/hugrobot2.jpg", "assets/images/8.jpg", "assets/images/dungeon.jpg", "assets/images/nebula.jpg"];
+const PHOTOS: [&str; 4] = [
+    "assets/images/hugrobot2.jpg",
+    "assets/images/8.jpg",
+    "assets/images/dungeon.jpg",
+    "assets/images/nebula.jpg",
+];
 
 /// What the page keeps.
 pub struct State {
@@ -222,7 +239,10 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
     )))
 }
 
-fn carousel_button(caption: &str, action: fn(&mut Mut<'_, SkiaShaderCarousel>)) -> Build<SkiaButton> {
+fn carousel_button(
+    caption: &str,
+    action: fn(&mut Mut<'_, SkiaShaderCarousel>),
+) -> Build<SkiaButton> {
     SkiaButton::new(caption)
         .font_family_fallback("FontSymbols,FontSymbols2")
         .background_color(hex(0x0F3460))
@@ -237,7 +257,13 @@ fn carousel_button(caption: &str, action: fn(&mut Mut<'_, SkiaShaderCarousel>)) 
 fn transition_button(name: &'static str) -> Build<SkiaButton> {
     SkiaButton::new(name)
         .font_size(12)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.shaders.transition == name { 0x533483 } else { 0x495057 })))
+        .observe(move |me, app: &App| {
+            me.set_background_color(hex(if app.shaders.transition == name {
+                0x533483
+            } else {
+                0x495057
+            }))
+        })
         .on_tapped(move |_me, app: &mut App, cx| {
             app.shaders.transition = name;
             if let Some(mut carousel) = cx.get_mut(app.shaders.carousel) {
@@ -256,16 +282,22 @@ struct SlideHandles {
 /// A slide of the shader carousel: it MUST be cached as an Image, the transition samples the cache.
 fn slide() -> (Build<SkiaLayout>, SlideHandles) {
     let mut handles = SlideHandles::default();
-    let slide = SkiaLayer::new().fill().use_cache(CacheType::Image).children((
-        SkiaImage::new("").aspect(TransformAspect::AspectCover).fill().assign(&mut handles.image),
-        SkiaLabel::new("")
-            .font_size(28)
-            .text_color(Color::WHITE)
-            .center()
-            .drop_shadow_color(Color::BLACK)
-            .drop_shadow_size(4)
-            .assign(&mut handles.label),
-    ));
+    let slide = SkiaLayer::new()
+        .fill()
+        .use_cache(CacheType::Image)
+        .children((
+            SkiaImage::new("")
+                .aspect(TransformAspect::AspectCover)
+                .fill()
+                .assign(&mut handles.image),
+            SkiaLabel::new("")
+                .font_size(28)
+                .text_color(Color::WHITE)
+                .center()
+                .drop_shadow_color(Color::BLACK)
+                .drop_shadow_size(4)
+                .assign(&mut handles.label),
+        ));
     (slide, handles)
 }
 
@@ -282,13 +314,23 @@ fn report_error(_me: &mut Mut<'_, dyn Control>, app: &mut App, _cx: &mut Cx, err
 }
 
 fn note(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(hex(0xADB5BD)).fill_x().font_family_fallback("FontSymbols,FontSymbols2")
+    SkiaLabel::new(text)
+        .font_size(12)
+        .text_color(hex(0xADB5BD))
+        .fill_x()
+        .font_family_fallback("FontSymbols,FontSymbols2")
 }
 
 fn strength_button(strength: f32) -> Build<SkiaButton> {
     SkiaButton::new(format!("strength {strength}"))
         .font_size(12)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.shaders.strength == strength { 0x533483 } else { 0x495057 })))
+        .observe(move |me, app: &App| {
+            me.set_background_color(hex(if app.shaders.strength == strength {
+                0x533483
+            } else {
+                0x495057
+            }))
+        })
         .on_tapped(move |_me, app: &mut App, cx| {
             app.shaders.strength = strength;
             if let Some(mut wave) = cx.get_mut(app.shaders.wave)
@@ -302,7 +344,10 @@ fn strength_button(strength: f32) -> Build<SkiaButton> {
 /// The `iTime` shaders repaint only while something asks for frames: an animation on each host
 /// runs their time (C# and React need the same).
 fn run(app: &mut App, cx: &mut Cx) {
-    app.shaders.running = vec![cx.animate_shaders(app.shaders.wave), cx.animate_shaders(app.shaders.plasma)];
+    app.shaders.running = vec![
+        cx.animate_shaders(app.shaders.wave),
+        cx.animate_shaders(app.shaders.plasma),
+    ];
 }
 
 /// The page opened: the shaders start running, as the React page's animators on mount.

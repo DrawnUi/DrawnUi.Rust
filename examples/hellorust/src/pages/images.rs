@@ -35,7 +35,10 @@ const PRELOAD: [&str; 8] = [
 ];
 
 /// A red / blue channel swap (the React page's `ColorFilter.MakeMatrix`).
-const SWAP_RED_BLUE: [f32; 20] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+const SWAP_RED_BLUE: [f32; 20] = [
+    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0,
+];
 
 /// What the page keeps.
 pub struct State {
@@ -73,7 +76,10 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
         // color filters and the blur run once, not on every scrolled frame. The tiles move and
         // are painted live.
         SkiaStack::new().spacing(16).padding(16).children((
-            SkiaLabel::new("SkiaImage · Aspect").font_size(24).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
+            SkiaLabel::new("SkiaImage · Aspect")
+                .font_size(24)
+                .text_color(Color::WHITE)
+                .horizontal_options(LayoutOptions::Center),
             SkiaLabel::new("Same 512×512 photo in a 220×120 box. Overflow is clipped to the box.")
                 .font_size(13)
                 .text_color(hex(0xD3D3D3))
@@ -81,24 +87,46 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
             flow(ASPECTS.map(aspect_tile).into_iter().collect::<Vec<_>>()),
             heading("Effects · AddEffect, Blur, Zoom, offsets"),
             flow((
-                effect("BlackAndWhite", |i| i.add_effect(SkiaImageEffect::BlackAndWhite)),
+                effect("BlackAndWhite", |i| {
+                    i.add_effect(SkiaImageEffect::BlackAndWhite)
+                }),
                 effect("Sepia", |i| i.add_effect(SkiaImageEffect::Sepia)),
                 effect("Pastel", |i| i.add_effect(SkiaImageEffect::Pastel)),
-                effect("InvertColors", |i| i.add_effect(SkiaImageEffect::InvertColors)),
-                effect("Tint #0D6EFD Multiply", |i| {
-                    i.add_effect(SkiaImageEffect::Tint).color_tint(hex(0x0D6EFD)).effect_blend_mode(BlendMode::Multiply)
+                effect("InvertColors", |i| {
+                    i.add_effect(SkiaImageEffect::InvertColors)
                 }),
-                effect("Darken={80}", |i| i.add_effect(SkiaImageEffect::Darken).darken(80)),
-                effect("Lighten={80}", |i| i.add_effect(SkiaImageEffect::Lighten).lighten(80)),
-                effect("Contrast={1.5}", |i| i.add_effect(SkiaImageEffect::Contrast).contrast(1.5)),
-                effect("Saturation={2}", |i| i.add_effect(SkiaImageEffect::Saturation).saturation(2)),
+                effect("Tint #0D6EFD Multiply", |i| {
+                    i.add_effect(SkiaImageEffect::Tint)
+                        .color_tint(hex(0x0D6EFD))
+                        .effect_blend_mode(BlendMode::Multiply)
+                }),
+                effect("Darken={80}", |i| {
+                    i.add_effect(SkiaImageEffect::Darken).darken(80)
+                }),
+                effect("Lighten={80}", |i| {
+                    i.add_effect(SkiaImageEffect::Lighten).lighten(80)
+                }),
+                effect("Contrast={1.5}", |i| {
+                    i.add_effect(SkiaImageEffect::Contrast).contrast(1.5)
+                }),
+                effect("Saturation={2}", |i| {
+                    i.add_effect(SkiaImageEffect::Saturation).saturation(2)
+                }),
                 // A tuple of children holds twelve at most.
-                (effect("Blur={3}", |i| i.blur(3)),
-                effect("ZoomX/Y={1.8}", |i| i.zoom_x(1.8).zoom_y(1.8)),
-                effect("HorizontalOffset={-40}", |i| i.horizontal_offset(-40).aspect(TransformAspect::AspectFit)),
-                effect("HSL Gamma=0.6 (hue) Sat=1 Bright=0.5", |i| {
-                    i.add_effect(SkiaImageEffect::HSL).background_color(Color::WHITE).gamma(0.6).saturation(1).brightness(0.5)
-                })),
+                (
+                    effect("Blur={3}", |i| i.blur(3)),
+                    effect("ZoomX/Y={1.8}", |i| i.zoom_x(1.8).zoom_y(1.8)),
+                    effect("HorizontalOffset={-40}", |i| {
+                        i.horizontal_offset(-40).aspect(TransformAspect::AspectFit)
+                    }),
+                    effect("HSL Gamma=0.6 (hue) Sat=1 Bright=0.5", |i| {
+                        i.add_effect(SkiaImageEffect::HSL)
+                            .background_color(Color::WHITE)
+                            .gamma(0.6)
+                            .saturation(1)
+                            .brightness(0.5)
+                    }),
+                ),
             )),
             heading("Custom filters · AddEffect=\"Custom\" + PaintColorFilter / PaintImageFilter"),
             flow((
@@ -112,7 +140,12 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                 ),
                 tile(
                     "PaintImageFilter = MakeDilate(4)",
-                    SkiaImage::new(PHOTO).width_request(160).height_request(100).paint_image_filter(image_filters::dilate((4.0, 4.0), None, None).expect("a dilate filter")),
+                    SkiaImage::new(PHOTO)
+                        .width_request(160)
+                        .height_request(100)
+                        .paint_image_filter(
+                            image_filters::dilate((4.0, 4.0), None, None).expect("a dilate filter"),
+                        ),
                 ),
             )),
             heading("SkiaImageTiles · TileWidth/TileHeight, TileOffsetX animates"),
@@ -124,7 +157,12 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                 .height_request(160)
                 .background_color(Color::BLACK)
                 .assign(&mut app.images.tiles),
-            heading("").observe(|me, app: &App| me.set_text(format!("SkiaImageManager preload queue · {}", app.images.queue))),
+            heading("").observe(|me, app: &App| {
+                me.set_text(format!(
+                    "SkiaImageManager preload queue · {}",
+                    app.images.queue
+                ))
+            }),
             SkiaButton::new("PreloadImages(8 urls, Low)")
                 .background_color(hex(0x0D6EFD))
                 .font_size(13)
@@ -179,7 +217,11 @@ fn preload(app: &mut App, cx: &mut Cx) {
             cx.stop_animation(poll);
         }
         let ms = cx.time_ms() - page.started_ms;
-        page.queue = format!("8 loaded in {ms:.0} ms · peak in flight {} (MaxParallelLoads={})", page.peak, drawnui::Images::MAX_IN_FLIGHT);
+        page.queue = format!(
+            "8 loaded in {ms:.0} ms · peak in flight {} (MaxParallelLoads={})",
+            page.peak,
+            drawnui::Images::MAX_IN_FLIGHT
+        );
     });
 }
 
@@ -208,9 +250,17 @@ fn tick(app: &mut App, cx: &mut Cx) {
 
 fn aspect_tile(aspect: TransformAspect) -> Build<SkiaLayout> {
     SkiaStack::new().spacing(4).width_request(220).children((
-        SkiaImage::new(PHOTO).width_request(220).height_request(120).aspect(aspect).background_color(Color::BLACK),
-        SkiaLabel::new(format!("{aspect:?}")).font_size(15).text_color(Color::WHITE),
-        SkiaLabel::new(format!("Aspect=\"{aspect:?}\"")).font_size(12).text_color(hex(0x94A3B8)),
+        SkiaImage::new(PHOTO)
+            .width_request(220)
+            .height_request(120)
+            .aspect(aspect)
+            .background_color(Color::BLACK),
+        SkiaLabel::new(format!("{aspect:?}"))
+            .font_size(15)
+            .text_color(Color::WHITE),
+        SkiaLabel::new(format!("Aspect=\"{aspect:?}\""))
+            .font_size(12)
+            .text_color(hex(0x94A3B8)),
     ))
 }
 
@@ -219,12 +269,29 @@ fn tile(caption: &str, visual: impl IntoChildren) -> Build<SkiaLayout> {
         .spacing(4)
         .width_request(160)
         // The fallback draws the arrow of "R↔B".
-        .children((visual, SkiaLabel::new(caption).font_size(12).text_color(hex(0x94A3B8)).font_family_fallback("FontSymbols,FontSymbols2")))
+        .children((
+            visual,
+            SkiaLabel::new(caption)
+                .font_size(12)
+                .text_color(hex(0x94A3B8))
+                .font_family_fallback("FontSymbols,FontSymbols2"),
+        ))
 }
 
 /// The photo in a 160 x 100 box with one effect set on it.
-fn effect(title: &str, configure: impl FnOnce(Build<SkiaImage>) -> Build<SkiaImage>) -> Build<SkiaLayout> {
-    tile(title, configure(SkiaImage::new(PHOTO).width_request(160).height_request(100).background_color(Color::BLACK)))
+fn effect(
+    title: &str,
+    configure: impl FnOnce(Build<SkiaImage>) -> Build<SkiaImage>,
+) -> Build<SkiaLayout> {
+    tile(
+        title,
+        configure(
+            SkiaImage::new(PHOTO)
+                .width_request(160)
+                .height_request(100)
+                .background_color(Color::BLACK),
+        ),
+    )
 }
 
 /// The photo in a 120 x 120 box, aligned the same way on both axes.

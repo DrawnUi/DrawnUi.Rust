@@ -140,7 +140,10 @@ fn editor() -> Build<SkiaEditor> {
 }
 
 fn styled(style: PrebuiltControlStyle, name: &str) -> Build<SkiaEditor> {
-    editor().control_style(style).placeholder_text(name).width_request(200)
+    editor()
+        .control_style(style)
+        .placeholder_text(name)
+        .width_request(200)
 }
 
 /// The cursor, the selection and the length, as the React page's `describe`.
@@ -177,9 +180,15 @@ fn message(slot: usize) -> Build<SkiaLabel> {
 }
 
 fn button(caption: &str, color: u32, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
-    SkiaButton::new(caption).background_color(hex(color)).font_size(13).on_tapped(move |_me, app: &mut App, cx| action(app, cx))
+    SkiaButton::new(caption)
+        .background_color(hex(color))
+        .font_size(13)
+        .on_tapped(move |_me, app: &mut App, cx| action(app, cx))
 }
 
 fn note(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(hex(0xADB5BD)).fill_x()
+    SkiaLabel::new(text)
+        .font_size(12)
+        .text_color(hex(0xADB5BD))
+        .fill_x()
 }

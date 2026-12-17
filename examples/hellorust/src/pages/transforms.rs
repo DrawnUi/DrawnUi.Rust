@@ -246,36 +246,56 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 
 /// A titled card.
 fn card(title: &str, content: impl IntoChildren) -> Build<SkiaShape> {
-    SkiaShape::new().corner_radius(8).background_color(hex(0x2B3035)).fill_x().children(
-        SkiaStack::new().spacing(10).padding((16, 12)).children((
-            SkiaLabel::new(title)
-                .font_size(12)
-                .text_color(hex(0x6EA8FE))
-                .font_attributes(FontAttributes::Bold)
-                .text_transform(TextTransform::Uppercase)
-                .font_family_fallback("FontSymbols,FontSymbols2"),
-            content,
-        )),
-    )
+    SkiaShape::new()
+        .corner_radius(8)
+        .background_color(hex(0x2B3035))
+        .fill_x()
+        .children(
+            SkiaStack::new().spacing(10).padding((16, 12)).children((
+                SkiaLabel::new(title)
+                    .font_size(12)
+                    .text_color(hex(0x6EA8FE))
+                    .font_attributes(FontAttributes::Bold)
+                    .text_transform(TextTransform::Uppercase)
+                    .font_family_fallback("FontSymbols,FontSymbols2"),
+                content,
+            )),
+        )
 }
 
 /// The 96 x 56 "DrawnUI" box every transform is shown on.
 fn drawnui_tile() -> Build<SkiaShape> {
-    SkiaShape::new().corner_radius(10).background_color(BLUE).width_request(96).height_request(56).children(
-        SkiaLabel::new("DrawnUI").font_size(14).font_family("FontTextBold").text_color(Color::WHITE).center(),
-    )
+    SkiaShape::new()
+        .corner_radius(10)
+        .background_color(BLUE)
+        .width_request(96)
+        .height_request(56)
+        .children(
+            SkiaLabel::new("DrawnUI")
+                .font_size(14)
+                .font_family("FontTextBold")
+                .text_color(Color::WHITE)
+                .center(),
+        )
 }
 
 /// The box with one transform applied and a caption under it.
-fn tile(text: &str, transform: impl FnOnce(Build<SkiaShape>) -> Build<SkiaShape>) -> Build<SkiaLayout> {
-    SkiaStack::new().spacing(6).width_request(120).padding((0, 12)).children((
-        transform(drawnui_tile().horizontal_options(LayoutOptions::Center)),
-        SkiaLabel::new(text)
-            .font_size(12)
-            .text_color(MUTED)
-            .horizontal_options(LayoutOptions::Center)
-            .horizontal_text_alignment(TextAlignment::Center),
-    ))
+fn tile(
+    text: &str,
+    transform: impl FnOnce(Build<SkiaShape>) -> Build<SkiaShape>,
+) -> Build<SkiaLayout> {
+    SkiaStack::new()
+        .spacing(6)
+        .width_request(120)
+        .padding((0, 12))
+        .children((
+            transform(drawnui_tile().horizontal_options(LayoutOptions::Center)),
+            SkiaLabel::new(text)
+                .font_size(12)
+                .text_color(MUTED)
+                .horizontal_options(LayoutOptions::Center)
+                .horizontal_text_alignment(TextAlignment::Center),
+        ))
 }
 
 /// One face of the 3D card: a title gradient of the root page, a title and a line of text.
@@ -284,21 +304,30 @@ fn face(gradient: usize, title: &str, text: &str) -> Build<SkiaShape> {
     SkiaShape::new()
         .corner_radius(16)
         .fill()
-        .fill_gradient(SkiaGradient::new(GradientType::Linear, colors).end_x_ratio(1).end_y_ratio(1))
-        .children(SkiaStack::new().spacing(4).vertical_options(LayoutOptions::Center).children((
-            SkiaLabel::new(title)
-                .font_size(28)
-                .font_family("FontTextBold")
-                .text_color(Color::WHITE)
-                .fill_x()
-                .horizontal_text_alignment(TextAlignment::Center),
-            SkiaLabel::new(text)
-                .font_size(13)
-                .text_color(Color::WHITE)
-                .margin((12, 0))
-                .fill_x()
-                .horizontal_text_alignment(TextAlignment::Center),
-        )))
+        .fill_gradient(
+            SkiaGradient::new(GradientType::Linear, colors)
+                .end_x_ratio(1)
+                .end_y_ratio(1),
+        )
+        .children(
+            SkiaStack::new()
+                .spacing(4)
+                .vertical_options(LayoutOptions::Center)
+                .children((
+                    SkiaLabel::new(title)
+                        .font_size(28)
+                        .font_family("FontTextBold")
+                        .text_color(Color::WHITE)
+                        .fill_x()
+                        .horizontal_text_alignment(TextAlignment::Center),
+                    SkiaLabel::new(text)
+                        .font_size(13)
+                        .text_color(Color::WHITE)
+                        .margin((12, 0))
+                        .fill_x()
+                        .horizontal_text_alignment(TextAlignment::Center),
+                )),
+        )
 }
 
 /// Which 3D value of the card a slider sets.
@@ -310,10 +339,20 @@ enum Axis {
 }
 
 /// A caption and a slider for one 3D value of the card; moving the slider sets it.
-fn slider_row(name: &'static str, min: f32, max: f32, axis: Axis, slider: &mut Handle<SkiaSlider>) -> Build<SkiaLayout> {
+fn slider_row(
+    name: &'static str,
+    min: f32,
+    max: f32,
+    axis: Axis,
+    slider: &mut Handle<SkiaSlider>,
+) -> Build<SkiaLayout> {
     SkiaLayer::new().fill_x().children((
         // The slider carries the name: the caption is not read again (hello rule: said once).
-        SkiaLabel::new(name).font_size(13).text_color(MUTED).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+        SkiaLabel::new(name)
+            .font_size(13)
+            .text_color(MUTED)
+            .vertical_options(LayoutOptions::Center)
+            .accessibility_role(Aria::PRESENTATION),
         SkiaSlider::new()
             .accessibility_label(name)
             .min(min)
@@ -346,12 +385,18 @@ fn slider_row(name: &'static str, min: f32, max: f32, axis: Axis, slider: &mut H
 
 /// The card's RotationX, RotationY and TranslationZ.
 fn card_values(cx: &Cx, card: Card3d) -> (f32, f32, f32) {
-    cx.base(card.card).map_or((0.0, 0.0, 0.0), |b| (b.p.rotation_x, b.p.rotation_y, b.p.translation_z))
+    cx.base(card.card).map_or((0.0, 0.0, 0.0), |b| {
+        (b.p.rotation_x, b.p.rotation_y, b.p.translation_z)
+    })
 }
 
 /// The line under the card.
 fn readout(x: f32, y: f32, z: f32) -> String {
-    format!("RotationX {:.0}°  ·  RotationY {:.0}°  ·  TranslationZ {z:.0}", normalize(x), normalize(y))
+    format!(
+        "RotationX {:.0}°  ·  RotationY {:.0}°  ·  TranslationZ {z:.0}",
+        normalize(x),
+        normalize(y)
+    )
 }
 
 /// Turns the card and makes the faces, the sliders and the readout follow it (C# OnCardTurned):
@@ -441,7 +486,9 @@ fn reset_3d(app: &mut App, cx: &mut Cx) {
     let card = state.card;
     let (x, y, z) = card_values(cx, card);
     let (x, y) = (normalize(x), normalize(y));
-    let back = cx.animate(card.card, 400, easing::cubic_out, move |t, cx| show_card(cx, card, x * (1.0 - t), y * (1.0 - t), z * (1.0 - t)));
+    let back = cx.animate(card.card, 400, easing::cubic_out, move |t, cx| {
+        show_card(cx, card, x * (1.0 - t), y * (1.0 - t), z * (1.0 - t))
+    });
     cx.on_finished(back, |app: &mut App, _cx| app.transforms.turning = false);
 }
 
@@ -457,7 +504,17 @@ fn strip_tile(i: usize) -> Build<SkiaShape> {
         .corner_radius(12)
         .width_request(96)
         .height_request(96)
-        .fill_gradient(SkiaGradient::new(GradientType::Linear, colors).end_x_ratio(1).end_y_ratio(1))
-        .children(SkiaLabel::new(i.to_string()).font_size(30).font_family("FontTextBold").text_color(Color::WHITE).center())
+        .fill_gradient(
+            SkiaGradient::new(GradientType::Linear, colors)
+                .end_x_ratio(1)
+                .end_y_ratio(1),
+        )
+        .children(
+            SkiaLabel::new(i.to_string())
+                .font_size(30)
+                .font_family("FontTextBold")
+                .text_color(Color::WHITE)
+                .center(),
+        )
         .on_tapped(move |_me, app: &mut App, _cx| app.transforms.last_tile = Some(i))
 }

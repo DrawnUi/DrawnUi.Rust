@@ -150,15 +150,25 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 }
 
 fn note(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(hex(0xADB5BD)).fill_x()
+    SkiaLabel::new(text)
+        .font_size(12)
+        .text_color(hex(0xADB5BD))
+        .fill_x()
 }
 
 /// A 90 x 90 animation that loops.
 fn small(source: &str) -> Build<SkiaLottie> {
-    SkiaLottie::new(source).width_request(90).height_request(90).repeat(-1)
+    SkiaLottie::new(source)
+        .width_request(90)
+        .height_request(90)
+        .repeat(-1)
 }
 
-fn lottie_button(caption: &str, color: u32, action: fn(&mut Mut<'_, SkiaLottie>)) -> Build<SkiaButton> {
+fn lottie_button(
+    caption: &str,
+    color: u32,
+    action: fn(&mut Mut<'_, SkiaLottie>),
+) -> Build<SkiaButton> {
     button(caption, color, move |app, cx| {
         if let Some(mut lottie) = cx.get_mut(app.animations.lottie) {
             action(&mut lottie);
@@ -169,10 +179,23 @@ fn lottie_button(caption: &str, color: u32, action: fn(&mut Mut<'_, SkiaLottie>)
 fn speed_button(speed: f32) -> Build<SkiaButton> {
     SkiaButton::new(format!("{speed}x"))
         .font_size(13)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.animations.speed == speed { 0x533483 } else { 0x495057 })))
+        .observe(move |me, app: &App| {
+            me.set_background_color(hex(if app.animations.speed == speed {
+                0x533483
+            } else {
+                0x495057
+            }))
+        })
         .on_tapped(move |_me, app: &mut App, _cx| app.animations.speed = speed)
 }
 
-fn button(caption: &str, color: u32, action: impl Fn(&mut App, &mut Cx) + 'static) -> Build<SkiaButton> {
-    SkiaButton::new(caption).background_color(hex(color)).font_size(13).on_tapped(move |_me, app: &mut App, cx| action(app, cx))
+fn button(
+    caption: &str,
+    color: u32,
+    action: impl Fn(&mut App, &mut Cx) + 'static,
+) -> Build<SkiaButton> {
+    SkiaButton::new(caption)
+        .background_color(hex(color))
+        .font_size(13)
+        .on_tapped(move |_me, app: &mut App, cx| action(app, cx))
 }

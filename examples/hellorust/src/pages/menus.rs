@@ -23,13 +23,17 @@ pub(crate) const SELECTED: Color = hex(0x1E3A66);
 /// Every mouse button taps (DrawnUI); what opens or picks here acts on the primary one only, so a
 /// right click on a button opens the page's context menu alone. Keyboard and touch are primary.
 fn primary(cx: &Cx) -> bool {
-    cx.gesture().is_none_or(|gesture| gesture.button == MouseButton::Left)
+    cx.gesture()
+        .is_none_or(|gesture| gesture.button == MouseButton::Left)
 }
 
 /// Menus are drawn on the CPU: on Windows their window then has per-pixel alpha, so the round
 /// corners show what is behind them.
 fn menu_window() -> PopupWindowOptions {
-    PopupWindowOptions { cpu: true, ..Default::default() }
+    PopupWindowOptions {
+        cpu: true,
+        ..Default::default()
+    }
 }
 
 const ICON_NEW: &str = "<svg viewBox='0 0 24 24'><path fill='#fff' d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm4 18H6V4h7v5h5zM11 11h2v3h3v2h-3v3h-2v-3H8v-2h3z'/></svg>";
@@ -48,10 +52,20 @@ struct Entry {
 }
 
 const fn line(text: &'static str, shortcut: &'static str, key: &'static str) -> Entry {
-    Entry { text: Some(text), shortcut: Some(shortcut), key, ctrl: true }
+    Entry {
+        text: Some(text),
+        shortcut: Some(shortcut),
+        key,
+        ctrl: true,
+    }
 }
 
-const SEPARATOR: Entry = Entry { text: None, shortcut: None, key: "", ctrl: false };
+const SEPARATOR: Entry = Entry {
+    text: None,
+    shortcut: None,
+    key: "",
+    ctrl: false,
+};
 
 struct BarMenu {
     title: &'static str,
@@ -64,7 +78,13 @@ static MENUS: [BarMenu; 4] = [
     BarMenu {
         title: "File",
         accelerator: "KeyF",
-        entries: &[line("New", "Ctrl+N", "KeyN"), line("Open…", "Ctrl+O", "KeyO"), line("Save", "Ctrl+S", "KeyS"), SEPARATOR, line("Close", "Ctrl+W", "KeyW")],
+        entries: &[
+            line("New", "Ctrl+N", "KeyN"),
+            line("Open…", "Ctrl+O", "KeyO"),
+            line("Save", "Ctrl+S", "KeyS"),
+            SEPARATOR,
+            line("Close", "Ctrl+W", "KeyW"),
+        ],
     },
     BarMenu {
         title: "Edit",
@@ -85,19 +105,42 @@ static MENUS: [BarMenu; 4] = [
             line("Zoom in", "Ctrl+=", "Equal"),
             line("Zoom out", "Ctrl+-", "Minus"),
             SEPARATOR,
-            Entry { text: Some("Full screen"), shortcut: Some("F11"), key: "F11", ctrl: false },
+            Entry {
+                text: Some("Full screen"),
+                shortcut: Some("F11"),
+                key: "F11",
+                ctrl: false,
+            },
         ],
     },
     BarMenu {
         title: "Help",
         accelerator: "KeyH",
-        entries: &[Entry { text: Some("Documentation"), shortcut: Some("F1"), key: "F1", ctrl: false }, SEPARATOR, Entry { text: Some("About"), shortcut: None, key: "", ctrl: false }],
+        entries: &[
+            Entry {
+                text: Some("Documentation"),
+                shortcut: Some("F1"),
+                key: "F1",
+                ctrl: false,
+            },
+            SEPARATOR,
+            Entry {
+                text: Some("About"),
+                shortcut: None,
+                key: "",
+                ctrl: false,
+            },
+        ],
     },
 ];
 
 /// The lines of a menu (separators left out): (entry index, entry).
 fn lines(menu: usize) -> impl Iterator<Item = (usize, &'static Entry)> {
-    MENUS[menu].entries.iter().enumerate().filter(|(_, entry)| entry.text.is_some())
+    MENUS[menu]
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.text.is_some())
 }
 
 #[derive(Default)]
@@ -386,7 +429,8 @@ fn title(index: usize, handle: &mut Handle<SkiaShape>) -> Build<SkiaShape> {
                 app.menus.hovered = Some(index);
                 // While the keyboard drives the bar, a mouse resting on a title moves nothing (a menu
                 // opening or closing near it is no move); a real move takes over.
-                if app.menus.mouse_takes_over() && app.menus.open.is_some_and(|open| open != index) {
+                if app.menus.mouse_takes_over() && app.menus.open.is_some_and(|open| open != index)
+                {
                     app.menus.keys = false;
                     open_menu(app, cx, index, false);
                 }
@@ -419,7 +463,10 @@ fn title(index: usize, handle: &mut Handle<SkiaShape>) -> Build<SkiaShape> {
                 .font_size(14)
                 .text_color(Color::WHITE)
                 .accessibility_role(Aria::PRESENTATION)
-                .spans((TextSpan::new(&text[..1]).underline(true), TextSpan::new(&text[1..]))),
+                .spans((
+                    TextSpan::new(&text[..1]).underline(true),
+                    TextSpan::new(&text[1..]),
+                )),
         )
 }
 
@@ -441,22 +488,31 @@ fn open_menu(app: &mut App, cx: &mut Cx, index: usize, keyboard: bool) {
         .accessibility_role(Aria::MENU)
         .accessibility_label(menu.title)
         .consume_gestures(|_me, app: &mut App, _cx, g| note_pointer(app, g))
-        .children(SkiaStack::new().spacing(0).children(
-            menu.entries
-                .iter()
-                .enumerate()
-                .map(|(entry, it)| match it.text {
-                    None => Detached::from(SkiaShape::new().height_request(1).fill_x().background_color(EDGE).margin((8, 4))),
-                    Some(_) => {
-                        let mut handle = Handle::default();
-                        let item = bar_item(index, entry).assign(&mut handle);
-                        items.push(handle);
-                        Detached::from(item)
-                    }
-                })
-                .collect::<Vec<_>>(),
-        ));
-    app.menus.bar_popup = Some(cx.open_popup_window(content, app.menus.titles[index], menu_window()));
+        .children(
+            SkiaStack::new().spacing(0).children(
+                menu.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(entry, it)| match it.text {
+                        None => Detached::from(
+                            SkiaShape::new()
+                                .height_request(1)
+                                .fill_x()
+                                .background_color(EDGE)
+                                .margin((8, 4)),
+                        ),
+                        Some(_) => {
+                            let mut handle = Handle::default();
+                            let item = bar_item(index, entry).assign(&mut handle);
+                            items.push(handle);
+                            Detached::from(item)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    app.menus.bar_popup =
+        Some(cx.open_popup_window(content, app.menus.titles[index], menu_window()));
     (app.menus.open, app.menus.bar_title, app.menus.items) = (Some(index), None, items);
     (app.menus.highlighted, app.menus.keyboard_open) = (None, false);
     if keyboard {
@@ -479,8 +535,20 @@ fn step(count: usize, from: Option<usize>, key: &str) -> Option<usize> {
     Some(match (key, from) {
         ("Home", _) | ("ArrowDown", None) => 0,
         ("End", _) | ("ArrowUp", None) => last,
-        ("ArrowDown", Some(f)) => if f >= last { 0 } else { f + 1 },
-        (_, Some(f)) => if f == 0 { last } else { f - 1 },
+        ("ArrowDown", Some(f)) => {
+            if f >= last {
+                0
+            } else {
+                f + 1
+            }
+        }
+        (_, Some(f)) => {
+            if f == 0 {
+                last
+            } else {
+                f - 1
+            }
+        }
         _ => 0,
     })
 }
@@ -521,7 +589,10 @@ fn bar_item(menu: usize, entry: usize) -> Build<SkiaShape> {
             }
         })
         .children((
-            SkiaLabel::new(it.text.unwrap_or_default()).font_size(14).text_color(Color::WHITE).accessibility_role(Aria::PRESENTATION),
+            SkiaLabel::new(it.text.unwrap_or_default())
+                .font_size(14)
+                .text_color(Color::WHITE)
+                .accessibility_role(Aria::PRESENTATION),
             SkiaLabel::new(it.shortcut.unwrap_or_default())
                 .font_size(13)
                 .text_color(MUTED)
@@ -607,7 +678,10 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
         && !app.menus.titles.iter().any(|t| ControlId::from(*t) == on)
     {
         app.menus.bar_return = None;
-        if cx.focused().is_some_and(|f| app.menus.titles.iter().any(|t| ControlId::from(*t) == f)) {
+        if cx
+            .focused()
+            .is_some_and(|f| app.menus.titles.iter().any(|t| ControlId::from(*t) == f))
+        {
             cx.focus(None::<ControlId>);
         }
         leave_bar(app, cx);
@@ -629,7 +703,9 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
     }
     app.menus.alt_alone = alt && !modifiers.ctrl && !modifiers.shift && !modifiers.meta;
     if modifiers.alt && !modifiers.ctrl {
-        let Some(index) = MENUS.iter().position(|m| m.accelerator == event.key) else { return false };
+        let Some(index) = MENUS.iter().position(|m| m.accelerator == event.key) else {
+            return false;
+        };
         enter_bar(app, cx);
         open_menu(app, cx, index, true);
         return true;
@@ -638,9 +714,15 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
         return run_shortcut(app, cx, event.key, modifiers.ctrl);
     }
     let n = MENUS.len();
-    let open = app.menus.open.filter(|_| app.menus.bar_popup.is_some_and(|p| cx.is_popup_window_open(p)));
+    let open = app.menus.open.filter(|_| {
+        app.menus
+            .bar_popup
+            .is_some_and(|p| cx.is_popup_window_open(p))
+    });
     let Some(open) = open else {
-        let Some(t) = app.menus.bar_title else { return run_shortcut(app, cx, event.key, false) };
+        let Some(t) = app.menus.bar_title else {
+            return run_shortcut(app, cx, event.key, false);
+        };
         match event.key {
             "ArrowLeft" => light_title(app, cx, (t + n - 1) % n),
             "ArrowRight" => light_title(app, cx, (t + 1) % n),
@@ -650,7 +732,19 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
         }
         return true;
     };
-    if !matches!(event.key, "ArrowDown" | "ArrowUp" | "Home" | "End" | "ArrowLeft" | "ArrowRight" | "Enter" | "NumpadEnter" | "Space" | "Escape") {
+    if !matches!(
+        event.key,
+        "ArrowDown"
+            | "ArrowUp"
+            | "Home"
+            | "End"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Enter"
+            | "NumpadEnter"
+            | "Space"
+            | "Escape"
+    ) {
         return run_shortcut(app, cx, event.key, false);
     }
     // A menu the mouse opened: the keyboard comes along.
@@ -658,10 +752,12 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
     match event.key {
         "ArrowRight" => open_menu(app, cx, (open + 1) % n, true),
         "ArrowLeft" => open_menu(app, cx, (open + n - 1) % n, true),
-        "Enter" | "NumpadEnter" | "Space" => match app.menus.highlighted.and_then(|l| lines(open).nth(l)) {
-            Some((entry, _)) => run(app, cx, open, entry),
-            None => {}
-        },
+        "Enter" | "NumpadEnter" | "Space" => {
+            match app.menus.highlighted.and_then(|l| lines(open).nth(l)) {
+                Some((entry, _)) => run(app, cx, open, entry),
+                None => {}
+            }
+        }
         "Escape" => {
             close_menu(app, cx);
             light_title(app, cx, open);
@@ -677,7 +773,11 @@ pub fn key(app: &mut App, event: &KeyEvent, cx: &mut Cx) -> bool {
 /// A line's shortcut (Ctrl+N, F1...) runs it with the menus closed or open.
 fn run_shortcut(app: &mut App, cx: &mut Cx, key: &str, ctrl: bool) -> bool {
     for (menu, it) in MENUS.iter().enumerate() {
-        if let Some(entry) = it.entries.iter().position(|e| e.text.is_some() && !e.key.is_empty() && e.key == key && e.ctrl == ctrl) {
+        if let Some(entry) = it
+            .entries
+            .iter()
+            .position(|e| e.text.is_some() && !e.key.is_empty() && e.key == key && e.ctrl == ctrl)
+        {
             run(app, cx, menu, entry);
             return true;
         }
@@ -708,7 +808,13 @@ fn menu(name: &'static str, items: &[&'static str]) -> Build<SkiaShape> {
                             .accessibility_role(Aria::MENU_ITEM)
                             .accessibility_can_interact(Some(true))
                             .accessibility_label(text)
-                            .on_hovered(|me, _app: &mut App, _cx, on| me.set_background_color(if on { HIGHLIGHT } else { Color::TRANSPARENT }))
+                            .on_hovered(|me, _app: &mut App, _cx, on| {
+                                me.set_background_color(if on {
+                                    HIGHLIGHT
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                            })
                             .on_tapped(move |_me, app: &mut App, cx| {
                                 if !primary(cx) {
                                     return;
@@ -718,7 +824,12 @@ fn menu(name: &'static str, items: &[&'static str]) -> Build<SkiaShape> {
                                     cx.close_popup_window(menu);
                                 }
                             })
-                            .children(SkiaLabel::new(text).font_size(15).text_color(Color::WHITE).accessibility_role(Aria::PRESENTATION))
+                            .children(
+                                SkiaLabel::new(text)
+                                    .font_size(15)
+                                    .text_color(Color::WHITE)
+                                    .accessibility_role(Aria::PRESENTATION),
+                            )
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -738,16 +849,21 @@ fn card(title: &'static str, note: &'static str, content: impl IntoChildren) -> 
         .use_cache(CacheType::Operations)
         .accessibility_role(Aria::GROUP)
         .accessibility_label(title)
-        .children(SkiaStack::new().spacing(12).children((
-            SkiaLabel::new(title)
-                .font_size(12)
-                .font_attributes(FontAttributes::Bold)
-                .text_transform(TextTransform::Uppercase)
-                .text_color(ACCENT)
-                .accessibility_role(Aria::HEADING),
-            SkiaLabel::new(note).font_size(13).text_color(MUTED).fill_x(),
-            content,
-        )))
+        .children(
+            SkiaStack::new().spacing(12).children((
+                SkiaLabel::new(title)
+                    .font_size(12)
+                    .font_attributes(FontAttributes::Bold)
+                    .text_transform(TextTransform::Uppercase)
+                    .text_color(ACCENT)
+                    .accessibility_role(Aria::HEADING),
+                SkiaLabel::new(note)
+                    .font_size(13)
+                    .text_color(MUTED)
+                    .fill_x(),
+                content,
+            )),
+        )
 }
 
 /// An icon button without text: its tooltip is its accessibility label.
@@ -761,7 +877,9 @@ fn icon_button(svg: &'static str, label: &'static str) -> Build<SkiaShape> {
         .accessibility_role(Aria::BUTTON)
         .accessibility_can_interact(Some(true))
         .accessibility_label(label)
-        .on_hovered(|me, _app: &mut App, _cx, on| me.set_background_color(if on { BUTTON_HOVER } else { BUTTON }))
+        .on_hovered(|me, _app: &mut App, _cx, on| {
+            me.set_background_color(if on { BUTTON_HOVER } else { BUTTON })
+        })
         .on_tapped(|_me, _app: &mut App, _cx| {})
         .children(
             SkiaSvg::from_string(svg)
@@ -783,7 +901,9 @@ fn text_button(text: &'static str) -> Build<SkiaShape> {
         .accessibility_role(Aria::BUTTON)
         .accessibility_can_interact(Some(true))
         .accessibility_label(text)
-        .on_hovered(|me, _app: &mut App, _cx, on| me.set_background_color(if on { BUTTON_HOVER } else { BUTTON }))
+        .on_hovered(|me, _app: &mut App, _cx, on| {
+            me.set_background_color(if on { BUTTON_HOVER } else { BUTTON })
+        })
         .on_tapped(|_me, _app: &mut App, _cx| {})
         .children(SkiaLabel::new(text).font_size(14).text_color(Color::WHITE))
 }

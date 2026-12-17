@@ -23,7 +23,15 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { count: 0, sound: true, dark: false, last_activated: "-", nodes: 0, focused: "none".to_owned(), status: Handle::default() }
+        Self {
+            count: 0,
+            sound: true,
+            dark: false,
+            last_activated: "-",
+            nodes: 0,
+            focused: "none".to_owned(),
+            status: Handle::default(),
+        }
     }
 }
 
@@ -35,7 +43,9 @@ pub fn opened(app: &mut App, cx: &mut Cx) {
 
 fn refresh(app: &mut App, cx: &mut Cx) {
     let nodes = cx.accessibility_nodes();
-    let focused = cx.accessibility_focused().and_then(|id| nodes.iter().find(|node| node.control == id));
+    let focused = cx
+        .accessibility_focused()
+        .and_then(|id| nodes.iter().find(|node| node.control == id));
     let focused = focused.map_or("none".to_owned(), |node| node.label.clone());
     let page = &mut app.a11y;
     (page.nodes, page.focused) = (nodes.len(), focused);
@@ -205,12 +215,19 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 
 /// A card that is a group node named by its title.
 fn card(title: &str, content: impl IntoChildren) -> Build<SkiaShape> {
-    super::card(super::card_title(title).font_family_fallback("FontSymbols,FontSymbols2").accessibility_role(Aria::HEADING), content)
-        .accessibility_role(Aria::GROUP)
-        .accessibility_label(title)
+    super::card(
+        super::card_title(title)
+            .font_family_fallback("FontSymbols,FontSymbols2")
+            .accessibility_role(Aria::HEADING),
+        content,
+    )
+    .accessibility_role(Aria::GROUP)
+    .accessibility_label(title)
 }
 
-const NUMBERS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"];
+const NUMBERS: [&str; 12] = [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+];
 
 /// An item of a keyboard group: a SkiaShape button that reports itself in "last activated";
 /// `width` None fills the row.
@@ -239,7 +256,13 @@ fn group_item(text: &'static str, width: Option<f32>) -> Build<SkiaShape> {
 }
 
 /// An on / off button: aria-pressed follows it.
-fn toggle(name: &'static str, label: &'static str, activated: &'static str, read: fn(&State) -> bool, flip: fn(&mut State)) -> Build<SkiaButton> {
+fn toggle(
+    name: &'static str,
+    label: &'static str,
+    activated: &'static str,
+    read: fn(&State) -> bool,
+    flip: fn(&mut State),
+) -> Build<SkiaButton> {
     SkiaButton::new("")
         .accessibility_label(label)
         .observe(move |me, app: &App| {

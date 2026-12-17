@@ -7,11 +7,20 @@ use super::{card, card_title, page_title, set_text};
 use crate::{App, hex};
 
 /// The Sandbox MainPageCarousels palette: color and caption color per slide.
-const SLIDES: [(u32, u32); 4] = [(0xE94560, 0xFFFFFF), (0x0F3460, 0xFFFFFF), (0x533483, 0xFFFFFF), (0xA8DF8E, 0x1A1A2E)];
+const SLIDES: [(u32, u32); 4] = [
+    (0xE94560, 0xFFFFFF),
+    (0x0F3460, 0xFFFFFF),
+    (0x533483, 0xFFFFFF),
+    (0xA8DF8E, 0x1A1A2E),
+];
 const PEEK: [u32; 4] = [0x0D6EFD, 0x6610F2, 0xD63384, 0x20C997];
 const LOOP_COLORS: [u32; 6] = [0x0D6EFD, 0x6610F2, 0xD63384, 0x20C997, 0xFD7E14, 0x0DCAF0];
 /// The slides of the DynamicSize carousel: caption, color, height in points.
-const DYNAMIC: [(&str, u32, i32); 3] = [("80 pt", 0x0D6EFD, 80), ("160 pt", 0x6610F2, 160), ("110 pt", 0x20C997, 110)];
+const DYNAMIC: [(&str, u32, i32); 3] = [
+    ("80 pt", 0x0D6EFD, 80),
+    ("160 pt", 0x6610F2, 160),
+    ("110 pt", 0x20C997, 110),
+];
 const SPEEDS: [f32; 3] = [0.5, 1.0, 2.0];
 
 /// What the page keeps.
@@ -180,17 +189,24 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 /// The Sandbox MainPageCarousels playground: toggles, programmatic moves, indicators, events.
 fn playground(page: &mut State) -> Build<SkiaShape> {
     card(
-        card_title("SkiaCarousel playground (Sandbox MainPageCarousels)").font_family_fallback("FontSymbols,FontSymbols2"),
+        card_title("SkiaCarousel playground (Sandbox MainPageCarousels)")
+            .font_family_fallback("FontSymbols,FontSymbols2"),
         (
             SkiaWrap::new().spacing(8).children((
                 toggle("IsLooped", |p| p.looped, |p| p.looped = !p.looped),
                 toggle("Bounces", |p| p.bounces, |p| p.bounces = !p.bounces),
-                toggle("PreloadNeighboors", |p| p.preload, |p| p.preload = !p.preload),
+                toggle(
+                    "PreloadNeighboors",
+                    |p| p.preload,
+                    |p| p.preload = !p.preload,
+                ),
                 toggle("IsVertical", |p| p.vertical, |p| p.vertical = !p.vertical),
                 SkiaButton::new("")
                     .background_color(hex(0x495057))
                     .font_size(13)
-                    .observe(|me, app: &App| me.set_text(format!("SidesOffset: {}", app.snapping.sides)))
+                    .observe(|me, app: &App| {
+                        me.set_text(format!("SidesOffset: {}", app.snapping.sides))
+                    })
                     .on_tapped(|_me, app: &mut App, _cx| {
                         let sides = &mut app.snapping.sides;
                         *sides = match *sides {
@@ -204,7 +220,9 @@ fn playground(page: &mut State) -> Build<SkiaShape> {
                 move_button("← Prev", |carousel, _| carousel.go_prev()),
                 move_button("Next →", |carousel, _| carousel.go_next()),
                 move_button("ScrollTo(2)", |carousel, _| carousel.scroll_to(2, true)),
-                move_button("ScrollTo(0, no anim)", |carousel, _| carousel.scroll_to(0, false)),
+                move_button("ScrollTo(0, no anim)", |carousel, _| {
+                    carousel.scroll_to(0, false)
+                }),
                 move_button("Set index 3", |_, page| page.index = 3),
             )),
             SkiaCarousel::new()
@@ -233,52 +251,92 @@ fn playground(page: &mut State) -> Build<SkiaShape> {
                     me.set_preload_neighboors(page.preload);
                     me.set_is_vertical(page.vertical);
                 })
-                .on_selected_index_changed(|_me, app: &mut App, _cx, index| app.snapping.index = index)
-                .on_transition_changed(|_me, app: &mut App, _cx, moving| app.snapping.in_transition = moving)
-                .on_item_appearing(|_me, app: &mut App, _cx, index| app.snapping.appeared = format!("ItemAppearing {index}"))
-                .on_item_disappearing(|_me, app: &mut App, _cx, index| app.snapping.appeared = format!("ItemDisappearing {index}"))
+                .on_selected_index_changed(|_me, app: &mut App, _cx, index| {
+                    app.snapping.index = index
+                })
+                .on_transition_changed(|_me, app: &mut App, _cx, moving| {
+                    app.snapping.in_transition = moving
+                })
+                .on_item_appearing(|_me, app: &mut App, _cx, index| {
+                    app.snapping.appeared = format!("ItemAppearing {index}")
+                })
+                .on_item_disappearing(|_me, app: &mut App, _cx, index| {
+                    app.snapping.appeared = format!("ItemDisappearing {index}")
+                })
                 .children(
                     SLIDES
                         .iter()
                         .enumerate()
                         .map(|(i, (color, text))| {
-                            SkiaShape::new().background_color(hex(*color)).use_cache(CacheType::Operations).children(
-                                SkiaLabel::new((i + 1).to_string()).font_size(60).font_family("FontTextBold").text_color(hex(*text)).center(),
-                            )
+                            SkiaShape::new()
+                                .background_color(hex(*color))
+                                .use_cache(CacheType::Operations)
+                                .children(
+                                    SkiaLabel::new((i + 1).to_string())
+                                        .font_size(60)
+                                        .font_family("FontTextBold")
+                                        .text_color(hex(*text))
+                                        .center(),
+                                )
                         })
                         .collect::<Vec<_>>(),
                 ),
             // Indicators: the selected dot stretches to 24 like the DataTrigger in the Sandbox.
-            SkiaRow::new().spacing(8).horizontal_options(LayoutOptions::Center).children(
-                SLIDES
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (color, _))| {
-                        SkiaShape::new()
-                            .corner_radius(4)
-                            .height_request(8)
-                            .background_color(hex(*color))
-                            .observe(move |me, app: &App| me.set_width_request(if app.snapping.index == i { 24 } else { 8 }))
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            SkiaLabel::new("").font_size(13).text_color(hex(0xADB5BD)).fill_x().observe(|me, app: &App| {
-                let page = &app.snapping;
-                let looping = if page.looped { "Looping enabled - infinite scroll" } else { "Looping disabled - bounded scroll" };
-                me.set_text(format!(
-                    "Selected Index: {}   ·   InTransition: {}   ·   {looping}   ·   {}",
-                    page.index, page.in_transition, page.appeared
-                ));
-            }),
-            SkiaWrap::new().spacing(8).vertical_options(LayoutOptions::Center).children((
-                SkiaLabel::new("Swipe Speed").font_size(14).text_color(Color::WHITE).vertical_options(LayoutOptions::Center),
-                SPEEDS.map(speed_button).into_iter().collect::<Vec<_>>(),
-                SkiaLabel::new("")
-                    .font_size(12)
-                    .text_color(hex(0xADB5BD))
-                    .vertical_options(LayoutOptions::Center)
-                    .observe(|me, app: &App| me.set_text(format!("Current: {:.1}x", app.snapping.speed))),
-            )),
+            SkiaRow::new()
+                .spacing(8)
+                .horizontal_options(LayoutOptions::Center)
+                .children(
+                    SLIDES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (color, _))| {
+                            SkiaShape::new()
+                                .corner_radius(4)
+                                .height_request(8)
+                                .background_color(hex(*color))
+                                .observe(move |me, app: &App| {
+                                    me.set_width_request(if app.snapping.index == i {
+                                        24
+                                    } else {
+                                        8
+                                    })
+                                })
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            SkiaLabel::new("")
+                .font_size(13)
+                .text_color(hex(0xADB5BD))
+                .fill_x()
+                .observe(|me, app: &App| {
+                    let page = &app.snapping;
+                    let looping = if page.looped {
+                        "Looping enabled - infinite scroll"
+                    } else {
+                        "Looping disabled - bounded scroll"
+                    };
+                    me.set_text(format!(
+                        "Selected Index: {}   ·   InTransition: {}   ·   {looping}   ·   {}",
+                        page.index, page.in_transition, page.appeared
+                    ));
+                }),
+            SkiaWrap::new()
+                .spacing(8)
+                .vertical_options(LayoutOptions::Center)
+                .children((
+                    SkiaLabel::new("Swipe Speed")
+                        .font_size(14)
+                        .text_color(Color::WHITE)
+                        .vertical_options(LayoutOptions::Center),
+                    SPEEDS.map(speed_button).into_iter().collect::<Vec<_>>(),
+                    SkiaLabel::new("")
+                        .font_size(12)
+                        .text_color(hex(0xADB5BD))
+                        .vertical_options(LayoutOptions::Center)
+                        .observe(|me, app: &App| {
+                            me.set_text(format!("Current: {:.1}x", app.snapping.speed))
+                        }),
+                )),
         ),
     )
 }
@@ -295,7 +353,10 @@ fn toggle(text: &'static str, read: fn(&State) -> bool, flip: fn(&mut State)) ->
         .on_tapped(move |_me, app: &mut App, _cx| flip(&mut app.snapping))
 }
 
-fn move_button(caption: &str, action: fn(&mut Mut<'_, SkiaCarousel>, &mut State)) -> Build<SkiaButton> {
+fn move_button(
+    caption: &str,
+    action: fn(&mut Mut<'_, SkiaCarousel>, &mut State),
+) -> Build<SkiaButton> {
     SkiaButton::new(caption)
         .font_family_fallback("FontSymbols,FontSymbols2")
         .background_color(hex(0x0F3460))
@@ -310,12 +371,21 @@ fn move_button(caption: &str, action: fn(&mut Mut<'_, SkiaCarousel>, &mut State)
 fn speed_button(speed: f32) -> Build<SkiaButton> {
     SkiaButton::new(format!("{speed:.1}x"))
         .font_size(13)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.snapping.speed == speed { 0x533483 } else { 0x495057 })))
+        .observe(move |me, app: &App| {
+            me.set_background_color(hex(if app.snapping.speed == speed {
+                0x533483
+            } else {
+                0x495057
+            }))
+        })
         .on_tapped(move |_me, app: &mut App, _cx| app.snapping.speed = speed)
 }
 
 fn note(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(hex(0xADB5BD)).fill_x()
+    SkiaLabel::new(text)
+        .font_size(12)
+        .text_color(hex(0xADB5BD))
+        .fill_x()
 }
 
 /// The controls of a recycled slide that a bind writes (React SlideCell).
@@ -331,16 +401,25 @@ struct SlideHandles {
 fn slide_cell() -> (Build<SkiaLayout>, SlideHandles) {
     let mut handles = SlideHandles::default();
     let cell = SkiaLayout::new().assign(&mut handles.cell).children(
-        SkiaShape::new().corner_radius(12).fill().assign(&mut handles.shape).children((
-            SkiaLabel::new("").font_size(22).font_family("FontTextBold").text_color(Color::WHITE).center().assign(&mut handles.label),
-            SkiaLabel::new("")
-                .font_size(12)
-                .text_color(Color::new(0xAAFFFFFF))
-                .horizontal_options(LayoutOptions::Center)
-                .vertical_options(LayoutOptions::End)
-                .margin((0, 0, 0, 10))
-                .assign(&mut handles.sub),
-        )),
+        SkiaShape::new()
+            .corner_radius(12)
+            .fill()
+            .assign(&mut handles.shape)
+            .children((
+                SkiaLabel::new("")
+                    .font_size(22)
+                    .font_family("FontTextBold")
+                    .text_color(Color::WHITE)
+                    .center()
+                    .assign(&mut handles.label),
+                SkiaLabel::new("")
+                    .font_size(12)
+                    .text_color(Color::new(0xAAFFFFFF))
+                    .horizontal_options(LayoutOptions::Center)
+                    .vertical_options(LayoutOptions::End)
+                    .margin((0, 0, 0, 10))
+                    .assign(&mut handles.sub),
+            )),
     );
     (cell, handles)
 }
@@ -354,7 +433,13 @@ fn bind_slide(slide: &SlideHandles, cx: &mut Cx, title: String, color: u32, inde
 }
 
 fn bind_loop_slide(slide: &SlideHandles, _app: &App, index: usize, cx: &mut Cx) {
-    bind_slide(slide, cx, format!("Item {}", index + 1), LOOP_COLORS[index % LOOP_COLORS.len()], index);
+    bind_slide(
+        slide,
+        cx,
+        format!("Item {}", index + 1),
+        LOOP_COLORS[index % LOOP_COLORS.len()],
+        index,
+    );
 }
 
 fn bind_dynamic_slide(slide: &SlideHandles, _app: &App, index: usize, cx: &mut Cx) {

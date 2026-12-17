@@ -11,7 +11,7 @@ use catalog::SAMPLES;
 
 /// The publish counter shown in the root page footer (as HelloReact's `publish.ts`): one more on
 /// every publish to hellorust.drawnui.net.
-pub const PUBLISH: u32 = 41;
+pub const PUBLISH: u32 = 42;
 
 /// A color from `0xRRGGBB`, the way the C# pages write `Color.Parse("#RRGGBB")`.
 pub const fn hex(rgb: u32) -> Color {
@@ -101,8 +101,8 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             ]
             .map(|(route, address, title)| {
                 let meta = PageMeta::new(address).title(title);
-                // One screen with its own link preview picture, the rest use the site's banner.
-                (route, if route == "pong" { meta.image("assets/og/pong.jpg") } else { meta })
+                // One screen with its own link preview picture and text, the rest use the defaults.
+                (route, if route == "pong" { meta.image("assets/og/pong.jpg").description("Pong written in Rust with DrawnUI: drawn with Skia, plays on desktop, phone and in the browser") } else { meta })
             }),
         )
         .on_navigating(|_me, app: &mut App, _cx, e| {
@@ -134,9 +134,12 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             app_menu::shell_changed(app, me.control_mut().popups_count());
         })
         .root(pages::root::build(app));
-    let shell = SAMPLES
-        .iter()
-        .fold(shell, |shell, sample| shell.route(sample.route, move |app: &mut App, _arguments: &ShellArguments| pages::page(app, sample)));
+    let shell = SAMPLES.iter().fold(shell, |shell, sample| {
+        shell.route(
+            sample.route,
+            move |app: &mut App, _arguments: &ShellArguments| pages::page(app, sample),
+        )
+    });
     // The FPS counter is for development: debug builds only, in the .NET samples' look, a sibling
     // above the shell (every hello app).
     let fps: Vec<Build<SkiaLabelFps>> = match cfg!(debug_assertions) {
@@ -178,8 +181,12 @@ fn fps_margin(insets: Thickness) -> Thickness {
 /// The Images page's photo loads while the catalog shows, so the page opens with it.
 fn configure(ui: Ui<App>) -> Ui<App> {
     ui.preload_images([pages::images::PHOTO])
-        .on_key_down(|app: &mut App, event, cx| app_menu::key(app, event, cx) || pages::key(app, event, cx))
-        .on_key_up(|app: &mut App, event, cx| app_menu::key(app, event, cx) || pages::key(app, event, cx))
+        .on_key_down(|app: &mut App, event, cx| {
+            app_menu::key(app, event, cx) || pages::key(app, event, cx)
+        })
+        .on_key_up(|app: &mut App, event, cx| {
+            app_menu::key(app, event, cx) || pages::key(app, event, cx)
+        })
         .on_key_char(pages::key)
         // With nothing on the keyboard, the first arrow key starts keyboard navigation (as Tab).
         .arrows_start_keyboard_navigation(true)
@@ -209,7 +216,11 @@ fn configure(ui: Ui<App>) -> Ui<App> {
         // A right click, long press or Menu key that no control took: the versions in a toast.
         .on_accessibility_focus_changed(app_menu::focus_moved)
         .on_context_menu(|app: &mut App, _menu, cx| {
-            let text = format!("drawnui {} · Skia m{}", drawnui::VERSION, drawnui::skia::MILESTONE);
+            let text = format!(
+                "drawnui {} · Skia m{}",
+                drawnui::VERSION,
+                drawnui::skia::MILESTONE
+            );
             cx.show_toast(app.shell, &text, 3000.0);
             true
         })
