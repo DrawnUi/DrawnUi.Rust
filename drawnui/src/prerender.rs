@@ -41,7 +41,12 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
     }
     let links: Vec<(String, String)> = pages.iter().map(|(p, slug)| (slug.clone(), p.title.clone())).collect();
     let mut sitemap = vec![String::new()];
-    let home_title = if home.title.is_empty() { title.to_owned() } else { format!("{} - {title}", home.title) };
+    // The home page keeps the site's own title (and its link preview titles) unless the app set one.
+    let home_title = match (home.title.is_empty(), template.contains("<title>")) {
+        (false, _) => format!("{} - {title}", home.title),
+        (true, true) => String::new(),
+        (true, false) => title.to_owned(),
+    };
     write(&page, &fill(&template, &home_title, &home, &nodes, &links, "", None, site.as_deref()));
     for (p, slug) in &pages {
         let (nodes, _) = render(make, w, h, &format!("#/{}", p.route));
@@ -207,7 +212,11 @@ fn fill(template: &str, title: &str, meta: &crate::PageMeta, nodes: &[Accessibil
         i if i.contains("://") => i.to_owned(),
         i => format!("{}{}", site.unwrap_or(prefix), i.trim_start_matches('/')),
     };
-    let mut shared: Vec<(&str, &str, String)> = vec![("property", "og:title", title.to_owned()), ("name", "twitter:title", title.to_owned())];
+    let mut shared: Vec<(&str, &str, String)> = Vec::new();
+    if !title.is_empty() {
+        shared.push(("property", "og:title", title.to_owned()));
+        shared.push(("name", "twitter:title", title.to_owned()));
+    }
     if !description.is_empty() {
         shared.push(("property", "og:description", description.clone()));
         shared.push(("name", "twitter:description", description.clone()));
@@ -237,11 +246,13 @@ fn fill(template: &str, title: &str, meta: &crate::PageMeta, nodes: &[Accessibil
     for (attr, key, _) in &shared {
         remove_tag(&mut page, &format!("{attr}=\"{key}\""));
     }
-    // The title: replaced, else added.
-    let title_tag = format!("<title>{}</title>", esc(title));
-    match (page.find("<title>"), page.find("</title>")) {
-        (Some(a), Some(b)) if a < b => page.replace_range(a..b + "</title>".len(), &title_tag),
-        _ => head.push_str(&title_tag),
+    // The title: replaced, else added; an empty one keeps the page's own.
+    if !title.is_empty() {
+        let title_tag = format!("<title>{}</title>", esc(title));
+        match (page.find("<title>"), page.find("</title>")) {
+            (Some(a), Some(b)) if a < b => page.replace_range(a..b + "</title>".len(), &title_tag),
+            _ => head.push_str(&title_tag),
+        }
     }
     if let Some(at) = page.find("<head>").map(|a| a + "<head>".len()) {
         page.insert_str(at, &format!("\n{START}\n{head}{END}"));
@@ -300,5 +311,13 @@ mod tests {
         std::fs::remove_dir_all(&out).ok();
         assert!(robots.contains("Disallow: /*.wasm") && robots.contains("Sitemap: https://example.com/app/sitemap.xml"), "{robots}");
         assert!(sitemap.contains("<loc>https://example.com/app/</loc>") && sitemap.contains("<loc>https://example.com/app/about-us/</loc>"), "{sitemap}");
+    }
+
+    #[test]
+    fn home_without_a_title_keeps_the_pages_own() {
+        let page = "<html><head><title>Mine</title><meta property=\"og:title\" content=\"Mine card\" /></head><body><canvas></canvas></body></html>";
+        let out = super::fill(page, "", &crate::PageMeta::default(), &[], &[], "", None, Some("https://example.com/"));
+        assert!(out.contains("<title>Mine</title>") && out.contains("content=\"Mine card\""), "{out}");
+        assert_eq!(out.matches("og:title").count(), 1, "{out}");
     }
 }
