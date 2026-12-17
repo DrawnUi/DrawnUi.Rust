@@ -203,6 +203,8 @@ screen's text as plain HTML that the browser shows behind the canvas until the a
   there), with `DRAWNUI_PRERENDER=<web output folder>` and optionally
   `DRAWNUI_SITE_URL=https://your.site/`. Instead of opening a window it draws the app headless at its
   `run_sized` size, once per `SkiaShell` route, and exits.
+- Windows: a DrawnUI desktop app is a GUI program, so PowerShell's `& app.exe` returns at once while
+  it still writes the pages. In a build script wait for it: `Start-Process app.exe -Wait -NoNewWindow`.
 - Output: `index.html` and `<page>/index.html` per route with the screen's whole text (headings,
   paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
   `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
