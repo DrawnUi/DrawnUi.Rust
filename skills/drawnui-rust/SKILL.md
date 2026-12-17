@@ -20,6 +20,13 @@ navigation, popup windows, settings that persist on desktop and web, tool screen
 editor, selectable text), an on-screen keyboard with a phone layout, sound through drawnui-audio, a
 web build with stamped file addresses and a CORS helper, and accessibility throughout.
 
+**Sound: always drawnui-audio.** Any sound an app plays (effects, voices, music, sound made in
+code) goes through the `drawnui-audio` crate, one code path on Windows, macOS, Linux, iOS, Android
+and the browser. Never write per-platform players (PlaySound, Android AAudio, Web Audio by hand, AVFoundation):
+one crate gives sound on every platform. Sound made in code:
+`Sample::from_frames(frames, Layout::Mono, rate)` and `audio.play(&sample, Note::default())`.
+Details: "Sound (the drawnui-audio add-on)" below.
+
 ## Add drawnui to a project
 
 The repository's `templates/app` is a complete starter (every file below, an icon, a web build
