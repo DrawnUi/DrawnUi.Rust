@@ -792,4 +792,42 @@ mod tests {
         std::fs::remove_dir_all(&out).ok();
     }
 
+
+    /// An app whose shell never shows one of its routes (here: the browser address is ignored).
+    struct NeverOpens(Box<dyn crate::App>);
+
+    impl crate::App for NeverOpens {
+        fn init(&mut self, host: &mut crate::Host) {
+            self.0.init(host)
+        }
+        fn frame(&mut self, frame: &mut crate::Frame) -> bool {
+            self.0.frame(frame)
+        }
+        fn asset(&mut self, id: u32, bytes: Vec<u8>) {
+            self.0.asset(id, bytes)
+        }
+        fn page_routes(&self) -> Vec<crate::PageRoute> {
+            self.0.page_routes()
+        }
+        fn page_shell(&self) -> (usize, Option<String>) {
+            self.0.page_shell()
+        }
+    }
+
+    #[test]
+    fn a_route_that_never_opens_stops_the_run_before_anything_is_written() {
+        fn stuck() -> Box<dyn crate::App> {
+            Box::new(NeverOpens(make()))
+        }
+        let out = folder("stuck");
+        let page = "<html><head><title>x</title></head><body></body></html>";
+        std::fs::write(out.join("index.html"), page).unwrap();
+        let e = run_at("", &out, stuck).unwrap_err();
+        assert!(e.contains("route \"") && e.contains("did not open"), "{e}");
+        // Only the untouched template copy: no page, robots or sitemap.
+        assert_eq!(read(out.join("index.html")), page);
+        assert!(!out.join("about-us").exists() && !out.join("how-to").exists() && !out.join("robots.txt").exists());
+        std::fs::remove_dir_all(&out).ok();
+    }
+
 }
