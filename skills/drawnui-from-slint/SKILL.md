@@ -5,6 +5,8 @@ description: Coming to DrawnUI for Rust (the `drawnui` crate) from Slint — wha
 
 # Coming from Slint
 
+Works with: DrawnUI for Rust 1.8.8 (crate `drawnui`).
+
 DrawnUI for Rust (the `drawnui` crate) draws the whole UI with Skia. You write the UI in plain Rust instead of a
 `.slint` file: there is no markup language, and the compiler and rust-analyzer check every line of the UI.
 DrawnUI is MIT licensed on every platform, embedded devices included, with no attribution badge and no

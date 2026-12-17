@@ -2,12 +2,10 @@
 name: drawnui-rust
 description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via skia-safe) for Windows, macOS, Linux, iOS, Android and the browser (wasm) - adding drawnui to a project (crates.io, prebuilt Skia, the starter template), the browser build setup every app copies into its .cargo/config.toml (the 1 MB wasm stack and its overflow check, proving a wasm stack overflow, the web host page), the Linux build (clang 16+, X11 / Wayland), the Android app (GameActivity, Gradle, 16 KB pages, soft keyboard, TalkBack), iOS on Metal, transforms in 2D and 3D (rotation with perspective, depth, a card's back side, taps under 3D), popup windows (context menus and dropdowns past the window's edge), masonry feeds (SkiaMasonry, LoadMore), and sound with the drawnui-audio add-on (streams, mixer, browser autoplay). Load before building or debugging any Rust app that uses drawnui, especially its web or Android build, before transforming controls, and before opening menus or popups.
 ---
-<!-- Copy of skills/drawnui-rust in https://github.com/DrawnUi/DrawnUi.Skills: edit it there, this file is overwritten. -->
-
 
 # DrawnUI for Rust: building an app
 
-Works with: DrawnUI for Rust 1.8.4 (crate `drawnui`).
+Works with: DrawnUI for Rust 1.8.8 (crate `drawnui`).
 
 Load `drawnui` too for engine semantics (layouts, caching, gestures): the Rust engine keeps the
 same public contract as DrawnUI for .NET and React. Porting an existing DrawnUI .NET app or control
@@ -194,21 +192,27 @@ the visitor picks Save to Files or Save Image. A tap on a drawn button runs the 
 the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
 toast of your own after the share sheet: the sheet is the acknowledgement.
 
-## Search engines: a page per screen (static pre-render, drawnui 1.8.6+)
+## Search engines: a page per screen (SEO Pre-render)
 
-A drawn app's text lives in the canvas, so crawlers see an empty page. The pre-render writes each
-screen's text as plain HTML that the browser shows behind the canvas until the app is up:
+A drawn app's text lives in the canvas, so crawlers see an empty page. SEO Pre-render writes each
+screen's text as plain HTML that the browser shows behind the canvas until the app is up. DrawnUI
+for .NET (Blazor, pure WebAssembly) has the same feature with the same output and rules
+(`PageMeta`, `ShellPrerender`). Use drawnui 1.8.8 or newer.
 
+- The app needs browser history on (the default; `history: false` pages get no clean addresses).
 - Run the app's DESKTOP build once after the web build, from the app's folder (assets load from
   there), with `DRAWNUI_PRERENDER=<web output folder>` and optionally
-  `DRAWNUI_SITE_URL=https://your.site/`. Instead of opening a window it draws the app headless at its
-  `run_sized` size, once per `SkiaShell` route, and exits.
+  `DRAWNUI_SITE_URL=https://your.site/app/`. Instead of opening a window it draws the app headless at
+  its `run_sized` size, once per route of its first `SkiaShell`, and exits. Each route is drawn once
+  the shell shows it, then 60 more frames.
 - Windows: a DrawnUI desktop app is a GUI program, so PowerShell's `& app.exe` returns at once while
-  it still writes the pages. In a build script wait for it: `Start-Process app.exe -Wait -NoNewWindow`.
-- Output: `index.html` and `<page>/index.html` per route with the screen's whole text (headings,
-  paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
-  `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
-  and `robots.txt`. Each page is only its own screen's text (a few KB): first loads stay as fast.
+  it still writes the pages. In a build script wait for it: `Start-Process app.exe -Wait -NoNewWindow`,
+  and check its exit code: a page it cannot write correctly stops the run with exit code 1 and a
+  message naming the route.
+- Output: `index.html` and `<address>/index.html` per route with the screen's whole text (headings,
+  paragraphs, buttons; also parts below the fold), its own `<title>`, description and links to every
+  page; with a site URL also canonical links and a sitemap. One line per page is printed (route,
+  address, URL, text size, warnings such as "no heading" or "same text as home").
 - Address, title, description and link preview picture per screen:
 
   ```rust
@@ -217,34 +221,41 @@ screen's text as plain HTML that the browser shows behind the canvas until the a
       ("pong", PageMeta::new("rust-pong-game")
           .title("Pong game in Rust GUI")
           .description("Pong written in Rust with DrawnUI, plays on desktop, phone and in the browser")
-          .image("assets/og/pong.jpg")),
+          .image("assets/og/pong.jpg")
+          .image_alt("Pong game on a phone")),
+      ("details", PageMeta::default().export(false)),
   ])
   ```
 
   Route `""` is the home page. Each part is optional: the address defaults to one made from the nav
   bar title ("Tooltips & Menus": `tooltips-menus/`), the title to the nav bar title (both followed by
-  the app's title), the description to the screen's first long text (the home page keeps the site's
-  own), the picture to the page's own `og:image`. A relative picture becomes absolute with the site
-  URL (1200 x 630 suits every preview). Each page gets `og:title`, `og:description`, `og:url`,
-  `og:image` and the `twitter:` ones, replacing the site's copies, so a shared link to a screen shows
-  that screen's card.
-- A visitor from a search result lands on that screen: the page loads the same wasm, the app starts
-  on its route, the static copy is removed at the first live accessibility snapshot, and the address
-  becomes the app's own `/#/route`. Nothing runs per frame for it.
-- **Crawlers must skip the wasm.** Rendering megabytes of wasm makes Google's renderer give up
-  ("Something went wrong", "URL is not available to Google"). The pre-render writes
-  `robots.txt` with `Disallow: /*.wasm` (and the sitemap line); crawlers then read the HTML text,
-  which is the whole page for them. A site that ships its own `robots.txt` must add that line itself:
-  the pre-render never replaces a site's own robots.txt or sitemap.xml (its list then goes to
-  `sitemap-pages.xml`).
-- Run it on every publish (the web build overwrites `index.html`); a second run on its own output
-  replaces the first one's content.
-- Limits: recycled lists hold only the rows on screen; routes that need arguments give a near-empty
-  page; an app whose web UI differs from its desktop UI gets the desktop's text.
-- Check after publishing: Search Console URL Inspection, "Test live URL" (the real Googlebot), and
-  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got); a link
-  crawler such as xml-sitemaps.com started at the home page reaches every screen page; a share
-  preview checker such as opengraph.xyz shows each screen's card.
+  the app's title), the description to the screen's first text over 40 characters (the home page
+  keeps the site's own), the picture to the page's own `og:image`, its alt text (`image_alt`) to the title.
+  Addresses use a-z and 0-9 only: a title such as "東京" gives none, so set an ASCII address. Two
+  routes with the same address, or an address whose folder already holds a page of the site's own,
+  stop the run. `.export(false)` leaves a route out (routes that need an argument, private screens).
+  A route given meta twice uses the last one.
+- Each page gets `og:title`, `og:description`, `og:url`, `og:image`, `og:image:alt` and the
+  `twitter:` ones, replacing the site's copies, so a shared link to a screen shows that screen's card.
+- A visitor from a search result lands on that screen at its clean address (`/app/rust-pong-game/`):
+  the page loads the same wasm, the app starts on its route and the static copy is removed at the
+  first live accessibility snapshot. Moving between screens keeps clean addresses for screens with a
+  page; old `#/route` links still open.
+- **Crawlers must skip the wasm.** Rendering megabytes of wasm can make Google's renderer give up.
+  When the folder has no `robots.txt` of the site's own, the pre-render writes one with
+  `Disallow: /*.wasm` (the site's path when it lives under one) and its sitemap lines. A site's own
+  `robots.txt` and `sitemap.xml` are never replaced: the run prints the lines to add, and the pages'
+  list goes to `sitemap-pages.xml`. Crawlers read `robots.txt` only at the origin's root: a site under
+  a path puts those lines there.
+- Run it on every publish (the web build overwrites `index.html`); a second run gives the same pages
+  and removes pages of routes that no longer exist. Precompressed `.br` / `.gz` copies of rewritten
+  files are deleted.
+- Limits: recycled lists hold only the rows on screen; a screen that loads its content later has only
+  what it shows after its first frames; huge catalogs get every page linked from every page; an app
+  whose web UI differs from its desktop UI gets the desktop's text.
+- Check after publishing: SiteCheck (https://sitecheck.drawnui.net) for the pages, links and tags;
+  Search Console URL Inspection, "Test live URL"; Google's Rich Results Test ("View tested page"
+  shows the HTML Google got); a share preview checker such as opengraph.xyz for each screen's card.
 
 ## Hot reload in the browser (feature `hot-reload`)
 

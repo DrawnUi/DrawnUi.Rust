@@ -5,6 +5,8 @@ description: Translating a DrawnUI for Rust (`drawnui` crate) desktop app into s
 
 # Localization in DrawnUI for Rust apps
 
+Works with: DrawnUI for Rust 1.8.8 (crate `drawnui`).
+
 Two patterns work well. Pick one per app and keep it.
 
 | | A: English text as key | B: Fluent ids |

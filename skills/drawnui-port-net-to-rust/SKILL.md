@@ -5,6 +5,8 @@ description: Porting an existing DrawnUI for .NET app, screen or control (DrawnU
 
 # Porting DrawnUI .NET code to DrawnUI for Rust
 
+Works with: DrawnUI for .NET 1.11.0.8 (.NET 11) and 1.10.9.14 (.NET 9 and 10) as the source, DrawnUI for Rust 1.8.8 (crate `drawnui`) as the target.
+
 DrawnUI for Rust keeps the public contract of DrawnUI for .NET: the same controls, property names
 (in snake_case), defaults, layout rules, cache types and gesture order. Most of a port is mechanical
 translation. The hard parts are the places where C# leans on .NET (bindings, events, async) and on
@@ -70,7 +72,7 @@ state and lets the controls read it.
 
 | C# | Rust |
 |---|---|
-| `.Assign(out _label)` then `_label.Text = x` in an event | the text lives in `App`; the label reads it: `.observe(\|me, app: &App\| me.set_text(app.status.as_str()))`. Observers run after every handler that got `&mut App`, and a setter does nothing when the value is the same |
+| `.Assign(out _label)` then `_label.Text = x` in an event | the text lives in `App`; the label reads it: `.observe(\|me, app: &App\| me.set_text(app.status.as_str()))`. Observers run after every handler that got `&mut App` and on every frame an animation runs; a setter given the value the property already has does nothing (no redraw, a cache over it is not recorded again: measured), so observing a live screen costs only the closures |
 | `.ObserveProperty(vm, nameof(Score), me => me.Text = ...)` / `.ObserveProperties(...)` | `.observe(\|me, app: &App\| ...)`: no property names, no INotifyPropertyChanged |
 | `.ObservePropertyTwoWay(...)` | the control's change handler writes `App` (`.on_end_changed` on a slider, `.on_toggled` on a switch or checkbox, `.on_text_changed` on an editor), its `observe` reads it back |
 | `.Assign(out _x)` to reach the control later (animate, scroll, read its size) | a `Handle<T>` in `App`: `.assign(&mut app.x)`; then `cx.get_mut(app.x)` (setters), `cx.find::<T>(app.x)` (read), `cx.scale_to(app.x, ...)` |
