@@ -107,7 +107,7 @@ pub mod prelude {
     pub use crate::controls::svg::{SkiaSvg, SvgBuild, SvgSet};
     pub use crate::skia::{BlendMode, Color, PaintCap, Point, Rect, Size, TileMode};
     pub use crate::{
-        AccessibilityNode, AnimationId, Aria, Build, CacheType, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, Screenshot,
+        AccessibilityNode, AnimationId, Aria, Build, CacheType, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, PageMeta, Screenshot,
         ControlId, CornerRadius, Cursor, Cx, Dirty, Easing, Gesture, GestureCx, GestureKind, GradientType, Handle, Handled,
         Has, InputKey, IntoChildren, KeyEvent, KeyKind, Keyboard, LayoutCx, LayoutOptions, LockTouch, Modifiers,
         MouseButton, Mut, PaintCx, PopupAnchor, PopupId, PopupWindowOptions, SystemTheme, TooltipStyle, GesturesMode, GpuBackend, RenderingModeType, SkiaGradient, SkiaShadow, Thickness, Ui, ValueAnimator, Waker, easing, props,
@@ -156,17 +156,46 @@ thread_local! {
 #[cfg(feature = "designer")]
 pub mod designer;
 
-/// A page a static pre-render writes (`DRAWNUI_PRERENDER`): a shell route, its nav bar title and
-/// the public address and search title the app gave it (`SkiaShell::page_meta`), if any. The
-/// home page is route "".
+/// What a pre-rendered web page (`DRAWNUI_PRERENDER`) tells search engines and link previews
+/// (`SkiaShell::page_meta`). Every part is optional; an empty one takes its default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageMeta {
+    /// The page's folder; default: made from the nav bar title ("Tooltips & Menus": `tooltips-menus`).
+    pub address: String,
+    /// The title search results and link previews show; default: the nav bar title.
+    pub title: String,
+    /// Search result and link preview text; default: the page's first long text.
+    pub description: String,
+    /// The link preview picture (og:image), absolute or relative to the site; default: the web
+    /// page's own og:image.
+    pub image: String,
+}
+
+impl PageMeta {
+    pub fn new(address: &str) -> Self {
+        Self { address: address.to_owned(), ..Self::default() }
+    }
+    pub fn title(mut self, title: &str) -> Self {
+        title.clone_into(&mut self.title);
+        self
+    }
+    pub fn description(mut self, description: &str) -> Self {
+        description.clone_into(&mut self.description);
+        self
+    }
+    pub fn image(mut self, image: &str) -> Self {
+        image.clone_into(&mut self.image);
+        self
+    }
+}
+
+/// A page a static pre-render writes: a shell route ("" = the home page), its nav bar title and
+/// what the app set for it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageRoute {
     pub route: String,
     pub title: String,
-    /// The page's folder; empty: made from the title ("Tooltips & Menus": `tooltips-menus`).
-    pub slug: String,
-    /// The title search results show; empty: the nav bar title.
-    pub page_title: String,
+    pub meta: PageMeta,
 }
 
 /// Everything an app may touch while drawing one frame.

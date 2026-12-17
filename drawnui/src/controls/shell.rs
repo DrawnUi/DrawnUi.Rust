@@ -365,7 +365,7 @@ pub struct SkiaShell {
     routes: Vec<(String, Factory)>,
     titles: Vec<(String, String)>,
     /// route -> (public address, search title) for a static pre-render.
-    page_meta: Vec<(String, String, String)>,
+    page_meta: Vec<(String, crate::PageMeta)>,
     /// (route, title) per tab.
     tabs: Vec<(String, String)>,
     /// The root content, until the shell is mounted.
@@ -587,12 +587,9 @@ impl SkiaShell {
     /// Every registered route with its title and pre-render address, the home page ("") first
     /// when the app gave it a search title.
     pub(crate) fn route_titles(&self) -> impl Iterator<Item = crate::PageRoute> + '_ {
-        let meta = |r: &str| self.page_meta.iter().find(|(m, ..)| m == r).map(|(_, s, t)| (s.clone(), t.clone())).unwrap_or_default();
-        let home = self.page_meta.iter().filter(|(r, ..)| r.is_empty()).map(|(_, s, t)| crate::PageRoute { slug: s.clone(), page_title: t.clone(), ..Default::default() });
-        home.chain(self.routes.iter().map(move |(r, _)| {
-            let (slug, page_title) = meta(r);
-            crate::PageRoute { route: r.clone(), title: self.title(r), slug, page_title }
-        }))
+        let meta = |r: &str| self.page_meta.iter().find(|(m, _)| m == r).map(|(_, m)| m.clone()).unwrap_or_default();
+        let home = self.page_meta.iter().filter(|(r, _)| r.is_empty()).map(|(_, m)| crate::PageRoute { meta: m.clone(), ..Default::default() });
+        home.chain(self.routes.iter().map(move |(r, _)| crate::PageRoute { route: r.clone(), title: self.title(r), meta: meta(r) }))
     }
 
     fn title(&self, name: &str) -> String {
@@ -860,12 +857,11 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// For a static pre-render of the web build (`DRAWNUI_PRERENDER`): per route, the public
-    /// address (folder name, empty: made from the title) and the title search results show
-    /// (empty: the nav bar title). Route "" is the home page.
-    pub fn page_meta<'a>(mut self, pages: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
+    /// For a static pre-render of the web build (`DRAWNUI_PRERENDER`): per route, its public
+    /// address, title, description and link preview picture (`PageMeta`). Route "" is the home page.
+    pub fn page_meta<'a>(mut self, pages: impl IntoIterator<Item = (&'a str, crate::PageMeta)>) -> Self {
         let own = &mut self.control_mut().page_meta;
-        own.extend(pages.into_iter().map(|(r, s, t)| (r.to_owned(), s.to_owned(), t.to_owned())));
+        own.extend(pages.into_iter().map(|(r, m)| (r.to_owned(), m)));
         self
     }
 

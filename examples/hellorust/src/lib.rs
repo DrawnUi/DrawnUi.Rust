@@ -11,7 +11,7 @@ use catalog::SAMPLES;
 
 /// The publish counter shown in the root page footer (as HelloReact's `publish.ts`): one more on
 /// every publish to hellorust.drawnui.net.
-pub const PUBLISH: u32 = 40;
+pub const PUBLISH: u32 = 41;
 
 /// A color from `0xRRGGBB`, the way the C# pages write `Color.Parse("#RRGGBB")`.
 pub const fn hex(rgb: u32) -> Color {
@@ -74,30 +74,33 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
         .assign(&mut app.shell)
         .titles(SAMPLES.iter().map(|sample| (sample.route, sample.title)))
         // The web pages search engines read (DRAWNUI_PRERENDER): address and search title per page.
-        .page_meta([
-            ("", "", "Cross-platform Rust GUI demo"),
-            ("cells", "rust-virtual-list", "Virtual list with recycled cells in Rust"),
-            ("uneven", "rust-list-variable-height", "List with variable row heights in Rust"),
-            ("images", "rust-gui-images", "Images in Rust GUI: loading, caching, effects"),
-            ("svg", "rust-svg-rendering", "SVG rendering in Rust GUI"),
-            ("shapes", "rust-gui-shapes", "Shapes, gradients and shadows in Rust GUI"),
-            ("text", "rust-text-rendering", "Text rendering in Rust: spans, emoji, right to left"),
-            ("layouts", "rust-gui-layouts", "Rust GUI layouts: stack, row, grid, wrap"),
-            ("looks", "rust-gui-controls", "Rust GUI controls: buttons, switches, sliders"),
-            ("snapping", "rust-carousel-drawer", "Carousel and drawer with snapping in Rust"),
-            ("animations", "rust-lottie-gif", "Lottie and GIF animations in Rust GUI"),
-            ("shell", "rust-gui-navigation", "Navigation in Rust GUI: pages, tabs, popups"),
-            ("menus", "rust-context-menu", "Tooltips and context menus in Rust GUI"),
-            ("editor", "rust-text-editor", "Text editor control in Rust GUI"),
-            ("keyboard", "rust-keyboard-input", "Keyboard input in Rust GUI"),
-            ("scroll", "rust-smooth-scrolling", "Smooth scrolling in Rust GUI"),
-            ("shaders", "rust-gui-shaders", "GPU shaders in Rust GUI"),
-            ("sprites", "rust-sprite-animation", "Sprite animation in Rust"),
-            ("transforms", "rust-gui-3d-transforms", "2D and 3D transforms in Rust GUI"),
-            ("reorder", "rust-drag-and-drop-list", "Drag-and-drop list reordering in Rust"),
-            ("pong", "rust-pong-game", "Pong game in Rust GUI"),
-            ("a11y", "rust-gui-accessibility", "Accessible Rust GUI: keyboard and screen readers"),
-        ])
+        .page_meta(
+            [
+                ("", "", "Cross-platform Rust GUI demo"),
+                ("cells", "rust-virtual-list", "Virtual list with recycled cells in Rust"),
+                ("uneven", "rust-list-variable-height", "List with variable row heights in Rust"),
+                ("images", "rust-gui-images", "Images in Rust GUI: loading, caching, effects"),
+                ("svg", "rust-svg-rendering", "SVG rendering in Rust GUI"),
+                ("shapes", "rust-gui-shapes", "Shapes, gradients and shadows in Rust GUI"),
+                ("text", "rust-text-rendering", "Text rendering in Rust: spans, emoji, right to left"),
+                ("layouts", "rust-gui-layouts", "Rust GUI layouts: stack, row, grid, wrap"),
+                ("looks", "rust-gui-controls", "Rust GUI controls: buttons, switches, sliders"),
+                ("snapping", "rust-carousel-drawer", "Carousel and drawer with snapping in Rust"),
+                ("animations", "rust-lottie-gif", "Lottie and GIF animations in Rust GUI"),
+                ("shell", "rust-gui-navigation", "Navigation in Rust GUI: pages, tabs, popups"),
+                ("menus", "rust-context-menu", "Tooltips and context menus in Rust GUI"),
+                ("editor", "rust-text-editor", "Text editor control in Rust GUI"),
+                ("keyboard", "rust-keyboard-input", "Keyboard input in Rust GUI"),
+                ("scroll", "rust-smooth-scrolling", "Smooth scrolling in Rust GUI"),
+                ("shaders", "rust-gui-shaders", "GPU shaders in Rust GUI"),
+                ("sprites", "rust-sprite-animation", "Sprite animation in Rust"),
+                ("transforms", "rust-gui-3d-transforms", "2D and 3D transforms in Rust GUI"),
+                ("reorder", "rust-drag-and-drop-list", "Drag-and-drop list reordering in Rust"),
+                ("pong", "rust-pong-game", "Pong game in Rust GUI"),
+                ("a11y", "rust-gui-accessibility", "Accessible Rust GUI: keyboard and screen readers"),
+            ]
+            .map(|(route, address, title)| (route, PageMeta::new(address).title(title))),
+        )
         .on_navigating(|_me, app: &mut App, _cx, e| {
             if e.source == NavigationSource::Push && !e.cancel {
                 app.pushing = true;

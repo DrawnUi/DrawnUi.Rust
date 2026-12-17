@@ -29,26 +29,26 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
     let (w, h) = (size.0.round() as i32, size.1.round() as i32);
 
     let (nodes, routes) = render(make, w, h, "");
-    let home = routes.iter().find(|p| p.route.is_empty()).map(|p| p.page_title.clone()).unwrap_or_default();
+    let home = routes.iter().find(|p| p.route.is_empty()).map(|p| p.meta.clone()).unwrap_or_default();
     // Each route's folder: the app's address, else one made from its title; only names that can
     // be a folder, each once.
     let mut pages: Vec<(crate::PageRoute, String)> = Vec::new();
     for p in routes.into_iter().filter(|p| !p.route.is_empty()) {
-        let slug = slugify(if p.slug.is_empty() { &p.title } else { &p.slug });
+        let slug = slugify(if p.meta.address.is_empty() { &p.title } else { &p.meta.address });
         if !slug.is_empty() && !pages.iter().any(|(_, s)| *s == slug) {
             pages.push((p, slug));
         }
     }
     let links: Vec<(String, String)> = pages.iter().map(|(p, slug)| (slug.clone(), p.title.clone())).collect();
     let mut sitemap = vec![String::new()];
-    let home_title = if home.is_empty() { title.to_owned() } else { format!("{home} - {title}") };
-    write(&page, &fill(&template, &home_title, &nodes, &links, "", None, site.as_deref()));
+    let home_title = if home.title.is_empty() { title.to_owned() } else { format!("{} - {title}", home.title) };
+    write(&page, &fill(&template, &home_title, &home, &nodes, &links, "", None, site.as_deref()));
     for (p, slug) in &pages {
         let (nodes, _) = render(make, w, h, &format!("#/{}", p.route));
         let dir = out.join(slug);
         std::fs::create_dir_all(&dir).expect("route folder");
-        let page_title = format!("{} - {title}", if p.page_title.is_empty() { &p.title } else { &p.page_title });
-        write(&dir.join("index.html"), &fill(&template, &page_title, &nodes, &links, "../", Some((slug, &p.route)), site.as_deref()));
+        let page_title = format!("{} - {title}", if p.meta.title.is_empty() { &p.title } else { &p.meta.title });
+        write(&dir.join("index.html"), &fill(&template, &page_title, &p.meta, &nodes, &links, "../", Some((slug, &p.route)), site.as_deref()));
         sitemap.push(format!("{slug}/"));
     }
     // Crawlers read the pages' HTML; the app's wasm (megabytes) only makes their renderer give
@@ -111,6 +111,16 @@ fn strip(page: &str) -> String {
     s
 }
 
+/// At most `max` characters, cut at a word with "…".
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max).collect();
+    let end = cut.rfind(' ').unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end_matches([',', ';', ':', '.', ' ']))
+}
+
 /// A folder name from a title: lowercase letters and digits, words joined by "-"
 /// ("Tooltips & Menus": `tooltips-menus`).
 fn slugify(text: &str) -> String {
@@ -132,7 +142,7 @@ fn esc(s: &str) -> String {
 
 /// The page's HTML: the head gets title, description, canonical (and for a route page its base
 /// and route), the body starts with the content and links to every route.
-fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<(&str, &str)>, site: Option<&str>) -> String {
+fn fill(template: &str, title: &str, meta: &crate::PageMeta, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<(&str, &str)>, site: Option<&str>) -> String {
     // A page with its own <main> (a site around the canvas) keeps it the only one.
     let (open, close) = if template.contains("<main") { ("<div>", "</div>") } else { ("<main>", "</main>") };
     let mut body = format!("<div id=\"dui-static\" style=\"position:absolute;left:0;top:0;width:100%;z-index:-1\">\n{open}\n");
@@ -156,8 +166,8 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
             r if r == Aria::BUTTON || r == Aria::LINK || r == Aria::TAB || r == Aria::MENU_ITEM => format!("<button type=\"button\">{text}</button>"),
             r if r == Aria::TEXT_BOX || r == Aria::SEARCH_BOX || r == Aria::SCROLL_BAR || r == Aria::SLIDER => continue,
             _ => {
-                if description.is_empty() && label.len() > 40 {
-                    description = label.chars().take(160).collect();
+                if description.is_empty() && meta.description.is_empty() && label.len() > 40 {
+                    description = clip(label, 160);
                 }
                 format!("<p>{text}</p>")
             }
@@ -173,6 +183,12 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
     }
     body.push_str("</nav>\n</div>\n");
 
+    if !meta.description.is_empty() {
+        meta.description.clone_into(&mut description);
+    } else if route.is_none() && template.contains("name=\"description\"") {
+        // The home page keeps the site's own description.
+        description.clear();
+    }
     let mut head = String::new();
     if route.is_some() {
         head.push_str(&format!("<base href=\"{prefix}\">\n"));
@@ -180,8 +196,31 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
     if !description.is_empty() {
         head.push_str(&format!("<meta name=\"description\" content=\"{}\">\n", esc(&description)));
     }
-    if let Some(site) = site {
-        head.push_str(&format!("<link rel=\"canonical\" href=\"{}\">\n", esc(&format!("{site}{}", route.map_or(String::new(), |(slug, _)| format!("{slug}/"))))));
+    let url = site.map(|site| format!("{site}{}", route.map_or(String::new(), |(slug, _)| format!("{slug}/"))));
+    if let Some(url) = &url {
+        head.push_str(&format!("<link rel=\"canonical\" href=\"{}\">\n", esc(url)));
+    }
+    // Link previews (Open Graph, X): this page's own title, text, address and picture. A relative
+    // picture is made absolute with the site's address (previews need one).
+    let image = match &*meta.image {
+        "" => String::new(),
+        i if i.contains("://") => i.to_owned(),
+        i => format!("{}{}", site.unwrap_or(prefix), i.trim_start_matches('/')),
+    };
+    let mut shared: Vec<(&str, &str, String)> = vec![("property", "og:title", title.to_owned()), ("name", "twitter:title", title.to_owned())];
+    if !description.is_empty() {
+        shared.push(("property", "og:description", description.clone()));
+        shared.push(("name", "twitter:description", description.clone()));
+    }
+    if let Some(url) = &url {
+        shared.push(("property", "og:url", url.clone()));
+    }
+    if !image.is_empty() {
+        shared.push(("property", "og:image", image.clone()));
+        shared.push(("name", "twitter:image", image));
+    }
+    for (attr, key, value) in &shared {
+        head.push_str(&format!("<meta {attr}=\"{key}\" content=\"{}\">\n", esc(value)));
     }
     if let Some((_, r)) = route {
         head.push_str(&format!("<script>window.duiRoute = \"#/{r}\";</script>\n"));
@@ -194,6 +233,9 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
     }
     if site.is_some() {
         remove_tag(&mut page, "rel=\"canonical\"");
+    }
+    for (attr, key, _) in &shared {
+        remove_tag(&mut page, &format!("{attr}=\"{key}\""));
     }
     // The title: replaced, else added.
     let title_tag = format!("<title>{}</title>", esc(title));
@@ -218,7 +260,10 @@ mod tests {
         Box::new(Ui::new((), |_: &mut ()| {
             SkiaShell::new()
                 .titles([("about", "About us"), ("help", "Help")])
-                .page_meta([("", "", "Start here"), ("help", "how-to", "How to use it")])
+                .page_meta([
+                    ("", crate::PageMeta::default().title("Start here")),
+                    ("help", crate::PageMeta::new("how-to").title("How to use it").description("Help text for previews.").image("og/help.png")),
+                ])
                 .route("help", |_: &mut (), _| SkiaLayout::column())
                 .route("about", |_: &mut (), _| SkiaLayout::column().children((SkiaLabel::new("About page text, long enough to be the page description."),)))
                 .root(SkiaLayout::column().children((SkiaLabel::new("Welcome").accessibility_role(Aria::HEADING), SkiaLabel::new("Home <text> & more"))))
@@ -229,7 +274,7 @@ mod tests {
     fn writes_a_page_per_route_with_text_links_and_sitemap() {
         let out = std::env::temp_dir().join(format!("dui-prerender-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join("index.html"), "<html><head><title>x</title><meta\n name=\"description\" content=\"old\" /><link rel=\"canonical\" href=\"https://old/\" /></head><body><canvas></canvas></body></html>").unwrap();
+        std::fs::write(out.join("index.html"), "<html><head><title>x</title><meta\n name=\"description\" content=\"old\" /><link rel=\"canonical\" href=\"https://old/\" /><meta property=\"og:title\" content=\"old\" /></head><body><canvas></canvas></body></html>").unwrap();
         // SAFETY: only this test reads it, on this thread.
         unsafe { std::env::set_var("DRAWNUI_SITE_URL", "https://example.com/app") };
         for _ in 0..2 {
@@ -247,6 +292,9 @@ mod tests {
         assert!(about.contains("<base href=\"../\">") && about.contains("window.duiRoute = \"#/about\"") && about.contains("<title>About us - Demo</title>"), "{about}");
         assert!(about.contains("<link rel=\"canonical\" href=\"https://example.com/app/about-us/\">"), "{about}");
         let help = std::fs::read_to_string(out.join("how-to/index.html")).unwrap();
+        assert!(help.contains("<meta property=\"og:title\" content=\"How to use it - Demo\">") && help.contains("<meta name=\"twitter:description\" content=\"Help text for previews.\">"), "{help}");
+        assert!(help.contains("<meta property=\"og:image\" content=\"https://example.com/app/og/help.png\">") && help.contains("<meta property=\"og:url\" content=\"https://example.com/app/how-to/\">"), "{help}");
+        assert_eq!(help.matches("og:title").count(), 1, "{help}");
         assert!(help.contains("<title>How to use it - Demo</title>") && help.contains("window.duiRoute = \"#/help\""), "{help}");
         assert!(!about.contains("https://old/") && !about.contains("\"old\""), "{about}");
         std::fs::remove_dir_all(&out).ok();
