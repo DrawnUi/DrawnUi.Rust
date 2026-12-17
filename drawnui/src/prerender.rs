@@ -57,6 +57,13 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
         write(&kept, &built)?;
     }
     let site = std::env::var("DRAWNUI_SITE_URL").ok().filter(|s| !s.trim().is_empty()).map(|s| format!("{}/", s.trim().trim_end_matches('/')));
+    // An absolute base names the app's folder for every page: it must be the site's.
+    if let (Some(site), Some(href)) = (&site, found.iter().find(|t| t.name == "base").and_then(|t| t.attr("href")).filter(|h| absolute(h))) {
+        let same = if href.contains("://") { format!("{}/", href.trim_end_matches('/')) == *site } else { format!("{}/", href.trim_end_matches('/')) == site_path(site) };
+        if !same {
+            return Err(format!("{}: <base href=\"{href}\"> is not the folder of DRAWNUI_SITE_URL {site}; publish with <base href=\"{}\"> or set the real site URL", index.display(), site_path(site)));
+        }
+    }
     let (w, h) = (size.0.round() as i32, size.1.round() as i32);
 
     let home_shot = render(make, w, h, None)?;
@@ -828,6 +835,29 @@ mod tests {
         assert_eq!(read(out.join("index.html")), page);
         assert!(!out.join("about-us").exists() && !out.join("how-to").exists() && !out.join("robots.txt").exists());
         std::fs::remove_dir_all(&out).ok();
+    }
+
+
+    #[test]
+    fn an_absolute_base_must_name_the_sites_folder() {
+        let at = |base: &str, site: &str| {
+            let out = folder("base");
+            let page = format!("<html><head><base href=\"{base}\"><title>x</title></head><body></body></html>");
+            std::fs::write(out.join("index.html"), &page).unwrap();
+            let result = run_at(site, &out, make);
+            if result.is_err() {
+                assert_eq!(read(out.join("index.html")), page);
+                assert!(!out.join("about-us").exists() && !out.join("robots.txt").exists());
+            }
+            std::fs::remove_dir_all(&out).ok();
+            result
+        };
+        let e = at("/", "https://example.org/app/").unwrap_err();
+        assert!(e.contains("<base href=\"/app/\">"), "{e}");
+        at("/app/", "https://example.org/app").unwrap();
+        at("https://example.org/app/", "https://example.org/app/").unwrap();
+        assert!(at("https://cdn.example.net/app/", "https://example.org/app/").is_err());
+        at("/", "https://example.org/").unwrap();
     }
 
 }
