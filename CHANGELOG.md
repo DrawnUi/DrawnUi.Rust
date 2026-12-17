@@ -4,6 +4,23 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.8 (crates.io, 2026-12-17)
+
+### Added
+
+- Static search-engine pages: each screen gets its own page with its own title, description and
+  share picture; `PageMeta::export(false)` leaves a screen out, `PageMeta::image_alt` names the picture.
+- Clean addresses for every screen with a page, like `/rust-pong-game/`, that reload and share with
+  that screen's card; `#/route` links open them too.
+- Sites in a folder (`example.org/app/`) work as well as sites at the root.
+- The browser tab shows the title of the screen on display (`SkiaShell::page_title`).
+
+### Changed
+
+- The pre-render stops with an error that names the route, before writing anything, when a page
+  cannot be written correctly (an address that is empty or taken, a template without head or body,
+  a base that is not the site's folder, a route that does not open).
+
 ## 1.8.7 (crates.io, 2026-12-17)
 
 ### Changed
