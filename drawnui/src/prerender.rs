@@ -171,7 +171,7 @@ fn fill(template: &str, title: &str, meta: &crate::PageMeta, nodes: &[Accessibil
             r if r == Aria::BUTTON || r == Aria::LINK || r == Aria::TAB || r == Aria::MENU_ITEM => format!("<button type=\"button\">{text}</button>"),
             r if r == Aria::TEXT_BOX || r == Aria::SEARCH_BOX || r == Aria::SCROLL_BAR || r == Aria::SLIDER => continue,
             _ => {
-                if description.is_empty() && meta.description.is_empty() && label.len() > 40 {
+                if description.is_empty() && meta.description.is_empty() && label.chars().count() > 40 {
                     description = clip(label, 160);
                 }
                 format!("<p>{text}</p>")
