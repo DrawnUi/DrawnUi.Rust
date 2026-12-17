@@ -3,6 +3,8 @@
 #   dev\build.ps1 -Example hello
 #   dev\build.ps1 -Features full       -> with text layout + SVG (payload measurement)
 #   dev\build.ps1 -WebOnly
+#   dev\build.ps1 -Example hellorust -WebOnly -Prerender -SiteUrl https://hellorust.drawnui.net/
+#                                      -> plus a static HTML page per shell route (search engines)
 # Web output: target\web\<example>\ (serve that folder over http).
 #
 # The browser build takes Skia from the wasm binaries archive of skia-binaries.ps1 -Web, else
@@ -13,6 +15,8 @@ param(
     [string]$Example = "bench",
     [string]$Features = "",
     [switch]$WebOnly,
+    [switch]$Prerender,
+    [string]$SiteUrl = "",
     [string]$Emsdk = $(if ($env:EMSDK) { $env:EMSDK } else { "C:\Dev\Tools\emsdk" })
 )
 $ErrorActionPreference = "Stop"
@@ -120,6 +124,24 @@ try {
         Copy-Item "$docTarget\doc" "$out\docs" -Recurse
         Set-Content "$out\docs\index.html" '<!doctype html><meta http-equiv="refresh" content="0; url=drawnui/">' -NoNewline
         Write-Host "api docs: $((Get-ChildItem "$out\docs" -Recurse -File).Count) files"
+    }
+    # The text of every shell route as static HTML in the web output (DRAWNUI_PRERENDER), drawn by the
+    # desktop build from the example's folder so it finds its assets.
+    if ($Prerender) {
+        if ($WebOnly) {
+            cargo @common
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        }
+        $env:DRAWNUI_PRERENDER = $out
+        $env:DRAWNUI_SITE_URL = $SiteUrl
+        Push-Location "$root\examples\$Example"
+        # A windowed exe: wait for it to end.
+        try { $run = Start-Process "$root\target\release\$Example.exe" -NoNewWindow -Wait -PassThru } finally {
+            Pop-Location
+            Remove-Item Env:DRAWNUI_PRERENDER, Env:DRAWNUI_SITE_URL -ErrorAction SilentlyContinue
+        }
+        if ($run.ExitCode) { throw "prerender failed" }
+        Remove-Item "$out\index.template.html" -ErrorAction SilentlyContinue
     }
     Write-Host "web build: $out"
 }
