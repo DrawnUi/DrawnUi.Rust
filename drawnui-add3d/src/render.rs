@@ -2382,7 +2382,20 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         thread_local! { static ANGLE: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() }; }
         ANGLE.with(|a| {
             *a.get_or_init(|| {
+                // WebGL masks GL_RENDERER ("WebKit WebGL"): the browser's unmasked renderer
+                // (WEBGL_debug_renderer_info) tells ANGLE on Direct3D there, from a context of its own.
+                #[cfg(target_os = "emscripten")]
+                {
+                    unsafe extern "C" {
+                        fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+                    }
+                    let js = c"(()=>{try{const g=document.createElement('canvas').getContext('webgl2'),e=g&&g.getExtension('WEBGL_debug_renderer_info'),r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';g&&g.getExtension('WEBGL_lose_context')?.loseContext();return r||''}catch(_){return ''}})()";
+                    // SAFETY: a NUL-terminated script; the answer is a NUL-terminated string emscripten keeps.
+                    let r = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) };
+                    return r.to_string_lossy().contains("Direct3D");
+                }
                 // SAFETY: GL_RENDERER is a NUL-terminated string the GL keeps.
+                #[allow(unreachable_code)]
                 let r = unsafe { glGetString(0x1F01) };
                 !r.is_null() && unsafe { std::ffi::CStr::from_ptr(r.cast()) }.to_string_lossy().contains("Direct3D")
             })
