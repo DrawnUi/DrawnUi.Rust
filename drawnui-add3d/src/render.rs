@@ -2203,7 +2203,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
     fn compile(kind: u32, source: &str) -> u32 {
         // Slot programs arrive already prepared (`slot_sources`), with or without the per-copy inputs.
-        let source = if source.contains("#define DUI_MAX_JOINTS") { source.into() } else { self::source(source, true) };
+        // (their first lines set the joint count; the plain texts only have it as a fallback further down).
+        let prepared = source.lines().take(3).any(|l| l.starts_with("#define DUI_MAX_JOINTS"));
+        let source = if prepared { source.into() } else { self::source(source, true) };
         // SAFETY: GL calls on the current context, with valid pointers.
         unsafe {
             let s = glCreateShader(kind);
