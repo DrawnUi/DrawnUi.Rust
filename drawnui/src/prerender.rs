@@ -51,6 +51,13 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
         write(&dir.join("index.html"), &fill(&template, &page_title, &nodes, &links, "../", Some((slug, &p.route)), site.as_deref()));
         sitemap.push(format!("{slug}/"));
     }
+    // Crawlers read the pages' HTML; the app's wasm (megabytes) only makes their renderer give
+    // up on the page. A site's own robots.txt stays.
+    let robots = out.join("robots.txt");
+    if !robots.is_file() || std::fs::read_to_string(&robots).unwrap_or_default().contains(SITEMAP_MARK.trim_start_matches("<!-- ").trim_end_matches(" -->")) {
+        let map = site.as_ref().map_or(String::new(), |s| format!("Sitemap: {s}sitemap.xml\n"));
+        write(&robots, &format!("# drawnui prerender\nUser-agent: *\nDisallow: /*.wasm\n{map}"));
+    }
     if let Some(site) = &site {
         let urls: String = sitemap.iter().map(|p| format!("  <url><loc>{}</loc></url>\n", esc(&format!("{site}{p}")))).collect();
         // A site's own sitemap stays; ours goes next to it for the site to list or merge.
@@ -232,6 +239,7 @@ mod tests {
         let home = std::fs::read_to_string(out.join("index.html")).unwrap();
         let about = std::fs::read_to_string(out.join("about-us/index.html")).unwrap();
         let sitemap = std::fs::read_to_string(out.join("sitemap.xml")).unwrap();
+        let robots = std::fs::read_to_string(out.join("robots.txt")).unwrap();
         assert_eq!(home.matches("dui-static\"").count(), 1, "{home}");
         assert!(home.contains("<h1>Welcome</h1>") && home.contains("<p>Home &lt;text&gt; &amp; more</p>"), "{home}");
         assert!(home.contains("<a href=\"about-us/\">About us</a>") && home.contains("<title>Start here - Demo</title>"), "{home}");
@@ -242,6 +250,7 @@ mod tests {
         assert!(help.contains("<title>How to use it - Demo</title>") && help.contains("window.duiRoute = \"#/help\""), "{help}");
         assert!(!about.contains("https://old/") && !about.contains("\"old\""), "{about}");
         std::fs::remove_dir_all(&out).ok();
+        assert!(robots.contains("Disallow: /*.wasm") && robots.contains("Sitemap: https://example.com/app/sitemap.xml"), "{robots}");
         assert!(sitemap.contains("<loc>https://example.com/app/</loc>") && sitemap.contains("<loc>https://example.com/app/about-us/</loc>"), "{sitemap}");
     }
 }
