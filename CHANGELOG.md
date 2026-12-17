@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.7 (crates.io, 2026-12-17)
+
+### Changed
+
+- Pre-render: the home page keeps the site's own title and link preview title unless the app sets
+  one with `page_meta`, so apps without a `SkiaShell` keep their page's title.
+
 ## 1.8.6 (crates.io, 2026-12-17)
 
 ### Added
