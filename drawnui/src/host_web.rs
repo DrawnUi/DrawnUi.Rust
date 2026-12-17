@@ -12,10 +12,12 @@ use crate::{
 
 thread_local! {
     static MAKE: Cell<Option<fn() -> Box<dyn App>>> = const { Cell::new(None) };
+    static TITLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-pub fn run(_title: &str, make: fn() -> Box<dyn App>) {
+pub fn run(title: &str, make: fn() -> Box<dyn App>) {
     MAKE.set(Some(make));
+    TITLE.set(title.to_owned());
 }
 
 pub struct WebState {
@@ -48,7 +50,7 @@ fn surface(gpu: &mut Gpu, cpu: bool, width: i32, height: i32) -> skia::Surface {
 pub extern "C" fn dui_create() -> *mut WebState {
     let make = MAKE.get().expect("drawnui::run was not called from main");
     // The page renders the accessibility overlay (drawnui_host.js), as React's Canvas does.
-    let mut host = Host { accessibility_on: true, history_on: true, ..Host::default() };
+    let mut host = Host { accessibility_on: true, history_on: true, app_title: TITLE.with_borrow(|t| t.clone()), ..Host::default() };
     let mut app = make();
     app.init(&mut host);
     let mut gpu = Gpu::raster();
@@ -473,6 +475,8 @@ pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
         Some(format!("F {}", on as u8))
     } else if let Some(url) = (!host.urls.is_empty()).then(|| host.urls.remove(0)) {
         Some(format!("u {url}"))
+    } else if let Some((home, title)) = host.page_title.take() {
+        Some(format!("T {} {}", home as u8, title.replace(['\n', '\r'], " ")))
     } else if let Some(op) = (!host.history.is_empty()).then(|| host.history.remove(0)) {
         Some(match op {
             HistoryOp::Push { depth, hash } => format!("h push {depth} {}", url(hash)),

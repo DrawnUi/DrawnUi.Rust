@@ -275,6 +275,11 @@ pub struct Host {
     pub(crate) drawn: bool,
     /// Set by a host with a browser history (the web).
     pub(crate) history_on: bool,
+    /// The app's title (`run`'s), for page titles: "page - app".
+    pub(crate) app_title: String,
+    /// The screen changed: the browser tab's title, and whether it is the home screen (which keeps
+    /// the site's own title unless the app gave it one).
+    pub(crate) page_title: Option<(bool, String)>,
     /// Set by a host that draws ImageDoubleBuffered caches on worker threads (the desktop).
     pub(crate) bake_workers: bool,
     /// Pictures of ImageDoubleBuffered caches for the workers; the bitmaps come back through

@@ -1098,6 +1098,8 @@ window.DrawnUi = {
       if (route !== null && route in pageOf) return appFolder + pageOf[route] + "/";
       return Object.keys(pageOf).length ? appFolder + hash : hash;
     };
+    // The page's own title, kept for the home screen when the page opened there.
+    const siteTitle = routeHere() ? null : document.title;
     const sendLocation = (popped) => {
       const bytes = encoder.encode(routeHere());
       const ptr = bytes.length ? module._dui_alloc(bytes.length) : 0;
@@ -1181,6 +1183,13 @@ window.DrawnUi = {
             } catch (e) {
               refused(e);
             }
+            break;
+          }
+          case "T": {
+            // The screen changed: "T 1 <app title>" home without a title of its own (the site's
+            // title when the page opened on home), "T 0 <title>" any other screen.
+            const own = rest.startsWith("1 ");
+            document.title = (own && siteTitle) || rest.slice(2);
             break;
           }
           case "h": {

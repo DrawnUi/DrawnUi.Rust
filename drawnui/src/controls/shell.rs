@@ -593,6 +593,18 @@ impl SkiaShell {
         home.chain(self.routes.iter().map(move |(r, _)| crate::PageRoute { route: r.clone(), title: self.title(r), meta: meta(r) }))
     }
 
+    /// The title of a route's page, as the pre-render writes it and the browser tab shows it:
+    /// "page title - app title" (the page meta's title, else the nav title, else the route). The
+    /// home screen (`""`) has one only when its page meta sets a title.
+    pub fn page_title(&self, route: &str, app_title: &str) -> Option<String> {
+        let meta = self.page_meta.iter().rfind(|(r, _)| r == route).map(|(_, m)| m.title.as_str()).filter(|t| !t.is_empty());
+        match (route, meta) {
+            ("", None) => None,
+            (_, Some(t)) => Some(format!("{t} - {app_title}")),
+            (r, None) => Some(format!("{} - {app_title}", self.title(r))),
+        }
+    }
+
     fn title(&self, name: &str) -> String {
         self.titles.iter().find(|(r, _)| r == name).map_or(name, |(_, t)| t.as_str()).to_owned()
     }

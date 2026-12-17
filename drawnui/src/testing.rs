@@ -331,6 +331,13 @@ impl<S: 'static> Headless<S> {
         std::mem::take(&mut self.ui.tree.history_ops)
     }
 
+    /// Plays the browser's tab title for an app titled `app_title`: the title the web host sets
+    /// when the screen changed since the last call (`true`: the home screen, which keeps the site's
+    /// own title when the page opened on it).
+    pub fn take_page_title(&mut self, app_title: &str) -> Option<(bool, String)> {
+        self.ui.page_title_change(app_title)
+    }
+
     /// Plays a desktop host that shows popup windows in windows of their own (`on`), or one that
     /// leaves them on the canvas (the default, as the browser).
     pub fn popup_windows(&mut self, on: bool) {
