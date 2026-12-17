@@ -139,6 +139,19 @@ thread_local! {
 #[cfg(feature = "designer")]
 pub mod designer;
 
+/// A page a static pre-render writes (`DRAWNUI_PRERENDER`): a shell route, its nav bar title and
+/// the public address and search title the app gave it (`SkiaShell::page_meta`), if any. The
+/// home page is route "".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageRoute {
+    pub route: String,
+    pub title: String,
+    /// The page's folder; empty: made from the title ("Tooltips & Menus": `tooltips-menus`).
+    pub slug: String,
+    /// The title search results show; empty: the nav bar title.
+    pub page_title: String,
+}
+
 /// Everything an app may touch while drawing one frame.
 pub struct Frame<'a> {
     pub surface: &'a mut skia::Surface,
@@ -493,7 +506,7 @@ pub trait App {
     }
     /// The routes the app's shells can show, with their titles: the pages a static pre-render
     /// writes (`DRAWNUI_PRERENDER`).
-    fn page_routes(&self) -> Vec<(String, String)> {
+    fn page_routes(&self) -> Vec<PageRoute> {
         Vec::new()
     }
     /// The bytes of a fetched asset; empty when it could not be loaded.

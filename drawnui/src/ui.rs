@@ -4301,7 +4301,7 @@ impl<S: 'static> App for Ui<S> {
         images::deliver(&mut self.tree, id, decoded);
     }
 
-    fn page_routes(&self) -> Vec<(String, String)> {
+    fn page_routes(&self) -> Vec<crate::PageRoute> {
         let tree = &self.tree;
         let shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
         shells.flat_map(|s| s.route_titles()).collect()
