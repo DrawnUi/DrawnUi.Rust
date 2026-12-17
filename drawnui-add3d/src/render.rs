@@ -1157,6 +1157,12 @@ mod gl {
                         lod: super::lod_level(lod.0, item, i, m, pi, (lod.1, lod.2), pick == 3),
                     };
                     let level = key.lod;
+                    // On ANGLE (Direct3D) an instanced draw of a dense mesh costs more than the same
+                    // copies drawn one at a time (Intel Arc, 5000 barrels of 9000 indices: 22 vs 60 fps;
+                    // at 1700 indices instanced holds 60): those stay single there.
+                    if level_count(scene, m, pi, level) > ANGLE_BATCH_MAX && angle_d3d() {
+                        continue;
+                    }
                     let g = *by_key.entry(key).or_insert_with(|| {
                         groups.push((level, Vec::new()));
                         groups.len() - 1
@@ -2355,6 +2361,30 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     struct Model {
         meshes: Vec<Vec<(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>)>>,
         textures: Vec<u32>,
+    }
+
+    /// The most indices a primitive's level may have to be drawn instanced on ANGLE (Direct3D).
+    // ponytail: one cut between the two measured meshes (1700 fine, 9000 slow); measure more GPUs to move it.
+    const ANGLE_BATCH_MAX: usize = 4096;
+
+    /// The index count of a primitive's level (0 = the full mesh).
+    fn level_count(scene: &Scene, mesh: usize, prim: usize, level: u8) -> usize {
+        match scene.lods.of(mesh, prim).get((level as usize).wrapping_sub(1)) {
+            Some(l) => l.indices.len(),
+            None => scene.meshes[mesh].get(prim).map_or(0, |p| p.indices.len()),
+        }
+    }
+
+    /// The context is ANGLE on Direct3D (`GL_RENDERER` "ANGLE (... Direct3D11 ...)").
+    fn angle_d3d() -> bool {
+        thread_local! { static ANGLE: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() }; }
+        ANGLE.with(|a| {
+            *a.get_or_init(|| {
+                // SAFETY: GL_RENDERER is a NUL-terminated string the GL keeps.
+                let r = unsafe { glGetString(0x1F01) };
+                !r.is_null() && unsafe { std::ffi::CStr::from_ptr(r.cast()) }.to_string_lossy().contains("Direct3D")
+            })
+        })
     }
 
     /// Binds the index buffer of a primitive's level (its vertex array bound) and gives the
