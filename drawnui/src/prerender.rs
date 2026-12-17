@@ -29,18 +29,27 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
     let (w, h) = (size.0.round() as i32, size.1.round() as i32);
 
     let (nodes, routes) = render(make, w, h, "");
-    // Only routes that can be a folder name.
-    let routes: Vec<_> = routes.into_iter().filter(|(r, _)| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).collect();
-    let mut sitemap = Vec::new();
-    write(&page, &fill(&template, title, &nodes, &routes, "", None, site.as_deref()));
-    sitemap.push(String::new());
-    for (route, route_title) in &routes {
-        let (nodes, _) = render(make, w, h, &format!("#/{route}"));
-        let dir = out.join(route);
+    let home = routes.iter().find(|p| p.route.is_empty()).map(|p| p.page_title.clone()).unwrap_or_default();
+    // Each route's folder: the app's address, else one made from its title; only names that can
+    // be a folder, each once.
+    let mut pages: Vec<(crate::PageRoute, String)> = Vec::new();
+    for p in routes.into_iter().filter(|p| !p.route.is_empty()) {
+        let slug = slugify(if p.slug.is_empty() { &p.title } else { &p.slug });
+        if !slug.is_empty() && !pages.iter().any(|(_, s)| *s == slug) {
+            pages.push((p, slug));
+        }
+    }
+    let links: Vec<(String, String)> = pages.iter().map(|(p, slug)| (slug.clone(), p.title.clone())).collect();
+    let mut sitemap = vec![String::new()];
+    let home_title = if home.is_empty() { title.to_owned() } else { format!("{home} - {title}") };
+    write(&page, &fill(&template, &home_title, &nodes, &links, "", None, site.as_deref()));
+    for (p, slug) in &pages {
+        let (nodes, _) = render(make, w, h, &format!("#/{}", p.route));
+        let dir = out.join(slug);
         std::fs::create_dir_all(&dir).expect("route folder");
-        let title = format!("{route_title} - {title}");
-        write(&dir.join("index.html"), &fill(&template, &title, &nodes, &routes, "../", Some(route), site.as_deref()));
-        sitemap.push(format!("{route}/"));
+        let page_title = format!("{} - {title}", if p.page_title.is_empty() { &p.title } else { &p.page_title });
+        write(&dir.join("index.html"), &fill(&template, &page_title, &nodes, &links, "../", Some((slug, &p.route)), site.as_deref()));
+        sitemap.push(format!("{slug}/"));
     }
     if let Some(site) = &site {
         let urls: String = sitemap.iter().map(|p| format!("  <url><loc>{}</loc></url>\n", esc(&format!("{site}{p}")))).collect();
@@ -48,7 +57,7 @@ pub(crate) fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>, out
         let name = if out.join("sitemap.xml").is_file() && !std::fs::read_to_string(out.join("sitemap.xml")).unwrap_or_default().contains(SITEMAP_MARK) { "sitemap-pages.xml" } else { "sitemap.xml" };
         write(&out.join(name), &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{SITEMAP_MARK}\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{urls}</urlset>\n"));
     }
-    println!("drawnui prerender: {} pages in {}", routes.len() + 1, out.display());
+    println!("drawnui prerender: {} pages in {}", pages.len() + 1, out.display());
 }
 
 fn write(path: &std::path::Path, text: &str) {
@@ -57,7 +66,7 @@ fn write(path: &std::path::Path, text: &str) {
 
 /// Draws a fresh app at `hash` for five seconds of frames (fonts in, page transitions done) and
 /// answers its last accessibility snapshot and its routes.
-fn render(make: fn() -> Box<dyn App>, w: i32, h: i32, hash: &str) -> (Vec<AccessibilityNode>, Vec<(String, String)>) {
+fn render(make: fn() -> Box<dyn App>, w: i32, h: i32, hash: &str) -> (Vec<AccessibilityNode>, Vec<crate::PageRoute>) {
     let mut app = make();
     let mut host = Host { accessibility_on: true, history_on: true, ..Host::default() };
     app.init(&mut host);
@@ -95,6 +104,14 @@ fn strip(page: &str) -> String {
     s
 }
 
+/// A folder name from a title: lowercase letters and digits, words joined by "-"
+/// ("Tooltips & Menus": `tooltips-menus`).
+fn slugify(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let words = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    words.collect::<Vec<_>>().join("-")
+}
+
 /// Removes the tag that holds `needle` (`<meta ... needle ...>`), if any.
 fn remove_tag(page: &mut String, needle: &str) {
     let Some(at) = page.find(needle) else { return };
@@ -108,7 +125,7 @@ fn esc(s: &str) -> String {
 
 /// The page's HTML: the head gets title, description, canonical (and for a route page its base
 /// and route), the body starts with the content and links to every route.
-fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<&str>, site: Option<&str>) -> String {
+fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(String, String)], prefix: &str, route: Option<(&str, &str)>, site: Option<&str>) -> String {
     // A page with its own <main> (a site around the canvas) keeps it the only one.
     let (open, close) = if template.contains("<main") { ("<div>", "</div>") } else { ("<main>", "</main>") };
     let mut body = format!("<div id=\"dui-static\" style=\"position:absolute;left:0;top:0;width:100%;z-index:-1\">\n{open}\n");
@@ -157,9 +174,9 @@ fn fill(template: &str, title: &str, nodes: &[AccessibilityNode], routes: &[(Str
         head.push_str(&format!("<meta name=\"description\" content=\"{}\">\n", esc(&description)));
     }
     if let Some(site) = site {
-        head.push_str(&format!("<link rel=\"canonical\" href=\"{}\">\n", esc(&format!("{site}{}", route.map_or(String::new(), |r| format!("{r}/"))))));
+        head.push_str(&format!("<link rel=\"canonical\" href=\"{}\">\n", esc(&format!("{site}{}", route.map_or(String::new(), |(slug, _)| format!("{slug}/"))))));
     }
-    if let Some(r) = route {
+    if let Some((_, r)) = route {
         head.push_str(&format!("<script>window.duiRoute = \"#/{r}\";</script>\n"));
     }
 
@@ -193,7 +210,9 @@ mod tests {
     fn make() -> Box<dyn crate::App> {
         Box::new(Ui::new((), |_: &mut ()| {
             SkiaShell::new()
-                .titles([("about", "About us")])
+                .titles([("about", "About us"), ("help", "Help")])
+                .page_meta([("", "", "Start here"), ("help", "how-to", "How to use it")])
+                .route("help", |_: &mut (), _| SkiaLayout::column())
                 .route("about", |_: &mut (), _| SkiaLayout::column().children((SkiaLabel::new("About page text, long enough to be the page description."),)))
                 .root(SkiaLayout::column().children((SkiaLabel::new("Welcome").accessibility_role(Aria::HEADING), SkiaLabel::new("Home <text> & more"))))
         }))
@@ -211,16 +230,18 @@ mod tests {
             super::run("Demo", (400.0, 300.0), make, out.clone());
         }
         let home = std::fs::read_to_string(out.join("index.html")).unwrap();
-        let about = std::fs::read_to_string(out.join("about/index.html")).unwrap();
+        let about = std::fs::read_to_string(out.join("about-us/index.html")).unwrap();
         let sitemap = std::fs::read_to_string(out.join("sitemap.xml")).unwrap();
-        std::fs::remove_dir_all(&out).ok();
         assert_eq!(home.matches("dui-static\"").count(), 1, "{home}");
         assert!(home.contains("<h1>Welcome</h1>") && home.contains("<p>Home &lt;text&gt; &amp; more</p>"), "{home}");
-        assert!(home.contains("<a href=\"about/\">About us</a>") && home.contains("<title>Demo</title>"), "{home}");
+        assert!(home.contains("<a href=\"about-us/\">About us</a>") && home.contains("<title>Start here - Demo</title>"), "{home}");
         assert!(about.contains("<p>About page text, long enough to be the page description.</p>"), "{about}");
         assert!(about.contains("<base href=\"../\">") && about.contains("window.duiRoute = \"#/about\"") && about.contains("<title>About us - Demo</title>"), "{about}");
-        assert!(about.contains("<link rel=\"canonical\" href=\"https://example.com/app/about/\">"), "{about}");
+        assert!(about.contains("<link rel=\"canonical\" href=\"https://example.com/app/about-us/\">"), "{about}");
+        let help = std::fs::read_to_string(out.join("how-to/index.html")).unwrap();
+        assert!(help.contains("<title>How to use it - Demo</title>") && help.contains("window.duiRoute = \"#/help\""), "{help}");
         assert!(!about.contains("https://old/") && !about.contains("\"old\""), "{about}");
-        assert!(sitemap.contains("<loc>https://example.com/app/</loc>") && sitemap.contains("<loc>https://example.com/app/about/</loc>"), "{sitemap}");
+        std::fs::remove_dir_all(&out).ok();
+        assert!(sitemap.contains("<loc>https://example.com/app/</loc>") && sitemap.contains("<loc>https://example.com/app/about-us/</loc>"), "{sitemap}");
     }
 }
