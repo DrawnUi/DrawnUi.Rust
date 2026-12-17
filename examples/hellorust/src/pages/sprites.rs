@@ -34,7 +34,10 @@ impl Warrior {
     }
 
     fn faces_left(self) -> bool {
-        matches!(self, Warrior::IdleLeft | Warrior::WalkLeft | Warrior::WarLeft)
+        matches!(
+            self,
+            Warrior::IdleLeft | Warrior::WalkLeft | Warrior::WarLeft
+        )
     }
 }
 
@@ -169,7 +172,13 @@ fn sprite(source: &str, columns: i32, fps: i32) -> Build<SkiaSprite> {
 fn fps_button(fps: i32) -> Build<SkiaButton> {
     SkiaButton::new(format!("{fps} fps"))
         .font_size(13)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.sprites.fps == fps { 0x533483 } else { 0x495057 })))
+        .observe(move |me, app: &App| {
+            me.set_background_color(hex(if app.sprites.fps == fps {
+                0x533483
+            } else {
+                0x495057
+            }))
+        })
         .on_tapped(move |_me, app: &mut App, _cx| app.sprites.fps = fps)
 }
 
@@ -182,7 +191,10 @@ fn move_button(caption: &str, dx: i32, dy: i32) -> Build<SkiaButton> {
 }
 
 fn note(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(12).text_color(hex(0xADB5BD)).fill_x()
+    SkiaLabel::new(text)
+        .font_size(12)
+        .text_color(hex(0xADB5BD))
+        .fill_x()
 }
 
 /// The 9 x 4 tile board: checkered grass, two trees, a red warrior and the player.
@@ -193,7 +205,11 @@ fn board(app: &mut App) -> Build<SkiaLayout> {
             SkiaShape::new()
                 .width_request(TILE)
                 .height_request(TILE)
-                .background_color(hex(if (col + row) % 2 == 0 { 0x2D6A4F } else { 0x40916C }))
+                .background_color(hex(if (col + row) % 2 == 0 {
+                    0x2D6A4F
+                } else {
+                    0x40916C
+                }))
                 .margin((col * TILE, row * TILE, 0, 0))
         })
         .collect::<Vec<_>>();
@@ -205,14 +221,45 @@ fn board(app: &mut App) -> Build<SkiaLayout> {
         .is_clipped_to_bounds(true)
         .children((
             // The grass never changes: one bitmap under the sprites.
-            SkiaLayer::new().width_request(COLS * TILE).height_request(ROWS * TILE).use_cache(CacheType::Image).children(tiles),
+            SkiaLayer::new()
+                .width_request(COLS * TILE)
+                .height_request(ROWS * TILE)
+                .use_cache(CacheType::Image)
+                .children(tiles),
             board_sprite("assets/anims/Trees/Tree1.png", 6).margin((5 * TILE, 0, 0, 0)),
             board_sprite("assets/anims/Trees/Tree2.png", 5).margin((7 * TILE, 2 * TILE, 0, 0)),
-            board_sprite("assets/anims/RedWarrior/Warrior_Idle.png", 15).margin((6 * TILE, 3 * TILE, 0, 0)).scale_x(-1).z_index(9),
+            board_sprite("assets/anims/RedWarrior/Warrior_Idle.png", 15)
+                .margin((6 * TILE, 3 * TILE, 0, 0))
+                .scale_x(-1)
+                .z_index(9),
             SkiaSpriteSet::new()
-                .define(0, "assets/anims/BlueWarrior/Warrior_Idle.png", 8, 1, 15, -1, true)
-                .define(1, "assets/anims/BlueWarrior/Warrior_Run.png", 6, 1, 15, -1, true)
-                .define(2, "assets/anims/BlueWarrior/Warrior_Attack1.png", 4, 1, 8, -1, true)
+                .define(
+                    0,
+                    "assets/anims/BlueWarrior/Warrior_Idle.png",
+                    8,
+                    1,
+                    15,
+                    -1,
+                    true,
+                )
+                .define(
+                    1,
+                    "assets/anims/BlueWarrior/Warrior_Run.png",
+                    6,
+                    1,
+                    15,
+                    -1,
+                    true,
+                )
+                .define(
+                    2,
+                    "assets/anims/BlueWarrior/Warrior_Attack1.png",
+                    4,
+                    1,
+                    8,
+                    -1,
+                    true,
+                )
                 .width_request(TILE)
                 .height_request(TILE)
                 .z_index(10)
@@ -224,7 +271,13 @@ fn board(app: &mut App) -> Build<SkiaLayout> {
 
 /// A one-tile sprite on the board, playing forever. `columns` is 8 for every sheet placed here.
 fn board_sprite(source: &str, fps: i32) -> Build<SkiaSprite> {
-    SkiaSprite::new(source).columns(8).rows(1).frames_per_second(fps).repeat(-1).width_request(TILE).height_request(TILE)
+    SkiaSprite::new(source)
+        .columns(8)
+        .rows(1)
+        .frames_per_second(fps)
+        .repeat(-1)
+        .width_request(TILE)
+        .height_request(TILE)
 }
 
 /// Shows a warrior state: its sheet, mirrored when it faces left.
@@ -237,7 +290,11 @@ fn show(app: &mut App, cx: &mut Cx, warrior: Warrior) {
 }
 
 fn idle(app: &mut App, cx: &mut Cx) {
-    let warrior = if app.sprites.facing_left { Warrior::IdleLeft } else { Warrior::IdleRight };
+    let warrior = if app.sprites.facing_left {
+        Warrior::IdleLeft
+    } else {
+        Warrior::IdleRight
+    };
     show(app, cx, warrior);
 }
 
@@ -247,7 +304,10 @@ fn walk(app: &mut App, cx: &mut Cx, dx: i32, dy: i32) {
     if page.moving {
         return;
     }
-    let (col, row) = ((page.col + dx).clamp(0, COLS - 1), (page.row + dy).clamp(0, ROWS - 1));
+    let (col, row) = (
+        (page.col + dx).clamp(0, COLS - 1),
+        (page.row + dy).clamp(0, ROWS - 1),
+    );
     if dx != 0 {
         page.facing_left = dx < 0;
     }
@@ -256,7 +316,11 @@ fn walk(app: &mut App, cx: &mut Cx, dx: i32, dy: i32) {
         return;
     }
     page.moving = true;
-    let walking = if page.facing_left { Warrior::WalkLeft } else { Warrior::WalkRight };
+    let walking = if page.facing_left {
+        Warrior::WalkLeft
+    } else {
+        Warrior::WalkRight
+    };
     let player = page.player;
     show(app, cx, walking);
     let step = cx.translate_to(player, col * TILE, row * TILE, 220, easing::linear);
@@ -271,7 +335,11 @@ fn attack(app: &mut App, cx: &mut Cx) {
     if app.sprites.moving {
         return;
     }
-    let warring = if app.sprites.facing_left { Warrior::WarLeft } else { Warrior::WarRight };
+    let warring = if app.sprites.facing_left {
+        Warrior::WarLeft
+    } else {
+        Warrior::WarRight
+    };
     show(app, cx, warring);
     cx.after(app.sprites.player, 500, idle);
 }

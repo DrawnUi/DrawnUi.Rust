@@ -12,7 +12,9 @@ const BODY: Color = hex(0xDEE2E6);
 const MUTED: Color = hex(0xADB5BD);
 const WELL: Color = hex(0x1F2937);
 
-const PALETTE: [u32; 8] = [0x0F3460, 0x533483, 0x1B4332, 0x7B2D26, 0x495057, 0x0D6EFD, 0xD63384, 0x2D6A4F];
+const PALETTE: [u32; 8] = [
+    0x0F3460, 0x533483, 0x1B4332, 0x7B2D26, 0x495057, 0x0D6EFD, 0xD63384, 0x2D6A4F,
+];
 
 const FACTS: [(&str, &str); 12] = [
     ("Engine", "Skia"),
@@ -82,10 +84,19 @@ fn spin(app: &mut App, cx: &mut Cx) {
         if page.last_record != Some(summary) {
             page.last_record = Some(summary);
             let mode = if record.partial { "partial" } else { "full" };
-            page.info = format!("last record: {mode} · {} of {} children redrawn", summary.1, page.children.len());
+            page.info = format!(
+                "last record: {mode} · {} of {} children redrawn",
+                summary.1,
+                page.children.len()
+            );
         }
         page.redrawn.clear();
-        page.redrawn.extend(record.children.iter().filter_map(|id| page.children.iter().position(|child| child == id)));
+        page.redrawn.extend(
+            record
+                .children
+                .iter()
+                .filter_map(|id| page.children.iter().position(|child| child == id)),
+        );
     }
     cx.after(page.spinner, 40, spin);
 }
@@ -105,7 +116,11 @@ fn composite_margin(i: usize) -> (i32, i32, i32, i32) {
 /// One of the 24 still children of the composite layer.
 fn composite_shape(i: usize) -> Build<SkiaShape> {
     SkiaShape::new()
-        .shape_type(if i % 3 == 0 { ShapeType::Circle } else { ShapeType::Rectangle })
+        .shape_type(if i % 3 == 0 {
+            ShapeType::Circle
+        } else {
+            ShapeType::Rectangle
+        })
         .corner_radius(6)
         .width_request(40)
         .height_request(40)
@@ -400,10 +415,20 @@ fn templated() -> impl IntoChildren {
 }
 
 fn split_button(split: i32) -> Build<SkiaButton> {
-    SkiaButton::new(if split == 0 { "Split 0 (flow)".to_owned() } else { format!("Split {split}") })
-        .font_size(12)
-        .observe(move |me, app: &App| me.set_background_color(hex(if app.layouts.split == split { 0x533483 } else { 0x495057 })))
-        .on_tapped(move |_me, app: &mut App, _cx| app.layouts.split = split)
+    SkiaButton::new(if split == 0 {
+        "Split 0 (flow)".to_owned()
+    } else {
+        format!("Split {split}")
+    })
+    .font_size(12)
+    .observe(move |me, app: &App| {
+        me.set_background_color(hex(if app.layouts.split == split {
+            0x533483
+        } else {
+            0x495057
+        }))
+    })
+    .on_tapped(move |_me, app: &mut App, _cx| app.layouts.split = split)
 }
 
 /// Recycled chip cell for the templated layouts: visuals once, `bind_chip` per bind.
@@ -414,7 +439,14 @@ fn chip_cell() -> (Build<SkiaLayout>, (Handle<SkiaShape>, Handle<SkiaLabel>)) {
             .corner_radius(10)
             .fill_x()
             .assign(&mut shape)
-            .children(SkiaLabel::new("").font_size(13).text_color(BODY).padding((12, 8)).horizontal_options(LayoutOptions::Center).assign(&mut label)),
+            .children(
+                SkiaLabel::new("")
+                    .font_size(13)
+                    .text_color(BODY)
+                    .padding((12, 8))
+                    .horizontal_options(LayoutOptions::Center)
+                    .assign(&mut label),
+            ),
     );
     (cell, (shape, label))
 }
@@ -430,10 +462,22 @@ fn bind_chip(cell: &(Handle<SkiaShape>, Handle<SkiaLabel>), _app: &App, index: u
 /// separate the cells.
 fn text_cell() -> (Build<SkiaLayout>, (Handle<SkiaLabel>, Handle<SkiaLabel>)) {
     let (mut title, mut value) = (Handle::default(), Handle::default());
-    let cell = SkiaLayout::new().layout_type(LayoutType::Column).padding((12, 10)).fill_x().children((
-        SkiaLabel::new("").font_size(11).text_color(hex(0x8B95A1)).text_transform(TextTransform::Uppercase).assign(&mut title),
-        SkiaLabel::new("").font_size(15).text_color(BODY).font_family("FontTextBold").assign(&mut value),
-    ));
+    let cell = SkiaLayout::new()
+        .layout_type(LayoutType::Column)
+        .padding((12, 10))
+        .fill_x()
+        .children((
+            SkiaLabel::new("")
+                .font_size(11)
+                .text_color(hex(0x8B95A1))
+                .text_transform(TextTransform::Uppercase)
+                .assign(&mut title),
+            SkiaLabel::new("")
+                .font_size(15)
+                .text_color(BODY)
+                .font_family("FontTextBold")
+                .assign(&mut value),
+        ));
     (cell, (title, value))
 }
 
@@ -521,7 +565,12 @@ fn card_with(title: Build<SkiaLabel>, content: impl IntoChildren) -> Build<SkiaS
         .background_color(hex(0x2B3035))
         .fill_x()
         .use_cache(CacheType::Image)
-        .children(SkiaStack::new().spacing(10).padding((16, 12)).children((title, content)))
+        .children(
+            SkiaStack::new()
+                .spacing(10)
+                .padding((16, 12))
+                .children((title, content)),
+        )
 }
 
 fn title(text: &str) -> Build<SkiaLabel> {
@@ -533,7 +582,10 @@ fn title(text: &str) -> Build<SkiaLabel> {
 }
 
 fn centered(text: &str, size: i32, color: Color) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(size).text_color(color).center()
+    SkiaLabel::new(text)
+        .font_size(size)
+        .text_color(color)
+        .center()
 }
 
 /// A colored cell with a centered caption, placed in a grid cell.
@@ -544,7 +596,13 @@ fn cell(text: &str, color: u32, column: i32, row: i32) -> Build<SkiaShape> {
         .fill()
         .column(column)
         .row(row)
-        .children(SkiaLabel::new(text).font_size(13).text_color(Color::WHITE).center().padding((8, 6)))
+        .children(
+            SkiaLabel::new(text)
+                .font_size(13)
+                .text_color(Color::WHITE)
+                .center()
+                .padding((8, 6)),
+        )
 }
 
 /// A small labeled box used by the stack / row / layer demos.
@@ -568,19 +626,33 @@ fn boxed(text: &str, color: u32) -> Build<SkiaShape> {
     SkiaShape::new()
         .corner_radius(6)
         .background_color(hex(color))
-        .children(SkiaLabel::new(text).font_size(12).text_color(Color::WHITE).center().padding((10, 6)))
+        .children(
+            SkiaLabel::new(text)
+                .font_size(12)
+                .text_color(Color::WHITE)
+                .center()
+                .padding((10, 6)),
+        )
 }
 
 fn clip_demo(caption: &str, clip: bool) -> Build<SkiaLayout> {
-    SkiaLayer::new().width_request(140).height_request(70).background_color(WELL).is_clipped_to_bounds(clip).children((
-        SkiaShape::new()
-            .shape_type(ShapeType::Circle)
-            .background_color(hex(0xD63384))
-            .width_request(110)
-            .lock_ratio(1)
-            .horizontal_options(LayoutOptions::End)
-            .vertical_options(LayoutOptions::End)
-            .margin((0, 0, -30, -30)),
-        SkiaLabel::new(caption).font_size(11).text_color(Color::WHITE).padding(6),
-    ))
+    SkiaLayer::new()
+        .width_request(140)
+        .height_request(70)
+        .background_color(WELL)
+        .is_clipped_to_bounds(clip)
+        .children((
+            SkiaShape::new()
+                .shape_type(ShapeType::Circle)
+                .background_color(hex(0xD63384))
+                .width_request(110)
+                .lock_ratio(1)
+                .horizontal_options(LayoutOptions::End)
+                .vertical_options(LayoutOptions::End)
+                .margin((0, 0, -30, -30)),
+            SkiaLabel::new(caption)
+                .font_size(11)
+                .text_color(Color::WHITE)
+                .padding(6),
+        ))
 }

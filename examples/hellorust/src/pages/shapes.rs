@@ -22,7 +22,6 @@ const STAR: [(f32, f32); 10] = [
     (0.38, 0.38),
 ];
 
-
 /// Builds the page.
 pub fn build(_app: &mut App) -> Build<SkiaLayout> {
     scrolling(
@@ -422,12 +421,19 @@ fn title(text: &str, size: i32) -> Build<SkiaLabel> {
 }
 
 fn caption(text: &str) -> Build<SkiaLabel> {
-    SkiaLabel::new(text).font_size(13).text_color(hex(0xD3D3D3)).horizontal_options(LayoutOptions::Center)
+    SkiaLabel::new(text)
+        .font_size(13)
+        .text_color(hex(0xD3D3D3))
+        .horizontal_options(LayoutOptions::Center)
 }
 
 /// The swatches of one section: a centered wrap capped at 680 points, which holds four per line.
 fn row(children: impl IntoChildren) -> Build<SkiaLayout> {
-    SkiaWrap::new().spacing(16).horizontal_options(LayoutOptions::Center).maximum_width_request(680).children(children)
+    SkiaWrap::new()
+        .spacing(16)
+        .horizontal_options(LayoutOptions::Center)
+        .maximum_width_request(680)
+        .children(children)
 }
 
 /// One labeled swatch: the demo shape centered on a card.
@@ -450,5 +456,8 @@ fn demo(title: &str, content: impl IntoChildren) -> Build<SkiaLayout> {
 
 /// A gradient of the given colors; Linear runs top to bottom until `angle` or the ratios say otherwise.
 fn gradient(kind: GradientType, colors: &[u32]) -> SkiaGradient {
-    SkiaGradient::new(kind, colors.iter().map(|color| hex(*color)).collect::<Vec<_>>())
+    SkiaGradient::new(
+        kind,
+        colors.iter().map(|color| hex(*color)).collect::<Vec<_>>(),
+    )
 }

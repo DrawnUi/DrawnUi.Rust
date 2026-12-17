@@ -30,7 +30,11 @@ pub struct State {
 
 /// The status of a shell as the React page prints it.
 pub fn describe(shell: &SkiaShell) -> String {
-    let route = if shell.route().is_empty() { "\"\"" } else { shell.route() };
+    let route = if shell.route().is_empty() {
+        "\"\""
+    } else {
+        shell.route()
+    };
     let stack = shell.navigation_stack().collect::<Vec<_>>().join(", ");
     format!(
         "Route={route} · NavigationStack=[{stack}] · Popups={} · Modals={} · Toasts={}",
@@ -156,7 +160,9 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
 }
 
 fn button(caption: &str, color: u32, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
-    SkiaButton::new(caption).background_color(hex(color)).on_tapped(move |_me, app: &mut App, cx| action(app, cx))
+    SkiaButton::new(caption)
+        .background_color(hex(color))
+        .on_tapped(move |_me, app: &mut App, cx| action(app, cx))
 }
 
 fn green(caption: &str, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
@@ -210,9 +216,15 @@ fn modal() -> Build<SkiaShape> {
 fn tabs(handle: &mut Handle<SkiaShell>) -> Build<SkiaShell> {
     SkiaShell::new()
         .assign(handle)
-        .route("home", |_app: &mut App, _: &ShellArguments| tab_page("Home".to_owned(), 0x0F3460))
-        .route("search", |_app: &mut App, _: &ShellArguments| tab_page("Search".to_owned(), 0x533483))
-        .route("profile", |_app: &mut App, _: &ShellArguments| tab_page("Profile".to_owned(), 0x1B4332))
+        .route("home", |_app: &mut App, _: &ShellArguments| {
+            tab_page("Home".to_owned(), 0x0F3460)
+        })
+        .route("search", |_app: &mut App, _: &ShellArguments| {
+            tab_page("Search".to_owned(), 0x533483)
+        })
+        .route("profile", |_app: &mut App, _: &ShellArguments| {
+            tab_page("Profile".to_owned(), 0x1B4332)
+        })
         .route("detail", |_app: &mut App, arguments: &ShellArguments| {
             let name = match arguments.iter().find(|(key, _)| key == "id") {
                 Some((_, id)) => format!("Detail id={id}"),
@@ -221,7 +233,11 @@ fn tabs(handle: &mut Handle<SkiaShell>) -> Build<SkiaShell> {
             tab_page(name, 0x2B3035)
         })
         .titles([("detail", "Detail")])
-        .tabs([("home", "Home"), ("search", "Search"), ("profile", "Profile")])
+        .tabs([
+            ("home", "Home"),
+            ("search", "Search"),
+            ("profile", "Profile"),
+        ])
         .use_browser_history(false)
         .nav_bar_height(44)
         .animate_tabs(true)
@@ -233,19 +249,36 @@ fn tabs(handle: &mut Handle<SkiaShell>) -> Build<SkiaShell> {
                 page.cancel_next = false;
             }
             let cancelled = if e.cancel { " CANCELLED" } else { "" };
-            log(page, format!("Navigating {:?} '{}'{cancelled}", e.source, e.route));
+            log(
+                page,
+                format!("Navigating {:?} '{}'{cancelled}", e.source, e.route),
+            );
         })
         .on_navigated(|_me, app: &mut App, _cx, e| {
             let view = if e.view.is_some() { "SkiaLayout" } else { "-" };
-            log(&mut app.shell_page, format!("Navigated {:?} '{}' view={view}", e.source, e.route));
+            log(
+                &mut app.shell_page,
+                format!("Navigated {:?} '{}' view={view}", e.source, e.route),
+            );
         })
-        .on_route_changed(|_me, app: &mut App, _cx, route| log(&mut app.shell_page, format!("RouteChanged '{route}'")))
+        .on_route_changed(|_me, app: &mut App, _cx, route| {
+            log(&mut app.shell_page, format!("RouteChanged '{route}'"))
+        })
         .on_changed(|me, app: &mut App, _cx| {
             let shell = me.control_mut();
             let stack = shell.navigation_stack().collect::<Vec<_>>().join(", ");
-            let arguments = shell.arguments().iter().map(|(key, value)| format!("\"{key}\":\"{value}\"")).collect::<Vec<_>>();
-            let arguments = if arguments.is_empty() { String::new() } else { format!(" · Arguments {{{}}}", arguments.join(",")) };
-            app.shell_page.tabs_info = format!("Tab {} · stack [{stack}]{arguments}", shell.selected_tab());
+            let arguments = shell
+                .arguments()
+                .iter()
+                .map(|(key, value)| format!("\"{key}\":\"{value}\""))
+                .collect::<Vec<_>>();
+            let arguments = if arguments.is_empty() {
+                String::new()
+            } else {
+                format!(" · Arguments {{{}}}", arguments.join(","))
+            };
+            app.shell_page.tabs_info =
+                format!("Tab {} · stack [{stack}]{arguments}", shell.selected_tab());
         })
 }
 
@@ -258,36 +291,57 @@ fn log(page: &mut State, event: String) {
 /// A page inside the nested shell: shows its tab stack and pushes deeper pages.
 fn tab_page(name: String, color: u32) -> Build<SkiaLayout> {
     let from = name.clone();
-    SkiaLayer::new().fill().background_color(hex(color)).children(
-        SkiaStack::new()
-            .spacing(10)
-            .padding(16)
-            .horizontal_options(LayoutOptions::Center)
-            .vertical_options(LayoutOptions::Center)
-            .children((
-                SkiaLabel::new(name).font_size(22).font_family("FontTextBold").text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
-                SkiaLabel::new("")
-                    .font_size(12)
-                    .text_color(hex(0xDEE2E6))
-                    .horizontal_options(LayoutOptions::Center)
-                    .horizontal_text_alignment(TextAlignment::Center)
-                    .observe(|me, app: &App| me.set_text(app.shell_page.tabs_info.as_str())),
-                SkiaWrap::new().spacing(8).horizontal_options(LayoutOptions::Center).children((
-                    tab_button("Push detail", |app, cx| cx.go_to(app.shell_page.tabs, "detail", true)),
-                    SkiaButton::new("GoToAsync('detail', true, { id: 42, from })").background_color(hex(0x212529)).font_size(13).on_tapped(
-                        move |_me, app: &mut App, cx| {
-                            let arguments = vec![("id".to_owned(), "42".to_owned()), ("from".to_owned(), from.clone())];
-                            cx.go_to_with(app.shell_page.tabs, "detail", true, arguments);
-                        },
-                    ),
-                    tab_button("GoToAsync('detail?id=7')", |app, cx| cx.go_to(app.shell_page.tabs, "detail?id=7", true)),
+    SkiaLayer::new()
+        .fill()
+        .background_color(hex(color))
+        .children(
+            SkiaStack::new()
+                .spacing(10)
+                .padding(16)
+                .horizontal_options(LayoutOptions::Center)
+                .vertical_options(LayoutOptions::Center)
+                .children((
+                    SkiaLabel::new(name)
+                        .font_size(22)
+                        .font_family("FontTextBold")
+                        .text_color(Color::WHITE)
+                        .horizontal_options(LayoutOptions::Center),
+                    SkiaLabel::new("")
+                        .font_size(12)
+                        .text_color(hex(0xDEE2E6))
+                        .horizontal_options(LayoutOptions::Center)
+                        .horizontal_text_alignment(TextAlignment::Center)
+                        .observe(|me, app: &App| me.set_text(app.shell_page.tabs_info.as_str())),
+                    SkiaWrap::new()
+                        .spacing(8)
+                        .horizontal_options(LayoutOptions::Center)
+                        .children((
+                            tab_button("Push detail", |app, cx| {
+                                cx.go_to(app.shell_page.tabs, "detail", true)
+                            }),
+                            SkiaButton::new("GoToAsync('detail', true, { id: 42, from })")
+                                .background_color(hex(0x212529))
+                                .font_size(13)
+                                .on_tapped(move |_me, app: &mut App, cx| {
+                                    let arguments = vec![
+                                        ("id".to_owned(), "42".to_owned()),
+                                        ("from".to_owned(), from.clone()),
+                                    ];
+                                    cx.go_to_with(app.shell_page.tabs, "detail", true, arguments);
+                                }),
+                            tab_button("GoToAsync('detail?id=7')", |app, cx| {
+                                cx.go_to(app.shell_page.tabs, "detail?id=7", true)
+                            }),
+                        )),
                 )),
-            )),
-    )
+        )
 }
 
 fn tab_button(caption: &str, action: fn(&mut App, &mut Cx)) -> Build<SkiaButton> {
-    SkiaButton::new(caption).background_color(hex(0x212529)).font_size(13).on_tapped(move |_me, app: &mut App, cx| action(app, cx))
+    SkiaButton::new(caption)
+        .background_color(hex(0x212529))
+        .font_size(13)
+        .on_tapped(move |_me, app: &mut App, cx| action(app, cx))
 }
 
 /// Frosted glass that turns over a photo: whatever the transform of the glass (a rotation, a 3D
@@ -299,22 +353,34 @@ fn turned_backdrop(glass: &mut Handle<SkiaLayout>) -> (Build<SkiaLayout>, Build<
         .is_clipped_to_bounds(true)
         .use_cache(CacheType::Image)
         .children((
-            SkiaImage::new("assets/images/8.jpg").aspect(TransformAspect::AspectCover).fill(),
-            SkiaLayer::new().width_request(220).height_request(120).center().assign(glass).children(
-                // No picture cache above the backdrop: it would freeze its copy (drawnui-cross 6af).
-                SkiaShape::new()
-                    .use_cache(CacheType::None)
-                    .corner_radius(16)
-                    .background_color(Color::new(0x40FFFFFF))
-                    .clip_background_color(true)
-                    .stroke_color(Color::new(0x66FFFFFF))
-                    .stroke_width(1)
-                    .fill()
-                    .children(SkiaLayer::new().fill().children((
-                        SkiaBackdrop::new().blur(6).z_index(-1),
-                        SkiaLabel::new("Turned glass").font_size(20).text_color(hex(0xF8F9FA)).center(),
-                    ))),
-            ),
+            SkiaImage::new("assets/images/8.jpg")
+                .aspect(TransformAspect::AspectCover)
+                .fill(),
+            SkiaLayer::new()
+                .width_request(220)
+                .height_request(120)
+                .center()
+                .assign(glass)
+                .children(
+                    // No picture cache above the backdrop: it would freeze its copy (drawnui-cross 6af).
+                    SkiaShape::new()
+                        .use_cache(CacheType::None)
+                        .corner_radius(16)
+                        .background_color(Color::new(0x40FFFFFF))
+                        .clip_background_color(true)
+                        .stroke_color(Color::new(0x66FFFFFF))
+                        .stroke_width(1)
+                        .fill()
+                        .children(
+                            SkiaLayer::new().fill().children((
+                                SkiaBackdrop::new().blur(6).z_index(-1),
+                                SkiaLabel::new("Turned glass")
+                                    .font_size(20)
+                                    .text_color(hex(0xF8F9FA))
+                                    .center(),
+                            )),
+                        ),
+                ),
         ));
     let buttons = SkiaWrap::new().spacing(8).children((
         button("Rotate 30°", 0x0D6EFD, |app, cx| turn_glass(app, cx, 30.0)),
@@ -358,45 +424,73 @@ fn backdrop() -> Build<SkiaLayout> {
         .background_color(hex(0xF5F5F5))
         .padding(24)
         .children((
-            SkiaImage::new("assets/images/baboon.jpg").aspect(TransformAspect::AspectCover).background_color(hex(0x008000)).fill(),
-            SkiaLayer::new().width_request(200).height_request(200).center().children((
-                // Static shadow and texture, cached.
-                SkiaLayer::new().padding(16).fill().use_cache(CacheType::Image).z_index(-1).children(
-                    SkiaShape::new()
-                        .background_color(Color::new(0x22DDDDDD))
-                        .corner_radius(16)
-                        .stroke_color(Color::RED)
-                        .stroke_width(2)
+            SkiaImage::new("assets/images/baboon.jpg")
+                .aspect(TransformAspect::AspectCover)
+                .background_color(hex(0x008000))
+                .fill(),
+            SkiaLayer::new()
+                .width_request(200)
+                .height_request(200)
+                .center()
+                .children((
+                    // Static shadow and texture, cached.
+                    SkiaLayer::new()
+                        .padding(16)
                         .fill()
-                        .stroke_gradient(
-                            SkiaGradient::new(GradientType::Linear, [Color::new(0x66FFFFFF), Color::new(0x66999999)])
-                                .start_x_ratio(0)
-                                .start_y_ratio(0)
-                                .end_x_ratio(1)
-                                .end_y_ratio(1),
-                        )
-                        .children(SkiaImage::new("assets/images/glass2.jpg").aspect(TransformAspect::AspectCover).opacity(0.15).fill()),
-                ),
-                // The frosted glass. No picture cache: the backdrop inside would freeze its copy of
-                // what is behind into it (drawnui-cross 6af); it copies the layer's Image cache.
-                SkiaShape::new()
-                    .use_cache(CacheType::None)
-                    .margin(16)
-                    .background_color(Color::new(0x66FFFFFF))
-                    .clip_background_color(true)
-                    .corner_radius(19)
-                    .fill()
-                    .shadows(SkiaShadow::new(Color::new(0x44000000)).x(4).y(4).blur(3).opacity(1))
-                    .children(SkiaLayer::new().children((
-                        SkiaBackdrop::new().blur(3).z_index(-1),
-                        SkiaLayer::new().padding(8).fill().children(
-                            SkiaLabel::new("Wonnabe Frosted Glass")
-                                .font_size(20)
-                                .text_color(hex(0xEFEFEF))
-                                .center()
-                                .horizontal_text_alignment(TextAlignment::Center),
+                        .use_cache(CacheType::Image)
+                        .z_index(-1)
+                        .children(
+                            SkiaShape::new()
+                                .background_color(Color::new(0x22DDDDDD))
+                                .corner_radius(16)
+                                .stroke_color(Color::RED)
+                                .stroke_width(2)
+                                .fill()
+                                .stroke_gradient(
+                                    SkiaGradient::new(
+                                        GradientType::Linear,
+                                        [Color::new(0x66FFFFFF), Color::new(0x66999999)],
+                                    )
+                                    .start_x_ratio(0)
+                                    .start_y_ratio(0)
+                                    .end_x_ratio(1)
+                                    .end_y_ratio(1),
+                                )
+                                .children(
+                                    SkiaImage::new("assets/images/glass2.jpg")
+                                        .aspect(TransformAspect::AspectCover)
+                                        .opacity(0.15)
+                                        .fill(),
+                                ),
                         ),
-                    ))),
-            )),
+                    // The frosted glass. No picture cache: the backdrop inside would freeze its copy of
+                    // what is behind into it (drawnui-cross 6af); it copies the layer's Image cache.
+                    SkiaShape::new()
+                        .use_cache(CacheType::None)
+                        .margin(16)
+                        .background_color(Color::new(0x66FFFFFF))
+                        .clip_background_color(true)
+                        .corner_radius(19)
+                        .fill()
+                        .shadows(
+                            SkiaShadow::new(Color::new(0x44000000))
+                                .x(4)
+                                .y(4)
+                                .blur(3)
+                                .opacity(1),
+                        )
+                        .children(
+                            SkiaLayer::new().children((
+                                SkiaBackdrop::new().blur(3).z_index(-1),
+                                SkiaLayer::new().padding(8).fill().children(
+                                    SkiaLabel::new("Wonnabe Frosted Glass")
+                                        .font_size(20)
+                                        .text_color(hex(0xEFEFEF))
+                                        .center()
+                                        .horizontal_text_alignment(TextAlignment::Center),
+                                ),
+                            )),
+                        ),
+                )),
         ))
 }
