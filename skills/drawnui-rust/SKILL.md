@@ -25,6 +25,8 @@ code) goes through the `drawnui-audio` crate, one code path on Windows, macOS, L
 and the browser. Never write per-platform players (PlaySound, Android AAudio, Web Audio by hand, AVFoundation):
 one crate gives sound on every platform. Sound made in code:
 `Sample::from_frames(frames, Layout::Mono, rate)` and `audio.play(&sample, Note::default())`.
+Open `Audio` once at app start, before the first tap (never lazily on the first sound): browsers,
+iOS Safari above all, unlock sound on a tap only for an output that already exists.
 Details: "Sound (the drawnui-audio add-on)" below.
 
 ## Add drawnui to a project
