@@ -1,0 +1,22 @@
+float3 mutedColor(float3 c){
+    float grey=dot(c,float3(.2126,.7152,.0722));
+    return mix(float3(grey),c,.36);
+}
+// Recessed chrome sees less of the environment under bodywork. Preserve
+// some sky in shade and let overhead fixtures light the barrel independently.
+float reflectionFill(float amount,float4 field,float visibilitySun,float3 n){
+    float outdoor=mix(.22,1.,visibilitySun);
+    float overhead=smoothstep(.035,.54,field.g);
+    float tunnel=mix(.095,.84,overhead);
+    float ground=mix(.47,1.,smoothstep(-.75,.25,n.y));
+    return mix(1.,ground*mix(tunnel,outdoor,field.a),amount);
+}
+// Limit broad sky, ground and wall reflections on enamel. Preserve HDR
+// hot spots, direct sun and separately traced tunnel emitters.
+void coastCoat(float3 pigment,inout float3 env,inout float3 bounce,float lacquer,float coatBalance){
+    if(lacquer<=0.)return;
+    float3 broad=min(env,float3(1.65));
+    float3 response=mix(float3(.32),float3(.67),pigment);
+    env+=coatBalance*(mutedColor(broad)*response-broad);
+    bounce=mix(bounce,mutedColor(bounce)*(.14+.16*pigment),coatBalance);
+}

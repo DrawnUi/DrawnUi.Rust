@@ -1,0 +1,8 @@
+[workspace]
+[package]
+name = "coast-shaders"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+naga = { version = "=27.0.3", default-features = false, features = ["glsl-in","spv-out","msl-out"] }

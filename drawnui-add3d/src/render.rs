@@ -67,7 +67,15 @@ pub(super) use gl::{Target, draw, start_program};
 pub(super) use android::{Target, draw, start_program};
 
 #[cfg(target_os = "android")]
-mod vulkan;
+pub(crate) mod vulkan;
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+mod vk_glsl;
+
+#[cfg(target_os = "android")]
+pub(crate) fn uses_vulkan(gpu: &Gpu) -> bool {
+    gpu.backend() == Some(drawnui::GpuApi::Vulkan)
+}
 
 /// Android draws with whichever API the host made its context with: Vulkan, or GL ES.
 #[cfg(target_os = "android")]
@@ -80,7 +88,7 @@ mod android {
     }
 
     pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
-        if gpu.backend() == Some(drawnui::GpuApi::Vulkan) {
+        if uses_vulkan(gpu) {
             let mut own = match target.take() {
                 Some(Target::Vulkan(t)) => Some(t),
                 _ => None,

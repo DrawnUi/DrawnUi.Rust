@@ -1,6 +1,6 @@
-//! World coordinates and retained GPU resources for Windows OpenGL 3.3 or Emscripten WebGL2.
+//! World coordinates and retained GPU resources for Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
-mod gpu;
+pub(crate) mod gpu;
 use crate::Mesh3D;
 use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, PaintCx};
 pub use glam::{Mat4, Quat, Vec3, Vec4};
@@ -93,6 +93,7 @@ pub enum Shading {
 }
 #[derive(Clone, Debug)]
 pub enum Uniform {
+    Int(i32),
     Float(f32),
     Vec2([f32; 2]),
     Vec3(Vec3),
@@ -171,7 +172,7 @@ impl Default for Material3D {
 macro_rules! id {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(usize);
+        pub struct $name(pub(crate) usize);
     };
 }
 id!(MeshId);
@@ -206,10 +207,10 @@ pub struct Vertex {
     pub attributes: [[f32; 4]; 4],
 }
 pub struct Geometry {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    range: Range<usize>,
-    dirty: Cell<Option<(usize, usize)>>,
+    pub(crate) vertices: Vec<Vertex>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) range: Range<usize>,
+    pub(crate) dirty: Cell<Option<(usize, usize)>>,
     center: Vec3,
     radius: f32,
 }
@@ -283,11 +284,11 @@ impl Geometry {
     }
 }
 pub struct Texture {
-    w: i32,
-    h: i32,
-    rgba: Vec<u8>,
-    dirty: Cell<Option<[i32; 4]>>,
-    repeat: bool,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) dirty: Cell<Option<[i32; 4]>>,
+    pub(crate) repeat: bool,
 }
 impl Texture {
     /// Decode embedded image data using same Skia path as glTF textures.
@@ -342,21 +343,50 @@ pub struct Resolution {
     pub scale: f32,
     pub minimum: f32,
     pub target_ms: Option<f32>,
-    slow: u32,
+    /// Lower bound for adaptive detail on smaller displays. Never supersample.
+    pub minimum_pixels: u32,
+    elapsed: f32,
+    samples: u32,
     fast: u32,
 }
 impl Resolution {
+    fn reset(&mut self) {
+        self.elapsed = 0.;
+        self.samples = 0;
+        self.fast = 0;
+    }
+    pub(super) fn effective_scale(&self, width: f32, height: f32) -> f32 {
+        let floor = if self.target_ms.is_some() {
+            (self.minimum_pixels as f32 / (width * height).max(1.)).sqrt().min(1.)
+        } else { 0. };
+        self.scale.clamp(0.25, 1.).max(floor)
+    }
     pub fn sample(&mut self, ms: f32) {
-        let Some(target) = self.target_ms else { return };
-        if ms <= 0. || ms > 150. {
+        let Some(target) = self.target_ms.filter(|v| v.is_finite() && *v > 0.) else {
+            self.reset();
+            return;
+        };
+        if !ms.is_finite() || ms <= 0. || ms > 250. {
+            self.reset();
             return;
         }
-        self.slow = if ms > target * 1.14 { self.slow + 1 } else { 0 };
-        self.fast = if ms < target * 1.02 { self.fast + 1 } else { 0 };
-        if self.slow >= 12 || self.fast >= 120 {
-            self.scale = (self.scale + if self.slow >= 12 { -0.1 } else { 0.05 })
-                .clamp(self.minimum.clamp(0.25, 1.), 1.);
-            self.slow = 0;
+        // Measure throughput across mixed refresh intervals. Limit influence of a
+        // single compilation or scheduling stall. Change targets only in steps.
+        self.elapsed += ms.min(target * 2.);
+        self.samples += 1;
+        if self.samples < 16 { return; }
+        let ratio = self.elapsed / (self.samples as f32 * target);
+        self.samples = 0;
+        self.elapsed = 0.;
+        // At 60 Hz, vsync can hide spare capacity even at full speed.
+        let recovery = if target <= 17. { 1.01 } else { 0.97 };
+        self.fast = if ratio < recovery { self.fast + 1 } else { 0 };
+        if ratio > 1.08 {
+            // Pixel area scales quadratically with linear resolution.
+            let step = (self.scale * (1. - ratio.sqrt().recip()) * 20.).round().clamp(1., 2.);
+            self.scale = (self.scale - step * 0.05).clamp(self.minimum.clamp(0.25, 1.), 1.);
+        } else if self.fast >= 6 {
+            self.scale = (self.scale + 0.05).min(1.);
             self.fast = 0;
         }
     }
@@ -394,16 +424,31 @@ pub struct World3D {
     pub time: f32,
     pub stats: Cell<Stats>,
     nodes: Vec<Node>,
-    meshes: Vec<Geometry>,
-    materials: Vec<Material3D>,
-    textures: Vec<Texture>,
-    cube: Option<(i32, [Vec<u8>; 6])>,
-    cube_version: u64,
+    pub(crate) meshes: Vec<Geometry>,
+    pub(crate) materials: Vec<Material3D>,
+    pub(crate) textures: Vec<Texture>,
+    pub(crate) cube: Option<(i32, [Vec<u8>; 6])>,
+    pub(crate) cube_version: u64,
     cube_range: f32,
     capture: RefCell<Option<std::path::PathBuf>>,
+    #[cfg(target_os="android")]
+    pub(crate) lifetime: std::rc::Rc<()>,
+    #[cfg(target_os = "android")]
+    pub(crate) vulkan_pack: &'static [u8],
     renderer: RefCell<Option<gpu::Renderer>>,
 }
 impl World3D {
+    /// Supply precompiled Vulkan stages before first draw. Missing stages use Naga.
+    ///
+    /// # Safety
+    /// Only embed trusted build output. Each SPIR-V module must be validated for
+    /// this device and compiled from its paired stage source with identical bindings.
+    #[cfg(target_os = "android")]
+    pub unsafe fn set_vulkan_shader_pack(&mut self, pack: &'static [u8]) {
+        self.vulkan_pack = pack;
+        self.lifetime = std::rc::Rc::new(());
+    }
+
     pub fn new(camera: Camera3D) -> Self {
         Self {
             camera,
@@ -418,7 +463,9 @@ impl World3D {
                 scale: 1.,
                 minimum: 0.6,
                 target_ms: None,
-                slow: 0,
+                minimum_pixels: 0,
+                elapsed: 0.,
+                samples: 0,
                 fast: 0,
             },
             msaa: true,
@@ -436,6 +483,10 @@ impl World3D {
             cube_version: 0,
             cube_range: 1.,
             capture: RefCell::default(),
+            #[cfg(target_os="android")]
+            lifetime: std::rc::Rc::new(()),
+            #[cfg(target_os = "android")]
+            vulkan_pack: &[],
             renderer: RefCell::default(),
         }
     }
@@ -528,6 +579,8 @@ impl World3D {
     /// Release scene assets, instances and GPU caches. Discard all previously issued IDs.
     pub fn clear(&mut self) {
         self.renderer.take();
+        #[cfg(target_os="android")]
+        { self.lifetime=std::rc::Rc::new(()); }
         self.nodes.clear();
         self.meshes.clear();
         self.textures.clear();
@@ -609,6 +662,7 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
         let s = me.control_mut();
         if hidden {
             s.last = None;
+            s.world.resolution.reset();
             s.offscreen = true;
             return;
         }

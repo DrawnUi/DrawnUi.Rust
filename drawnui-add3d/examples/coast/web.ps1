@@ -1,6 +1,7 @@
 param(
     [string]$Emsdk = $env:EMSDK,
-    [string]$Destination = "target/coast-web"
+    [string]$Destination = "target/coast-web",
+    [switch]$LegacyShaders
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot/../../..").Path
@@ -12,7 +13,9 @@ try {
     $saved = Set-WebEnv -Root $root -Emsdk $Emsdk
     $archive = Get-WebSkiaArchive $root
     if (!$oldUrl -and $archive) { $env:SKIA_BINARIES_URL = ([uri]$archive.FullName).AbsoluteUri }
-    cargo build --release --target wasm32-unknown-emscripten -p drawnui-add3d --example coast
+    $features = @()
+    if (!$LegacyShaders) { $features = @("--features", "coast-tuned") }
+    cargo build --release --target wasm32-unknown-emscripten -p drawnui-add3d --example coast @features
     if ($LASTEXITCODE) { throw "Coast build failed" }
     $out = New-Item -ItemType Directory -Force $Destination
     $dir = "target/wasm32-unknown-emscripten/release/examples"

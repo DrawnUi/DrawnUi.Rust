@@ -1,0 +1,15 @@
+float3 coastWheel(float4 A, float4 C, float4 D){
+    float r=length(A.xy);
+    float a=atan(A.y,A.x);
+    float spokes=0.,stripe=0.;
+    // Integrate identical spokes over shutter to suppress wagon-wheel aliasing.
+    for(int i=-5;i<=5;i++){
+        float phase=a+float(i)*D.x*.1;
+        spokes+=smoothstep(.30,.52,cos(phase*7.+r*3.))/11.;
+        stripe+=smoothstep(.90,.95,cos(phase))/11.;
+    }
+    float3 c=C.rgb;
+    if(r<.254)c=r<.057?float3(.024):mix(float3(.019,.025,.04),float3(.65,.72,.77),spokes);
+    if(r>.286&&r<.316)c+=float3(.94,.59,.04)*stripe;
+    return c;
+}

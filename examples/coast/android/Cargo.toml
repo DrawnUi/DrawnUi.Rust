@@ -1,0 +1,18 @@
+[package]
+name = "coast-android"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["coast-tuned"]
+coast-sksl = ["drawnui-add3d/coast-sksl"]
+coast-tuned = ["coast-sksl", "drawnui-add3d/coast-tuned"]
+
+[dependencies]
+drawnui = { path = "../../../drawnui" }
+drawnui-add3d = { path = "../../../drawnui-add3d" }
+glam = "0.30"

@@ -403,7 +403,7 @@ impl Coupe {
             bore: (bore.upload(w), mat),
             axles: axles.map(|wheel| wheel.upload(w)),
             tire: w.material(Material3D {
-                fragment: Some(include_str!("wheel.frag")),
+                fragment: Some(coast_stage!("wheel.frag", "wheel")),
                 ..Default::default()
             }),
             parts: vec![

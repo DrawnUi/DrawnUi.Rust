@@ -1,0 +1,12 @@
+float4 coastContact(float2 UV, float4 C){
+    // Rounded chassis footprint in metres. Tighten contact at tire patches.
+    float2 p=abs(UV-.5)*float2(3.2,5.6);
+    float2 q=p-float2(.66,1.88);
+    float d=length(max(q,float2(0.)))+min(max(q.x,q.y),0.)-.31;
+    float body=.80*(1.-smoothstep(-.20,.49,d));
+    float2 wheel=(p-float2(.885,1.32))/float2(.21,.29);
+    float tires=.96*(1.-smoothstep(.32,1.38,length(wheel)));
+    // Outdoor shadow map already covers chassis. Keep only short tire occlusion there.
+    float a=C.a*max(tires,body*C.x);
+    return float4(float3(.006,.009,.018)*a,a);
+}

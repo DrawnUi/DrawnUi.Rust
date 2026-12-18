@@ -1,3 +1,4 @@
+//! Shared visibility, batches and motion uniforms feed both Android Vulkan and GL.
 //! GL calls run on DrawnUI paint thread while host context is current.
 //! All handles are local to that context. Skia borrows resolved color until frame submission.
 use super::*;
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 const VS: &str = include_str!("standard.vert");
 const FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
 const DEPTH: &str = include_str!("shadow.frag");
-type Key = (&'static str, &'static str);
+pub(crate) type Key = (&'static str, &'static str);
 type Program = (gl::Program, HashMap<String, gl::UniformLocation>);
 type Instance = [f32; 24];
 struct Buffers {
@@ -115,6 +116,15 @@ unsafe extern "C" {
 fn current() -> usize {
     unsafe { emscripten_webgl_get_current_context() }
 }
+#[cfg(target_os = "android")]
+#[link(name = "EGL")]
+unsafe extern "C" {
+    fn eglGetCurrentContext() -> *mut std::ffi::c_void;
+}
+#[cfg(target_os = "android")]
+fn current() -> usize {
+    unsafe { eglGetCurrentContext() as usize }
+}
 #[cfg(windows)]
 fn current() -> usize {
     unsafe { wglGetCurrentContext() as usize }
@@ -170,6 +180,7 @@ fn uniform(g: &Context, p: &Program, k: &str, v: &Uniform) {
         let Some(loc) = p.1.get(k) else { return };
         let l = Some(loc);
         match v {
+            Uniform::Int(x) => g.uniform_1_i32(l, *x),
             Uniform::Float(x) => g.uniform_1_f32(l, *x),
             Uniform::Vec2(x) => g.uniform_2_f32_slice(l, x),
             Uniform::Vec3(x) => g.uniform_3_f32_slice(l, &x.to_array()),
@@ -183,9 +194,9 @@ unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
         let p = g.create_program()?;
         for (stage, src) in [(gl::VERTEX_SHADER, key.0), (gl::FRAGMENT_SHADER, key.1)] {
             let s = g.create_shader(stage)?;
-            #[cfg(target_os = "emscripten")]
+            #[cfg(any(target_os = "android", target_os = "emscripten"))]
             let web = src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1);
-            #[cfg(target_os = "emscripten")]
+            #[cfg(any(target_os = "android", target_os = "emscripten"))]
             let src = web.as_str();
             g.shader_source(s, src);
             g.compile_shader(s);
@@ -497,16 +508,16 @@ impl Resources {
     }
 }
 
-struct Draw {
+pub(crate) struct Draw {
     mesh: MeshId,
-    mat: MaterialId,
+    pub(crate) mat: MaterialId,
     instance: Instance,
     distance: f32,
     opacity: u8,
 }
 // Reflect world about Y=h, then make water plane near clip plane.
 // X/Y stay unchanged for projective lookup in main pass.
-fn mirror_projection(vp: Mat4, h: f32) -> Mat4 {
+pub(crate) fn mirror_projection(vp: Mat4, h: f32) -> Mat4 {
     let mut m = vp
         * Mat4::from_scale_rotation_translation(
             Vec3::new(1., -1., 1.),
@@ -525,7 +536,7 @@ fn mirror_projection(vp: Mat4, h: f32) -> Mat4 {
     }
     m
 }
-fn collect(
+pub(crate) fn collect(
     world: &World3D,
     view: Mat4,
     light: Option<Mat4>,
@@ -622,6 +633,229 @@ fn collect(
     shadow.sort_unstable_by_key(|d| (d.mat, d.mesh));
     (main, shadow)
 }
+pub(crate) struct Batch<'a> {
+    pub mesh: MeshId,
+    pub mat: MaterialId,
+    pub opacity: u8,
+    pub key: Key,
+    pub instances: &'a [Instance],
+    pub values: &'a [(&'a str, Uniform)],
+}
+pub(crate) fn batches(
+    w: &World3D,
+    draws: &[Draw],
+    vp: Mat4,
+    light: Mat4,
+    depth: bool,
+    mirror: bool,
+    s: &mut Stats,
+    mut emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut values = Vec::with_capacity(48);
+    let mut data = Vec::new();
+    let mut cam = w.camera;
+    if mirror {
+        let y = w.mirror_y.unwrap();
+        cam.eye.y = 2. * y - cam.eye.y;
+        cam.target.y = 2. * y - cam.target.y;
+        cam.up.y = -cam.up.y;
+    }
+    let right = (cam.target - cam.eye).cross(cam.up).normalize();
+    let up = right.cross((cam.target - cam.eye).normalize());
+    let mut i = 0;
+    while i < draws.len() {
+        let Draw {
+            mesh, mat, opacity, ..
+        } = draws[i];
+        data.clear();
+        while i < draws.len()
+            && draws[i].mesh == mesh
+            && draws[i].mat == mat
+            && draws[i].opacity == opacity
+        {
+            data.push(draws[i].instance);
+            i += 1;
+        }
+        let m = &w.materials[mat.0];
+        let key = (
+            m.vertex.unwrap_or(VS),
+            if depth {
+                DEPTH
+            } else {
+                m.fragment.unwrap_or(FS)
+            },
+        );
+        values.clear();
+        let mut set = |name, v| values.push((name, v));
+        macro_rules! int {
+            ($name:expr, $val:expr $(,)?) => {
+                set($name, Uniform::Int($val))
+            };
+        }
+        set("vp", Uniform::Matrix(vp));
+        set("eye", Uniform::Vec3(cam.eye));
+        set("time", Uniform::Float(w.time));
+        set("cameraRight", Uniform::Vec3(right));
+        set("cameraUp", Uniform::Vec3(up));
+        int!("instanceUV", m.instance_uv as i32);
+        int!("billboard", m.billboard as i32);
+        set("baseColor", Uniform::Vec4(m.color));
+        set("alphaCutoff", Uniform::Float(m.alpha_cutoff));
+        int!("hasBase", m.textures.contains_key("baseMap") as i32);
+        if m.textures.len() > 6 {
+            return Err("maximum six material textures".into());
+        }
+        for (unit, (name, _)) in m.textures.iter().enumerate() {
+            int!(name, unit as i32);
+        }
+        if !depth {
+            int!(
+                "scenery",
+                (!mirror
+                    && m.scenery
+                    && m.blend == Blend::Opaque
+                    && w.shutter > 0.
+                    && w.camera.ortho_height.is_none()) as i32,
+            );
+            int!("planarMap", 8);
+            int!(
+                "hasPlanar",
+                (!mirror && w.mirror_y.is_some_and(|h| w.camera.eye.y > h)) as i32
+            );
+            int!("shading", m.shading as i32);
+            set("uvMotion", Uniform::Vec2(m.uv_motion));
+            int!("hasDecal", m.textures.contains_key("decalMap") as i32);
+            int!("hasWear", m.textures.contains_key("wearMap") as i32);
+            int!("hasDetail", m.textures.contains_key("detailMap") as i32);
+            int!(
+                "hasLightField",
+                m.textures.contains_key("lightField") as i32,
+            );
+            int!("hasNormal", m.textures.contains_key("normalMap") as i32);
+            int!("hasMR", m.textures.contains_key("metalRoughMap") as i32);
+            set(
+                "surfaceParams",
+                Uniform::Vec4(Vec4::new(m.metallic, m.roughness, m.exposure, w.cube_range)),
+            );
+            int!("hasEmission", m.textures.contains_key("emissiveMap") as i32);
+            int!("hasAO", m.textures.contains_key("aoMap") as i32);
+            int!("environmentMap", 6);
+            int!("shadowMap", 7);
+            int!("hasCube", w.cube.is_some() as i32);
+            int!(
+                "hasShadow",
+                (w.shadow.is_some() && m.receives_shadow) as i32,
+            );
+            set("lightVP", Uniform::Matrix(light));
+            if let Some(sh) = w.shadow {
+                set(
+                    "shadowSettings",
+                    Uniform::Vec3(Vec3::new(
+                        sh.bias,
+                        sh.normal_bias,
+                        1. / sh.resolution as f32,
+                    )),
+                );
+            }
+            let (fog, a, b) = w.fog.unwrap_or((Vec3::ZERO, 0., 0.));
+            set("fogRange", Uniform::Vec2([a, b]));
+            set("fogColor", Uniform::Vec3(fog));
+            set("sun", Uniform::Vec3(w.sun_direction.normalize()));
+            set("sunColor", Uniform::Vec3(w.sun_color));
+            set("skyLight", Uniform::Vec3(w.sky_light));
+            set("groundLight", Uniform::Vec3(w.ground_light));
+            set("emissive", Uniform::Vec3(m.emissive));
+            set(
+                "shadowAmbient",
+                Uniform::Float(m.shadow_ambient.clamp(0., 1.)),
+            );
+            set("gloss", Uniform::Float(m.gloss));
+            set("reflection", Uniform::Float(m.reflectivity));
+        }
+        if !depth {
+            for (k, v) in &w.scene_uniforms {
+                set(k, v.clone());
+            }
+        }
+        for (k, v) in &m.uniforms {
+            set(k, v.clone())
+        }
+
+        emit(
+            Batch {
+                mesh,
+                mat,
+                opacity,
+                key,
+                instances: &data,
+                values: &values,
+            },
+            s,
+        )?;
+        let r = &w.meshes[mesh.0].range;
+        if depth {
+            s.shadow_batches += 1
+        } else if mirror {
+            s.reflection_batches += 1;
+        } else {
+            s.batches += 1;
+            s.triangles += r.len() / 3 * data.len();
+        }
+    }
+    Ok(())
+}
+pub(crate) fn motion(
+    w: &World3D,
+    previous: Option<(Mat4, Vec3, f32)>,
+    vp: Mat4,
+    aspect: f32,
+    mut set: impl FnMut(&str, &Uniform),
+) {
+    let cam = w.camera;
+    let (last, pos, stamp) = previous.unwrap_or((vp, cam.eye, w.time));
+    let dt = w.time - stamp;
+    let exposure = if dt > 0.0001 && dt < 0.1 && pos.distance(cam.eye) < 5. {
+        (w.shutter / dt).min(1.)
+    } else {
+        0.
+    };
+    set("reproject", &Uniform::Matrix(last * vp.inverse()));
+    // Pack two projected segments as column pairs, in viewport heights.
+    let mut jets = [Vec4::ZERO; 4];
+    let scale = Vec3::new(aspect, 1., 0.) * 0.5;
+    for (i, jet) in w.heat_haze.iter().enumerate() {
+        let Some(jet) = jet else { continue };
+        let a = vp * jet.start.extend(1.);
+        let b = vp * jet.end.extend(1.);
+        if a.w <= cam.near || b.w <= cam.near {
+            continue;
+        }
+        let from = (a.truncate() / a.w + Vec3::ONE) * scale;
+        let to = (b.truncate() / b.w + Vec3::ONE) * scale;
+        let radius = jet.radius / (2. * a.w * (cam.fov_y_degrees.to_radians() * 0.5).tan());
+        jets[2 * i] = Vec4::new(from.x, from.y, radius, jet.strength);
+        let length = jet.start.distance(jet.end).max(0.001);
+        let span = (jet.flow_speed * w.shutter / length).clamp(0., 0.24);
+        jets[2 * i + 1] = Vec4::new(to.x - from.x, to.y - from.y, span, 0.);
+    }
+    set(
+        "jets",
+        &Uniform::Matrix(Mat4::from_cols(jets[0], jets[1], jets[2], jets[3])),
+    );
+    set("clockTime", &Uniform::Float(w.time));
+    let z = cam.far - cam.near;
+    set(
+        "params",
+        &Uniform::Vec4(Vec4::new(
+            (cam.far + cam.near) / z,
+            2. * cam.far * cam.near / z,
+            exposure,
+            0.,
+        )),
+    );
+}
+pub(crate) const MOTION: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
+
 impl Resources {
     unsafe fn pass(
         &mut self,
@@ -635,136 +869,27 @@ impl Resources {
         s: &mut Stats,
     ) -> Result<(), String> {
         unsafe {
-            let mut data = Vec::new();
-            let mut cam = w.camera;
-            if mirror {
-                let y = w.mirror_y.unwrap();
-                cam.eye.y = 2. * y - cam.eye.y;
-                cam.target.y = 2. * y - cam.target.y;
-                cam.up.y = -cam.up.y;
-            }
-            let right = (cam.target - cam.eye).cross(cam.up).normalize();
-            let up = right.cross((cam.target - cam.eye).normalize());
-            let mut i = 0;
-            while i < draws.len() {
-                let Draw {
-                    mesh, mat, opacity, ..
-                } = draws[i];
-                data.clear();
-                while i < draws.len()
-                    && draws[i].mesh == mesh
-                    && draws[i].mat == mat
-                    && draws[i].opacity == opacity
-                {
-                    data.push(draws[i].instance);
-                    i += 1;
-                }
+            batches(w, draws, vp, light, depth, mirror, s, |batch, s| {
+                let Batch {
+                    mesh,
+                    mat,
+                    opacity,
+                    key,
+                    instances: data,
+                    values,
+                } = batch;
                 let m = &w.materials[mat.0];
-                let key = (
-                    m.vertex.unwrap_or(VS),
-                    if depth {
-                        DEPTH
-                    } else {
-                        m.fragment.unwrap_or(FS)
-                    },
-                );
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.programs.entry(key) {
                     slot.insert(program(g, key)?);
                 }
                 let p = &self.programs[&key];
                 g.use_program(Some(p.0));
-                let set = |name: &str, v: Uniform| uniform(g, p, name, &v);
-                let int = |name: &str, v: i32| {
-                    if let Some(l) = p.1.get(name) {
-                        g.uniform_1_i32(Some(l), v)
-                    }
-                };
-                set("vp", Uniform::Matrix(vp));
-                set("eye", Uniform::Vec3(cam.eye));
-                set("time", Uniform::Float(w.time));
-                set("cameraRight", Uniform::Vec3(right));
-                set("cameraUp", Uniform::Vec3(up));
-                int("instanceUV", m.instance_uv as i32);
-                int("billboard", m.billboard as i32);
-                set("baseColor", Uniform::Vec4(m.color));
-                set("alphaCutoff", Uniform::Float(m.alpha_cutoff));
-                int("hasBase", m.textures.contains_key("baseMap") as i32);
-                if m.textures.len() > 6 {
-                    return Err("maximum six material textures".into());
-                }
-                for (unit, (name, id)) in m.textures.iter().enumerate() {
+                for (unit, id) in m.textures.values().enumerate() {
                     g.active_texture(gl::TEXTURE0 + unit as u32);
                     g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
-                    int(name, unit as i32);
                 }
-                if !depth {
-                    int(
-                        "scenery",
-                        (!mirror
-                            && m.scenery
-                            && m.blend == Blend::Opaque
-                            && w.shutter > 0.
-                            && w.camera.ortho_height.is_none()) as i32,
-                    );
-                    int("planarMap", 8);
-                    int("hasPlanar", (!mirror && self.mirror.is_some()) as i32);
-                    int("shading", m.shading as i32);
-                    set("uvMotion", Uniform::Vec2(m.uv_motion));
-                    int("hasDecal", m.textures.contains_key("decalMap") as i32);
-                    int("hasWear", m.textures.contains_key("wearMap") as i32);
-                    int("hasDetail", m.textures.contains_key("detailMap") as i32);
-                    int(
-                        "hasLightField",
-                        m.textures.contains_key("lightField") as i32,
-                    );
-                    int("hasNormal", m.textures.contains_key("normalMap") as i32);
-                    int("hasMR", m.textures.contains_key("metalRoughMap") as i32);
-                    set(
-                        "surfaceParams",
-                        Uniform::Vec4(Vec4::new(m.metallic, m.roughness, m.exposure, w.cube_range)),
-                    );
-                    int("hasEmission", m.textures.contains_key("emissiveMap") as i32);
-                    int("hasAO", m.textures.contains_key("aoMap") as i32);
-                    int("environmentMap", 6);
-                    int("shadowMap", 7);
-                    int("hasCube", self.cube.is_some() as i32);
-                    int(
-                        "hasShadow",
-                        (w.shadow.is_some() && m.receives_shadow) as i32,
-                    );
-                    set("lightVP", Uniform::Matrix(light));
-                    if let Some(sh) = w.shadow {
-                        set(
-                            "shadowSettings",
-                            Uniform::Vec3(Vec3::new(
-                                sh.bias,
-                                sh.normal_bias,
-                                1. / sh.resolution as f32,
-                            )),
-                        );
-                    }
-                    let (fog, a, b) = w.fog.unwrap_or((Vec3::ZERO, 0., 0.));
-                    set("fogRange", Uniform::Vec2([a, b]));
-                    set("fogColor", Uniform::Vec3(fog));
-                    set("sun", Uniform::Vec3(w.sun_direction.normalize()));
-                    set("sunColor", Uniform::Vec3(w.sun_color));
-                    set("skyLight", Uniform::Vec3(w.sky_light));
-                    set("groundLight", Uniform::Vec3(w.ground_light));
-                    set("emissive", Uniform::Vec3(m.emissive));
-                    set(
-                        "shadowAmbient",
-                        Uniform::Float(m.shadow_ambient.clamp(0., 1.)),
-                    );
-                    set("gloss", Uniform::Float(m.gloss));
-                    set("reflection", Uniform::Float(m.reflectivity));
-                }
-                if !depth {
-                    for (k, v) in &w.scene_uniforms {
-                        uniform(g, p, k, v);
-                    }
-                }
-                for (k, v) in &m.uniforms {
-                    uniform(g, p, k, v)
+                for (k, v) in values {
+                    uniform(g, p, k, v);
                 }
                 if m.double_sided {
                     g.disable(gl::CULL_FACE)
@@ -816,7 +941,7 @@ impl Resources {
                         capacity: 0,
                     }),
                 };
-                s.uploads += stream.sync(g, &data);
+                s.uploads += stream.sync(g, data);
                 for i in 0..6 {
                     g.vertex_attrib_pointer_f32(8 + i, 4, gl::FLOAT, false, 96, i as i32 * 16);
                 }
@@ -828,15 +953,8 @@ impl Resources {
                     (r.start * 4) as i32,
                     data.len() as i32,
                 );
-                if depth {
-                    s.shadow_batches += 1
-                } else if mirror {
-                    s.reflection_batches += 1;
-                } else {
-                    s.batches += 1;
-                    s.triangles += r.len() / 3 * data.len();
-                }
-            }
+                Ok(())
+            })?;
             g.blend_color(0., 0., 0., 0.);
             Ok(())
         }
@@ -980,7 +1098,7 @@ impl Renderer {
             let (output, read) = if (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
                 && w.camera.ortho_height.is_none()
             {
-                let key: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
+                let key = MOTION;
                 if let std::collections::hash_map::Entry::Vacant(slot) = r.programs.entry(key) {
                     slot.insert(program(g, key)?);
                 }
@@ -1013,53 +1131,7 @@ impl Renderer {
                 g.bind_vertex_array(Some(post.vao));
                 g.use_program(Some(p.0));
                 g.bind_texture(gl::TEXTURE_2D, Some(target.color));
-                let cam = w.camera;
-                let (last, pos, stamp) = r.previous.unwrap_or((vp, cam.eye, w.time));
-                let dt = w.time - stamp;
-                let exposure = if dt > 0.0001 && dt < 0.1 && pos.distance(cam.eye) < 5. {
-                    (w.shutter / dt).min(1.)
-                } else {
-                    0.
-                };
-                uniform(g, p, "reproject", &Uniform::Matrix(last * vp.inverse()));
-                // Pack two projected segments as column pairs, in viewport heights.
-                let mut jets = [Vec4::ZERO; 4];
-                let scale = Vec3::new(aspect, 1., 0.) * 0.5;
-                for (i, jet) in w.heat_haze.iter().enumerate() {
-                    let Some(jet) = jet else { continue };
-                    let a = vp * jet.start.extend(1.);
-                    let b = vp * jet.end.extend(1.);
-                    if a.w <= cam.near || b.w <= cam.near {
-                        continue;
-                    }
-                    let from = (a.truncate() / a.w + Vec3::ONE) * scale;
-                    let to = (b.truncate() / b.w + Vec3::ONE) * scale;
-                    let radius =
-                        jet.radius / (2. * a.w * (cam.fov_y_degrees.to_radians() * 0.5).tan());
-                    jets[2 * i] = Vec4::new(from.x, from.y, radius, jet.strength);
-                    let length = jet.start.distance(jet.end).max(0.001);
-                    let span = (jet.flow_speed * w.shutter / length).clamp(0., 0.24);
-                    jets[2 * i + 1] = Vec4::new(to.x - from.x, to.y - from.y, span, 0.);
-                }
-                uniform(
-                    g,
-                    p,
-                    "jets",
-                    &Uniform::Matrix(Mat4::from_cols(jets[0], jets[1], jets[2], jets[3])),
-                );
-                uniform(g, p, "clockTime", &Uniform::Float(w.time));
-                let z = cam.far - cam.near;
-                uniform(
-                    g,
-                    p,
-                    "params",
-                    &Uniform::Vec4(Vec4::new(
-                        (cam.far + cam.near) / z,
-                        2. * cam.far * cam.near / z,
-                        exposure,
-                        0.,
-                    )),
-                );
+                motion(w, r.previous, vp, aspect, |k, v| uniform(g, p, k, v));
                 g.draw_arrays(gl::TRIANGLES, 0, 3);
                 (post.texture, post.fbo)
             } else {
@@ -1105,7 +1177,7 @@ impl Renderer {
 impl World3D {
     pub(super) fn render(&self, gpu: &mut Gpu, width: f32, height: f32) -> Option<skia::Image> {
         let start = std::time::Instant::now();
-        let scale = self.resolution.scale.clamp(0.25, 1.);
+        let scale = self.resolution.effective_scale(width, height);
         let size = ISize::new(
             (width * scale).round().max(1.) as i32,
             (height * scale).round().max(1.) as i32,
@@ -1115,6 +1187,14 @@ impl World3D {
             height: size.height,
             ..Default::default()
         };
+        #[cfg(target_os = "android")]
+        if crate::render::uses_vulkan(gpu) {
+            let result =
+                crate::render::vulkan::world::draw(self, gpu, size, width / height, &mut stats);
+            stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;
+            self.stats.set(stats);
+            return result;
+        }
         let mut slot = self.renderer.borrow_mut();
         let epoch = gpu.epoch();
         let handle = current();
@@ -1122,7 +1202,7 @@ impl World3D {
             .as_ref()
             .is_none_or(|r| r.epoch != epoch || r.handle != handle)
         {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             if gpu.gl_proc_address("glGetString").is_null() {
                 return None;
             }
@@ -1141,9 +1221,9 @@ impl World3D {
                     )
                 })
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             let ctx = unsafe { Context::from_loader_function(|name| gpu.gl_proc_address(name)) };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             eprintln!(
                 "World3D GL: {} / {}",
                 unsafe { ctx.get_parameter_string(gl::RENDERER) },
@@ -1356,6 +1436,23 @@ mod tests {
         w.environment(1, std::array::from_fn(|_| vec![255; 4]));
         assert_eq!(w.cube_range, 1.);
         assert!(w.cube_version > version);
+    }
+    #[test]
+    fn mixed_intervals_and_pixel_floor() {
+        let (mut w, _, _) = setup();
+        let r = &mut w.resolution;
+        r.target_ms = Some(1000. / 30.);
+        for dt in [33., 45.].into_iter().cycle().take(16) { r.sample(dt); }
+        assert!(r.scale < 1.);
+        let reduced = r.scale;
+        for dt in [33., 33., 33., 33.].into_iter().cycle().take(128) { r.sample(dt); }
+        assert_eq!(r.scale, reduced);
+        r.minimum_pixels = 500_000;
+        r.scale = 0.5;
+        assert_eq!(r.effective_scale(800., 500.), 1.);
+        assert_eq!(r.effective_scale(2000., 1000.), 0.5);
+        r.target_ms = None;
+        assert_eq!(r.effective_scale(800., 500.), 0.5);
     }
     #[test]
     fn scale_hysteresis() {

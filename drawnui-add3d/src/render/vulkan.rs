@@ -142,9 +142,12 @@ impl Drop for Target {
     }
 }
 
+pub(crate) mod world;
+
 /// The Vulkan objects of one context: the device, the queue, the shaders, pipelines and states,
 /// the command buffers and the models uploaded to it.
 struct Context {
+    worlds: Vec<(Weak<()>,world::Resources)>,
     epoch: u32,
     /// The device, its shaders, layouts, render passes, sampler and pipelines.
     prep: Prepared,
@@ -176,6 +179,7 @@ impl Context {
                 .ok()?
         };
         let mut context = Self {
+            worlds: Vec::new(),
             epoch,
             prep,
             pool,
@@ -224,13 +228,17 @@ impl Context {
     /// An image in GPU memory (lazily allocated where it never leaves the GPU, if the device has it).
     #[allow(clippy::too_many_arguments)]
     fn image(&self, format: vk::Format, size: ISize, levels: u32, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, aspect: vk::ImageAspectFlags) -> Option<Img> {
+        self.layered_image(format,size,levels,samples,usage,aspect,1)
+    }
+    fn layered_image(&self, format: vk::Format, size: ISize, levels: u32, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, aspect: vk::ImageAspectFlags, layers:u32) -> Option<Img> {
         unsafe {
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D { width: size.width as u32, height: size.height as u32, depth: 1 })
                 .mip_levels(levels)
-                .array_layers(1)
+                .array_layers(layers)
+                .flags(if layers==6 { vk::ImageCreateFlags::CUBE_COMPATIBLE } else {vk::ImageCreateFlags::empty()})
                 .samples(samples)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
@@ -244,11 +252,11 @@ impl Context {
                 .or_else(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
             let memory = self.prep.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
             self.prep.device.bind_image_memory(image, memory, 0).ok()?;
-            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(1);
+            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers);
             let view = self
                 .prep
                 .device
-                .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)
+                .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(if layers==6 { vk::ImageViewType::CUBE } else {vk::ImageViewType::TYPE_2D}).format(format).subresource_range(range), None)
                 .ok()?;
             Some(Img { image, memory, view })
         }
@@ -314,18 +322,28 @@ impl Context {
 
     /// One RGBA image as a mipmapped texture with its descriptor set.
     fn texture(&mut self, (rgba, w, h): &(Vec<u8>, u32, u32)) -> Option<Texture> {
-        let (w, h) = ((*w).max(1), (*h).max(1));
-        if rgba.len() < (w * h * 4) as usize {
+        let img=self.upload_rgba(rgba,*w,*h,1)?;
+        let set = self.descriptor_set(self.prep.texture_layout)?;
+        let info = [vk::DescriptorImageInfo::default().sampler(self.prep.sampler).image_view(img.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = [vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
+        unsafe { self.prep.device.update_descriptor_sets(&write, &[]) };
+        Some(Texture { img, set })
+    }
+
+    /// Upload one RGBA map or six cubemap faces and generate all mip levels.
+    fn upload_rgba(&self,rgba:&[u8],w:u32,h:u32,layers:u32)->Option<Img>{
+        let (w, h) = (w.max(1), h.max(1));
+        if rgba.len() < (w * h * 4 * layers) as usize {
             return None;
         }
         let levels = 32 - w.max(h).leading_zeros();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        let img = self.image(COLOR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
-        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &rgba[..(w * h * 4) as usize])?;
+        let img = self.layered_image(COLOR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR,layers)?;
+        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &rgba[..(w * h * 4 * layers) as usize])?;
         let image = img.image;
         let device = &self.prep.device;
         let barrier = |commands, level: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags, src_stage, dst_stage| {
-            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(count).layer_count(1);
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(count).layer_count(layers);
             let b = [vk::ImageMemoryBarrier::default()
                 .image(image)
                 .old_layout(from)
@@ -342,7 +360,7 @@ impl Context {
             let transfer = vk::PipelineStageFlags::TRANSFER;
             barrier(commands, 0, levels, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
             let copy = [vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(layers))
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
             // SAFETY: recording into `commands`.
             unsafe { device.cmd_copy_buffer_to_image(commands, staging.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy) };
@@ -350,7 +368,7 @@ impl Context {
             for level in 1..levels {
                 barrier(commands, level - 1, 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ, transfer, transfer);
                 let size = |l: u32| [vk::Offset3D::default(), vk::Offset3D { x: (w >> l).max(1) as i32, y: (h >> l).max(1) as i32, z: 1 }];
-                let layer = |l| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(l).layer_count(1);
+                let layer = |l| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(l).layer_count(layers);
                 let blit = [vk::ImageBlit::default().src_subresource(layer(level - 1)).src_offsets(size(level - 1)).dst_subresource(layer(level)).dst_offsets(size(level))];
                 // SAFETY: recording into `commands`.
                 unsafe { device.cmd_blit_image(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR) };
@@ -363,14 +381,9 @@ impl Context {
             self.free_image(&img);
             return None;
         }
-        let set = self.descriptor_set(self.prep.texture_layout)?;
-        let info = [vk::DescriptorImageInfo::default().sampler(self.prep.sampler).image_view(img.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
-        unsafe { self.prep.device.update_descriptor_sets(&write, &[]) };
-        Some(Texture { img, set })
+        Some(img)
     }
-
-    /// The scene's model on this context, uploaded the first time any control draws it.
+    /// Upload model on first use in this context.
     fn model(&mut self, scene: &Rc<Scene>) -> Option<Rc<Model>> {
         let key = Rc::as_ptr(scene) as usize;
         if let Some((weak, model)) = self.models.get(&key)
@@ -503,7 +516,7 @@ impl Context {
                         .ok()?[0]
                 };
                 let fence = unsafe { self.prep.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()? };
-                let uniforms = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER, bytes.max(64 * 1024))?;
+                let uniforms = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, bytes.max(64 * 1024))?;
                 let set = self.descriptor_set(self.prep.frame_layout)?;
                 self.slots.push(Slot { commands, fence, uniforms, set, busy: false });
                 self.write_frame_set(self.slots.len() - 1);
@@ -517,7 +530,7 @@ impl Context {
             slot.busy = false;
         }
         if slot.uniforms.size < bytes {
-            let bigger = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER, bytes.next_power_of_two())?;
+            let bigger = self.buffer(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, bytes.next_power_of_two())?;
             let old = std::mem::replace(&mut self.slots[index].uniforms, bigger);
             self.free_buffer(&old);
             self.write_frame_set(index);
@@ -610,6 +623,7 @@ struct Prepared {
     queue: vk::Queue,
     memory: vk::PhysicalDeviceMemoryProperties,
     uniform_align: u64,
+    timestamps: (f32,u32),
     texture_layout: vk::DescriptorSetLayout,
     frame_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -693,6 +707,7 @@ impl Prepared {
                 device,
                 queue: vk::Queue::from_raw(handles.queue),
                 memory,
+                timestamps: (limits.timestamp_period,instance.get_physical_device_queue_family_properties(physical).get(handles.queue_family as usize).map_or(0,|q|q.timestamp_valid_bits)),
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
                 texture_layout,
                 frame_layout,
@@ -818,6 +833,7 @@ impl Drop for Context {
         // SAFETY: nothing of this context is used after it goes; the device finishes first.
         unsafe {
             let _ = self.prep.device.device_wait_idle();
+            for (_,world) in std::mem::take(&mut self.worlds) { world.free(self); }
             let retired: Vec<_> = self.retired.borrow_mut().drain(..).collect();
             for (_, parts) in &retired {
                 self.free_parts(parts);
@@ -1032,6 +1048,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.slots[index].busy = true;
         Some(parts.color.image)
     })?;
+    import(gpu, color_image, family, size)
+}
+
+fn import(gpu:&mut Gpu,color_image:vk::Image,family:u32,size:ISize)->Option<Image>{
     // SAFETY: the image is the control's, of Skia's device, in SHADER_READ_ONLY_OPTIMAL after the
     // render pass submitted above on Skia's queue; it lives until the GPU finished this frame.
     let info = unsafe {

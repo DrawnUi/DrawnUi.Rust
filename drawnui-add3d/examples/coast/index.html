@@ -2,4 +2,56 @@
 <style>body{margin:0;background:#0a0d14;display:grid;place-items:center;min-height:100dvh}canvas{width:100vw;height:100dvh;touch-action:none}</style>
 <canvas id="canvas"></canvas><script src="coast.js"></script><script src="drawnui_host.js"></script>
 
-<script>DrawnUi.start({canvas:document.querySelector('canvas'),create:createDrawnUi,configure:m=>window.engine=m}).then(h=>window.host=h)</script></html>
+<script>
+const query = new URLSearchParams(location.search);
+globalThis.coastMobile = query.has("quality")
+  ? query.get("quality") === "mobile"
+  : /Android/i.test(navigator.userAgent) || (matchMedia("(pointer: coarse)").matches && devicePixelRatio >= 2);
+// Let Chrome release orientation lock automatically on fullscreen exit.
+document.addEventListener("fullscreenchange", async () => {
+  if (document.fullscreenElement && globalThis.coastMobile && screen.orientation?.lock) {
+    try { await screen.orientation.lock("landscape"); } catch { /* Device controls rotation. */ }
+  }
+});
+const canvas = document.querySelector("canvas");
+async function start() {
+  const profile = query.has("profile");
+  let idle = 0, panel;
+  if (profile) {
+    panel = document.body.appendChild(document.createElement("output"));
+    panel.style.cssText = "position:fixed;left:8px;top:30%;padding:6px;color:white;background:#09101dd9;font:12px monospace;white-space:pre;pointer-events:none";
+    panel.textContent = "Measuring idle refresh...";
+    const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const gaps = [];
+    let last = await tick();
+    for (let i=0; i<31; i++) {
+      const now = await tick();
+      gaps.push(now-last);
+      last = now;
+    }
+    idle = Math.round(1000 / gaps.sort((a,b)=>a-b)[15]);
+  }
+  const mobileBudget = 1_800_000;
+  globalThis.coastCanvas = enabled => queueMicrotask(() => globalThis.host?.setMaxCanvasPixels(enabled ? mobileBudget : 0));
+  globalThis.host = await DrawnUi.start({canvas,maxCanvasPixels:globalThis.coastMobile ? mobileBudget : 0,create:createDrawnUi,configure(m) {
+    globalThis.engine = m;
+    if (!profile) return;
+    let begin, frames=0, cost=0;
+    const frame=m._dui_frame;
+    m._dui_frame=(app,time)=>{
+      const t=performance.now();
+      const result=frame(app,time);
+      if (begin === undefined) { begin=time; return result; }
+      cost+=performance.now()-t;
+      frames++;
+      if (time-begin>=1000) {
+        panel.textContent = (canvas.getContext('webgl2') ? 'WebGL2' : 'Browser')+'   Idle '+idle+' Hz   Scene '+Math.round(1000*frames/(time-begin))+' FPS\n'
+          +canvas.width+' x '+canvas.height+' canvas\nFrame call '+(cost/frames).toFixed(1)+' ms';
+        frames=0; begin=time; cost=0;
+      }
+      return result;
+    };
+  }});
+}
+start();
+</script></html>

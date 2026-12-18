@@ -23,7 +23,7 @@ pub struct Mesh3D {
 }
 
 impl Mesh3D {
-    #[cfg(any(windows, target_os = "emscripten"))]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
     pub(super) fn into_world(self) -> crate::world::Geometry {
         crate::world::Geometry::from_parts(self.positions,self.normals,self.uvs,self.indices)
     }

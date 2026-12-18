@@ -53,7 +53,7 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         if m.fragment.is_none() {
             m.fragment = Some(concat!(
                 "#version 330 core\n",
-                include_str!("headlights.glsl"),
+                coast_stage!("headlights.glsl", "beam"),
                 "\n",
                 include_str!("../../src/world/standard.frag")
             ));
@@ -104,9 +104,9 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         m.uniforms
             .insert("probeRange".into(), Uniform::Vec2([LENGTH as f32, 1.]));
         m.fragment = Some(concat!(
-            include_str!("reflections.glsl"),
+            coast_stage!("reflections.glsl", "paint"),
             "\n",
-            include_str!("headlights.glsl"),
+            coast_stage!("headlights.glsl", "beam"),
             "\n",
             include_str!("../../src/world/standard.frag")
         ));
@@ -117,7 +117,7 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         reflected: true,
         fragment: Some(concat!(
             "#version 330 core\n",
-            include_str!("headlights.glsl"),
+            coast_stage!("headlights.glsl", "beam"),
             "\n",
             include_str!("tunnel.frag")
         )),
@@ -340,7 +340,9 @@ pub(super) fn contact_shadows(w: &mut World3D) -> [NodeId; GRID] {
         blend: Blend::Alpha,
         depth_write: false,
         shading: Shading::Unlit,
-        fragment: Some(include_str!("contact.frag")),
+        // Keep tire contacts in one batch, below additive lamps.
+        order: if cfg!(feature = "coast-tuned") { -2 } else { 0 },
+        fragment: Some(coast_stage!("contact.frag", "contact")),
         ..Default::default()
     });
     std::array::from_fn(|_| {
@@ -357,7 +359,8 @@ pub(super) fn shafts(w: &mut World3D) -> [NodeId; GRID] {
         blend: Blend::Additive,
         depth_write: false,
         shading: Shading::Unlit,
-        fragment: Some(include_str!("shaft.frag")),
+        order: if cfg!(feature = "coast-tuned") { -1 } else { 0 },
+        fragment: Some(coast_stage!("shaft.frag", "shaft")),
         ..Default::default()
     });
     std::array::from_fn(|_| {

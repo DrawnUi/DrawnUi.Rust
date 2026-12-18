@@ -1,3 +1,58 @@
+#[cfg(all(feature = "coast-sksl", not(feature = "coast-tuned")))]
+macro_rules! coast_types {
+    () => {
+        include_str!("shared/types.glsl")
+    };
+}
+#[cfg(feature = "coast-tuned")]
+macro_rules! coast_types {
+    () => {
+        concat!("#define COAST_TUNED\n", include_str!("shared/types.glsl"))
+    };
+}
+// Keep original shader path available for controlled comparisons.
+#[cfg(not(feature = "coast-sksl"))]
+macro_rules! coast_stage {
+    ($legacy:literal, $kernel:tt) => {
+        include_str!($legacy)
+    };
+}
+#[cfg(feature = "coast-sksl")]
+macro_rules! coast_stage {
+    ("headlights.glsl", $kernel:tt) => {
+        concat!(
+            coast_types!(),
+            coast_kernel!($kernel),
+            include_str!("shared/beam.glsl")
+        )
+    };
+    ($legacy:literal, $kernel:tt) => {
+        concat!(
+            "#version 330 core\n",
+            coast_types!(),
+            coast_kernel!($kernel),
+            include_str!(concat!("shared/", $kernel, ".glsl"))
+        )
+    };
+}
+#[cfg(all(feature = "coast-sksl", not(feature = "coast-tuned")))]
+macro_rules! coast_kernel {
+    ($kernel:tt) => {
+        include_str!(concat!("shared/", $kernel, ".sksl"))
+    };
+}
+#[cfg(feature = "coast-tuned")]
+macro_rules! coast_kernel {
+    ("sky") => {
+        include_str!("shared/sky.sksl")
+    };
+    ("paint") => {
+        include_str!("shared/paint.sksl")
+    };
+    ($kernel:tt) => {
+        include_str!(concat!("shared/tuned/", $kernel, ".sksl"))
+    };
+}
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc};
@@ -101,6 +156,12 @@ fn colored(
 }
 fn scene(app: App) -> Build<SkiaWorld3D> {
     let mut w = World3D::new(Camera3D::perspective(57., 0.15, 850.));
+    #[cfg(all(target_os = "android", feature = "coast-tuned"))]
+    // SAFETY: dev/coast-shaders compiled these exact Vulkan sources with NDK
+    // glslc and validated each module with spirv-val before packaging.
+    unsafe {
+        w.set_vulkan_shader_pack(include_bytes!("shared/coast.vkpack"));
+    }
     w.sun_direction = v(0.45, 0.287, -0.89).normalize();
     w.sun_color = v(1.43, 1.405, 1.36) * SUN_POWER;
     w.sky_light = v(0.69, 0.81, 0.96);
@@ -144,7 +205,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let curb = circuit::grandstand(&mut w, cube, roadside);
     let sky = w.material(Material3D {
         fragment: Some(concat!(
-            include_str!("atmosphere.glsl"),
+            coast_stage!("atmosphere.glsl", "sky"),
             include_str!("sky.frag")
         )),
         order: 90,
@@ -159,7 +220,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let mut sea = Material3D {
         order: 80,
         fragment: Some(concat!(
-            include_str!("atmosphere.glsl"),
+            coast_stage!("atmosphere.glsl", "sky"),
             include_str!("sea.frag")
         )),
         ..Default::default()
@@ -461,6 +522,19 @@ fn animate(
     asphalt: MaterialId,
     halos: Vec<[NodeId; 2]>,
 ) -> Build<SkiaWorld3D> {
+    let mobile = mobile_profile();
+    let web_mobile = mobile && cfg!(target_os = "emscripten");
+    #[cfg(target_os = "emscripten")]
+    let mut previous_adaptive = mobile;
+    if mobile {
+        app.adaptive.set(true);
+        w.msaa = false;
+        w.resolution.scale = if web_mobile { 0.65 } else { 0.72 };
+        if web_mobile {
+            w.resolution.minimum = 0.55;
+            w.resolution.minimum_pixels = 520_000;
+        }
+    }
     let harbor = harbor::Harbor::new(&mut w);
     let embers = sparks::Sparks::nodes(&mut w);
     let contacts = tunnel::contact_shadows(&mut w);
@@ -479,10 +553,29 @@ fn animate(
     let mut frame = 0;
     let mut intervals = vec![];
     let mut costs = vec![];
+    // Optional fixed route for like-for-like backend measurements on Android.
+    let bench = cfg!(target_os = "android") && option_env!("COAST_BENCH") == Some("1");
+    let mut mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     SkiaWorld3D::animated_observed(w, move |w, dt| {
         frame += 1;
+        let dt = if bench {
+            let s = w.stats.get();
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(mark).as_secs_f32() * 1000.;
+            mark = now;
+            if frame % 30 == 1 {
+                eprintln!("CoastBench {} {s:?}", frame);
+            }
+            if frame > 1 {
+                eprintln!("CoastSample {} {:.3} {:.3}", frame, elapsed, s.cpu_ms);
+            }
+            app.adaptive.set(frame <= 210 || frame > 300);
+            1. / 30.
+        } else {
+            dt
+        };
         if !app.pause.get() {
             // Filter isolated scheduling jitter and cap catch-up after a suspended frame.
             let interval = dt.min(0.05);
@@ -551,16 +644,38 @@ fn animate(
             Quat::from_rotation_y(drive.yaw) * v(0., 0., -drive.speed),
         );
         w.node(sky).local = tr(w.camera.eye, Vec3::splat(820.));
+        let reduced = mobile && app.adaptive.get();
+        if mobile {
+            w.msaa = !reduced;
+            if reduced {
+                w.resolution.scale = w.resolution.scale.min(if web_mobile { 0.8 } else { 0.72 });
+            }
+        }
         w.shadow = (!app.shadow_off.get()).then_some(ShadowMap3D {
-            resolution: 2048,
+            resolution: if reduced { 1024 } else { 2048 },
             span: 105.,
             center: point(d + 26., 0., 0.),
             bias: 0.00015,
             normal_bias: 0.033,
         });
-        w.resolution.target_ms = app.adaptive.get().then_some(16.667);
+        w.resolution.target_ms = app.adaptive.get().then_some(if web_mobile { 1000. / 30. } else { 16.667 });
+        #[cfg(target_os = "emscripten")]
+        if mobile && previous_adaptive != reduced {
+            previous_adaptive = reduced;
+            if reduced { w.resolution.scale = 0.65; }
+            unsafe extern "C" {
+                fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+            }
+            let script = if reduced { c"globalThis.coastCanvas?.(true);0" } else { c"globalThis.coastCanvas?.(false);0" };
+            // Static script schedules resize after current draw returns.
+            unsafe { emscripten_run_script_int(script.as_ptr()); }
+        }
         if !app.adaptive.get() {
             w.resolution.scale = 1.;
+        }
+        if bench {
+            w.resolution.target_ms = None;
+            w.resolution.scale = if reduced { 0.6 } else { 1. };
         }
         let mut poses = [(Vec3::ZERO, Vec3::ZERO); GRID];
         for (
@@ -631,9 +746,14 @@ fn animate(
             w.node(shafts[i]).tint.w = opacity;
             let shadows = w.shadow.is_some();
             let contact = w.node(contacts[i]);
-            contact.visible = shadows && opacity > 0.;
+            contact.visible = shadows && (cfg!(feature = "coast-tuned") || opacity > 0.);
             if contact.visible {
-                contact.tint.w = opacity;
+                // Outdoor map handles car shadow, short tire occlusion remains at ground.
+                contact.tint = if cfg!(feature = "coast-tuned") {
+                    Vec4::new(opacity, 1., 1., 0.86 + 0.14 * opacity)
+                } else {
+                    Vec4::new(1., 1., 1., opacity)
+                };
                 contact.local = Mat4::from_scale_rotation_translation(
                     v(3.2, 5.6, 1.),
                     Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-FRAC_PI_2),
@@ -756,14 +876,33 @@ impl drawnui::Control for Capture {
         }
     }
 }
+fn mobile_profile() -> bool {
+    #[cfg(all(feature = "coast-tuned", target_os = "emscripten"))]
+    let mobile = {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        // Read once at startup. HUD remains at native resolution.
+        unsafe { emscripten_run_script_int(c"globalThis.coastMobile ? 1 : 0".as_ptr()) != 0 }
+    };
+    #[cfg(not(all(feature = "coast-tuned", target_os = "emscripten")))]
+    let mobile = cfg!(all(feature = "coast-tuned", target_os = "android"));
+    mobile
+}
+
 fn build(a: &mut App) -> Build<SkiaLayout> {
+    let compact = mobile_profile() || cfg!(target_os = "android");
     let toggle = |state: Rc<Cell<bool>>, off: &'static str, on: &'static str| {
         let watch = state.clone();
         SkiaButton::new(off)
             .corner_radius(18)
             .font_size(13)
             .height_request(38)
-            .width_request(126)
+            .width_request(if compact {
+                103
+            } else {
+                126
+            })
             .background_color(Color::from_argb(230, 16, 31, 44))
             .text_color(Color::WHITE)
             .observe(move |me, _: &App| me.set_text(if watch.get() { on } else { off }))
@@ -775,6 +914,15 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             .fill()
             .observe(|me, a: &App| me.set_is_visible(!a.hidden))
             .children((
+                SkiaLabel::new("Build 2")
+                    .horizontal_options(LayoutOptions::End)
+                    .margin((0., if cfg!(target_os = "android") { 64. } else { 105. }, 20., 0.))
+                    .padding((8, 3, 8, 3))
+                    .font_size(11)
+                    .text_color(Color::from_rgb(225, 235, 242))
+                    .background_color(Color::from_argb(165, 11, 30, 45))
+                    .input_transparent(true)
+                    .z_index(1),
                 SkiaLabelFps::new()
                     .horizontal_options(LayoutOptions::End)
                     .margin(20)
@@ -797,6 +945,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .text_color(Color::WHITE)
                     .background_color(Color::from_argb(220, 11, 30, 45))
                     .observe(|me, a: &App| {
+                        me.set_is_visible(!cfg!(target_os = "android"));
                         me.set_text(if a.fullscreen {
                             "Windowed"
                         } else {
@@ -813,21 +962,48 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                         toggle(a.controls.manual.clone(), "Take wheel", "Autopilot"),
                         toggle(a.pause.clone(), "Pause", "Play"),
                         SkiaButton::new("Camera")
-                            .width_request(126)
+                            .width_request(if compact {
+                                103
+                            } else {
+                                126
+                            })
                             .height_request(38)
                             .font_size(13)
                             .corner_radius(18)
                             .text_color(Color::WHITE)
                             .background_color(Color::from_argb(230, 16, 31, 44))
-                            .observe(|me, a: &App| {
+                            .observe(move |me, a: &App| {
                                 me.set_text(
-                                    ["Offset  /  C", "Wide  /  C", "Rear  /  C", "Driver  /  C"]
-                                        [a.controls.camera.get() as usize],
+                                    (if compact {
+                                        ["Offset", "Wide", "Rear", "Driver"]
+                                    } else {
+                                        ["Offset  /  C", "Wide  /  C", "Rear  /  C", "Driver  /  C"]
+                                    })[a.controls.camera.get() as usize],
                                 )
                             })
                             .on_tapped(|_, a: &mut App, _| a.controls.cycle_view()),
-                        toggle(a.shadow_off.clone(), "Shadows on", "Shadows off"),
-                        toggle(a.adaptive.clone(), "Full resolution", "Adaptive"),
+                        toggle(
+                            a.shadow_off.clone(),
+                            if compact {
+                                "Shade on"
+                            } else {
+                                "Shadows on"
+                            },
+                            if compact {
+                                "Shade off"
+                            } else {
+                                "Shadows off"
+                            },
+                        ),
+                        toggle(
+                            a.adaptive.clone(),
+                            if compact {
+                                "Full res"
+                            } else {
+                                "Full resolution"
+                            },
+                            "Adaptive",
+                        ),
                         toggle(a.sharp.clone(), "Blur on", "Blur off"),
                     )),
             )),
@@ -843,8 +1019,8 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
     ))
 }
 fn ui() -> Ui<App> {
-    Ui::new(App::default(), build)
-        .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
+    let ui = Ui::new(App::default(), build);
+    ui.on_fullscreen_changed(|a, on, _| a.fullscreen = on)
         .on_window_focus(|a, focus, _| {
             if !focus {
                 a.controls.clear();
@@ -882,5 +1058,21 @@ fn fullscreen_round_trip() {
         assert_eq!(host.take_fullscreen_request(), Some(state));
         host.fullscreen(state);
         host.key_up("KeyF", Default::default());
+    }
+}
+
+#[cfg(all(test, feature = "coast-sksl"))]
+#[test]
+fn shared_kernels_compile_as_sksl() {
+    for source in [
+        coast_kernel!("beam"),
+        coast_kernel!("shaft"),
+        coast_kernel!("contact"),
+        coast_kernel!("paint"),
+        coast_kernel!("sky"),
+        coast_kernel!("wheel"),
+    ] {
+        let code = format!("{source}\nhalf4 main(float2 p) {{ return half4(1); }}");
+        drawnui::skia::RuntimeEffect::make_for_shader(&code, None).unwrap();
     }
 }

@@ -34,6 +34,11 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 # Vulkan on Android (its default GPU API): the device and queue Skia draws with, through ash.
 [target.'cfg(target_os = "android")'.dependencies]
 ash = "0.38"
+naga = { version = "=27.0.3", default-features = false, features = ["glsl-in", "spv-out"] }
 
-[target.'cfg(any(windows, target_os = "emscripten"))'.dependencies]
+[target.'cfg(any(windows, target_os = "android", target_os = "emscripten"))'.dependencies]
 glow = "0.17"
+
+[features]
+coast-sksl = []
+coast-tuned = ["coast-sksl"]

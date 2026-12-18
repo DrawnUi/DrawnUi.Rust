@@ -1,0 +1,13 @@
+// Twin low beams: hot spot inside broad spill, cut off above bumper height.
+float coastBeam(float x, float d, float reach, float3 p, float3 n, float2 axis){
+    float width=.22+.245*d;
+    if(x>1.+width)return 0.;
+    float2 r=(float2(x,-x)-(.61+.027*d))/width;
+    float2 profile=exp2(-4.2*r*r)*(1.-smoothstep(float2(.76),float2(1.),abs(r)));
+    float spread=profile.x+profile.y;
+    float cutoff=1.-smoothstep(.53,.90,p.y+.009*d);
+    float slope=max(0.,n.y)*smoothstep(.5,4.3,d);
+    float facing=max(0.,dot(n.xz,-axis))+.17*length(n.xz);
+    float fade=(1.-smoothstep(8.,31.,d))*(1.-smoothstep(reach-1.35,reach,d));
+    return spread*cutoff*max(.89*slope,facing)*fade*smoothstep(.05,.6,d)*1.55/(1.+.006*d*d);
+}

@@ -1,0 +1,15 @@
+float coastBeam(float x, float d, float reach, float3 p, float3 n, float2 axis){
+    float width=.20+d*.245;
+    if(x>.8+width)return 0.;
+    float center=.61+d*.035;
+    float2 radial=(float2(x,-x)-center)/width;
+    float2 cones=1.-smoothstep(float2(.42),float2(1.),abs(radial));
+    float spread=(cones.x+cones.y)*1.65/(1.+.008*d*d);
+    float low=1.-smoothstep(.62+.008*d,1.08+.017*d,p.y);
+    float road=smoothstep(.35,3.4,d);
+    float incidence=max(0.,dot(n.xz,-axis));
+    float side=incidence+.19*length(n.xz);
+    float facing=max(side,.64*max(0.,n.y)*road);
+    float fade=(1.-smoothstep(6.,31.,d))*(1.-smoothstep(reach-1.35,reach,d));
+    return spread*low*facing*fade*smoothstep(.05,.6,d);
+}
