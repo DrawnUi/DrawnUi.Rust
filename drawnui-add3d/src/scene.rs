@@ -334,8 +334,10 @@ pub(super) struct Channel {
     pub(super) node: usize,
     pub(super) path: Path,
     pub(super) step: bool,
+    /// glTF CUBICSPLINE: each key holds its in tangent, value and out tangent.
+    pub(super) cubic: bool,
     pub(super) times: Vec<f32>,
-    /// 3 or 4 floats per key.
+    /// 3 or 4 floats per key (three times that for a cubic spline).
     pub(super) values: Vec<f32>,
 }
 
@@ -579,10 +581,7 @@ impl Scene {
                         };
                         let interpolation = c.sampler().interpolation();
                         let cubic = interpolation == gltf::animation::Interpolation::CubicSpline;
-                        // Cubic spline keys hold (in tangent, value, out tangent): keep the values.
-                        let width = if matches!(path, Path::Rotation) { 4 } else { 3 };
-                        let values = if cubic { values.chunks(width * 3).flat_map(|k| k[width..width * 2].to_vec()).collect() } else { values };
-                        Some(Channel { node: c.target().node().index(), path, step: interpolation == gltf::animation::Interpolation::Step, times, values })
+                        Some(Channel { node: c.target().node().index(), path, step: interpolation == gltf::animation::Interpolation::Step, cubic, times, values })
                     })
                     .collect();
                 Animation { name: a.name().map_or_else(|| format!("Animation {}", i + 1), str::to_owned), duration, channels }
@@ -883,11 +882,14 @@ pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
 /// The value of a channel at `t`, `width` floats.
 pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
     let keys = c.times.len();
-    if keys == 0 || c.values.len() < keys * width {
+    // A cubic spline key: in tangent, value, out tangent.
+    let stride = if c.cubic { width * 3 } else { width };
+    if keys == 0 || c.values.len() < keys * stride {
         return vec![0.0; width];
     }
     let next = c.times.partition_point(|k| *k <= t);
-    let at = |k: usize| &c.values[k * width..k * width + width];
+    let off = if c.cubic { width } else { 0 };
+    let at = |k: usize| &c.values[k * stride + off..k * stride + off + width];
     if next == 0 {
         return at(0).to_vec();
     }
@@ -900,6 +902,19 @@ pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
     }
     let span = (c.times[k1] - c.times[k0]).max(1e-6);
     let f = ((t - c.times[k0]) / span).clamp(0.0, 1.0);
+    if c.cubic {
+        // Hermite between the two values, the tangents scaled by the keys' interval (glTF spec,
+        // Appendix C); a rotation comes out normalized.
+        let out0 = &c.values[k0 * stride + 2 * width..k0 * stride + 3 * width];
+        let in1 = &c.values[k1 * stride..k1 * stride + width];
+        let (f2, f3) = (f * f, f * f * f);
+        let (h00, h10, h01, h11) = (2.0 * f3 - 3.0 * f2 + 1.0, f3 - 2.0 * f2 + f, -2.0 * f3 + 3.0 * f2, f3 - f2);
+        let v: Vec<f32> = (0..width).map(|i| h00 * at(k0)[i] + h10 * span * out0[i] + h01 * at(k1)[i] + h11 * span * in1[i]).collect();
+        if width == 4 {
+            return Quat::from_slice(&v).normalize().to_array().to_vec();
+        }
+        return v;
+    }
     if width == 4 {
         let (a, b) = (Quat::from_slice(at(k0)), Quat::from_slice(at(k1)));
         return a.slerp(b, f).to_array().to_vec();
@@ -945,6 +960,27 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Channel, Path};
+    use glam::Quat;
+
+    #[test]
+    fn a_cubic_spline_follows_its_tangents() {
+        // Two keys 2 s apart, value 0 then 1, out tangent of the first 1 per second, in tangent of the second 0.
+        let c = Channel { node: 0, path: Path::Translation, step: false, cubic: true, times: vec![0.0, 2.0],
+            values: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, /**/ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        // Hermite at the middle: h00 0.5 * 0 + h10 0.125 * 2 * 1 + h01 0.5 * 1 + h11 -0.125 * 2 * 0 = 0.75.
+        assert!((super::sample(&c, 1.0, 3)[0] - 0.75).abs() < 1e-5);
+        assert_eq!(super::sample(&c, 0.0, 3), vec![0.0; 3]);
+        assert_eq!(super::sample(&c, 5.0, 3), vec![1.0, 0.0, 0.0]);
+        // A rotation between two quarter turns comes out of unit length.
+        let q0 = Quat::IDENTITY.to_array();
+        let q1 = Quat::from_rotation_y(1.5).to_array();
+        let z = [0.0f32; 4];
+        let r = Channel { node: 0, path: Path::Rotation, step: false, cubic: true, times: vec![0.0, 1.0], values: [z, q0, z, z, q1, z].concat() };
+        let q = Quat::from_slice(&super::sample(&r, 0.5, 4));
+        assert!((q.length() - 1.0).abs() < 1e-5);
+    }
+
     #[test]
     fn a_clearcoat_material_keeps_its_lacquer() {
         let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_clearcoat"],"materials":[{"extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.8,"clearcoatRoughnessFactor":0.1}}},{}]}"#;

@@ -11,7 +11,7 @@
 //! host uses: OpenGL / WebGL2 (the browser, Windows, Linux), Vulkan (Android) and Metal (macOS, iOS).
 // ponytail: one directional light + sky light, base color texture and factor only (no normal,
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
-// tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
+// tree order. Add them when a delivered model needs them.
 
 /// A line for the developer (load times, GPU times, shader errors): stderr, or logcat (tag
 /// `drawnui`) on Android, where stderr goes nowhere.
