@@ -114,7 +114,7 @@ Positive `exposure` applies ACES filmic approximation per material before fog. Z
 
 ## Shader contract
 
-`World3D.scene_uniforms` supplies shared values to color passes. Material uniforms override shared values with matching names. Coast packs up to 16 nearby car poses and beam ranges into five matrices. Paired headlights follow steering and fade at tunnel portals. They illuminate road, lower walls and vehicles up to 31 m ahead. First car near beam center shortens both beams. This approximates occlusion without per-light shadow maps or volumetric fog.
+`World3D.scene_uniforms` supplies shared values to color passes. Material uniforms override shared values with matching names. Coast packs up to 16 nearby car poses and beam ranges into five matrices. Paired headlights follow steering and fade at tunnel portals. Low beam cutoff drops 1.6 cm per metre. Road illumination ramps up over first 2.55 m and falls with squared distance. They illuminate road, lower walls and vehicles up to 31 m ahead. First car near beam center shortens both beams. This approximates occlusion without per-light shadow maps or volumetric fog.
 
 GLSL 330 core supports either stage override on Material3D. See src/world/standard.vert and standard.frag. Renderer prefixes default fragment body with version directive. Coast prepends reflections.glsl to same body for custom environment shading. Built-in colors use linear values and output display RGB premultiplied by alpha. Texture uploads use RGBA8. Supply linear color data or decode in custom shaders. Use premultiplied output with Alpha and Additive modes.
 

@@ -14,20 +14,22 @@ float beamLight(vec3 p,vec3 n){
         float reach=beamRange[i/4][j];
         if(d<.05||d>reach)continue;
         float x=abs(dot(delta,vec2(-lamp.w,lamp.z)));
-        float width=.39+d*.185;
+        float width=.42+d*.203;
         if(x>.8+width)continue;
-        float center=.67+d*.024;
+        float center=.67+d*.012;
         vec2 radial=(vec2(x,-x)-center)/width;
         vec2 cones=max(vec2(0.),1.-radial*radial);
-        vec2 core=max(vec2(0.),1.-radial*radial*4.2);
+        vec2 core=max(vec2(0.),1.-radial*radial*3.4);
         float spread=dot(cones,cones)+2.2*dot(core,core);
-        float low=1.-smoothstep(.62+.008*d,1.08+.017*d,p.y);
-        float road=smoothstep(.6,4.5,d);
+        // Dipped cutoff descends 1.6 cm per metre. Keep spill off roof and glass.
+        float low=1.-smoothstep(.38,.78,p.y+.016*d);
+        float road=smoothstep(.15,2.55,d);
         float incidence=max(0.,dot(n.xz,-lamp.zw));
         float side=incidence+.19*length(n.xz);
-        float facing=max(side,.64*max(0.,n.y)*road);
+        float facing=max(side,.86*max(0.,n.y)*road);
+        float falloff=1./(1.+.013*d*d);
         float fade=(1.-smoothstep(6.,31.,d))*(1.-smoothstep(reach-1.35,reach,d));
-        sum+=spread*low*facing*fade*smoothstep(.05,.6,d);
+        sum+=spread*low*facing*fade*falloff*smoothstep(.05,.6,d);
     }
     return 1.65*sum/(1.+.68*sum);
 }
