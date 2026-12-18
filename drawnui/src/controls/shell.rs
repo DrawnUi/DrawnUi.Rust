@@ -385,6 +385,8 @@ pub struct SkiaShell {
     topmost: Option<ControlId>,
     /// Pop to root over every tab: only Disappeared until the end (C# _holdLayers).
     hold_layers: bool,
+    /// A page, popup, modal or toast and the layer holding the app's view in it; a tab root is its own.
+    slots: Vec<(ControlId, ControlId)>,
     /// Caption button and indicator of every tab.
     tab_bar: Vec<(Handle<SkiaButton>, ControlId)>,
     popups: Vec<Overlay>,
@@ -526,6 +528,7 @@ impl SkiaShell {
             tab_switch: None,
             topmost: None,
             hold_layers: false,
+            slots: Vec::new(),
             tab_bar: Vec::new(),
             popups: Vec::new(),
             modals: Vec::new(),
@@ -1195,7 +1198,7 @@ fn run(cx: &mut Cx, id: ControlId, state: &mut dyn Any, request: Request) {
         Request::Shown => {
             if shell(cx.tree, id).is_some_and(|s| s.topmost.is_none()) {
                 let view = topmost_view(cx.tree, id);
-                send(cx, state, view, Life::Appearing);
+                send(cx, id, state, view, Life::Appearing);
                 layers_changed(cx, id, state, None);
             }
         }
@@ -1407,7 +1410,12 @@ fn push_page(
     let layer = s.stack()?.layer;
     let build = s.page_host(&title, page, nav, insets).translation_x(distance);
     let host = cx.add_child(layer, build);
-    send(cx, state, Some(host), Life::Appearing);
+    if let Some(slot) = cx.tree.children(host).first().copied()
+        && let Some(s) = shell(cx.tree, id)
+    {
+        s.slots.push((host, slot));
+    }
+    send(cx, id, state, Some(host), Life::Appearing);
     let slide = (distance > 0.0).then(|| slide(cx, id, host, distance, 0.0, speed, Done::Pushed(host)));
     shell(cx.tree, id)?.stacks.get_mut(tab)?.as_mut()?.pages.push(Page { route, arguments, host, slide, popping: false });
     show_pages(cx.tree, id, tab);
@@ -1472,7 +1480,7 @@ fn pop_page(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool) -> 
     if !navigating(cx, id, state, &below_route, NavigationSource::Pop, Some(host), Some(host)) {
         return false;
     }
-    send(cx, state, Some(host), Life::Disappearing);
+    send(cx, id, state, Some(host), Life::Disappearing);
     let distance = if animated { width(cx.tree, id) } else { 0.0 };
     let from = cx.base(host).map_or(0.0, |b| b.p.translation_x);
     let Some(page) = shell(cx.tree, id).and_then(|s| s.stacks.get_mut(tab)?.as_mut()?.pages.iter_mut().find(|p| p.host == host)) else {
@@ -1495,7 +1503,7 @@ fn pop_page(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool) -> 
         stack.pages.retain(|p| p.host != host);
     }
     layers_changed(cx, id, state, Some(host));
-    discard(cx, state, host);
+    discard(cx, id, state, host);
     show_pages(cx.tree, id, tab);
     route_changed(cx, id, state);
     navigated(cx, id, state, &below_route, NavigationSource::Pop, below_host);
@@ -1505,17 +1513,14 @@ fn pop_page(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool) -> 
 
 /// Reports a lifecycle step to a view the shell shows: the handler of every control in it that has
 /// one (the view the app pushed sits inside the shell's wrapper). A panic is logged.
-fn send(cx: &mut Cx, state: &mut dyn Any, root: Option<ControlId>, kind: Life) {
+fn send(cx: &mut Cx, id: ControlId, state: &mut dyn Any, root: Option<ControlId>, kind: Life) {
     let Some(root) = root else { return };
+    // Only the view the app gave: the children of the shell's slot around it, never deeper (a
+    // shell nested in a page keeps its own lifecycle).
+    let Some(s) = shell(cx.tree, id) else { return };
+    let slot = s.slots.iter().find(|(r, _)| *r == root).map_or(root, |(_, slot)| *slot);
     let has = |cx: &Cx, id| cx.tree.node(id).is_some_and(|n| n.handlers.input.as_ref().is_some_and(|h| h.life[kind as usize].is_some()));
-    let mut ids = Vec::new();
-    let mut walk = vec![root];
-    while let Some(id) = walk.pop() {
-        if has(cx, id) {
-            ids.push(id);
-        }
-        walk.extend(cx.tree.children(id).iter().rev().copied());
-    }
+    let ids: Vec<ControlId> = cx.tree.children(slot).iter().copied().filter(|c| has(cx, *c)).collect();
     for id in ids {
         let Some(mut node) = cx.tree.take(id) else { continue };
         if let Some(control) = node.kind.as_deref_mut()
@@ -1534,8 +1539,11 @@ fn send(cx: &mut Cx, state: &mut dyn Any, root: Option<ControlId>, kind: Life) {
 }
 
 /// Takes a view out of the shell for good: `on_removed`, then the view is freed.
-fn discard(cx: &mut Cx, state: &mut dyn Any, root: ControlId) {
-    send(cx, state, Some(root), Life::Removed);
+fn discard(cx: &mut Cx, id: ControlId, state: &mut dyn Any, root: ControlId) {
+    send(cx, id, state, Some(root), Life::Removed);
+    if let Some(s) = shell(cx.tree, id) {
+        s.slots.retain(|(r, _)| *r != root);
+    }
     cx.remove(root);
 }
 
@@ -1562,7 +1570,7 @@ fn layers_changed(cx: &mut Cx, id: ControlId, state: &mut dyn Any, mut disappear
         if s.topmost == disappeared {
             s.topmost = None;
         }
-        send(cx, state, disappeared, Life::Disappeared);
+        send(cx, id, state, disappeared, Life::Disappeared);
         return;
     }
     let old = s.topmost;
@@ -1574,10 +1582,10 @@ fn layers_changed(cx: &mut Cx, id: ControlId, state: &mut dyn Any, mut disappear
         if let Some(s) = shell(cx.tree, id) {
             s.topmost = new;
         }
-        send(cx, state, old, Life::Disappeared);
-        send(cx, state, new, Life::Appeared);
+        send(cx, id, state, old, Life::Disappeared);
+        send(cx, id, state, new, Life::Appeared);
     }
-    send(cx, state, disappeared, Life::Disappeared);
+    send(cx, id, state, disappeared, Life::Disappeared);
 }
 
 /// A popup or modal starts to leave: OnDisappearing, once.
@@ -1585,7 +1593,7 @@ fn overlay_disappearing(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper
     let Some(s) = shell(cx.tree, id) else { return };
     let Some(o) = s.popups.iter_mut().chain(s.modals.iter_mut()).chain(s.leaving.iter_mut()).find(|o| o.wrapper == wrapper) else { return };
     if !std::mem::replace(&mut o.disappearing, true) {
-        send(cx, state, Some(wrapper), Life::Disappearing);
+        send(cx, id, state, Some(wrapper), Life::Disappearing);
     }
 }
 
@@ -1615,13 +1623,21 @@ fn pop_to_root(cx: &mut Cx, id: ControlId, state: &mut dyn Any, every_tab: bool)
 
 /// Removes every pushed page of a tab at once, top first, each as a pop without animation.
 fn clear_stack(cx: &mut Cx, id: ControlId, state: &mut dyn Any, tab: usize) {
+    // The covered pages leave held: only the last pop reports (C# PopTabToRootAsync).
+    let outer = shell(cx.tree, id).is_some_and(|s| s.hold_layers);
     while let Some(page) = shell(cx.tree, id).and_then(|s| s.stacks.get_mut(tab)?.as_mut()?.pages.pop()) {
+        if !outer && let Some(s) = shell(cx.tree, id) {
+            s.hold_layers = s.stacks.get(tab).and_then(|st| st.as_ref()).is_some_and(|st| !st.pages.is_empty());
+        }
         if let Some(slide) = page.slide {
             cx.stop_animation(slide);
         }
-        send(cx, state, Some(page.host), Life::Disappearing);
+        send(cx, id, state, Some(page.host), Life::Disappearing);
         layers_changed(cx, id, state, Some(page.host));
-        discard(cx, state, page.host);
+        discard(cx, id, state, page.host);
+    }
+    if !outer && let Some(s) = shell(cx.tree, id) {
+        s.hold_layers = false;
     }
     show_pages(cx.tree, id, tab);
 }
@@ -1826,11 +1842,11 @@ fn select_tab(cx: &mut Cx, id: ControlId, state: &mut dyn Any, index: usize) {
         }
     }
     let leaving = topmost_view(cx.tree, id);
-    send(cx, state, leaving, Life::Disappearing);
+    send(cx, id, state, leaving, Life::Disappearing);
     let Some(s) = shell(cx.tree, id) else { return };
     s.selected = to;
     let coming = topmost_view(cx.tree, id);
-    send(cx, state, coming, Life::Appearing);
+    send(cx, id, state, coming, Life::Appearing);
     let Some(s) = shell(cx.tree, id) else { return };
     let (animate, ms) = (s.p.animate_tabs, s.p.tabs_animation_speed);
     let (Some(old), Some(new)) = (s.stacks[from].as_ref().map(|st| st.layer), s.stacks[to].as_ref().map(|st| st.layer)) else {
@@ -1941,7 +1957,10 @@ fn open_popup(cx: &mut Cx, id: ControlId, state: &mut dyn Any, content: Detached
         }
     }));
     let wrapper = cx.add_child(layer, wrapper);
-    send(cx, state, Some(wrapper), Life::Appearing);
+    if let Some(s) = shell(cx.tree, id) {
+        s.slots.push((wrapper, content));
+    }
+    send(cx, id, state, Some(wrapper), Life::Appearing);
     let animation = o.animated.then(|| {
         cx.animate(wrapper, defaults().popups_animation_speed, easing::linear, move |v, cx| {
             if let Some(mut c) = cx.any_mut(wrapper) {
@@ -2043,7 +2062,7 @@ fn remove_overlay(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: Cont
     if !toast {
         layers_changed(cx, id, state, Some(wrapper));
     }
-    discard(cx, state, wrapper);
+    discard(cx, id, state, wrapper);
 }
 
 // ---------------------------------------------------------------- modals
@@ -2082,7 +2101,10 @@ fn push_modal(cx: &mut Cx, id: ControlId, state: &mut dyn Any, content: Detached
         }));
     }
     let wrapper = cx.add_child(layer, wrapper.children((dim, drawer)));
-    send(cx, state, Some(wrapper), Life::Appearing);
+    if let Some(s) = shell(cx.tree, id) {
+        s.slots.push((wrapper, drawer_id));
+    }
+    send(cx, id, state, Some(wrapper), Life::Appearing);
     // Opened on the next frame, once it knows its travel; until Navigated it stands for "opening".
     let animated = o.animated;
     let opener = cx.start_animator(drawer_id, ValueAnimator::new(0.0, 1.0, 0.0, easing::linear), move |_, cx| {
@@ -2212,6 +2234,11 @@ fn show_toast(cx: &mut Cx, id: ControlId, state: &mut dyn Any, content: Detached
         .internal()
         .children(SkiaLayer::new().internal().children(content));
     let toast = cx.add_child(layer, toast);
+    if let Some(slot) = cx.tree.children(toast).first().copied()
+        && let Some(s) = shell(cx.tree, id)
+    {
+        s.slots.push((toast, slot));
+    }
     // Up from its own height and in, once laid out: the first tick comes after the frame that measured it.
     let animation = cx.animate(toast, TOAST_IN_MS, easing::linear, move |v, cx| {
         let height = cx.base(toast).map_or(0.0, |b| b.rect.height() / b.scale.max(0.01));
@@ -2254,7 +2281,7 @@ fn close_toast(cx: &mut Cx, id: ControlId, toast: ControlId) {
 fn close_all_toasts(cx: &mut Cx, id: ControlId, state: &mut dyn Any) {
     let toasts: Vec<ControlId> = shell(cx.tree, id).map(|s| s.toasts.drain(..).map(|t| t.wrapper).collect()).unwrap_or_default();
     for toast in toasts {
-        discard(cx, state, toast);
+        discard(cx, id, state, toast);
     }
 }
 
@@ -2287,7 +2314,7 @@ fn finish(cx: &mut Cx, id: ControlId, state: &mut dyn Any, done: Done) {
             if found.is_some() {
                 layers_changed(cx, id, state, Some(host));
             }
-            discard(cx, state, host);
+            discard(cx, id, state, host);
             if let Some((tab, route, view)) = found {
                 show_pages(cx.tree, id, tab);
                 route_changed(cx, id, state);

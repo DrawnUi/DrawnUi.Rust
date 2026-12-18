@@ -131,3 +131,42 @@ fn popup_and_modal_appear_once_and_leave_in_order() {
     host.settle();
     assert_eq!(taken(&mut host), ["quick disappearing", "quick disappeared", "root appeared", "quick removed"]);
 }
+
+#[test]
+fn pop_tab_to_root_reports_only_the_last_pop() {
+    let mut host = host(false);
+    let id = host.ui.state.shell;
+    for r in ["a", "b"] {
+        host.ui.tree.cx().go_to(id, r, false);
+    }
+    host.settle();
+    taken(&mut host);
+    host.ui.tree.cx().pop_tab_to_root(id);
+    host.settle();
+    // "a" is passed through: never appeared; the root appears once.
+    assert_eq!(
+        taken(&mut host),
+        ["b disappearing", "b disappeared", "b removed", "a disappearing", "root appeared", "a disappeared", "a removed"]
+    );
+}
+
+#[test]
+fn only_the_pushed_view_gets_the_hooks() {
+    let ui = Ui::new(App::default(), |app| {
+        SkiaShell::new().assign(&mut app.shell).root(view("root")).route("a", |_: &mut App, _| {
+            // A control inside the page with its own hooks (as a nested shell's page would be).
+            view("a").children(view("nested"))
+        })
+    })
+    .font_bytes("Default", FONT);
+    let mut host = Headless::new(ui, 400, 300, 1.0);
+    host.settle();
+    let id = host.ui.state.shell;
+    host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
+    host.ui.tree.cx().go_back(id, false);
+    host.settle();
+    let log = taken(&mut host);
+    assert!(log.iter().all(|e| !e.starts_with("nested")), "{log:?}");
+    assert!(log.contains(&"a removed".to_owned()));
+}
