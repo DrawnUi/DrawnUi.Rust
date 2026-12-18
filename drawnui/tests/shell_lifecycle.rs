@@ -28,7 +28,10 @@ fn view(name: &'static str) -> Build<SkiaLayout> {
 
 fn host(tabs: bool) -> Host {
     let ui = Ui::new(App::default(), move |app| {
-        let shell = SkiaShell::new().assign(&mut app.shell);
+        let shell = SkiaShell::new()
+            .assign(&mut app.shell)
+            .animate_tabs(true)
+            .on_navigated(|_me, app: &mut App, _cx, e| app.log.push(format!("navigated {:?}", e.source)));
         let shell = if tabs { shell.tabs([("t1", "One"), ("t2", "Two")]) } else { shell.root(view("root")) };
         shell
             .route("t1", |_: &mut App, _| view("t1"))
@@ -42,8 +45,9 @@ fn host(tabs: bool) -> Host {
     host
 }
 
+/// The lifecycle steps (navigation events left out).
 fn taken(host: &mut Host) -> Vec<String> {
-    std::mem::take(&mut host.ui.state.log)
+    std::mem::take(&mut host.ui.state.log).into_iter().filter(|e| !e.starts_with("navigated")).collect()
 }
 
 #[test]
@@ -72,8 +76,11 @@ fn pop_to_root_reports_nothing_for_hidden_tabs_roots() {
     let id = host.ui.state.shell;
     assert_eq!(taken(&mut host), ["t1 appearing", "t1 appeared"]);
     host.ui.tree.cx().go_to(id, "a", false);
+    host.settle();
     host.ui.tree.cx().select_tab(id, 1);
+    host.settle();
     host.ui.tree.cx().go_to(id, "b", false);
+    host.settle();
     host.ui.tree.cx().select_tab(id, 0);
     host.settle();
     assert_eq!(
@@ -169,4 +176,46 @@ fn only_the_pushed_view_gets_the_hooks() {
     let log = taken(&mut host);
     assert!(log.iter().all(|e| !e.starts_with("nested")), "{log:?}");
     assert!(log.contains(&"a removed".to_owned()));
+}
+
+fn navigations(host: &mut Host) -> Vec<String> {
+    std::mem::take(&mut host.ui.state.log).into_iter().filter(|e| e.starts_with("navigated")).collect()
+}
+
+#[test]
+fn a_popup_reports_navigated_once_each_way() {
+    for animated in [false, true] {
+        let mut host = host(false);
+        let id = host.ui.state.shell;
+        taken(&mut host);
+        host.ui.tree.cx().open_popup(id, view("popup"), PopupOptions { animated, ..PopupOptions::default() });
+        host.settle();
+        assert_eq!(navigations(&mut host), ["navigated Push"], "animated {animated}");
+        host.ui.tree.cx().close_popup(id, animated);
+        host.settle();
+        assert_eq!(navigations(&mut host), ["navigated Pop"], "animated {animated}");
+        host.frame();
+        host.settle();
+        assert!(host.ui.state.log.is_empty(), "animated {animated}");
+    }
+}
+
+#[test]
+fn quick_tab_changes_end_on_the_last_tab() {
+    let mut host = host(true);
+    let id = host.ui.state.shell;
+    taken(&mut host);
+    host.ui.tree.cx().select_tab(id, 1);
+    host.frame();
+    host.ui.tree.cx().select_tab(id, 0);
+    host.frame();
+    host.ui.tree.cx().select_tab(id, 1);
+    host.settle();
+    let log = taken(&mut host);
+    // The last word on each tab: t2 appeared, t1 not appeared.
+    let last = |name: &str| log.iter().rev().find(|e| e.starts_with(name) && (e.ends_with(" appeared") || e.ends_with(" disappeared"))).cloned();
+    assert_eq!(last("t2").as_deref(), Some("t2 appeared"), "{log:?}");
+    assert_ne!(last("t1").as_deref(), Some("t1 appeared"), "{log:?}");
+    assert_eq!(host.ui.tree.find::<SkiaShell>(id).unwrap().selected_tab(), 1);
+    assert!(!host.ui.needs_frame(), "nothing hangs");
 }
