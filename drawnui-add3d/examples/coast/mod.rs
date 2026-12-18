@@ -927,58 +927,32 @@ fn animate(
         frame % 3 == 0
     })
 }
-// Steering uses total displacement from touch-down in DrawnUI points.
-// Returning toward center releases steering without applying opposite lock.
+// One finger holds steering until lift or a deliberate reversal. Track
+// displacement from the latest extreme, not from the initial press.
 struct RoadInput {
     zoom: Rc<Cell<f32>>,
     controls: drive::Controls,
-    extent: f32,
-    returning: bool,
+    anchor: f32,
     pinch: bool,
 }
 impl RoadInput {
     fn pan(&mut self, x: f32) {
-        let pan = &self.controls.pan;
-        if pan.get() == 0 && !self.returning {
-            if x.abs() >= 8. {
+        let direction = self.controls.pan.get();
+        let distance = x - self.anchor;
+        if direction == 0 {
+            if distance.abs() >= 8. {
                 self.controls.manual.set(true);
-                pan.set(if x < 0. { 1 } else { 2 });
-                self.extent = x;
+                self.controls.pan.set(if distance < 0. { 1 } else { 2 });
+                self.anchor = x;
             }
-            return;
-        }
-
-        // Ignore small finger jitter. A single move may cross center entirely.
-        let side = self.extent.signum();
-        let offset = x * side;
-        let change = offset - self.extent.abs();
-        if offset <= 0. && self.extent != 0. {
-            pan.set(if side < 0. { 2 } else { 1 });
-            self.extent = x;
-            self.returning = false;
-        } else if self.extent == 0. {
-            // A return landing exactly at center has already switched sides.
-            let forward = if pan.get() == 1 { -x } else { x };
+        } else {
+            let forward = if direction == 1 { -distance } else { distance };
             if forward > 0. {
-                self.extent = x;
+                self.anchor = x;
             } else if forward <= -4. {
-                pan.set(if x < 0. { 1 } else { 2 });
-                self.extent = x;
+                self.controls.pan.set(if direction == 1 { 2 } else { 1 });
+                self.anchor = x;
             }
-        } else if self.returning {
-            if change < 0. {
-                self.extent = x;
-            } else if change >= 4. {
-                pan.set(if x < 0. { 1 } else { 2 });
-                self.extent = x;
-                self.returning = false;
-            }
-        } else if change > 0. {
-            self.extent = x;
-        } else if change <= -4. {
-            pan.set(0);
-            self.extent = x;
-            self.returning = true;
         }
     }
 }
@@ -989,8 +963,7 @@ impl drawnui::Control for RoadInput {
             GestureKind::Wheel if !g.wheel_horizontal => g.wheel * 0.095,
             GestureKind::Down if g.is_primary() => {
                 self.pinch = g.touches > 1;
-                self.extent = 0.;
-                self.returning = false;
+                self.anchor = 0.;
                 self.controls.pan.set(0);
                 return Handled::Yes;
             }
@@ -1128,7 +1101,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::new().fill().children((
         scene(a.clone()).fill(),
         Build::new(RoadInput {
-            zoom: a.zoom.clone(), controls: a.controls.clone(), extent: 0., returning: false, pinch: false,
+            zoom: a.zoom.clone(), controls: a.controls.clone(), anchor: 0., pinch: false,
         }).fill(),
         SkiaLayout::new()
             .fill()
@@ -1335,24 +1308,11 @@ fn steering_drag_release_pinch_and_keyboard() {
     assert_eq!(c.pan.get(), 1);
     touch(Move, 352., 55.);
     assert_eq!(c.pan.get(), 1);
-    touch(Move, 364., 65.);
-    assert_eq!(c.pan.get(), 0);
-    touch(Move, 399., 70.);
-    assert_eq!(c.pan.get(), 0);
-    touch(Move, 400., 75.);
+    touch(Move, 354., 65.);
     assert_eq!(c.pan.get(), 2);
-    touch(Move, 401., 80.);
-    assert_eq!(c.pan.get(), 2);
-    touch(Move, 450., 90.);
-    touch(Move, 433., 100.);
-    assert_eq!(c.pan.get(), 0);
-    touch(Move, 420., 110.);
-    assert_eq!(c.pan.get(), 0);
-    touch(Move, 430., 120.);
-    assert_eq!(c.pan.get(), 2);
-    touch(Move, 396., 130.);
+    touch(Move, 350., 75.);
     assert_eq!(c.pan.get(), 1);
-    touch(Up, 396., 140.);
+    touch(Up, 350., 80.);
     assert_eq!(c.pan.get(), 0);
     c.manual.set(false);
     host.pinch((500., 300.), 80., 160., 200., 12);
@@ -1433,10 +1393,10 @@ fn pedals_and_steering_work_in_either_order() {
     h.frame_after(50.);
     assert!(c.gas_held() && c.manual.get());
     assert_eq!(c.pan.get(), 1);
-    h.ui.pointer_finger(2, Move, 480., 180., 55.);
+    h.ui.pointer_finger(2, Move, 434., 180., 55.);
     h.frame_after(10.);
     assert!(c.gas_held());
-    assert_eq!(c.pan.get(), 0);
+    assert_eq!(c.pan.get(), 2);
     h.ui.pointer_touch(Up, x, y, 60.);
     h.ui.pointer_finger(2, Move, 505., 180., 70.);
     h.frame_after(30.);
