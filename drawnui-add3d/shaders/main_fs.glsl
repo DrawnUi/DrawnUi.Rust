@@ -19,6 +19,8 @@ uniform sampler2D u_normal_map;
 uniform float u_normal_scale;
 uniform sampler2D u_mr_map;
 uniform float u_metal;
+// glTF KHR_materials_clearcoat: a clear lacquer over the surface, its strength (0 = none) and roughness.
+uniform vec2 u_clearcoat;
 uniform vec3 u_emissive;
 uniform sampler2D u_emissive_map;
 uniform sampler2D u_occlusion_map;
@@ -113,18 +115,16 @@ vec3 dui_env_diffuse(vec3 n) {
 // blurred as it is rough, weighted by Karis' analytic environment BRDF (UE4 mobile), the light
 // bounced more than once inside rough metal (Fdez-Aguera 2019), and the diffuse light under what
 // the surface mirrors.
-vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
+// Karis' analytic environment BRDF (scale, bias of f0) for a surface of `rough` seen from `v`.
+vec2 dui_env_ab(vec3 n, vec3 v, float rough) {
     vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + k.zw;
-    vec3 f0 = mix(vec3(0.04), albedo, metal);
-    vec3 single = f0 * ab.x + ab.y;
-    float ems = 1.0 - (ab.x + ab.y);
-    vec3 favg = f0 + (1.0 - f0) * 0.047619;
-    vec3 multi = single * favg / (1.0 - ems * favg) * ems;
-    vec3 diffuse = dui_env_diffuse(n);
-    // What it mirrors, blurred with GGX for its roughness when the panorama was read (env.rs):
-    // the levels down to 64 wide at three.js' roughness for their size, then the bands.
+    return vec2(-1.04, 1.04) * a004 + k.zw;
+}
+// What a surface of `rough` mirrors along the reflected ray, blurred with GGX for its roughness when
+// the panorama was read (env.rs): the levels down to 64 wide at three.js' roughness for their size,
+// then the bands.
+vec3 dui_env_mirror(vec3 n, vec3 v, float rough) {
     vec2 uv = dui_env_uv(dui_env_dir(reflect(-v, n)));
     vec3 mirrored;
     if (rough <= 0.21552) {
@@ -137,7 +137,17 @@ vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
         vec3 hi = textureLod(u_env_rough, vec2(uv.x, (b * 32.0 + 32.0 + y) / 224.0), 0.0).rgb;
         mirrored = mix(lo, hi, t - b);
     }
-    mirrored *= u_env_look.x;
+    return mirrored * u_env_look.x;
+}
+vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
+    vec2 ab = dui_env_ab(n, v, rough);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    vec3 favg = f0 + (1.0 - f0) * 0.047619;
+    vec3 multi = single * favg / (1.0 - ems * favg) * ems;
+    vec3 diffuse = dui_env_diffuse(n);
+    vec3 mirrored = dui_env_mirror(n, v, rough);
     vec3 all_ = single + multi;
     return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
 }
@@ -198,6 +208,8 @@ void dui_surface() {
     }
     vec3 n = normalize(v_nrm);
     if (!gl_FrontFacing) n = -n;
+    // The lacquer lies on the surface as built: the normal maps and the normal slot stay under it.
+    vec3 dui_coat_n = n;
     float rough = u_rough;
     float metal = u_metal;
     float ao = 1.0;
@@ -260,6 +272,27 @@ void dui_surface() {
         lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
     }
 #endif
+    if (u_clearcoat.x > 0.0 && !dui_unlit && u_look == 0) {
+        // The lacquer (glTF KHR_materials_clearcoat, as three.js' MeshPhysicalMaterial): it mirrors
+        // as glass does (4% head-on), and the surface under it gets what the lacquer lets through.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        float cr = clamp(u_clearcoat.y, 0.0, 1.0);
+        float nv = clamp(dot(dui_coat_n, v), 0.0, 1.0);
+        float fc = u_clearcoat.x * (0.04 + 0.96 * pow(1.0 - nv, 5.0));
+        vec3 coat;
+        if (u_env_on != 0) {
+            vec2 ab = dui_env_ab(dui_coat_n, v, cr);
+            coat = dui_env_mirror(dui_coat_n, v, cr) * (0.04 * ab.x + ab.y) * ao;
+        } else {
+            // ponytail: the neutral sky of the plain path, also under app lights; their own sky when a demo needs it.
+            vec3 r = reflect(-v, dui_coat_n);
+            coat = dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), nv, vec3(1.0), 0.0, cr) * ao;
+            float g = 1.0 - cr;
+            float key = max(dot(dui_coat_n, u_light), 0.0);
+            if (g > 0.01 && key > 0.0) coat += vec3(0.55 * g * g * key * pow(max(dot(dui_coat_n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, g * g)));
+        }
+        lit = lit * (1.0 - fc) + coat * u_clearcoat.x;
+    }
     lit = u_hdr != 0 ? lit + glow : dui_tone(lit + glow);
     if (u_fog != 0 && u_eye.w > 0.5) {
         // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).

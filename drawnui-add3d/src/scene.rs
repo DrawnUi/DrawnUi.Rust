@@ -26,6 +26,8 @@ pub(super) struct MaterialOverride {
     pub(super) hidden: bool,
     pub(super) image: Option<Texture3D>,
     pub(super) roughness: Option<f32>,
+    /// `set_material_clearcoat`: the lacquer's strength and roughness.
+    pub(super) clearcoat: Option<[f32; 2]>,
     /// SkSL slots of this material, over the control's (`set_material_glow_shader`, ...).
     pub(super) shaders: super::shaders::Slots,
     /// Only these slots, never the control's (snow and rain keep their own look).
@@ -270,12 +272,22 @@ pub(super) struct Maps {
     /// glTF KHR_materials_unlit: the base color as it is (light already in it, as a photoscan's),
     /// no light, shadow or glow; tone and fog still apply. Drawn as map bit 16.
     pub(super) unlit: bool,
+    /// glTF KHR_materials_clearcoat: a clear lacquer over the surface, its strength (0 = none) and
+    /// roughness.
+    pub(super) clearcoat: [f32; 2],
 }
 
 impl Default for Maps {
     fn default() -> Self {
-        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false }
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false, clearcoat: [0.0; 2] }
     }
+}
+
+/// glTF KHR_materials_clearcoat: strength and roughness (textures are not read).
+fn clearcoat(m: &gltf::Material) -> [f32; 2] {
+    let Some(c) = m.extension_value("KHR_materials_clearcoat") else { return [0.0; 2] };
+    let f = |key: &str| c.get(key).and_then(|v| v.as_f64()).map_or(0.0, |v| (v as f32).clamp(0.0, 1.0));
+    [f("clearcoatFactor"), f("clearcoatRoughnessFactor")]
 }
 
 pub(super) struct Skin {
@@ -449,6 +461,7 @@ impl Scene {
                         emissive_map: m.emissive_texture().map(|t| t.texture().source().index()),
                         occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
                         unlit: m.unlit(),
+                        clearcoat: clearcoat(&m),
                     },
                 }
             })
@@ -900,6 +913,14 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_clearcoat_material_keeps_its_lacquer() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_clearcoat"],"materials":[{"extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.8,"clearcoatRoughnessFactor":0.1}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.clearcoat, [0.8, 0.1]);
+        assert_eq!(scene.materials[1].maps.clearcoat, [0.0, 0.0]);
+    }
+
     #[test]
     fn an_unlit_material_keeps_its_color_as_it_is() {
         let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_unlit"],"materials":[{"extensions":{"KHR_materials_unlit":{}}},{}]}"#;

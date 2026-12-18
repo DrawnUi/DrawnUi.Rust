@@ -1077,6 +1077,7 @@ mod gl {
         rough: u32,
         image: usize,
         /// A slot's `iMaterialImage` is made from the color: there the color is shared too.
+        coat: [u32; 2],
         color: [u32; 4],
         skin: Option<usize>,
         lights: usize,
@@ -1150,6 +1151,7 @@ mod gl {
                         rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
                         image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
                         color: if program.is_some() { surface_color(material, changed).map(f32::to_bits) } else { [0; 4] },
+                        coat: changed.and_then(|c| c.clearcoat).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
                         skin: node.skin,
                         lights: lights(item, i, m, pi),
                         mouse: item.mouse.map(f32::to_bits),
@@ -2327,6 +2329,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         emissive: i32,
         emissive_map: i32,
         occlusion_map: i32,
+        clearcoat: i32,
         occlusion_strength: i32,
     }
 
@@ -2690,6 +2693,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 occlusion_strength: loc("u_occlusion_strength"),
             }
         }
+                clearcoat: loc("u_clearcoat"),
     }
 
     /// The program with these SkSL slots, compiled and linked now; `Err` = the GL's log.
@@ -4094,6 +4098,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     glUniform1i(u.maps, values.0);
                                     glUniform1f(u.normal_scale, values.1);
                                     glUniform1f(u.metal, values.2);
+                                let coat = changed.and_then(|c| c.clearcoat).unwrap_or(maps.clearcoat);
+                                if u.clearcoat >= 0 && seen.clearcoat != Some(coat) { seen.clearcoat = Some(coat); glUniform2f(u.clearcoat, coat[0], coat[1]); }
                                     glUniform3fv(u.emissive, 1, values.3.as_ptr());
                                     glUniform1f(u.occlusion_strength, values.4);
                                     glUniform1i(u.textured, values.5);
@@ -4809,6 +4815,7 @@ struct Seen {
     material: Option<i32>,
     image_size: Option<(f32, f32)>,
     own: Option<u32>,
+    clearcoat: Option<[f32; 2]>,
     maps_bound: [Option<u32>; 4],
     values: Option<(i32, f32, f32, [f32; 3], f32, i32)>,
     tex0: Option<u32>,

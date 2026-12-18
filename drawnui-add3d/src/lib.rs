@@ -2278,6 +2278,12 @@ pub trait Model3DSet {
     /// (0.4 for leather); `None` = the file's. False when there is no such material.
     fn set_material_roughness(&mut self, name: &str, roughness: Option<f32>) -> bool;
 
+    /// A clear lacquer over a material (glTF KHR_materials_clearcoat): `Some((strength, roughness))`,
+    /// strength 0 to 1 (1 = a full coat that mirrors as glass, 4% head-on, more at grazing angles),
+    /// roughness 0 (mirror) to 1; the coat sits over the color, metal and maps. `None` = the file's.
+    /// Lit look only. False when there is no such material.
+    fn set_material_clearcoat(&mut self, name: &str, coat: Option<(f32, f32)>) -> bool;
+
     /// Puts an image on a material (a skin, a label, a photo, a pattern), in place of the file's
     /// own; `None` = the file's again. The image is multiplied by the material's color: a white
     /// material (or `set_material_color(name, Some(Color::WHITE))`) shows it as it is. False when
@@ -2549,6 +2555,14 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].roughness = roughness.map(|r| r.clamp(0.0, 1.0));
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_clearcoat(&mut self, name: &str, coat: Option<(f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].clearcoat = coat.map(|(s, r)| [s.clamp(0.0, 1.0), r.clamp(0.0, 1.0)]);
         redraw(self, Dirty::DRAW);
         true
     }
