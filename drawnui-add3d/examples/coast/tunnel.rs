@@ -350,11 +350,33 @@ pub(super) fn contact_shadows(w: &mut World3D) -> [NodeId; GRID] {
     })
 }
 
-pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID]) {
+// Depth-tested bounds for integrating both cones in one instanced draw.
+pub(super) fn shafts(w: &mut World3D) -> [NodeId; GRID] {
+    let mesh = w.mesh(Mesh3D::cuboid(1., 1., 1.));
+    let mat = w.material(Material3D {
+        blend: Blend::Additive,
+        depth_write: false,
+        shading: Shading::Unlit,
+        fragment: Some(include_str!("shaft.frag")),
+        ..Default::default()
+    });
+    std::array::from_fn(|_| {
+        let id = w.add(None, mesh, mat, Mat4::IDENTITY);
+        w.node(id).casts_shadow = false;
+        id
+    })
+}
+
+pub(super) fn headlights(
+    w: &mut World3D,
+    poses: &[(Vec3, Vec3); GRID],
+    shafts: &[NodeId; GRID],
+) {
     let mut columns = [Vec4::ZERO; GRID];
     let mut ranges = [0.; GRID];
     let mut count = 0;
-    for &(center, forward) in poses {
+    for (&(center, forward), &id) in poses.iter().zip(shafts) {
+        w.node(id).visible = false;
         if center.distance_squared(w.camera.eye) > 150. * 150. {
             continue;
         }
@@ -367,6 +389,21 @@ pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID]) {
             if ahead > 1. && ahead < range && delta.dot(right).abs() < 1.6 {
                 range = ahead;
             }
+        }
+        let shaft = w.node(id);
+        if shaft.tint.w > 0. {
+            let length = (range - 2.1).clamp(0., 11.);
+            shaft.visible = length > 0.3;
+            let right = forward.cross(Vec3::Y);
+            let start = center + forward * 2.04;
+            shaft.local = Mat4::from_cols(
+                (right * (1.8 + length * 0.55)).extend(0.),
+                Vec3::Y.extend(0.),
+                (-forward * length).extend(0.),
+                (start + forward * (length * 0.5) + Vec3::Y * 0.5).extend(1.),
+            );
+            shaft.data = Vec4::new(start.x, start.z, forward.x, forward.z);
+            shaft.tint.x = length;
         }
         columns[count] = Vec4::new(origin.x, origin.z, forward.x, forward.z);
         ranges[count] = range;

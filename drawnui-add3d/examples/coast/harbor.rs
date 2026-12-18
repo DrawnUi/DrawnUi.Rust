@@ -198,7 +198,10 @@ impl Harbor {
             add(cube, v(0., 6.1, 2.), v(0.13, 2.91, 0.15), white);
             add(cube, v(0., 6.31, 2.), v(1.87, 0.14, 0.24), white);
             add(cube, v(0., 6.04, 3.8), v(0.053, 2.22, 0.053), navy);
-            add(cube, v(0., 6.84, 4.31), v(0.069, 0.55, 1.04), 0x70cbff);
+            for y in [6.665, 7.015] {
+                add(cube, v(0., y, 4.31), v(0.069, 0.20, 1.04), 0xffffff);
+            }
+            add(cube, v(0., 6.84, 4.31), v(0.069, 0.15, 1.04), 0xed1022);
             let bulb = colored(
                 w,
                 Some(id),

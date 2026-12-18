@@ -464,6 +464,7 @@ fn animate(
     let harbor = harbor::Harbor::new(&mut w);
     let embers = sparks::Sparks::nodes(&mut w);
     let contacts = tunnel::contact_shadows(&mut w);
+    let shafts = tunnel::shafts(&mut w);
     let mut last_speed = [None::<f32>; GRID];
     let mut braking_time = [0f32; GRID];
     let mut was_manual = false;
@@ -627,6 +628,7 @@ fn animate(
             poses[i] = (here, Quat::from_rotation_y(yaw) * Vec3::NEG_Z);
             // Use road pose before suspension and engine motion.
             let opacity = tunnel::enclosure(z);
+            w.node(shafts[i]).tint.w = opacity;
             let shadows = w.shadow.is_some();
             let contact = w.node(contacts[i]);
             contact.visible = shadows && opacity > 0.;
@@ -680,7 +682,7 @@ fn animate(
                 });
             }
         }
-        tunnel::headlights(w, &poses);
+        tunnel::headlights(w, &poses, &shafts);
         if frame == 35
             && let Some(p) = path.as_ref()
         {

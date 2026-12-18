@@ -144,7 +144,7 @@ void main(){
 #ifdef LOCAL_HEADLIGHTS
     if(hasLightField && field.a<.999 && P.y<1.65){
         float light=beamLight(P,n)*(1.-field.a);
-        vec3 roadLift=vec3(.095,.12,.14)*smoothstep(.78,.97,n.y)*(1.-smoothstep(.08,.22,P.y));
+        vec3 roadLift=vec3(.075,.095,.115)*smoothstep(.78,.97,n.y);
         rgb+=vec3(.83,.93,1.)*light*(diffuse.rgb*.84+vec3(.022)+roadLift);
     }
 #endif
