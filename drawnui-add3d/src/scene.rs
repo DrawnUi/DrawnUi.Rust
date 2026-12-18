@@ -28,6 +28,10 @@ pub(super) struct MaterialOverride {
     pub(super) roughness: Option<f32>,
     /// `set_material_clearcoat`: the lacquer's strength and roughness.
     pub(super) clearcoat: Option<[f32; 2]>,
+    /// `set_material_anisotropy`: strength and the direction's turn in radians.
+    pub(super) anisotropy: Option<[f32; 2]>,
+    /// `set_material_transmission`: amount, index of refraction, thickness.
+    pub(super) transmission: Option<[f32; 3]>,
     /// SkSL slots of this material, over the control's (`set_material_glow_shader`, ...).
     pub(super) shaders: super::shaders::Slots,
     /// Only these slots, never the control's (snow and rain keep their own look).
@@ -275,12 +279,37 @@ pub(super) struct Maps {
     /// glTF KHR_materials_clearcoat: a clear lacquer over the surface, its strength (0 = none) and
     /// roughness.
     pub(super) clearcoat: [f32; 2],
+    /// glTF KHR_materials_anisotropy: its strength (0 = none) and the direction's turn from the
+    /// tangent, in radians.
+    pub(super) anisotropy: [f32; 2],
+    /// glTF KHR_materials_transmission, KHR_materials_ior and KHR_materials_volume: how much
+    /// light goes through (0 = none), the index of refraction, the thickness in scene units.
+    pub(super) transmission: [f32; 3],
 }
 
 impl Default for Maps {
     fn default() -> Self {
-        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false, clearcoat: [0.0; 2] }
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false, clearcoat: [0.0; 2], anisotropy: [0.0; 2], transmission: [0.0, 1.5, 0.0] }
     }
+}
+
+/// glTF KHR_materials_transmission, ior and volume: amount, index of refraction (1.5 by default)
+/// and thickness (0 by default: no bend). Their textures are not read.
+fn transmission(m: &gltf::Material) -> [f32; 3] {
+    let num = |ext: &str, key: &str| m.extension_value(ext).and_then(|e| e.get(key)).and_then(|v| v.as_f64()).map(|v| v as f32);
+    [
+        num("KHR_materials_transmission", "transmissionFactor").unwrap_or(0.0).clamp(0.0, 1.0),
+        num("KHR_materials_ior", "ior").unwrap_or(1.5).max(1.0),
+        num("KHR_materials_volume", "thicknessFactor").unwrap_or(0.0).max(0.0),
+    ]
+}
+
+/// glTF KHR_materials_anisotropy: strength and rotation in radians (the direction texture is not
+/// read).
+fn anisotropy(m: &gltf::Material) -> [f32; 2] {
+    let Some(a) = m.extension_value("KHR_materials_anisotropy") else { return [0.0; 2] };
+    let f = |key: &str| a.get(key).and_then(|v| v.as_f64()).map_or(0.0, |v| v as f32);
+    [f("anisotropyStrength").clamp(0.0, 1.0), f("anisotropyRotation")]
 }
 
 /// glTF KHR_materials_clearcoat: strength and roughness (textures are not read).
@@ -450,7 +479,8 @@ impl Scene {
                     roughness: pbr.roughness_factor(),
                     texture: pbr.base_color_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
-                    blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
+                    // Seen-through surfaces draw with the blended ones, over what is behind them.
+                    blend: m.alpha_mode() == gltf::material::AlphaMode::Blend || transmission(&m)[0] > 0.0,
                     mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask).then(|| m.alpha_cutoff().unwrap_or(0.5)),
                     texture_alpha: pbr.base_color_texture().and_then(|t| images.get(t.texture().source().index())).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
                     maps: Maps {
@@ -462,6 +492,8 @@ impl Scene {
                         occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
                         unlit: m.unlit(),
                         clearcoat: clearcoat(&m),
+                        anisotropy: anisotropy(&m),
+                        transmission: transmission(&m),
                     },
                 }
             })
@@ -919,6 +951,23 @@ mod tests {
         let scene = super::Scene::load(json).expect("loads");
         assert_eq!(scene.materials[0].maps.clearcoat, [0.8, 0.1]);
         assert_eq!(scene.materials[1].maps.clearcoat, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_brushed_material_keeps_its_direction() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_anisotropy"],"materials":[{"extensions":{"KHR_materials_anisotropy":{"anisotropyStrength":0.6,"anisotropyRotation":1.5}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.anisotropy, [0.6, 1.5]);
+        assert_eq!(scene.materials[1].maps.anisotropy, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_glass_material_draws_with_the_blended_ones() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_transmission","KHR_materials_ior","KHR_materials_volume"],"materials":[{"extensions":{"KHR_materials_transmission":{"transmissionFactor":1.0},"KHR_materials_ior":{"ior":1.77},"KHR_materials_volume":{"thicknessFactor":0.002}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.transmission, [1.0, 1.77, 0.002]);
+        assert!(scene.materials[0].blend && !scene.materials[1].blend);
+        assert_eq!(scene.materials[1].maps.transmission, [0.0, 1.5, 0.0]);
     }
 
     #[test]

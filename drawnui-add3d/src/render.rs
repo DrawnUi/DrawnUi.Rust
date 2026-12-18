@@ -1075,9 +1075,11 @@ mod gl {
         program: usize,
         cut: u32,
         rough: u32,
+        coat: [u32; 2],
+        aniso: [u32; 2],
+        trans: [u32; 3],
         image: usize,
         /// A slot's `iMaterialImage` is made from the color: there the color is shared too.
-        coat: [u32; 2],
         color: [u32; 4],
         skin: Option<usize>,
         lights: usize,
@@ -1135,7 +1137,7 @@ mod gl {
                     let changed = p.material.and_then(|i| item.materials.get(i));
                     let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
                     let program = if node.skin.is_some() && !p.joints.is_empty() { skinned } else { plain };
-                    let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
+                    let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                     if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                         continue;
                     }
@@ -1149,9 +1151,11 @@ mod gl {
                         program: program.map_or(0, |p| p as *const SlotProgram as usize),
                         cut: cut.to_bits(),
                         rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
+                        coat: changed.and_then(|c| c.clearcoat).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
+                        aniso: changed.and_then(|c| c.anisotropy).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
+                        trans: changed.and_then(|c| c.transmission).map_or([u32::MAX; 3], |c| c.map(f32::to_bits)),
                         image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
                         color: if program.is_some() { surface_color(material, changed).map(f32::to_bits) } else { [0; 4] },
-                        coat: changed.and_then(|c| c.clearcoat).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
                         skin: node.skin,
                         lights: lights(item, i, m, pi),
                         mouse: item.mouse.map(f32::to_bits),
@@ -2326,10 +2330,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         normal_scale: i32,
         mr_map: i32,
         metal: i32,
+        clearcoat: i32,
+        anisotropy: i32,
+        transmission: i32,
+        transmit_map: i32,
+        transmit_vp: i32,
         emissive: i32,
         emissive_map: i32,
         occlusion_map: i32,
-        clearcoat: i32,
         occlusion_strength: i32,
     }
 
@@ -2457,6 +2465,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 
     /// The GL objects of one context: the program and the models uploaded to it.
     struct Context {
+        /// The copy of the frame behind seen-through surfaces (`copy_behind`): texture, framebuffer,
+        /// size, half float. Made with the context, gone with it.
+        behind: std::cell::Cell<(u32, u32, i32, i32, bool)>,
         epoch: u32,
         program: u32,
         uniforms: Uniforms,
@@ -2687,13 +2698,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 normal_scale: loc("u_normal_scale"),
                 mr_map: loc("u_mr_map"),
                 metal: loc("u_metal"),
+                clearcoat: loc("u_clearcoat"),
+                anisotropy: loc("u_anisotropy"),
+                transmission: loc("u_transmission"),
+                transmit_map: loc("u_transmit_map"),
+                transmit_vp: loc("u_transmit_vp"),
                 emissive: loc("u_emissive"),
                 emissive_map: loc("u_emissive_map"),
                 occlusion_map: loc("u_occlusion_map"),
                 occlusion_strength: loc("u_occlusion_strength"),
             }
         }
-                clearcoat: loc("u_clearcoat"),
     }
 
     /// The program with these SkSL slots, compiled and linked now; `Err` = the GL's log.
@@ -3341,7 +3356,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)) }
+            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
         })
     }
 
@@ -3535,6 +3550,45 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, if on { target.depth } else { 0 });
         }
         target.depth_for = want;
+    }
+
+    /// The unit the frame behind seen-through surfaces is read from (`u_transmit_map`).
+    // ponytail: a fixed unit below the maps; slot programs with five or more images would share it.
+    const TRANSMIT_UNIT: u32 = 7;
+
+    /// Copies the frame drawn so far (`frame`, resolved from its samples) into the texture
+    /// seen-through surfaces read, with its mipmaps for rough glass, and binds it on `TRANSMIT_UNIT`.
+    /// The frame stays bound for drawing.
+    unsafe fn copy_behind(b: &std::cell::Cell<(u32, u32, i32, i32, bool)>, frame: u32, size: (i32, i32), half: bool) {
+        {
+            let (mut tex, mut fbo, w, h, f) = b.get();
+            // SAFETY: GL calls on the context the scene draws with.
+            unsafe {
+                glActiveTexture(TEXTURE0 + TRANSMIT_UNIT);
+                if tex == 0 {
+                    glGenTextures(1, &mut tex);
+                    glGenFramebuffers(1, &mut fbo);
+                }
+                glBindTexture(TEXTURE_2D, tex);
+                if (w, h, f) != (size.0, size.1, half) {
+                    let (internal, kind) = if half { (RGBA16F, HALF_FLOAT) } else { (RGBA8, UNSIGNED_BYTE) };
+                    glTexImage2D(TEXTURE_2D, 0, internal as i32, size.0, size.1, 0, RGBA, kind, std::ptr::null());
+                    // MIN_FILTER linear between mipmaps, MAG_FILTER linear, clamped.
+                    for (name, value) in [(0x2801, 0x2703), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)] {
+                        glTexParameteri(TEXTURE_2D, name, value);
+                    }
+                    glBindFramebuffer(DRAW_FRAMEBUFFER, fbo);
+                    glFramebufferTexture2D(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, tex, 0);
+                    b.set((tex, fbo, size.0, size.1, half));
+                }
+                glBindFramebuffer(READ_FRAMEBUFFER, frame);
+                glBindFramebuffer(DRAW_FRAMEBUFFER, fbo);
+                glBlitFramebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, COLOR_BUFFER_BIT, NEAREST);
+                glBindFramebuffer(FRAMEBUFFER, frame);
+                glGenerateMipmap(TEXTURE_2D);
+                glActiveTexture(TEXTURE0);
+            }
+        }
     }
 
     /// The multisampled frame to draw into with `asked` samples (made, resized or re-made at
@@ -3864,6 +3918,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     primed.push(id);
                     glUniform1i(u.joint_rows, JOINT_UNIT as i32);
                     glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
+                    if u.transmit_map >= 0 {
+                        glUniform1i(u.transmit_map, TRANSMIT_UNIT as i32);
+                        glUniformMatrix4fv(u.transmit_vp, 1, 0, vp.to_cols_array().as_ptr());
+                    }
                     glUniform3fv(u.light, 1, light.to_array().as_ptr());
                     glUniform4fv(u.eye, 1, super::eye(if mirror.is_some() { vp } else { view_proj }).to_array().as_ptr());
                     glUniform4fv(u.mirror, 1, mirror.map_or([0.0; 4], |m| m.plane).as_ptr());
@@ -3901,6 +3959,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                 };
                 let mut joints = vec![0f32; max_joints() * 16];
+                // The frame behind seen-through surfaces is copied once, at the first of them.
+                let mut behind_copied = false;
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
                 let passes: &[(bool, bool)] = if pick == 3 {
                     // A shadow map: what blocks the light, opaque surfaces only.
@@ -3962,7 +4022,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 let changed = p.material.and_then(|i| item.materials.get(i));
                                 let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
                                 let program = if skin.is_some() && !p.joints.is_empty() { skinned } else { plain };
-                                let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend);
+                                let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                                 if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                                     continue;
                                 }
@@ -4092,14 +4152,24 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 } else {
                                     0
                                 };
+                                let coat = changed.and_then(|c| c.clearcoat).unwrap_or(maps.clearcoat);
+                                if u.clearcoat >= 0 && seen.clearcoat != Some(coat) { seen.clearcoat = Some(coat); glUniform2f(u.clearcoat, coat[0], coat[1]); }
+                                let mut trans = changed.and_then(|c| c.transmission).unwrap_or(maps.transmission);
+                                // The mirror floor's pass and picks draw glass as clear as its alpha says.
+                                if mirror.is_some() || pick != 0 || !pass_blend { trans[0] = 0.0; }
+                                if trans[0] > 0.0 && !behind_copied {
+                                    behind_copied = true;
+                                    copy_behind(&context.behind, frame, (size.width, size.height), post.is_some());
+                                }
+                                if u.transmission >= 0 && seen.transmission != Some(trans) { seen.transmission = Some(trans); glUniform3fv(u.transmission, 1, trans.as_ptr()); }
+                                let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(maps.anisotropy);
+                                if u.anisotropy >= 0 && seen.anisotropy != Some(aniso) { seen.anisotropy = Some(aniso); glUniform3fv(u.anisotropy, 1, [aniso[0], aniso[1].cos(), aniso[1].sin()].as_ptr()); }
                                 let values = (on, maps.normal.map_or(1.0, |n| n.1), maps.metallic, maps.emissive, maps.occlusion.map_or(1.0, |o| o.1), texture.is_some() as i32);
                                 if seen.values != Some(values) {
                                     seen.values = Some(values);
                                     glUniform1i(u.maps, values.0);
                                     glUniform1f(u.normal_scale, values.1);
                                     glUniform1f(u.metal, values.2);
-                                let coat = changed.and_then(|c| c.clearcoat).unwrap_or(maps.clearcoat);
-                                if u.clearcoat >= 0 && seen.clearcoat != Some(coat) { seen.clearcoat = Some(coat); glUniform2f(u.clearcoat, coat[0], coat[1]); }
                                     glUniform3fv(u.emissive, 1, values.3.as_ptr());
                                     glUniform1f(u.occlusion_strength, values.4);
                                     glUniform1i(u.textured, values.5);
@@ -4809,13 +4879,15 @@ mod vk_tests {
 #[derive(Default)]
 struct Seen {
     rough: Option<f32>,
+    clearcoat: Option<[f32; 2]>,
+    anisotropy: Option<[f32; 2]>,
+    transmission: Option<[f32; 3]>,
     cut: Option<f32>,
     cull: Option<bool>,
     color: Option<[f32; 4]>,
     material: Option<i32>,
     image_size: Option<(f32, f32)>,
     own: Option<u32>,
-    clearcoat: Option<[f32; 2]>,
     maps_bound: [Option<u32>; 4],
     values: Option<(i32, f32, f32, [f32; 3], f32, i32)>,
     tex0: Option<u32>,

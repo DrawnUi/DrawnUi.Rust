@@ -1919,6 +1919,7 @@ struct InstanceKey {
     cut: u32,
     rough: u32,
     coat: [u32; 2],
+    aniso: [u32; 2],
     image: usize,
     color: [u32; 4],
     mouse: [u32; 4],
@@ -2471,7 +2472,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let key = &keys[(skin.is_some() && !prim.joints.is_empty()) as usize];
                         // A cutting program that did not compile: the surface draws uncut.
                         let Some(program) = program_of(key).or_else(|| program_of(&key.cut(false))) else { continue };
-                        let blend = material.is_some_and(|m| m.blend) || program.blend;
+                        let blend = material.is_some_and(|m| m.blend) || program.blend || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
                         }
@@ -2519,6 +2520,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             cut: cut.to_bits(),
                             rough: changed.and_then(|c| c.roughness).map_or(u32::MAX, f32::to_bits),
                             coat: changed.and_then(|c| c.clearcoat).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
+                            aniso: changed.and_then(|c| c.anisotropy).map_or([u32::MAX; 2], |c| c.map(f32::to_bits)),
                             image: changed.and_then(|c| c.image.as_ref()).map_or(0, |image| Rc::as_ptr(&image.0) as usize),
                             // A slot's `iMaterialImage` is made from the color: there it is shared too.
                             color: if key.is_empty() { [0; 4] } else { color.map(f32::to_bits) },
@@ -2575,6 +2577,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         set("u_normal_scale", &[maps.normal.map_or(1.0, |n| n.1)]);
                         set("u_metal", &[maps.metallic]);
                         set("u_clearcoat", &changed.and_then(|c| c.clearcoat).unwrap_or(maps.clearcoat));
+                        let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(maps.anisotropy);
+                        set("u_anisotropy", &[aniso[0], aniso[1].cos(), aniso[1].sin()]);
                         set("u_emissive", &maps.emissive);
                         set("u_occlusion_strength", &[maps.occlusion.map_or(1.0, |o| o.1)]);
                         set("u_textured", &[texture.is_some() as i32 as f32]);

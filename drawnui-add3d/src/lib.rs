@@ -2284,6 +2284,21 @@ pub trait Model3DSet {
     /// Lit look only. False when there is no such material.
     fn set_material_clearcoat(&mut self, name: &str, coat: Option<(f32, f32)>) -> bool;
 
+    /// Brushed metal (glTF KHR_materials_anisotropy): `Some((strength, rotation))`, strength 0 to 1
+    /// (1 = highlights and reflections drawn out across the brushing), rotation in radians from the
+    /// model's tangents. Models without tangents brush along the texture's u, and surfaces with no
+    /// texture coordinates around the up axis (a turned case's rings). `None` = the file's.
+    /// Lit look only. False when there is no such material.
+    fn set_material_anisotropy(&mut self, name: &str, anisotropy: Option<(f32, f32)>) -> bool;
+
+    /// Glass and other clear materials (glTF KHR_materials_transmission, ior, volume):
+    /// `Some((amount, ior, thickness))`, amount 0 to 1 (1 = clear, tinted by the material's color),
+    /// ior 1.5 for glass and 1.77 for sapphire, thickness in scene units (0 = no bend; a watch
+    /// crystal a few tenths of a millimeter in its own units). What is behind shows through, bent
+    /// where the surface curves and blurred as it is rough; the glass mirrors on top. Drawn with the
+    /// blended surfaces. `None` = the file's. Lit look only. False when there is no such material.
+    fn set_material_transmission(&mut self, name: &str, transmission: Option<(f32, f32, f32)>) -> bool;
+
     /// Puts an image on a material (a skin, a label, a photo, a pattern), in place of the file's
     /// own; `None` = the file's again. The image is multiplied by the material's color: a white
     /// material (or `set_material_color(name, Some(Color::WHITE))`) shows it as it is. False when
@@ -2563,6 +2578,22 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].clearcoat = coat.map(|(s, r)| [s.clamp(0.0, 1.0), r.clamp(0.0, 1.0)]);
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_anisotropy(&mut self, name: &str, anisotropy: Option<(f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].anisotropy = anisotropy.map(|(s, r)| [s.clamp(0.0, 1.0), r]);
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_transmission(&mut self, name: &str, transmission: Option<(f32, f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].transmission = transmission.map(|(a, ior, t)| [a.clamp(0.0, 1.0), ior.max(1.0), t.max(0.0)]);
         redraw(self, Dirty::DRAW);
         true
     }

@@ -21,6 +21,15 @@ uniform sampler2D u_mr_map;
 uniform float u_metal;
 // glTF KHR_materials_clearcoat: a clear lacquer over the surface, its strength (0 = none) and roughness.
 uniform vec2 u_clearcoat;
+// glTF KHR_materials_anisotropy: its strength (0 = none) and the cosine and sine of the direction's
+// turn from the tangent.
+uniform vec3 u_anisotropy;
+// glTF KHR_materials_transmission (+ ior, + volume thickness), thin as three.js: how much light
+// goes through (0 = none), the index of refraction and how far the light travels inside, in scene
+// units. `u_transmit_map` holds the frame drawn so far, `u_transmit_vp` the scene's view-projection.
+uniform vec3 u_transmission;
+uniform sampler2D u_transmit_map;
+uniform mat4 u_transmit_vp;
 uniform vec3 u_emissive;
 uniform sampler2D u_emissive_map;
 uniform sampler2D u_occlusion_map;
@@ -90,6 +99,31 @@ vec3 dui_normal_map(vec3 n) {
     vec3 b = cross(n, t) * sign(v_tan.w);
     return normalize(mat3(t, b, n) * m);
 }
+// The direction brushed metal is drawn along (glTF KHR_materials_anisotropy): the file's tangents,
+// else the texture's u along the surface, else around the up axis (a lathe's rings); turned by the
+// material's rotation.
+vec3 dui_aniso_dir(vec3 n) {
+    vec3 t;
+    if (v_tan.w != 0.0) t = v_tan.xyz;
+    else {
+        vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
+        vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
+        t = cross(dp2, n) * duv1.x + cross(n, dp1) * duv2.x;
+    }
+    t -= n * dot(n, t);
+    if (dot(t, t) < 1e-12) t = cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n);
+    t = normalize(t);
+    // ponytail: the bitangent's sign is not read, so a mirrored texture turns the other way.
+    return t * u_anisotropy.y + cross(n, t) * u_anisotropy.z;
+}
+// The normal an anisotropic surface mirrors along, as three.js: bent across the brushing toward
+// the viewer, more so the stronger and smoother it is.
+vec3 dui_aniso_bent(vec3 n, vec3 v, vec3 dir, float rough) {
+    vec3 across = cross(n, dir);
+    vec3 bent = normalize(cross(cross(across, v), across));
+    float k = 1.0 - u_anisotropy.x * (1.0 - rough);
+    return normalize(mix(bent, n, k * k * k * k));
+}
 // The environment (`crate::Environment`): an equirectangular panorama with its levels, each half
 // the one before, and its diffuse light as 9 spherical harmonics (env.rs).
 uniform sampler2D u_env;
@@ -139,15 +173,16 @@ vec3 dui_env_mirror(vec3 n, vec3 v, float rough) {
     }
     return mirrored * u_env_look.x;
 }
-vec3 dui_env_light(vec3 n, vec3 v, vec3 albedo, float metal, float rough) {
-    vec2 ab = dui_env_ab(n, v, rough);
+// `ns`: the normal it mirrors along (bent on brushed metal), `n` the one its diffuse light comes to.
+vec3 dui_env_light(vec3 n, vec3 ns, vec3 v, vec3 albedo, float metal, float rough) {
+    vec2 ab = dui_env_ab(ns, v, rough);
     vec3 f0 = mix(vec3(0.04), albedo, metal);
     vec3 single = f0 * ab.x + ab.y;
     float ems = 1.0 - (ab.x + ab.y);
     vec3 favg = f0 + (1.0 - f0) * 0.047619;
     vec3 multi = single * favg / (1.0 - ems * favg) * ems;
     vec3 diffuse = dui_env_diffuse(n);
-    vec3 mirrored = dui_env_mirror(n, v, rough);
+    vec3 mirrored = dui_env_mirror(ns, v, rough);
     vec3 all_ = single + multi;
     return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
 }
@@ -223,6 +258,10 @@ void dui_surface() {
 #ifdef DUI_NORMAL
     n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
 #endif
+    vec3 dui_view = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+    vec3 dui_aniso = vec3(0.0);
+    vec3 ns = n;
+    if (u_anisotropy.x > 0.0) { dui_aniso = dui_aniso_dir(n); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0)); }
     float sun = max(dot(n, u_light), 0.0);
     if (u_shadow_count > 0 && !dui_unlit) sun *= dui_light_shadow(-1, (u_field * vec4(v_pos, 1.0)).xyz, normalize(mat3(u_field) * n));
     float sky = 0.5 + 0.5 * n.y;
@@ -240,9 +279,9 @@ void dui_surface() {
         if (u_env_on != 0) {
             // The environment in place of the sky: its light from all around, what it mirrors.
             vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
-            lit += dui_env_light(n, v, c.rgb, metal, rough) * ao;
+            lit += dui_env_light(n, ns, v, c.rgb, metal, rough) * ao;
         } else {
-            vec3 dui_r = reflect(-dui_eye, dui_fn);
+            vec3 dui_r = reflect(-dui_eye, normalize(mat3(u_field) * ns));
             lit += dui_reflect(mix(iSkyBottom, iSkyTop, 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
         }
     }
@@ -252,7 +291,7 @@ void dui_surface() {
     else if (u_env_on != 0) {
         // The environment alone lights it, as three.js with `scene.environment` and no lights.
         vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
-        lit = dui_env_light(n, v, c.rgb, metal, rough) * ao;
+        lit = dui_env_light(n, ns, v, c.rgb, metal, rough) * ao;
     }
     else {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
@@ -263,13 +302,21 @@ void dui_surface() {
         float gloss = 1.0 - clamp(rough, 0.0, 1.0);
         if (gloss > 0.01 && sun > 0.0) {
             vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
-            float s = pow(max(dot(n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, gloss * gloss));
+            vec3 h = normalize(u_light + v);
+            float e = mix(6.0, 90.0, gloss * gloss);
+            float s;
+            if (u_anisotropy.x > 0.0) {
+                // Brushed (Ashikhmin-Shirley): the highlight stretched across the brushing.
+                float ht = dot(h, dui_aniso), hb = dot(h, cross(n, dui_aniso)), hn = max(dot(n, h), 0.0);
+                float et = e * (1.0 - 0.95 * u_anisotropy.x);
+                s = pow(hn, (et * ht * ht + e * hb * hb) / max(1.0 - hn * hn, 1e-4));
+            } else s = pow(max(dot(n, h), 0.0), e);
             lit += mix(vec3(1.0), c.rgb, metal) * ((0.55 + 0.45 * metal) * gloss * gloss * s);
         }
         // Smooth surfaces mirror a neutral sky: ground below, light above.
         vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
-        vec3 r = reflect(-v, n);
-        lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
+        vec3 r = reflect(-v, ns);
+        lit += dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(ns, v), c.rgb, metal, rough) * ao;
     }
 #endif
     if (u_clearcoat.x > 0.0 && !dui_unlit && u_look == 0) {
@@ -292,6 +339,39 @@ void dui_surface() {
             if (g > 0.01 && key > 0.0) coat += vec3(0.55 * g * g * key * pow(max(dot(dui_coat_n, normalize(u_light + v)), 0.0), mix(6.0, 90.0, g * g)));
         }
         lit = lit * (1.0 - fc) + coat * u_clearcoat.x;
+    }
+    if (u_transmission.x > 0.0 && !dui_unlit && u_look == 0) {
+        // Seen through: what is behind, where the refracted ray comes out, blurred as the surface
+        // is rough; the surface's color tints it and the glass mirrors on top at grazing angles.
+        vec3 v = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
+        vec3 r = refract(-v, n, 1.0 / max(u_transmission.y, 1.0));
+        vec4 out_ = u_transmit_vp * vec4(v_pos + r * u_transmission.z, 1.0);
+        vec2 uv = clamp(out_.xy / max(out_.w, 1e-4) * 0.5 + 0.5, 0.0, 1.0);
+        // The frame is premultiplied: where nothing is drawn behind (alpha 0) the page shows through.
+        vec4 behind_p = textureLod(u_transmit_map, uv, clamp(rough, 0.0, 1.0) * 6.0);
+        vec3 behind = behind_p.rgb / max(behind_p.a, 1e-4);
+        if (u_hdr == 0) behind = pow(behind, vec3(2.2));
+        float nv = clamp(dot(n, v), 0.0, 1.0);
+        float f = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+        float t = u_transmission.x * (1.0 - f);
+        vec3 shine;
+        if (u_env_on != 0) {
+            vec2 ab = dui_env_ab(n, v, rough);
+            shine = dui_env_mirror(n, v, rough) * (0.04 * ab.x + ab.y);
+        } else {
+            vec3 rr = reflect(-v, n);
+            shine = dui_reflect(mix(vec3(0.16), vec3(0.62, 0.66, 0.72), 0.5 + 0.5 * rr.y), nv, vec3(1.0), 0.0, rough);
+        }
+        // Premultiplied: what passes through keeps the alpha behind it, the surface's own light covers
+        // the rest, the reflection adds its own cover. The blend (one, one minus alpha) then keeps the
+        // frame where neither covers.
+        // ponytail: exact where behind is fully drawn or empty; half-transparent edges count twice a little.
+        float a0 = c.a;
+        vec3 sum = behind * behind_p.a * c.rgb * t + lit * a0 * (1.0 - t) + shine * u_transmission.x;
+        float a = t * behind_p.a + (1.0 - t) * a0;
+        a += min(dot(shine, vec3(0.2126, 0.7152, 0.0722)) * u_transmission.x, 1.0) * (1.0 - a);
+        c.a = clamp(a, 0.0, 1.0);
+        lit = sum / max(c.a, 1e-4);
     }
     lit = u_hdr != 0 ? lit + glow : dui_tone(lit + glow);
     if (u_fog != 0 && u_eye.w > 0.5) {
