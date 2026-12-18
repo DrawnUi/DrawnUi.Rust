@@ -50,6 +50,14 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
     for id in receivers.iter().copied().chain([steel]) {
         let m = w.material_mut(id);
         m.textures.insert("lightField".into(), field);
+        if m.fragment.is_none() {
+            m.fragment = Some(concat!(
+                "#version 330 core\n",
+                include_str!("headlights.glsl"),
+                "\n",
+                include_str!("../../src/world/standard.frag")
+            ));
+        }
         m.uniforms.insert(
             "lightBounds".into(),
             Uniform::Vec4(Vec4::new(
@@ -98,6 +106,8 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         m.fragment = Some(concat!(
             include_str!("reflections.glsl"),
             "\n",
+            include_str!("headlights.glsl"),
+            "\n",
             include_str!("../../src/world/standard.frag")
         ));
     }
@@ -105,7 +115,12 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         double_sided: true,
         scenery: true,
         reflected: true,
-        fragment: Some(include_str!("tunnel.frag")),
+        fragment: Some(concat!(
+            "#version 330 core\n",
+            include_str!("headlights.glsl"),
+            "\n",
+            include_str!("tunnel.frag")
+        )),
         ..Default::default()
     };
     interior
@@ -333,4 +348,50 @@ pub(super) fn contact_shadows(w: &mut World3D) -> [NodeId; GRID] {
         w.node(id).casts_shadow = false;
         id
     })
+}
+
+pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID]) {
+    let mut columns = [Vec4::ZERO; GRID];
+    let mut ranges = [0.; GRID];
+    let mut count = 0;
+    for &(center, forward) in poses {
+        if center.distance_squared(w.camera.eye) > 150. * 150. {
+            continue;
+        }
+        let origin = center + forward * 2.22;
+        let mut range = 31f32;
+        let right = forward.cross(Vec3::Y);
+        for &(other, _) in poses {
+            let delta = other - origin;
+            let ahead = delta.dot(forward);
+            if ahead > 1. && ahead < range && delta.dot(right).abs() < 1.6 {
+                range = ahead;
+            }
+        }
+        columns[count] = Vec4::new(origin.x, origin.z, forward.x, forward.z);
+        ranges[count] = range;
+        count += 1;
+    }
+    let uniforms = &mut w.scene_uniforms;
+    for (name, c) in ["lamps0", "lamps1", "lamps2", "lamps3"]
+        .into_iter()
+        .zip(columns.chunks_exact(4))
+    {
+        let value = Uniform::Matrix(Mat4::from_cols(c[0], c[1], c[2], c[3]));
+        if let Some(v) = uniforms.get_mut(name) {
+            *v = value;
+        } else {
+            uniforms.insert(name.into(), value);
+        }
+    }
+    for (name, value) in [
+        ("beamRange", Uniform::Matrix(Mat4::from_cols_array(&ranges))),
+        ("beamCount", Uniform::Float(count as f32)),
+    ] {
+        if let Some(v) = uniforms.get_mut(name) {
+            *v = value;
+        } else {
+            uniforms.insert(name.into(), value);
+        }
+    }
 }

@@ -144,6 +144,11 @@ impl Harbor {
             reflectivity: 1.22,
             ..Default::default()
         });
+        let mast_light = w.material(Material3D {
+            reflected: true,
+            shading: Shading::Unlit,
+            ..Default::default()
+        });
         let boats = std::array::from_fn(|i| {
             let id = w.group(None, Mat4::IDENTITY);
             let mut add = |mesh, p, size, c| {
@@ -193,7 +198,16 @@ impl Harbor {
             add(cube, v(0., 6.1, 2.), v(0.13, 2.91, 0.15), white);
             add(cube, v(0., 6.31, 2.), v(1.87, 0.14, 0.24), white);
             add(cube, v(0., 6.04, 3.8), v(0.053, 2.22, 0.053), navy);
-            add(cube, v(0., 6.84, 4.31), v(0.069, 0.55, 1.04), 0x1463f2);
+            add(cube, v(0., 6.84, 4.31), v(0.069, 0.55, 1.04), 0x70cbff);
+            let bulb = colored(
+                w,
+                Some(id),
+                ball,
+                mast_light,
+                tr(v(0., 7.21, 3.8), v(0.12, 0.14, 0.12)),
+                0xffffff,
+            );
+            w.node(bulb).casts_shadow = false;
             for (p, size) in [
                 (Vec3::ZERO, Vec3::ONE),
                 (v(0., 2.24, 0.85), v(0.78, 0.73, 0.64)),

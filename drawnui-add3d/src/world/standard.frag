@@ -141,6 +141,13 @@ void main(){
 #ifndef LOCAL_REFLECTION
     rgb*=field.rgb*2.;
 #endif
+#ifdef LOCAL_HEADLIGHTS
+    if(hasLightField && field.a<.999 && P.y<1.65){
+        float light=beamLight(P,n)*(1.-field.a);
+        vec3 roadLift=vec3(.075,.095,.115)*smoothstep(.78,.97,n.y);
+        rgb+=vec3(.83,.93,1.)*light*(diffuse.rgb*.84+vec3(.022)+roadLift);
+    }
+#endif
     rgb+=localSpecular;
     rgb+=emissive*(hasEmission?texture(emissiveMap,UV).rgb:vec3(1.));
     if(surfaceParams.z>0.){

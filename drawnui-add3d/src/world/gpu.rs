@@ -758,6 +758,11 @@ impl Resources {
                     set("gloss", Uniform::Float(m.gloss));
                     set("reflection", Uniform::Float(m.reflectivity));
                 }
+                if !depth {
+                    for (k, v) in &w.scene_uniforms {
+                        uniform(g, p, k, v);
+                    }
+                }
                 for (k, v) in &m.uniforms {
                     uniform(g, p, k, v)
                 }

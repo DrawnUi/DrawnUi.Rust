@@ -18,8 +18,8 @@ const LAP: f32 = 1536.;
 const STAND_END: i32 = 108;
 const GRID_FRONT: f32 = 2.83;
 const STRIPE_OFFSET: f32 = 0.63;
-// Leave one metre between pole position marking and timing line.
-const START_LINE: f32 = drive::GRID_ORIGIN + drive::grid_slot(GRID - 1).0 + GRID_FRONT + 1.;
+// Leave three metres between pole position marking and timing line.
+const START_LINE: f32 = drive::GRID_ORIGIN + drive::grid_slot(GRID - 1).0 + GRID_FRONT + 3.;
 const SPEED: f32 = 39.;
 const SUN_POWER: f32 = 0.85;
 mod drive;
@@ -561,6 +561,7 @@ fn animate(
         if !app.adaptive.get() {
             w.resolution.scale = 1.;
         }
+        let mut poses = [(Vec3::ZERO, Vec3::ZERO); GRID];
         for (
             i,
             coupe::Car {
@@ -623,6 +624,7 @@ fn animate(
                 data.w = twist;
             }
             let here = point(z, lane, 0.);
+            poses[i] = (here, Quat::from_rotation_y(yaw) * Vec3::NEG_Z);
             // Use road pose before suspension and engine motion.
             let opacity = tunnel::enclosure(z);
             let shadows = w.shadow.is_some();
@@ -678,6 +680,7 @@ fn animate(
                 });
             }
         }
+        tunnel::headlights(w, &poses);
         if frame == 35
             && let Some(p) = path.as_ref()
         {

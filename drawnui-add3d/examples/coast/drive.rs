@@ -655,7 +655,7 @@ mod tests {
             .iter()
             .map(|r| r.s as f32 + GRID_FRONT)
             .fold(f32::NEG_INFINITY, f32::max);
-        assert!((START_LINE - 1. - front).abs() < 0.001);
+        assert!((START_LINE - 3. - front).abs() < 0.001);
         d.progress = LAP as f64 - 0.01;
         d.elapsed = 40.;
         d.update(&c, 1. / 60.);

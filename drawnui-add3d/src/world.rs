@@ -387,6 +387,8 @@ pub struct World3D {
     pub shutter: f32,
     /// Two optional plumes share motion pass in opaque perspective scenes.
     pub heat_haze: [Option<HeatHaze>; 2],
+    /// Shared uniforms for custom scene shaders. Material values take precedence.
+    pub scene_uniforms: BTreeMap<String, Uniform>,
     /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
     pub mirror_y: Option<f32>,
     pub time: f32,
@@ -422,6 +424,7 @@ impl World3D {
             msaa: true,
             shutter: 0.,
             heat_haze: [None; 2],
+            scene_uniforms: BTreeMap::new(),
             mirror_y: None,
             time: 0.,
             stats: Cell::default(),

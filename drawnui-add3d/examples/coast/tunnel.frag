@@ -1,4 +1,3 @@
-#version 330 core
 in vec2 UV;
 in vec3 P;
 uniform vec3 eye;
@@ -42,6 +41,10 @@ void main(){
     c+=vec3(1.,.39,.035)*.33*exp(-36.*rail)*socket;
     c+=vec3(.08,.42,.52)*.55*exp(-44.*abs(u-.83));
 
+    vec3 normal=normalize(cross(dFdx(P),dFdy(P)));
+    if(P.y<1.65){
+        c+=vec3(.33,.39,.45)*beamLight(P,normal)*smoothstep(0.,5.,portal);
+    }
     c+=vec3(.19,.23,.26)*exp(-.32*portal);
     c=mix(c,vec3(.21,.32,.45),smoothstep(44.,210.,distance(P,eye))*.68);
     outputColor=vec4(c,scenery?1.-min(.99,gl_FragCoord.w*3.):1.);

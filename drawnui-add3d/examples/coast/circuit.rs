@@ -488,6 +488,8 @@ pub(super) fn gantry(w: &mut World3D, cube: MeshId, quad: MeshId, frame: Materia
 // Brand artwork is encoded in sRGB. Existing procedural livery maps use linear RGB.
 pub(super) const BRAND: &str = concat!(
     "#version 330 core\n#define SRGB_BASE_MAP\n",
+    include_str!("headlights.glsl"),
+    "\n",
     include_str!("../../src/world/standard.frag")
 );
 
