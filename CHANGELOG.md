@@ -4,6 +4,12 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.9 (crates.io, 2026-12-18)
+
+### Changed
+
+- Android: steady frame rate in landscape with Vulkan (f593b6e).
+
 ## 1.8.8 (crates.io, 2026-12-17)
 
 ### Added
