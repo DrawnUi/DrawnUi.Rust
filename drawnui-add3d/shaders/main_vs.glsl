@@ -30,6 +30,13 @@ out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
 out vec4 v_tan;
+// glTF COLOR_0, multiplied into the base color; white without one.
+out vec4 v_color;
+#ifndef DUI_INSTANCING
+// Only the program for surfaces drawn one at a time has it: the instanced one uses every input
+// location WebGL2 guarantees (16); surfaces with vertex colors are never batched.
+layout(location=7) in vec4 a_color;
+#endif
 out highp vec4 v_clip;
 out highp vec4 v_before;
 #ifdef DUI_INSTANCING
@@ -94,6 +101,11 @@ void main() {
     v_nrm = mat3(m) * a_nrm;
     v_tan = vec4(mat3(m) * a_tangent.xyz, a_tangent.w);
     v_uv = a_uv;
+#ifdef DUI_INSTANCING
+    v_color = vec4(1.0);
+#else
+    v_color = a_color;
+#endif
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
     gl_Position = u_view_proj * world;

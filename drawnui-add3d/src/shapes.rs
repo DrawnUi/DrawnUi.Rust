@@ -586,6 +586,7 @@ impl Model3D {
                     tangents: Vec::new(),
                     joints: Vec::new(),
                     weights: Vec::new(),
+                    colors: Vec::new(),
                     indices: p.mesh.indices.clone(),
                     material: Some(i),
                 }]

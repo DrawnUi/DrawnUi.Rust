@@ -1166,7 +1166,8 @@ mod gl {
                     // On ANGLE (Direct3D) an instanced draw of a dense mesh costs more than the same
                     // copies drawn one at a time (Intel Arc, 5000 barrels of 9000 indices: 22 vs 60 fps;
                     // at 1700 indices instanced holds 60): those stay single there.
-                    if level_count(scene, m, pi, level) > ANGLE_BATCH_MAX && angle_d3d() {
+                    // Vertex colors only exist in the program for one surface at a time.
+                    if !p.colors.is_empty() || (level_count(scene, m, pi, level) > ANGLE_BATCH_MAX && angle_d3d()) {
                         continue;
                     }
                     let g = *by_key.entry(key).or_insert_with(|| {
@@ -3476,6 +3477,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             attribute(4, bytes(&p.weights), 4);
                             attribute(5, bytes(&super::outline_normals(p)), 3);
                             attribute(6, bytes(&p.tangents), 4);
+                            attribute(7, bytes(&p.colors), 4);
                             let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
                             glBindVertexArray(0);
                             (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
@@ -4183,6 +4185,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), pick == 3),
                                 };
                                 let (offset, count) = level_indices(scene, m, pi, prim_gl, level);
+                                if p.colors.is_empty() && !seen.white {
+                                    seen.white = true;
+                                    glVertexAttrib4f(7, 1.0, 1.0, 1.0, 1.0);
+                                }
                                 if p.tangents.is_empty() && !seen.no_tangents {
                                     seen.no_tangents = true;
                                     glVertexAttrib4f(6, 0.0, 0.0, 0.0, 0.0);
@@ -4220,6 +4226,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                         glBindBuffer(ARRAY_BUFFER, 0);
                                         glUniform1i(u.instanced, 0);
                                         seen.vao = None;
+                                        seen.white = false;
                                     }
                                     _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, offset),
                                 }
@@ -4893,6 +4900,8 @@ struct Seen {
     tex0: Option<u32>,
     vao: Option<u32>,
     no_tangents: bool,
+    /// Location 7 holds white, the color of surfaces without COLOR_0.
+    white: bool,
     no_joints: bool,
     velocity: Option<i32>,
     mouse: Option<[f32; 4]>,

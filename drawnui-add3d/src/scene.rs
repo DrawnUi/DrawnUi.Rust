@@ -235,6 +235,8 @@ pub(super) struct Primitive {
     pub(super) tangents: Vec<[f32; 4]>,
     pub(super) joints: Vec<[f32; 4]>,
     pub(super) weights: Vec<[f32; 4]>,
+    /// glTF COLOR_0 as linear RGBA (RGB files get alpha 1); empty = white.
+    pub(super) colors: Vec<[f32; 4]>,
     pub(super) indices: Vec<u32>,
     pub(super) material: Option<usize>,
 }
@@ -516,10 +518,10 @@ impl Scene {
                         let tangents = if tangents.len() == n { tangents } else { Vec::new() };
                         let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
                         let weights = reader.read_weights(0).map_or_else(Vec::new, |r| r.into_f32().collect());
+                        let colors = reader.read_colors(0).map_or_else(Vec::new, |r| r.into_rgba_f32().collect::<Vec<_>>());
+                        let colors = if colors.len() == n { colors } else { Vec::new() };
                         let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, tangents, joints, weights, indices, material: p.material().index() };
-                        // Vertex colors are folded into the material color only when uniform; a
-                        // per-vertex color set is left out (ponytail above).
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, tangents, joints, weights, colors, indices, material: p.material().index() };
                         if primitive.joints.len() != n || primitive.weights.len() != n {
                             (primitive.joints, primitive.weights) = (Vec::new(), Vec::new());
                         }
@@ -962,6 +964,16 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
 mod tests {
     use super::{Channel, Path};
     use glam::Quat;
+
+    #[test]
+    fn vertex_colors_come_as_linear_rgba() {
+        let json = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA/wAA/wD/AIAAAP//"}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5121,"normalized":true,"count":3,"type":"VEC4"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":1}},{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        let (colored, plain) = (&scene.meshes[0][0], &scene.meshes[0][1]);
+        assert_eq!(colored.colors[0], [1.0, 0.0, 0.0, 1.0]);
+        assert!((colored.colors[1][3] - 128.0 / 255.0).abs() < 1e-6);
+        assert!(plain.colors.is_empty());
+    }
 
     #[test]
     fn a_cubic_spline_follows_its_tangents() {

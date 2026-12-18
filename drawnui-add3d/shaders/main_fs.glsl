@@ -4,6 +4,7 @@ in vec3 v_nrm;
 in vec3 v_pos;
 in vec2 v_uv;
 in vec4 v_tan;
+in vec4 v_color;
 uniform vec4 u_color;
 #ifdef DUI_INSTANCING
 uniform bool u_instanced;
@@ -224,6 +225,7 @@ void dui_surface() {
 #ifdef DUI_INSTANCING
     if (u_instanced) c = v_icolor;
 #endif
+    c *= v_color;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (u_textured) { vec4 t = texture(u_texture, v_uv); c *= vec4(pow(t.rgb, vec3(2.2)), t.a); }
 #endif
