@@ -7,7 +7,12 @@ const LENGTH: u32 = (EXIT - ENTRY) as u32;
 const SIDE: usize = 1024;
 
 // Bake floor illumination in world space. Moving bodywork samples same light pools.
-pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
+pub fn build(
+    w: &mut World3D,
+    receivers: &[MaterialId],
+    cars: [MaterialId; 3],
+    wheels: [MaterialId; 2],
+) {
     let center = point((ENTRY + EXIT) * 0.5, 0., 0.);
     let mut data = [128, 128, 128, 255].repeat(SIDE * SIDE);
     let mut coords = vec![0u8; SIDE * SIDE * 4];
@@ -91,6 +96,15 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         }
     }
     let bounce = w.texture(Texture::rgba(512, 512, ambient, false));
+    for id in cars
+        .into_iter()
+        .chain(wheels.into_iter().filter(|_| cfg!(feature = "coast-sksl")))
+    {
+        let m = w.material_mut(id);
+        m.textures.insert("tunnelCoordinates".into(), probe);
+        m.uniforms
+            .insert("probeRange".into(), Uniform::Vec2([LENGTH as f32, 1.]));
+    }
     for id in cars {
         let m = w.material_mut(id);
         m.uniforms.insert(
@@ -100,9 +114,6 @@ pub fn build(w: &mut World3D, receivers: &[MaterialId], cars: [MaterialId; 3]) {
         m.textures.insert("roadAmbient".into(), bounce);
         m.uniforms
             .insert("roadCenter".into(), Uniform::Vec2([origin.x, origin.z]));
-        m.textures.insert("tunnelCoordinates".into(), probe);
-        m.uniforms
-            .insert("probeRange".into(), Uniform::Vec2([LENGTH as f32, 1.]));
         m.fragment = Some(concat!(
             coast_stage!("reflections.glsl", "paint"),
             "\n",
@@ -370,11 +381,7 @@ pub(super) fn shafts(w: &mut World3D) -> [NodeId; GRID] {
     })
 }
 
-pub(super) fn headlights(
-    w: &mut World3D,
-    poses: &[(Vec3, Vec3); GRID],
-    shafts: &[NodeId; GRID],
-) {
+pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID], shafts: &[NodeId; GRID]) {
     let mut columns = [Vec4::ZERO; GRID];
     let mut ranges = [0.; GRID];
     let mut count = 0;

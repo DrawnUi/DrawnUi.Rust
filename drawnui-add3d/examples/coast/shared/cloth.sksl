@@ -1,0 +1,23 @@
+// Thin dyed fabric. Face the weave toward viewer on either side of each fold.
+float3 coastCloth(float3 dye, float2 uv, float2 footprint, float4 fold,
+                  float3 viewDir, float3 lightDir, float power) {
+    float3 n=normalize(fold.xyz);
+    float face=dot(n,viewDir)<0.?-1.:1.;
+    n*=face;
+    float nl=dot(n,lightDir);
+    float diffuse=.5+.5*nl;
+    float transmission=max(-nl,0.)*(.36+.24*max(-dot(viewDir,lightDir),0.));
+    float grazing=1.-abs(dot(n,viewDir));
+    float fibers=grazing*grazing*(.024+.036*max(nl,0.));
+    float light=.32+.105*n.y+power*(.60*diffuse+transmission)+.58*face*fold.w;
+
+    // Fade warp and weft individually before they alias at racing speed.
+    float2 threads=float2(88.,51.);
+    float2 contrast=1.-smoothstep(float2(.16),float2(.48),footprint*threads);
+    float weave=dot(sin(uv*threads*6.2831853),contrast)*.044;
+    float2 border=min(uv,1.-uv)*float2(1.72,1.);
+    float edge=min(border.x,border.y);
+    float aa=max(footprint.x*1.72,footprint.y);
+    float hem=(1.-smoothstep(.014,.014+aa,edge))*(1.-smoothstep(.016,.065,aa));
+    return (dye*light+float3(fibers))*(1.+weave-.23*hem);
+}

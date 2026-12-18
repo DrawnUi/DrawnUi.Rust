@@ -19,6 +19,25 @@ macro_rules! coast_stage {
 }
 #[cfg(feature = "coast-sksl")]
 macro_rules! coast_stage {
+    ("reflections.glsl", "paint") => {
+        concat!(
+            "#version 330 core\n",
+            coast_types!(),
+            coast_kernel!("paint"),
+            include_str!("shared/probe.glsl"),
+            include_str!("shared/paint.glsl")
+        )
+    };
+    ("wheel.frag", "wheel") => {
+        concat!(
+            "#version 330 core\n",
+            coast_types!(),
+            coast_kernel!("paint"),
+            include_str!("shared/probe.glsl"),
+            coast_kernel!("wheel"),
+            include_str!("shared/wheel.glsl")
+        )
+    };
     ("headlights.glsl", $kernel:tt) => {
         concat!(
             coast_types!(),
@@ -100,13 +119,15 @@ fn quad() -> Mesh3D {
     )
     .unwrap()
 }
+// 348 equal dash intervals around the lap, 3 per asphalt tile.
+const ROAD_TILE: f32 = LAP / 116.;
 fn ribbon(x: f32, width: f32, y: f32) -> Mesh3D {
     let (mut p, mut uv, mut idx) = (vec![], vec![], vec![]);
     for i in 0..=LAP as u32 {
         let d = i as f32;
         for u in [0., 1.] {
             p.push(point(d, x + width * (u - 0.5), y).to_array());
-            uv.push([u, d / 12.]);
+            uv.push([u, d / ROAD_TILE]);
         }
         let a = i * 2;
         if i != LAP as u32 {
@@ -117,6 +138,16 @@ fn ribbon(x: f32, width: f32, y: f32) -> Mesh3D {
 }
 mod circuit;
 mod coupe;
+// Flag mesh runs along local +X. Wind is fixed in world space.
+fn wind_rotation() -> Quat {
+    Quat::from_rotation_y(0.54)
+}
+
+fn wind_phase(p: Vec3) -> f32 {
+    let wind = wind_rotation() * Vec3::X;
+    p.dot(wind) * 0.43 + p.dot(wind.cross(Vec3::Y)) * 0.07
+}
+
 mod harbor;
 mod hud;
 mod landscape;
@@ -133,9 +164,12 @@ fn tex(side: i32, f: impl Fn(i32, i32) -> [u8; 4]) -> Vec<u8> {
 #[derive(Default, Clone)]
 struct App {
     controls: drive::Controls,
+    zoom: Rc<Cell<f32>>,
     pause: Rc<Cell<bool>>,
     fullscreen: bool,
     hidden: bool,
+    settings: bool,
+    canvas_width: f32,
     shadow_off: Rc<Cell<bool>>,
     adaptive: Rc<Cell<bool>>,
     scene_size: Rc<Cell<(i32, i32)>>,
@@ -155,6 +189,9 @@ fn colored(
     // Only opt into a finite distance together with a gradual fade.
     id
 }
+// Lower sprung body and hubs together for a wider tire contact patch.
+const RIDE_DROP: f32 = 0.010;
+
 fn scene(app: App) -> Build<SkiaWorld3D> {
     let mut w = World3D::new(Camera3D::perspective(57., 0.15, 850.));
     #[cfg(all(target_os = "android", feature = "coast-tuned"))]
@@ -268,12 +305,12 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     // Three repeats across 12 m. Detail gain and bias normalize scanned aggregate.
     m.uniforms.insert(
         "detailParams".into(),
-        Uniform::Vec4(Vec4::new(3., 3., 5.1, -0.45)),
+        Uniform::Vec4(Vec4::new(3., ROAD_TILE / 4., 5.1, -0.45)),
     );
     m.textures
         .insert("wearMap".into(), w.texture(landscape::wear()));
     m.uniforms
-        .insert("wearRepeat".into(), Uniform::Vec2([1., 12. / LAP]));
+        .insert("wearRepeat".into(), Uniform::Vec2([1., ROAD_TILE / LAP]));
     m.textures.insert("baseMap".into(), asphalt);
     m.textures.insert("aoMap".into(), ao);
     let asphalt_mat = w.material(m);
@@ -303,6 +340,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
             traffic.tire,
         ],
         [paint, glass, mirror],
+        [coupe.tire, traffic.tire],
     );
     let mut finish = Material3D::default();
     finish.textures.insert(
@@ -362,7 +400,12 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         scenery: true,
         reflected: true,
         vertex: Some(include_str!("flag.vert")),
-        fragment: Some(include_str!("flag.frag")),
+        fragment: Some(concat!(
+            "#version 330 core\n",
+            include_str!("shared/types.glsl"),
+            include_str!("shared/cloth.sksl"),
+            include_str!("flag.frag"),
+        )),
         double_sided: true,
         ..Default::default()
     };
@@ -438,19 +481,12 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
                     flag_mat,
                     Mat4::from_scale_rotation_translation(
                         v(2.24, 1.29, 1.),
-                        Quat::from_rotation_y(
-                            heading(d)
-                                + if k > 0. {
-                                    -0.64
-                                } else {
-                                    std::f32::consts::PI + 0.64
-                                },
-                        ),
+                        wind_rotation(),
                         p + v(0., 4.17, 0.),
                     ),
                     [0xf02229, 0x0b4baa, 0xffb405, 0x008d87][(i / 24) % 4],
                 );
-                w.node(id).data.x = d.rem_euclid(LAP) * 0.43 + k;
+                w.node(id).data = Vec4::new(wind_phase(p), 0.89, 0.87, 0.78);
                 for part in [pole, id] {
                     w.node(part).fade_start = 112.;
                     w.node(part).max_distance = 240.;
@@ -512,7 +548,8 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
             })
         })
         .collect();
-    animate(w, app, cars, sky_id, asphalt_mat, halos)
+    let harbor = harbor::Harbor::new(&mut w, flag, flag_mat);
+    animate(w, app, cars, sky_id, asphalt_mat, halos, harbor)
 }
 
 fn animate(
@@ -522,6 +559,7 @@ fn animate(
     sky: NodeId,
     asphalt: MaterialId,
     halos: Vec<[NodeId; 2]>,
+    harbor: harbor::Harbor,
 ) -> Build<SkiaWorld3D> {
     let mobile = mobile_profile();
     let adaptive = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
@@ -529,8 +567,8 @@ fn animate(
     app.adaptive.set(mobile || std::env::var_os("COAST_TEST").is_none());
     let mut quality = if app.adaptive.get() { adaptive } else { Quality3D::Full };
     w.set_quality(quality);
-    let harbor = harbor::Harbor::new(&mut w);
     let embers = sparks::Sparks::nodes(&mut w);
+    let mut afterfire = sparks::Afterfire::default();
     let contacts = tunnel::contact_shadows(&mut w);
     let shafts = tunnel::shafts(&mut w);
     let mut last_speed = [None::<f32>; GRID];
@@ -543,6 +581,7 @@ fn animate(
     let mut drive = drive::Drive::rolling_start();
     let mut pace = 0f32;
     let mut motor_gain = 1f32;
+    let mut zoom = 1f32;
 
     let mut frame = 0;
     let mut intervals = vec![];
@@ -591,6 +630,11 @@ fn animate(
         } else {
             pace = 0.;
         }
+        afterfire.step(
+            if app.pause.get() { 0. } else { dt.min(0.1) },
+            app.controls.gas_press.replace(false),
+            app.controls.gas_held(),
+        );
         let d = drive.progress.rem_euclid(LAP as f64) as f32;
         #[cfg(target_os = "android")]
         if option_env!("COAST_TRACE") == Some("1") && frame > 1 && frame < 2400 && !bench {
@@ -613,7 +657,7 @@ fn animate(
         } else {
             drive.speed / 150.
         };
-        w.material_mut(asphalt).uv_motion = [0., shutter / 12.];
+        w.material_mut(asphalt).uv_motion = [0., shutter / ROAD_TILE];
         let x = drive.x;
         let manual = app.controls.manual.get();
         if manual && !was_manual && app.controls.camera.get() != 3 {
@@ -624,12 +668,16 @@ fn animate(
         let mode = app.controls.camera.get();
         // Keep wide view fixed. Shift both eye and aim into turns in chase views.
         let shift = if mode == 1 { 0. } else { drive.camera_shift };
-        w.camera.fov_y_degrees = if mode == 3 { 66. } else { 57. };
+        // Smooth optical zoom even while paused. Keep HUD and camera clearance fixed.
+        let target = app.zoom.get().exp();
+        zoom += (target - zoom) * (1. - (-15. * dt.min(0.1)).exp());
+        let base_fov: f32 = if mode == 3 { 66. } else { 57. };
+        w.camera.fov_y_degrees = 2. * ((base_fov.to_radians() * 0.5).tan() / zoom).atan().to_degrees();
         if mode == 3 {
             // Windshield view follows driver heading, not track tangent.
             // Keep the horizon stable while suspension moves the hood.
             let rot = Quat::from_rotation_y(drive.yaw);
-            w.camera.eye = center + rot * v(shift * 0.075, 1.23, -0.34);
+            w.camera.eye = center + rot * v(shift * 0.075, 1.23 - RIDE_DROP, -0.34);
             w.camera.target = w.camera.eye + rot * v(shift * 0.46, -0.84, -12.);
         } else {
             let (dist, height, side) = match mode {
@@ -804,12 +852,17 @@ fn animate(
             } else {
                 wheel(axles[0], 0., -1.32, spin);
             }
-            w.node(*id).local =
-                Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), here) * body;
-            if i == 0 && mode == 3 {
-                w.heat_haze = [None; 2];
-            } else if i == 0 {
+            w.node(*id).local = Mat4::from_rotation_translation(
+                Quat::from_rotation_y(yaw),
+                here - Vec3::Y * RIDE_DROP,
+            ) * body;
+            if i == 0 {
                 let pipes = w.node(*id).local * w.node(*exhaust).local;
+                afterfire.draw(w, &embers, pipes, speed, mode == 3);
+                if mode == 3 {
+                    w.heat_haze = [None; 2];
+                    continue;
+                }
                 w.heat_haze = [-0.69, 0.69].map(|x| {
                     let start = pipes.transform_point3(v(x, 0.281, 2.245));
                     let length = 0.88 + 0.68 * revs;
@@ -874,6 +927,98 @@ fn animate(
         frame % 3 == 0
     })
 }
+// Steering uses total displacement from touch-down in DrawnUI points.
+// Returning toward center releases steering without applying opposite lock.
+struct RoadInput {
+    zoom: Rc<Cell<f32>>,
+    controls: drive::Controls,
+    extent: f32,
+    returning: bool,
+    pinch: bool,
+}
+impl RoadInput {
+    fn pan(&mut self, x: f32) {
+        let pan = &self.controls.pan;
+        if pan.get() == 0 && !self.returning {
+            if x.abs() >= 8. {
+                self.controls.manual.set(true);
+                pan.set(if x < 0. { 1 } else { 2 });
+                self.extent = x;
+            }
+            return;
+        }
+
+        // Ignore small finger jitter. A single move may cross center entirely.
+        let side = self.extent.signum();
+        let offset = x * side;
+        let change = offset - self.extent.abs();
+        if offset <= 0. && self.extent != 0. {
+            pan.set(if side < 0. { 2 } else { 1 });
+            self.extent = x;
+            self.returning = false;
+        } else if self.extent == 0. {
+            // A return landing exactly at center has already switched sides.
+            let forward = if pan.get() == 1 { -x } else { x };
+            if forward > 0. {
+                self.extent = x;
+            } else if forward <= -4. {
+                pan.set(if x < 0. { 1 } else { 2 });
+                self.extent = x;
+            }
+        } else if self.returning {
+            if change < 0. {
+                self.extent = x;
+            } else if change >= 4. {
+                pan.set(if x < 0. { 1 } else { 2 });
+                self.extent = x;
+                self.returning = false;
+            }
+        } else if change > 0. {
+            self.extent = x;
+        } else if change <= -4. {
+            pan.set(0);
+            self.extent = x;
+            self.returning = true;
+        }
+    }
+}
+impl drawnui::Control for RoadInput {
+    fn on_gesture(&mut self, cx: &mut drawnui::GestureCx, g: &drawnui::Gesture) -> drawnui::Handled {
+        use drawnui::{GestureKind, Handled};
+        let step = match g.kind {
+            GestureKind::Wheel if !g.wheel_horizontal => g.wheel * 0.095,
+            GestureKind::Down if g.is_primary() => {
+                self.pinch = g.touches > 1;
+                self.extent = 0.;
+                self.returning = false;
+                self.controls.pan.set(0);
+                return Handled::Yes;
+            }
+            GestureKind::Up => {
+                self.controls.pan.set(0);
+                return Handled::Yes;
+            }
+            GestureKind::Panning if g.is_primary() => {
+                if let Some(m) = &g.manipulation {
+                    self.pinch = true;
+                    self.controls.pan.set(0);
+                    (1. + m.scale).max(0.1).ln()
+                } else {
+                    if !self.pinch && g.touches <= 1 {
+                        self.pan(g.total.x / cx.base().scale.max(0.1));
+                    }
+                    return Handled::Yes;
+                }
+            }
+            _ => return Handled::No,
+        };
+        if step.is_finite() {
+            self.zoom.set((self.zoom.get() + step).clamp(0.75f32.ln(), 1.6f32.ln()));
+        }
+        Handled::Yes
+    }
+}
+
 // Optional diagnostic capture of final Skia composition, including overlay controls.
 struct Capture(Cell<u32>, std::path::PathBuf);
 impl drawnui::Control for Capture {
@@ -911,130 +1056,172 @@ fn mobile_profile() -> bool {
     mobile
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ScreenMode {
+    Toggle,
+    #[cfg(target_os = "emscripten")]
+    SafariHelp,
+    #[cfg(target_os = "emscripten")]
+    Unavailable,
+    Standalone,
+}
+
+impl ScreenMode {
+    fn help(self) -> Option<&'static str> {
+        match self {
+            #[cfg(target_os = "emscripten")]
+            Self::SafariHelp => Some("Safari Page Menu > Hide Toolbar\nOr Share > Add to Home Screen\nOpen as Web App, then launch it."),
+            #[cfg(target_os = "emscripten")]
+            Self::Unavailable => Some("Fullscreen unavailable here"),
+            _ => None,
+        }
+    }
+}
+
+fn screen_mode() -> ScreenMode {
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        // Check element support, not video fullscreen or rendering quality.
+        let probe = c"(() => {
+            const d = document, el = d.documentElement;
+            if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) return 3;
+            if ((d.fullscreenEnabled && el.requestFullscreen) ||
+                (d.webkitFullscreenEnabled && el.webkitRequestFullscreen)) return 0;
+            return /iPhone|iPod|iPad/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 1 : 2;
+        })()";
+        return match unsafe { emscripten_run_script_int(probe.as_ptr()) } {
+            0 => ScreenMode::Toggle,
+            1 => ScreenMode::SafariHelp,
+            3 => ScreenMode::Standalone,
+            _ => ScreenMode::Unavailable,
+        };
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    if cfg!(target_os = "android") { ScreenMode::Standalone } else { ScreenMode::Toggle }
+}
+
 fn build(a: &mut App) -> Build<SkiaLayout> {
+    let screen = screen_mode();
     let compact = mobile_profile() || cfg!(target_os = "android");
     let mut last_size = (0, 0);
+    // Match dial backplate after its 80% opacity layer.
+    let dial = Color::from_argb(141, 7, 14, 23);
+    let hud_text = Color::from_argb(216, 219, 232, 247);
+    let ink = Color::from_rgb(230, 238, 247);
+    let row = Color::from_argb(245, 31, 48, 65);
     let toggle = |state: Rc<Cell<bool>>, off: &'static str, on: &'static str| {
         let watch = state.clone();
         SkiaButton::new(off)
-            .corner_radius(18)
-            .font_size(13)
-            .height_request(38)
-            .width_request(if compact {
-                103
-            } else {
-                126
-            })
-            .background_color(Color::from_argb(230, 16, 31, 44))
-            .text_color(Color::WHITE)
+            .corner_radius(9).font_size(13).height_request(36).width_request(198)
+            .background_color(row).text_color(ink)
             .observe(move |me, _: &App| me.set_text(if watch.get() { on } else { off }))
             .on_tapped(move |_, _: &mut App, _| state.set(!state.get()))
     };
+    let button_width = if compact { 108 } else { 128 };
+    let gear = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#dbe8f7" stroke-opacity="0.847" stroke-width="1.8" stroke-linejoin="round">
+        <path d="M10 2h4l.6 2.5 2 .9 2.2-1.3 2.7 3-1.4 2.2.7 2 2.2.6-.4 4-2.5.3-1.1 1.7.8 2.2-3.4 2-1.7-1.9-2 .2-1.1 2.1-3.8-1 .1-2.5-1.6-1.3-2.4.5-1.7-3.6 2.1-1.4v-2.1L2 9.5l1.8-3.6 2.4.6 1.7-1.3z"/>
+        <circle cx="12" cy="12" r="3.4"/></svg>"##;
     SkiaLayout::new().fill().children((
         scene(a.clone()).fill(),
+        Build::new(RoadInput {
+            zoom: a.zoom.clone(), controls: a.controls.clone(), extent: 0., returning: false, pinch: false,
+        }).fill(),
         SkiaLayout::new()
             .fill()
             .observe(|me, a: &App| me.set_is_visible(!a.hidden))
             .children((
-                SkiaLabel::new("Build 3")
-                    .observe(move |me, a: &App| {
-                        let size = a.scene_size.get();
-                        if !compact && size != last_size && size.0 > 0 {
-                            last_size = size;
-                            me.set_text(format!("Build 3  ·  3D {} × {}", size.0, size.1));
-                        }
-                    })
-                    .horizontal_options(LayoutOptions::End)
-                    .margin((0., if cfg!(target_os = "android") { 64. } else { 105. }, 20., 0.))
-                    .padding((8, 3, 8, 3))
-                    .font_size(11)
-                    .text_color(Color::from_rgb(225, 235, 242))
-                    .background_color(Color::from_argb(165, 11, 30, 45))
-                    .input_transparent(true)
-                    .z_index(1),
+                Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true),
                 SkiaLabelFps::new()
-                    .horizontal_options(LayoutOptions::End)
-                    .margin(20)
-                    .padding((13, 9, 13, 9))
-                    .font_size(14)
-                    .text_color(Color::from_rgb(112, 239, 209))
-                    .background_color(Color::from_argb(225, 11, 30, 45))
-                    .z_index(1),
-                Build::new(hud::Instruments(a.controls.clone()))
-                    .fill()
-                    .input_transparent(true)
-                    .z_index(1),
-                SkiaButton::new("Fullscreen")
-                    .width_request(108)
-                    .height_request(35)
-                    .corner_radius(16)
-                    .font_size(13)
-                    .horizontal_options(LayoutOptions::End)
-                    .margin((0., 64., 20., 0.))
-                    .text_color(Color::WHITE)
-                    .background_color(Color::from_argb(220, 11, 30, 45))
-                    .observe(|me, a: &App| {
-                        me.set_is_visible(!cfg!(target_os = "android"));
-                        me.set_text(if a.fullscreen {
-                            "Windowed"
-                        } else {
-                            "Fullscreen"
-                        })
+                    .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::End)
+                    .margin((0., 0., 16., 14.)).padding((8, 4, 8, 4)).font_size(12)
+                    .observe(move |me, a: &App| {
+                        let narrow = compact && a.canvas_width < 390.;
+                        me.set_vertical_options(if narrow { LayoutOptions::Start } else { LayoutOptions::End });
+                        me.set_margin((0., if narrow { 62. } else { 0. }, 16., 14.));
                     })
-                    .on_tapped(|_, _: &mut App, cx| cx.set_fullscreen(!cx.is_fullscreen())),
+                    .text_color(hud_text)
+                    .background_color(Color::from_argb(125, 9, 22, 36)).input_transparent(true),
                 SkiaLayout::row()
-                    .horizontal_options(LayoutOptions::Center)
-                    .vertical_options(LayoutOptions::End)
-                    .margin(18)
-                    .spacing(8)
+                    .horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
+                    .margin((0., 0., 0., 16.)).spacing(8)
+                    .observe(move |me, a: &App| {
+                        // Shift buttons clear of fixed pedals and FPS on narrow phones.
+                        let narrow = compact && a.canvas_width < 390.;
+                        me.set_horizontal_options(if narrow { LayoutOptions::Start } else { LayoutOptions::Center });
+                        me.set_margin((if narrow { 84. } else { 0. }, 0., 0., 16.));
+                    })
                     .children((
-                        toggle(a.controls.manual.clone(), "Take wheel", "Autopilot"),
-                        toggle(a.pause.clone(), "Pause", "Play"),
-                        SkiaButton::new("Camera")
-                            .width_request(if compact {
-                                103
-                            } else {
-                                126
+                        SkiaButton::new("Autopilot on")
+                            .width_request(button_width).height_request(38)
+                            .corner_radius(19).font_size(13).text_color(hud_text).background_color(dial)
+                            .observe(|me, a: &App| {
+                                me.set_text(if a.controls.manual.get() { "Autopilot off" } else { "Autopilot on" })
                             })
-                            .height_request(38)
-                            .font_size(13)
-                            .corner_radius(18)
-                            .text_color(Color::WHITE)
-                            .background_color(Color::from_argb(230, 16, 31, 44))
+                            .on_tapped(|_, a: &mut App, _| {
+                                a.controls.clear();
+                                a.controls.manual.set(!a.controls.manual.get());
+                            }),
+                        SkiaButton::new("Camera")
+                            .width_request(button_width).height_request(38)
+                            .corner_radius(19).font_size(13).text_color(hud_text).background_color(dial)
                             .observe(move |me, a: &App| {
                                 me.set_text(
-                                    (if compact {
-                                        ["Offset", "Wide", "Rear", "Driver"]
-                                    } else {
-                                        ["Offset  /  C", "Wide  /  C", "Rear  /  C", "Driver  /  C"]
-                                    })[a.controls.camera.get() as usize],
+                                    ["Camera A", "Camera B", "Camera C", "Camera D"][a.controls.camera.get() as usize],
                                 )
                             })
                             .on_tapped(|_, a: &mut App, _| a.controls.cycle_view()),
-                        toggle(
-                            a.shadow_off.clone(),
-                            if compact {
-                                "Shade on"
-                            } else {
-                                "Shadows on"
-                            },
-                            if compact {
-                                "Shade off"
-                            } else {
-                                "Shadows off"
-                            },
-                        ),
-                        toggle(
-                            a.adaptive.clone(),
-                            if compact {
-                                "Full res"
-                            } else {
-                                "Full resolution"
-                            },
-                            "Adaptive",
-                        ),
-                        toggle(a.sharp.clone(), "Blur on", "Blur off"),
                     )),
+                SkiaShape::new().fill().background_color(Color::from_argb(48, 3, 9, 16))
+                    .observe(|me, a: &App| me.set_is_visible(a.settings))
+                    .on_tapped(|_, a: &mut App, _| a.settings = false),
+                SkiaShape::new().horizontal_options(LayoutOptions::End)
+                    .vertical_options(LayoutOptions::Start)
+                    .width_request(226).margin((0., 62., 16., 0.)).padding(14)
+                    .corner_radius(17).stroke_width(1.).stroke_color(Color::from_argb(76, 179, 208, 234))
+                    .background_color(Color::from_argb(246, 12, 25, 40))
+                    .observe(|me, a: &App| me.set_is_visible(a.settings))
+                    .children(SkiaLayout::column().spacing(6).children((
+                        SkiaButton::new("Fullscreen")
+                            .corner_radius(9).font_size(13).height_request(36).width_request(198)
+                            .background_color(row).text_color(ink)
+                            .observe(move |me, a: &App| {
+                                me.set_is_visible(screen == ScreenMode::Toggle);
+                                me.set_text(if a.fullscreen { "Windowed" } else { "Fullscreen" })
+                            })
+                            .on_tapped(|_, _: &mut App, cx| cx.set_fullscreen(!cx.is_fullscreen())),
+                        SkiaLabel::new(screen.help().unwrap_or_default())
+                            .width_request(198).font_size(11).text_color(ink)
+                            .observe(move |me, _: &App| me.set_is_visible(screen.help().is_some())),
+                        toggle(a.pause.clone(), "Pause", "Resume"),
+                        toggle(a.shadow_off.clone(), "Shadows on", "Shadows off"),
+                        toggle(a.adaptive.clone(), "Full resolution", "Adaptive resolution"),
+                        toggle(a.sharp.clone(), "Motion blur on", "Motion blur off"),
+                        SkiaLabel::new("Build 4")
+                            .observe(move |me, a: &App| {
+                                let size = a.scene_size.get();
+                                if size != last_size && size.0 > 0 {
+                                    last_size = size;
+                                    me.set_text(format!("Build 4  \u{b7}  3D {} \u{d7} {}", size.0, size.1));
+                                }
+                            })
+                            .horizontal_options(LayoutOptions::Center).font_size(11)
+                            .text_color(Color::from_rgb(156, 178, 199)).input_transparent(true),
+                    ))),
+                SkiaShape::new().horizontal_options(LayoutOptions::End)
+                    .vertical_options(LayoutOptions::Start)
+                    .width_request(42).height_request(42).corner_radius(21)
+                    .margin((0., 12., 16., 0.)).background_color(dial)
+                    .accessibility_label("Settings")
+                    .on_tapped(|_, a: &mut App, _| {
+                        a.settings = !a.settings;
+                        a.controls.clear();
+                    })
+                    .children(SkiaSvg::from_string(gear).width_request(23).height_request(23)
+                        .center().input_transparent(true)),
             )),
         std::env::var_os("COAST_CAPTURE")
             .map(|p| {
@@ -1048,20 +1235,73 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
     ))
 }
 fn ui() -> Ui<App> {
-    let ui = Ui::new(App::default(), build);
-    ui.on_fullscreen_changed(|a, on, _| a.fullscreen = on)
+    with_pedals(Ui::new(App::default(), build), mobile_profile() || cfg!(target_os = "android"))
+}
+
+fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
+    let mut owners = [None; 2];
+    let ui = if mobile {
+        ui.state.controls.pedal_bounds.set(Some([0.; 4]));
+        ui.filter_touches(move |a, finger, kind, x, y| {
+            use drawnui::PointerKind::*;
+            let c = &a.controls;
+            let id = Some(finger);
+            if kind == Down {
+                for (i, owner) in owners.iter_mut().enumerate() {
+                    if *owner == id || c.pedals.get() & (4 << i) == 0 {
+                        *owner = None;
+                        c.pedals.set(c.pedals.get() & !(4 << i));
+                    }
+                }
+                if a.settings || a.hidden { return false; }
+                let [left, top, width, height] = c.pedal_bounds.get().unwrap();
+                if x < left || x >= left + width { return false; }
+                for (i, owner) in owners.iter_mut().enumerate() {
+                    let dy = y - top - i as f32 * height * (hud::PEDAL_STEP / hud::PEDAL_HEIGHT);
+                    if dy >= 0. && dy < height && owner.is_none() {
+                        *owner = id;
+                        if i == 0 && !a.pause.get() && !c.gas_held() { c.gas_press.set(true); }
+                        c.manual.set(true);
+                        c.pedals.set(c.pedals.get() | (4 << i));
+                        return true;
+                    }
+                }
+            }
+            if let Some(i) = owners.iter().position(|&owner| owner == id) {
+                if matches!(kind, Up | Cancel) {
+                    owners[i] = None;
+                    c.pedals.set(c.pedals.get() & !(4 << i));
+                }
+                return true;
+            }
+            false
+        })
+    } else { ui };
+    ui.on_canvas_resized(|a, size, _| a.canvas_width = size.width)
+        .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
         .on_window_focus(|a, focus, _| {
             if !focus {
                 a.controls.clear();
             }
         })
         .on_key_down(|a, e, cx| {
+            if e.key == "Escape" && a.settings {
+                a.settings = false;
+                return true;
+            }
             if e.key == "KeyH" && !e.repeat && !e.modifiers().ctrl && !e.modifiers().meta {
+                a.settings = false;
                 a.hidden = !a.hidden;
                 return true;
             }
             if e.key == "KeyF" && !e.repeat && !e.modifiers().ctrl && !e.modifiers().meta {
-                cx.set_fullscreen(!cx.is_fullscreen());
+                if screen_mode() == ScreenMode::Toggle {
+                    cx.set_fullscreen(!cx.is_fullscreen());
+                } else {
+                    a.hidden = false;
+                    a.settings = true;
+                    a.controls.clear();
+                }
                 return true;
             }
             !e.modifiers().ctrl
@@ -1076,6 +1316,75 @@ fn ui() -> Ui<App> {
 }
 pub fn run() {
     drawnui::run_sized("Coast / DrawnUI World3D", 1152., 648., || Box::new(ui()));
+}
+
+#[cfg(test)]
+#[test]
+fn steering_drag_release_pinch_and_keyboard() {
+    use drawnui::PointerKind::{Down, Move, Up};
+    let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
+    host.frame();
+    let c = host.ui.state.controls.clone();
+    let mut touch = |kind, x, t| {
+        host.ui.pointer_touch(kind, x, 300., t);
+        host.frame_after(16.);
+    };
+    touch(Down, 400., 10.);
+    touch(Move, 367., 30.);
+    touch(Move, 350., 40.);
+    assert_eq!(c.pan.get(), 1);
+    touch(Move, 352., 55.);
+    assert_eq!(c.pan.get(), 1);
+    touch(Move, 364., 65.);
+    assert_eq!(c.pan.get(), 0);
+    touch(Move, 399., 70.);
+    assert_eq!(c.pan.get(), 0);
+    touch(Move, 400., 75.);
+    assert_eq!(c.pan.get(), 2);
+    touch(Move, 401., 80.);
+    assert_eq!(c.pan.get(), 2);
+    touch(Move, 450., 90.);
+    touch(Move, 433., 100.);
+    assert_eq!(c.pan.get(), 0);
+    touch(Move, 420., 110.);
+    assert_eq!(c.pan.get(), 0);
+    touch(Move, 430., 120.);
+    assert_eq!(c.pan.get(), 2);
+    touch(Move, 396., 130.);
+    assert_eq!(c.pan.get(), 1);
+    touch(Up, 396., 140.);
+    assert_eq!(c.pan.get(), 0);
+    c.manual.set(false);
+    host.pinch((500., 300.), 80., 160., 200., 12);
+    assert!(host.ui.state.zoom.get() > 0.);
+    assert!(!c.manual.get());
+    assert_eq!(c.pan.get(), 0);
+    for key in ["KeyW", "ArrowUp"] {
+        c.manual.set(false);
+        host.press_key(key);
+        assert!(c.manual.get());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_and_camera_buttons() {
+    let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
+    host.frame();
+    // Race never settles, so advance frames explicitly between events.
+    fn tap(host: &mut drawnui::testing::Headless<App>, x: f32, y: f32) {
+        host.pan((x, y), (x, y), 16., 1);
+    }
+    tap(&mut host, 1115., 33.);
+    assert!(host.ui.state.settings);
+    tap(&mut host, 1023., 94.);
+    assert_eq!(host.take_fullscreen_request(), Some(true));
+    tap(&mut host, 300., 200.);
+    assert!(!host.ui.state.settings);
+    tap(&mut host, 644., 613.);
+    assert_eq!(host.ui.state.controls.camera.get(), 1);
+    tap(&mut host, 508., 613.);
+    assert!(host.ui.state.controls.manual.get());
 }
 
 #[cfg(test)]
@@ -1103,5 +1412,61 @@ fn shared_kernels_compile_as_sksl() {
     ] {
         let code = format!("{source}\nhalf4 main(float2 p) {{ return half4(1); }}");
         drawnui::skia::RuntimeEffect::make_for_shader(&code, None).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn pedals_and_steering_work_in_either_order() {
+    use drawnui::PointerKind::*;
+    let mut h = drawnui::testing::Headless::new(with_pedals(ui(), true), 844, 390, 1.);
+    h.frame();
+    let c = h.ui.state.controls.clone();
+    let [x, y, w, hgt] = c.pedal_bounds.get().unwrap();
+    let x = x + w * 0.5;
+    let y = y + hgt * 0.5;
+    h.ui.pointer_touch(Down, x, y, 10.);
+    h.ui.pointer_finger(2, Down, 500., 180., 20.);
+    h.ui.pointer_finger(2, Move, 450., 180., 30.);
+    h.ui.pointer_finger(2, Move, 430., 180., 40.);
+    h.frame_after(50.);
+    assert!(c.gas_held() && c.manual.get());
+    assert_eq!(c.pan.get(), 1);
+    h.ui.pointer_finger(2, Move, 480., 180., 55.);
+    h.frame_after(10.);
+    assert!(c.gas_held());
+    assert_eq!(c.pan.get(), 0);
+    h.ui.pointer_touch(Up, x, y, 60.);
+    h.ui.pointer_finger(2, Move, 505., 180., 70.);
+    h.frame_after(30.);
+    assert!(!c.gas_held());
+    assert_eq!(c.pan.get(), 2);
+    h.ui.pointer_finger(2, Up, 505., 180., 90.);
+    h.ui.pointer_touch(Down, 500., 180., 100.);
+    h.ui.pointer_finger(3, Down, x, y + hud::PEDAL_STEP, 110.);
+    h.ui.pointer_touch(Move, 450., 180., 120.);
+    h.ui.pointer_touch(Move, 430., 180., 130.);
+    h.frame_after(60.);
+    assert!(c.braking());
+    assert_eq!(c.pan.get(), 1);
+    h.ui.pointer_finger(3, Cancel, x, y, 140.);
+    h.ui.pointer_touch(Up, 430., 180., 150.);
+    h.frame_after(30.);
+    assert!(!c.braking());
+    assert_eq!(c.pan.get(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn pedal_targets_keep_point_size() {
+    for (w, h, scale) in [(320, 640, 1.), (844, 390, 2.), (390, 844, 3.), (1024, 768, 1.)] {
+        let mut host = drawnui::testing::Headless::new(
+            with_pedals(ui(), true), w * scale as i32, h * scale as i32, scale,
+        );
+        host.frame();
+        let [left, top, width, height] = host.ui.state.controls.pedal_bounds.get().unwrap();
+        assert_eq!([left / scale, top / scale, width / scale, height / scale],
+                   [8., h as f32 - 182., 72., 84.]);
     }
 }

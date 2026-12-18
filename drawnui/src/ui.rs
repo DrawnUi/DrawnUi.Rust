@@ -372,6 +372,8 @@ pub struct Ui<S: 'static> {
     /// DrawnUI `Canvas.Gestures`, read by the browser host at start.
     gestures: GesturesMode,
     input: VecDeque<PointerInput>,
+    touch_filter: Option<Box<dyn FnMut(&mut S, Option<u64>, PointerKind, f32, f32) -> bool>>,
+    gesture_finger: Option<u64>,
     recognizer: Recognizer,
     /// The touch press (its `Recognizer::last_press_ms`) whose long press raised the context menu,
     /// and whether it was taken: one menu per press, also where the browser raises its own.
@@ -594,6 +596,8 @@ impl<S: 'static> Ui<S> {
             gpu_reorder: false,
             gestures: GesturesMode::Enabled,
             input: VecDeque::new(),
+            touch_filter: None,
+            gesture_finger: None,
             recognizer: Recognizer::default(),
             touch_menu: None,
             fingers: Multitouch::default(),
@@ -889,6 +893,17 @@ impl<S: 'static> Ui<S> {
     /// Right) or Shift+Tab (Up, Left) would. Off by default.
     pub fn arrows_start_keyboard_navigation(mut self, on: bool) -> Self {
         self.tree.arrows_start = on;
+        self
+    }
+
+    /// Claim individual touches before gesture recognition, e.g. for simultaneous game controls.
+    /// Coordinates are in canvas pixels. None identifies host primary contact. Return true for
+    /// every event of a claimed contact through Up or Cancel. First unclaimed Down drives gestures.
+    pub fn filter_touches(
+        mut self,
+        f: impl FnMut(&mut S, Option<u64>, PointerKind, f32, f32) -> bool + 'static,
+    ) -> Self {
+        self.touch_filter = Some(Box::new(f));
         self
     }
 
@@ -2128,6 +2143,25 @@ impl<S: 'static> Ui<S> {
     fn flush_input(&mut self) {
         while let Some((kind, button, touch, location, time_ms, finger, popup)) = self.input.pop_front() {
             self.input_popup = popup;
+            let mut finger = finger;
+            if touch && popup.is_none() && let Some(filter) = &mut self.touch_filter {
+                if filter(&mut self.state, finger, kind, location.x, location.y) {
+                    self.state_dirty = true;
+                    continue;
+                }
+                let id = finger.unwrap_or(POINTER_FINGER);
+                if kind == PointerKind::Down && self.gesture_finger.is_none() {
+                    self.gesture_finger = Some(id);
+                }
+                if self.gesture_finger == Some(id) {
+                    finger = None;
+                    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
+                        self.gesture_finger = None;
+                    }
+                } else {
+                    finger = Some(if id == POINTER_FINGER { POINTER_FINGER - 1 } else { id });
+                }
+            }
             if let Some(finger) = finger {
                 self.flush_finger(finger, kind, location, time_ms);
                 continue;
@@ -4397,6 +4431,7 @@ impl<S: 'static> App for Ui<S> {
     }
 
     fn window_focus(&mut self, focused: bool) {
+        if !focused { self.gesture_finger = None; }
         if self.tree.window_focused == Some(focused) {
             return;
         }

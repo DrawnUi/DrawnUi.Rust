@@ -19,7 +19,7 @@ pub(super) fn asphalt(x: i32, y: i32) -> [u8; 4] {
     let coarse = field(u * 42., v * 42., 42);
     // Base layer carries lane paint and broad shade only. Aggregate has independent UV scale.
     let a = (19. + field(u * 6., v * 6., 6) * 5. + coarse * 3.) as u8;
-    if ((x - 256).abs() < 3 && (3. * v).fract() < 0.45) || x < 5 || x > 506 {
+    if ((x - 256).abs() < 3 && (3. * v).fract() < 1.8 * 3. / ROAD_TILE) || x < 5 || x > 506 {
         let chip = (0.58 * coarse + 0.42 * grit - 0.62).max(0.);
         let paint = (165. + 58. * grit + 18. * coarse - 360. * chip) as u8;
         [paint, paint, paint - 9, 255]

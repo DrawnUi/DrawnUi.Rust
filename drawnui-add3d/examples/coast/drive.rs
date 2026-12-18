@@ -46,6 +46,10 @@ pub(super) fn rev_band(speed: u32) -> (usize, f32) {
 #[derive(Clone, Default)]
 pub(super) struct Controls {
     held: Rc<Cell<u8>>,
+    pub pan: Rc<Cell<u8>>,
+    pub pedals: Rc<Cell<u8>>,
+    pub pedal_bounds: Rc<Cell<Option<[f32; 4]>>>,
+    pub gas_press: Rc<Cell<bool>>,
     pub manual: Rc<Cell<bool>>,
     pub map: Rc<Cell<f32>>,
     jump: Rc<Cell<bool>>,
@@ -80,7 +84,7 @@ impl Controls {
             }
             "KeyR" | "KeyM" | "KeyP" => {
                 if down && !repeat {
-                    self.held.set(0);
+                    self.clear();
                     match k {
                         "KeyR" => {
                             self.reset.set(true);
@@ -96,6 +100,9 @@ impl Controls {
             _ => return false,
         };
         if down {
+            if mask == 4 && !repeat && !pause.get() && !self.gas_held() {
+                self.gas_press.set(true);
+            }
             self.manual.set(true);
             self.held.set(self.held.get() | mask);
         } else {
@@ -106,11 +113,17 @@ impl Controls {
     pub fn cycle_view(&self) {
         self.camera.set((self.camera.get() + 1) % 4);
     }
+    pub fn gas_held(&self) -> bool {
+        (self.held.get() | self.pedals.get()) & 4 != 0
+    }
     pub fn braking(&self) -> bool {
-        self.held.get() & 8 != 0
+        (self.held.get() | self.pedals.get()) & 8 != 0
     }
     pub fn clear(&self) {
-        self.held.set(0)
+        self.held.set(0);
+        self.pedals.set(0);
+        self.pan.set(0);
+        self.gas_press.set(false);
     }
 }
 pub(super) struct Drive {
@@ -120,7 +133,6 @@ pub(super) struct Drive {
     pub x: f32,
     pub yaw: f32,
     steer: f32,
-    release_start: f32,
     settle: f32,
     pub(super) camera_shift: f32,
     elapsed: f64,
@@ -170,12 +182,13 @@ const LANES: [f32; 3] = [-3.5, 0., 3.5];
 impl Rival {
     // Reserve a corridor across both present and intended positions. Check closing
     // speed behind as well as available braking distance ahead before committing.
-    fn plan(&mut self, others: &[Rival; GRID], index: usize, desired: f32, dt: f32, manual: bool) {
+    fn plan(&mut self, others: &[Rival; GRID], index: usize, desired: f32, dt: f32, manual: bool, time: f32) {
         self.timer -= dt;
         let candidates = [LANES[0], LANES[1], LANES[2], -4.7, 4.7];
         let mut openings = [100f32; 5];
         let mut blocked = false;
         let mut urgent = false;
+        let mut space = 1_f32;
         for (j, o) in others.iter().enumerate() {
             if j == index {
                 continue;
@@ -183,6 +196,9 @@ impl Rival {
             let g = gap(self.s, o.s);
             if !(-70.0..120.).contains(&g) {
                 continue;
+            }
+            if index != 0 && (o.x - self.lane).abs() < 4.6 {
+                space = space.min(((g.abs() - 5.) / 12.).clamp(0., 1.));
             }
             let closing = self.speed - o.speed;
             if g > 0. && (o.x - self.lane).abs().min((o.lane - self.lane).abs()) < 2.45 {
@@ -207,7 +223,7 @@ impl Rival {
                 }
             }
         }
-        let settled = (self.x - self.lane).abs() < 0.32;
+        let settled = (self.x - self.lane).abs() < if index == 0 { 0.32 } else { 0.57 };
         if blocked && (self.timer <= 0. || urgent) && (settled || self.speed < 2.) {
             let mut best = 0.;
             let mut target = self.lane;
@@ -229,7 +245,8 @@ impl Rival {
                 self.seed += 37;
             }
         }
-        let mut limit = desired;
+        // Evaluate passing at intended pace, then smooth free-road throttle only.
+        let mut limit = self.speed + (desired - self.speed) * (1. - (-1.45 * dt).exp());
         let mut hard = desired.max(self.speed);
         let mut next_x = self.x;
         for (j, o) in others.iter().enumerate() {
@@ -261,7 +278,22 @@ impl Rival {
         // No lateral translation at rest. At low speed a turn needs several
         // metres of forward clearance; leave this space when queuing.
         let max_vx = (self.speed * 0.46).min(5.3);
-        let target = ((self.lane - self.x) * 2.9).clamp(-max_vx, max_vx);
+        // Keep lane reservations fixed. Ease small steering corrections out near shoulders.
+        let phase = index as f32 * 2.4;
+        let correction = if index == 0 {
+            0.17 * (time * (0.73 + 0.19 * noise(0))).sin() + 0.09 * (time * 1.39).sin()
+        } else {
+            // Vary phase and cadence separately for each car. Keep a smaller
+            // movement envelope alongside traffic, even when speeds match.
+            let rate = 0.9 + 0.35 * noise(index as i32);
+            let rhythm = time * rate + phase + 0.42 * (time * 0.62 - phase).sin();
+            (0.33 * rhythm.sin() + 0.15 * (time * rate * 1.89 - phase).sin()
+                + 0.06 * (time * 2.67 + phase).sin()) * (0.48 + 0.52 * space)
+        };
+        let drift = correction
+            * ((4.7 - self.lane.abs()) / 1.2).clamp(0., 1.)
+            * (self.speed / 15.).min(1.);
+        let target = ((self.lane + drift - self.x) * 2.9).clamp(-max_vx, max_vx);
         self.vx += (target - self.vx).clamp(-10. * dt, 10. * dt);
         self.vx = self.vx.clamp(-max_vx, max_vx);
         next_x += self.vx * dt;
@@ -290,7 +322,6 @@ impl Default for Drive {
             x: 0.,
             yaw: heading(0.),
             steer: 0.,
-            release_start: 0.,
             settle: 0.,
             camera_shift: 0.,
             elapsed: 0.,
@@ -351,31 +382,15 @@ impl Drive {
     }
 
     fn steering_rate(&mut self, input: f32, mut dt: f32) -> f32 {
-        if input == 0. {
-            // Unwind even small taps over 100 ms. steering_effort eases into neutral.
-            if self.release_start == 0. {
-                self.release_start = self.steer.abs();
-            }
-            let left = self.steer.abs() - self.release_start * (dt / 0.10);
-            if left <= self.release_start * 1e-6 {
-                self.steer = 0.;
-                self.release_start = 0.;
-                self.settle = 0.;
-            } else {
-                self.steer = left.copysign(self.steer);
-            }
-            return self.steering_effort() * self.yaw_limit();
-        }
-        self.release_start = 0.;
-        // A deliberate reversal crosses neutral faster than a hands-off release.
-        if input * self.steer < 0. {
-            let neutral = self.steer.abs() * 0.06;
+        if input == 0. || input * self.steer < 0. {
+            let release = if input == 0. { 0.1 } else { 0.06 };
+            let neutral = self.steer.abs() * release;
             if dt >= neutral {
                 dt -= neutral;
                 self.steer = 0.;
                 self.settle = 0.;
             } else {
-                self.steer -= self.steer.signum() * dt / 0.06;
+                self.steer -= self.steer.signum() * dt / release;
                 dt = 0.;
             }
         }
@@ -388,12 +403,19 @@ impl Drive {
     }
 
     // Preview curvature over two intervals so opposite turns don't cancel.
-    fn cruise_target(&self, s: f32) -> f32 {
-        let t = self.elapsed as f32;
+    fn cruise_target(&self, s: f32, driver: usize) -> f32 {
+        // Stable driver identity, independent of lane-choice RNG.
+        let (base, rate, phase) = if driver == 0 {
+            (SPEED + 3.2, 1., 0.)
+        } else {
+            let id = driver as i32 * 509;
+            (self.traffic[driver].cruise, 0.78 + 0.46 * noise(id + 8), 17. * noise(id + 9))
+        };
+        let t = self.elapsed as f32 * rate + phase;
         let bend = |a: f32| (heading(a + 30.) - heading(a)).sin().abs();
         let curve = 0.62 * bend(s + 8.) + 0.38 * bend(s + 38.);
         let throttle = 1.85 * (0.81 * t).sin() + 0.78 * (1.49 * t + 0.42).sin();
-        SPEED + 3.2 + throttle - 24. * curve
+        base + throttle - 24. * curve
     }
     fn tick(&mut self, c: &Controls, dt: f32) {
         if c.reset.replace(false) {
@@ -413,7 +435,6 @@ impl Drive {
             self.camera_shift = 0.;
             self.valid = false;
             self.steer = 0.;
-            self.release_start = 0.;
             self.settle = 0.;
         }
         let manual = c.manual.get();
@@ -421,7 +442,7 @@ impl Drive {
             self.valid = false;
             self.previous_manual = manual;
         }
-        let held = c.held.get();
+        let held = c.held.get() | c.pan.get() | c.pedals.get();
         let old = self.progress;
         let initial_yaw = self.yaw;
         let steering = if manual {
@@ -474,9 +495,8 @@ impl Drive {
             auto.x = x;
             auto.s = old;
             auto.speed = prev;
-            let target = self.cruise_target(start);
-            let cruise = prev + (target - prev) * (1. - (-1.45 * dt).exp());
-            auto.plan(&self.traffic, 0, cruise, dt, false);
+            let target = self.cruise_target(start, 0);
+            auto.plan(&self.traffic, 0, target, dt, false, self.elapsed as f32);
             self.traffic[0] = auto;
             x = auto.x;
             self.speed = auto.speed;
@@ -484,7 +504,6 @@ impl Drive {
             let err = heading(start + ds) - auto.vx.atan2(self.speed.max(5.)) - self.yaw;
             self.yaw += err.sin().atan2(err.cos()) * (1. - (-13. * dt).exp());
             self.steer = 0.;
-            self.release_start = 0.;
             self.settle = 0.;
         }
         // Follow signed driver input, never collision-induced yaw. Autopilot
@@ -515,10 +534,8 @@ impl Drive {
             let mut r = self.traffic[i];
             let old_side = r.x;
             let arc = r.s.rem_euclid(LAP as f64) as f32;
-            let bend = (heading(arc + 24.) - heading(arc)).sin().abs();
-            let desired =
-                r.cruise + 2.8 * (self.elapsed as f32 * 0.61 + i as f32).sin() - bend * 14.;
-            r.plan(&self.traffic, i, desired, dt, manual);
+            let target = self.cruise_target(arc, i);
+            r.plan(&self.traffic, i, target, dt, manual, self.elapsed as f32);
             let g = gap(old, r.s);
             let mut rival_ds = r.speed * dt;
             let ahead = g + rival_ds - ds;
@@ -645,6 +662,34 @@ mod tests {
         assert!(hi - lo > 3.);
     }
     #[test]
+    fn drivers_adjust_line_and_pace_independently() {
+        let mut d = Drive::default();
+        let mut previous = Vec::new();
+        for i in 0..GRID {
+            let mut car = Rival::new(i);
+            let mut others = [car; GRID];
+            for o in &mut others { o.s = 250.; }
+            let mut line = Vec::new();
+            let mut speeds = Vec::new();
+            d.elapsed = 0.;
+            car.speed = d.cruise_target(0., i);
+            for n in 0..900 {
+                d.elapsed = n as f64 / 60.;
+                let target = d.cruise_target(0., i);
+                car.plan(&others, i, target, 1. / 60., false, d.elapsed as f32);
+                line.push(car.x - car.lane);
+                speeds.push(car.speed);
+            }
+            let span = |xs: &[f32]| xs.iter().copied().fold(f32::MIN, f32::max)
+                - xs.iter().copied().fold(f32::MAX, f32::min);
+            let expected = if i == 0 { 0.24..0.53 } else { 0.54..1.09 };
+            assert!(expected.contains(&span(&line)), "driver {i}, span {}", span(&line));
+            assert!(span(&speeds) > 3.);
+            assert_ne!(line, previous);
+            previous = line;
+        }
+    }
+    #[test]
     fn first_crossing_starts_timer() {
         let c = Controls::default();
         c.manual.set(true);
@@ -692,28 +737,18 @@ mod tests {
         assert_eq!(c.tenths.get(), 0);
     }
     #[test]
-    fn taps_and_full_turns_center_progressively_in_both_directions() {
-        for fps in [30, 60, 90, 120] {
-            let dt = 1. / fps as f32;
-            for direction in [-1., 1.] {
-                for ticks in [1, fps / 10, fps] {
-                    let mut d = Drive::default();
-                    for _ in 0..ticks {
-                        d.steering_rate(direction, dt);
-                    }
-                    let mut angle = -direction * d.front_angle();
-                    assert!(angle > 0.);
-                    for _ in 1..fps / 10 {
-                        let rate = d.steering_rate(0., dt);
-                        let next = -direction * d.front_angle();
-                        assert!(rate * direction > 0.);
-                        assert!(next > 0. && next < angle);
-                        angle = next;
-                    }
-                    assert_eq!(d.steering_rate(0., dt), 0.);
-                    assert_eq!(d.front_angle(), 0.);
-                }
-            }
+    fn release_time_depends_on_steering_deflection() {
+        for direction in [-1., 1.] {
+            let mut d = Drive::default();
+            d.steering_rate(direction, 0.04);
+            assert!(d.front_angle() * direction < 0.);
+            d.steering_rate(0., 0.021);
+            assert_eq!(d.front_angle(), 0.);
+            d.steering_rate(direction, 0.20);
+            d.steering_rate(0., 0.05);
+            assert!((d.steer - direction * 0.5).abs() < 0.0001);
+            d.steering_rate(0., 0.051);
+            assert_eq!(d.front_angle(), 0.);
         }
     }
 

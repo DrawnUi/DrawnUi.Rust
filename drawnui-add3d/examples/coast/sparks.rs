@@ -2,7 +2,31 @@ use super::*;
 
 const COUNT: usize = 80;
 const PUFFS: usize = 36;
-const TOTAL: usize = COUNT + PUFFS;
+const FLAMES: usize = COUNT + PUFFS;
+const LAYERS: usize = 4;
+const EXHAUST_SMOKE: usize = FLAMES + 2 * LAYERS;
+const WAKE_PUFFS: usize = 3;
+const TOTAL: usize = EXHAUST_SMOKE + 2 * WAKE_PUFFS;
+
+// Axial flame profile. The same additive gradient as impact sparks fades
+// across each section, with its brightest band just past the base.
+fn jet_profile() -> Mesh3D {
+    let mut pos = Vec::new();
+    let mut uv = Vec::new();
+    let mut indices = Vec::new();
+    for (depth, radius, heat_uv) in [
+        (0., 0.46, 0.23), (0.16, 0.5, 0.44), (0.38, 0.39, 0.55),
+        (0.68, 0.21, 0.61), (0.90, 0.08, 0.68), (1., 0.004, 0.79),
+    ] {
+        let n = pos.len() as u32;
+        pos.extend([[-radius, depth, 0.], [radius, depth, 0.]]);
+        uv.extend([[0., heat_uv], [1., heat_uv]]);
+        if n > 0 {
+            indices.extend([n - 2, n - 1, n, n, n - 1, n + 1]);
+        }
+    }
+    Mesh3D::from_indexed(pos, vec![[0., 0., 1.]; uv.len()], uv, indices).unwrap()
+}
 
 #[derive(Clone, Copy, Default)]
 struct Puff {
@@ -51,6 +75,7 @@ impl Default for Sparks {
 impl Sparks {
     pub fn nodes(w: &mut World3D) -> [NodeId; TOTAL] {
         let mesh = w.mesh(quad());
+        let jet = w.mesh(jet_profile());
         let mat = w.material(Material3D {
             blend: Blend::Additive,
             order: 1,
@@ -70,8 +95,9 @@ impl Sparks {
             ..Default::default()
         });
         std::array::from_fn(|i| {
-            let mat = if i < COUNT { mat } else { smoke };
-            let id = w.add(None, mesh, mat, Mat4::IDENTITY);
+            let mat = if i < COUNT || (i >= FLAMES && i < EXHAUST_SMOKE) { mat } else { smoke };
+            let tapered = (FLAMES..EXHAUST_SMOKE).contains(&i) && (i - FLAMES) % LAYERS != 0;
+            let id = w.add(None, if tapered { jet } else { mesh }, mat, Mat4::IDENTITY);
             w.node(id).casts_shadow = false;
             id
         })
@@ -242,4 +268,112 @@ fn soot_tracks_continuous_contact_per_side() {
     assert_eq!(fx.smoke[fx.next - 1].soot, 0.);
     fx.step(0.8);
     assert!(fx.smoke.iter().all(|p| p.age >= p.life));
+}
+
+
+// Separate from collisions: exhaust stays attached to vibrating pipe mounts
+// and uses existing additive ember and soft smoke materials.
+#[derive(Default)]
+pub(super) struct Afterfire {
+    coast: f64,
+    age: Option<f32>,
+}
+
+impl Afterfire {
+    const REARM_SECONDS: f64 = 3.;
+
+    pub fn step(&mut self, dt: f32, press: bool, held: bool) {
+        if dt <= 0. { return; }
+        self.age = self.age.map(|a| a + dt).filter(|&a| a < 0.38);
+        if press && self.coast >= Self::REARM_SECONDS {
+            self.age = Some(0.);
+        }
+        self.coast = if press || held { 0. } else { (self.coast + f64::from(dt)).min(Self::REARM_SECONDS) };
+    }
+
+    pub fn draw(&self, w: &mut World3D, nodes: &[NodeId; TOTAL], pipes: Mat4, speed: f32, driver: bool) {
+        for &id in &nodes[FLAMES..] {
+            w.node(id).visible = false;
+        }
+        let Some(t) = self.age.filter(|_| !driver) else { return };
+        let eye = w.camera.eye;
+        for (i, x) in [-0.69, 0.69].into_iter().enumerate() {
+            let origin = pipes.transform_point3(v(x, 0.281, 2.256));
+            let axis = pipes.transform_vector3(Vec3::Z).normalize();
+            let side = axis.cross(eye - origin).normalize_or(Vec3::X);
+            let phase = t * 113. + i as f32 * 2.7;
+            let flicker = phase.sin();
+            if t < 0.18 {
+                // Ignite inside the bore, push through the lip, then let the
+                // tail catch the front. Distances are relative to chrome rim.
+                let travel = (t / 0.074).min(1.);
+                let decay = ((t - 0.074) / 0.106).max(0.);
+                let surge = travel * (2. - travel);
+                let pulse = (1. - decay * decay) * (0.9 + 0.1 * flicker);
+                let base = -0.046 + 0.041 * surge + 0.12 * decay * decay;
+                let tip = -0.012 + surge * (0.255 + 0.013 * flicker) + 0.045 * decay;
+                let start = FLAMES + LAYERS * i;
+                let bore = w.node(nodes[start]);
+                bore.visible = true;
+                bore.local = pipes * tr(v(x, 0.281, 2.210), v(0.31, 0.248, 1.));
+                bore.data.x = 0.34 * pulse * (1. - decay);
+
+                // Soft orange sheath, shorter yellow core and an uneven tongue.
+                // Only width faces camera. Thrust always follows the exhaust.
+                for (j, (width, length, heat, curl)) in [
+                    (0.282, 1., 0.50, 0.035),
+                    (0.156, 0.76, 1., 0.018),
+                    (0.095, 0.88, 0.46, 0.145),
+                ].into_iter().enumerate() {
+                    let node = w.node(nodes[start + 1 + j]);
+                    let wave = (phase * 0.71 + j as f32 * 2.1).sin();
+                    let direction = axis + Vec3::Y * (0.035 + 0.032 * flicker)
+                        + side * (curl * wave);
+                    node.visible = true;
+                    node.local = Mat4::from_cols(
+                        (side * width * (1. - 0.64 * decay)).extend(0.),
+                        (direction * (tip - base) * length * (1. + 0.07 * wave)).extend(0.),
+                        side.cross(axis).extend(0.),
+                        (origin + axis * base).extend(1.),
+                    );
+                    node.data.x = heat * pulse;
+                }
+            }
+            // Smoke trails each pulse in the slipstream. Keep travel in car
+            // space so switching cameras cannot reverse the direction of drift.
+            let wake = pipes.transform_vector3(Vec3::X).normalize();
+            let flow = 2.2 + 0.115 * speed.min(65.);
+            for j in 0..WAKE_PUFFS {
+                let elapsed = t - j as f32 * 0.044;
+                if !(0.0..0.29).contains(&elapsed) { continue; }
+                let age = elapsed / 0.29;
+                let node = w.node(nodes[EXHAUST_SMOKE + i * WAKE_PUFFS + j]);
+                let distance = 0.09 + flow * elapsed;
+                let seed = 0.31 + i as f32 * 0.4 + j as f32 * 0.173;
+                let offset = (seed * 24.).sin() * age * 0.15;
+                let pos = origin + axis * distance + wake * offset;
+                let width = 0.22 + age * 0.79;
+                node.visible = true;
+                node.local = tr(pos, v(width, 0.19 + age * 0.40, 1.));
+                node.data = Vec4::new(age, 1., seed, 0.8 * (0.94 - 0.17 * j as f32));
+            }
+        }
+    }
+}
+
+#[test]
+fn exhaust_requires_three_seconds_off_gas_and_new_press() {
+    let mut fx = Afterfire::default();
+    fx.step(2.99, false, false);
+    fx.step(0.016, true, true);
+    assert!(fx.age.is_none());
+    for _ in 0..180 { fx.step(1. / 60., false, false); }
+    fx.step(0.016, true, true);
+    assert_eq!(fx.age, Some(0.));
+    fx.step(0., false, false);
+    assert_eq!(fx.age, Some(0.));
+    fx.step(0.4, false, true);
+    fx.step(6., false, true);
+    fx.step(0.016, true, true);
+    assert!(fx.age.is_none());
 }

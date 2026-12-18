@@ -57,6 +57,50 @@ impl Surface {
             }
         }
     }
+    // Shared rings keep the tire, bead and rim watertight. Each profile
+    // point is (axial position, radius, normal angle from outward axle).
+    fn wheel(&mut self, center: Vec3, side: f32, segments: u32, distant: bool) {
+        let mut profile: Vec<(f32, f32, f32)> = vec![
+            (-0.15, 0.01, 180.), (-0.15, 0.317, 180.),
+            (-0.133, 0.352, 132.), (-0.093, 0.367, 90.),
+        ];
+        let steps = if distant { 3 } else { 7 };
+        for j in 0..=steps {
+            let a = 90. * (1. - j as f32 / steps as f32);
+            let (sn, cs) = a.to_radians().sin_cos();
+            profile.push((0.086 + 0.048 * cs, 0.319 + 0.048 * sn, a));
+        }
+        profile.extend([
+            (0.134, 0.294, -3.), (0.131, 0.275, -10.),
+            (0.135, 0.272, 55.), (0.138, 0.266, 0.),
+            (0.135, 0.258, -32.), (0.128, 0.251, -22.),
+            (0.134, 0.167, 10.), (0.125, 0.057, -10.), (0.122, 0.01, 0.),
+        ]);
+        let base = self.points.len() as u32;
+        for (row, &(x, r, angle)) in profile.iter().enumerate() {
+            let (radial, axial) = angle.to_radians().sin_cos();
+            for i in 0..segments {
+                let (sn, cs) = (TAU * i as f32 / segments as f32).sin_cos();
+                self.points.push((center + v(side * x, r * cs, r * sn)).to_array());
+                self.normals.push([side * axial, radial * cs, radial * sn]);
+                // Interpolate true radial distance, independent of polygon chord.
+                self.uv.push([r, 0.]);
+                self.colors.push(tint(if !cfg!(feature = "coast-sksl") && r < 0.275 {
+                    SILVER
+                } else { BLACK }).to_array());
+                if row == 0 { continue; }
+                let start = base + (row as u32 - 1) * segments;
+                let a = start + i;
+                let b = start + (i + 1) % segments;
+                let (c, d) = (a + segments, b + segments);
+                if side < 0. {
+                    self.indices.extend([a, c, b, b, c, d]);
+                } else {
+                    self.indices.extend([a, b, c, b, d, c]);
+                }
+            }
+        }
+    }
     fn oval(&mut self, p: Vec3, r: Vec3, c: u32) {
         self.patch(16, 8, false, c, |u, t| {
             let a = TAU * u;
@@ -77,6 +121,66 @@ impl Surface {
         id
     }
 }
+#[path = "badge.rs"]
+mod badge;
+
+// Press the symbol into a domed steel oval. The polished raised face and
+// rounded surround share the mirror batch, with no texture or extra draw.
+fn rear_badge(trim: &mut Surface, metal: &mut Surface) {
+    use badge::{ENDS, FACE, POINTS};
+    let center = v(0., 0.688, 2.245);
+    let (rx, ry, depth) = (0.065, 0.048, 0.016);
+    // Keep the small backing round even on traffic meshes.
+    let lod = trim.distant;
+    trim.distant = false;
+    trim.oval(center, v(rx, ry, depth), 0x494949);
+    trim.distant = lod;
+    metal.patch(32, 5, false, 0xcdcdcd, |u, t| {
+        let (sn, cs) = (TAU * u).sin_cos();
+        let (h, r) = (PI * t).sin_cos();
+        center
+            + v(
+                (rx - 0.003 + 0.003 * r) * cs,
+                (ry - 0.003 + 0.003 * r) * sn,
+                0.006 + h * 0.003,
+            )
+    });
+
+    let xy = |i: usize| v(POINTS[i][0] as f32, POINTS[i][1] as f32, 0.) * 0.00019;
+    let base = metal.points.len() as u32;
+    let mut start = 0;
+    for &end in ENDS {
+        for i in start..end {
+            let p = xy(i);
+            let prev = xy(if i == start { end - 1 } else { i - 1 });
+            let next = xy(if i + 1 == end { start } else { i + 1 });
+            let tangent = (p - prev).normalize() + (next - p).normalize();
+            let out = tangent.cross(Vec3::Z).normalize_or_zero();
+            let z = (1. - (p.x / rx).powi(2) - (p.y / ry).powi(2)).sqrt();
+            let top = center + p + Vec3::Z * (depth * z + 0.0024);
+            let n = v(depth * p.x / (rx * rx), depth * p.y / (ry * ry), z).normalize();
+            // Duplicate face edge to preserve a crisp crease at bevel.
+            for (pos, normal) in [
+                (top, n),
+                (top, out + n * 0.45),
+                (top + out * 0.00048 - Vec3::Z * 0.0032, out),
+            ] {
+                metal.points.push(pos.to_array());
+                metal.normals.push(normal.normalize_or_zero().to_array());
+                metal.colors.push(tint(0xededed).to_array());
+                metal.uv.push([0., 0.]);
+            }
+            let a = base + 3 * i as u32 + 1;
+            let b = base + 3 * (if i + 1 == end { start } else { i + 1 }) as u32 + 1;
+            metal.indices.extend([a, a + 1, b, b, a + 1, b + 1]);
+        }
+        start = end;
+    }
+    metal
+        .indices
+        .extend(FACE.iter().map(|&i| base + 3 * u32::from(i)));
+}
+
 const WHITE: u32 = 0xffffff;
 const BLACK: u32 = 0x11141c;
 const SILVER: u32 = 0xbcc4cf;
@@ -160,11 +264,7 @@ impl Coupe {
             ..Default::default()
         };
         let mut lenses = Surface::default();
-        let (mut shell, mut windows, mut trim, mut lights, wheels) = (
-            Surface {
-                distant,
-                ..Default::default()
-            },
+        let (mut shell, mut windows, mut trim, mut lights) = (
             Surface {
                 distant,
                 ..Default::default()
@@ -183,13 +283,10 @@ impl Coupe {
             },
         );
         let mut front_right = (!distant).then(Surface::default);
-        let mut axles = [
-            wheels,
-            Surface {
-                distant,
-                ..Default::default()
-            },
-        ];
+        // Wheel silhouettes stay visible on nearby traffic. Don't apply the
+        // body LOD divisor to these segment counts a second time.
+        let segments = if distant { 40 } else { 96 };
+        let mut axles = [Surface::default(), Surface::default()];
         shell.patch(36, 48, true, WHITE, |u, t| deck(2. * u - 1., 4.4 * t - 2.2));
         let mut roof = Surface {
             distant,
@@ -264,41 +361,12 @@ impl Coupe {
                 } else {
                     wheels
                 };
-                let center = if split { Vec3::ZERO } else { v(k * (width(z) - 0.132), 0., 0.) };
-                let profile = [
-                    (-0.15, 0.01),
-                    (-0.15, 0.317),
-                    (-0.125, 0.352),
-                    (-0.093, 0.367),
-                    (0.086, 0.367),
-                    (0.119, 0.349),
-                    (0.134, 0.318),
-                    (0.134, 0.275),
-                    (0.132, 0.263),
-                    (0.111, 0.252),
-                    (0.09, 0.01),
-                ];
-                for (i, p) in profile.windows(2).enumerate() {
-                    wheels.patch(
-                        32,
-                        1,
-                        k < 0.,
-                        match i {
-                            7 | 8 => SILVER,
-                            9 => 0x343941,
-                            _ => BLACK,
-                        },
-                        |u, t| {
-                            let r = p[0].1 * (1. - t) + p[1].1 * t;
-                            center
-                                + v(
-                                    k * (p[0].0 * (1. - t) + p[1].0 * t),
-                                    r * (u * TAU).cos(),
-                                    r * (u * TAU).sin(),
-                                )
-                        },
-                    );
-                }
+                let center = if split {
+                    Vec3::ZERO
+                } else {
+                    v(k * (width(z) - 0.132), 0., 0.)
+                };
+                wheels.wheel(center, k, segments, distant);
             }
         }
 
@@ -379,7 +447,7 @@ impl Coupe {
             // Surface::patch assumes four panels. This atlas has two.
             uv[1] *= 2.;
         }
-        trim.oval(v(0., 0.688, 2.238), v(0.055, 0.034, 0.015), SILVER);
+        rear_badge(&mut trim, &mut lenses);
         trim.patch(1, 1, true, BLACK, |u, t| {
             v(1.74 * u - 0.87, 0.156, 4.1 * t - 2.05)
         });
@@ -490,7 +558,9 @@ impl Coupe {
             roof,
             rear: w.add(Some(id), self.rear.0, self.rear.1, Mat4::IDENTITY),
             wing: [blade, plates],
-            front_right: self.front_right.map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)),
+            front_right: self
+                .front_right
+                .map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)),
             axles: self
                 .axles
                 .map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)),

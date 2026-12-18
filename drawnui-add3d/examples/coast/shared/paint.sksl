@@ -32,3 +32,13 @@ float3 coastInterior(float3 ray,float wallHeight,float wash,float wallDistance){
     float3 roof=float3(.068,.09,.13)+float3(.54,.72,.92)*wash;
     return mix(mix(road,roof,smoothstep(-.02,.16,ray.y)),concrete,wallHit*smoothstep(-.2,.1,wallHeight));
 }
+
+// Broad polished faces pick up diffuse sky and local lamp pools even
+// when the reflected ray points into asphalt. Preserve sharp highlights.
+float3 rimChrome(float3 env,float3 lamps,float4 pool,float3 n,float height){
+    float occlusion=mix(.55,1.,smoothstep(.03,.24,height));
+    float fill=reflectionFill(.58,pool,.90,n);
+    float3 scatter=mix(float3(.055)+pool.rgb*.64,float3(.245,.258,.272),pool.a);
+    float3 c=(env*fill*1.12+scatter+lamps*mix(.68,1.,fill))*occlusion;
+    return clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);
+}

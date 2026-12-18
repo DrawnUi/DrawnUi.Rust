@@ -1,15 +1,15 @@
-float3 coastWheel(float4 A, float4 C, float4 D,float height){
-    float r=length(A.xy);
+float3 coastWheel(float r,float4 A, float4 C, float4 D,float height,out float chrome){
     float a=atan(A.y,A.x);
-    float spokes=0.,stripe=0.;
+    float spokes=0.;
     // Integrate identical spokes over shutter to suppress wagon-wheel aliasing.
     for(int i=-5;i<=5;i++){
         float phase=a+float(i)*D.x*.1;
-        spokes+=smoothstep(.30,.52,cos(phase*7.+r*3.))/11.;
-        stripe+=smoothstep(.90,.95,cos(phase))/11.;
+        spokes+=smoothstep(.055,.29,cos(phase*7.+r*3.))/11.;
     }
     float3 c=C.rgb;
-    if(r<.254)c=r<.057?float3(.024):mix(float3(.019,.025,.04),float3(.65,.72,.77),spokes);
-    if(r>.286&&r<.316)c+=float3(.94,.59,.04)*stripe;
+    // Keep lug recess and spoke openings dark as shutter integrates rotation.
+    float metal=1.-smoothstep(.271,.275,r);
+    chrome=metal*smoothstep(.053,.059,r)*mix(spokes,1.,smoothstep(.246,.253,r));
+    c=mix(c,float3(.019,.025,.04),metal);
     return c*mix(.27,1.,smoothstep(.01,.17,height));
 }

@@ -2,7 +2,7 @@ use super::*;
 use std::f32::consts::TAU;
 
 pub struct Harbor {
-    boats: [NodeId; 2],
+    boats: [(NodeId, NodeId); 2],
     birds: Vec<(NodeId, [NodeId; 2], [NodeId; 2])>,
 }
 
@@ -101,7 +101,7 @@ fn wing(tip: bool) -> Mesh3D {
     Mesh3D::from_indexed(pts, vec![[0., 1., 0.]; l], vec![[0., 0.]; l], ix).unwrap()
 }
 impl Harbor {
-    pub fn new(w: &mut World3D) -> Self {
+    pub fn new(w: &mut World3D, fabric: MeshId, flag_mat: MaterialId) -> Self {
         let mat = w.material(Material3D {
             reflected: true,
             double_sided: true,
@@ -198,10 +198,8 @@ impl Harbor {
             add(cube, v(0., 6.1, 2.), v(0.13, 2.91, 0.15), white);
             add(cube, v(0., 6.31, 2.), v(1.87, 0.14, 0.24), white);
             add(cube, v(0., 6.04, 3.8), v(0.053, 2.22, 0.053), navy);
-            for y in [6.665, 7.015] {
-                add(cube, v(0., y, 4.31), v(0.069, 0.20, 1.04), 0xffffff);
-            }
-            add(cube, v(0., 6.84, 4.31), v(0.069, 0.15, 1.04), 0xed1022);
+            let flag = colored(w, Some(id), fabric, flag_mat, Mat4::IDENTITY, 0xffffff);
+            w.node(flag).casts_shadow = false;
             let bulb = colored(
                 w,
                 Some(id),
@@ -218,7 +216,7 @@ impl Harbor {
                 let window = colored(w, Some(id), glass, glazing, tr(p, size), 0x10283c);
                 w.node(window).casts_shadow = false;
             }
-            id
+            (id, flag)
         });
         let arm = w.mesh(wing(false));
         let tip = w.mesh(wing(true));
@@ -252,13 +250,19 @@ impl Harbor {
             .enumerate()
         {
             let a = t * 1.08 + i as f32 * 3.7;
-            w.node(self.boats[i]).local = Mat4::from_scale_rotation_translation(
-                Vec3::splat(if i == 0 { 1.62 } else { 1.78 }),
-                Quat::from_rotation_y(heading(s) + yaw)
-                    * Quat::from_rotation_z(0.021 * a.sin())
-                    * Quat::from_rotation_x(0.009 * (a * 0.7).sin()),
-                point(s, x, -4.5 + 0.09 * a.sin()),
+            let (boat, flag) = self.boats[i];
+            let rotation = Quat::from_rotation_y(heading(s) + yaw)
+                * Quat::from_rotation_z(0.021 * a.sin())
+                * Quat::from_rotation_x(0.009 * (a * 0.7).sin());
+            let pos = point(s, x, -4.5 + 0.09 * a.sin());
+            w.node(boat).local = Mat4::from_scale_rotation_translation(
+                Vec3::splat(if i == 0 { 1.62 } else { 1.78 }), rotation, pos,
             );
+            // Move with mast but cancel hull heading and roll for shared wind.
+            w.node(flag).local = Mat4::from_scale_rotation_translation(
+                v(1.04, 0.55, 0.5), rotation.inverse() * wind_rotation(), v(0., 6.84, 3.8),
+            );
+            w.node(flag).data = Vec4::new(wind_phase(pos), 0.85, 0.005, 0.016);
         }
         for (i, (id, arms, tips)) in self.birds.iter().enumerate() {
             let k = i as f32;

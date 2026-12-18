@@ -42,7 +42,7 @@ use drawnui::skia::{Paint, Rect, paint::Style};
 // Tabular, forward-leaning figures. Build outlines once, including counters.
 fn figures() -> Vec<drawnui::skia::Path> {
     use drawnui::skia::PathBuilder;
-    let outlines: [&[(i32, i32)]; 10] = [
+    let outlines: [&[(i32, i32)]; 11] = [
         &[
             (4, 0),
             (13, 0),
@@ -168,6 +168,8 @@ fn figures() -> Vec<drawnui::skia::Path> {
             (0, 12),
             (0, 3),
         ],
+        // Drive indicator shares digit cap height, forward lean and stroke.
+        &[(0, 0), (12, 0), (17, 5), (17, 19), (12, 24), (0, 24)],
     ];
     outlines
         .iter()
@@ -186,6 +188,9 @@ fn figures() -> Vec<drawnui::skia::Path> {
                 path.close();
             };
             polygon(outline);
+            if i == 10 {
+                polygon(&[(5, 5), (5, 19), (10, 19), (12, 17), (12, 7), (10, 5)]);
+            }
             for &(top, bottom) in match i {
                 0 => &[(5, 19)][..],
                 6 => &[(14, 19)],
@@ -224,7 +229,7 @@ fn readout(
     canvas.scale((scale, scale));
     let width: f32 = text
         .bytes()
-        .map(|b| if b.is_ascii_digit() { 20. } else { 9. })
+        .map(|b| if b.is_ascii_digit() || b == b'D' { 20. } else { 9. })
         .sum();
     canvas.translate((1.5 - width * 0.5, -12.));
     GLYPHS.with(|glyphs| {
@@ -237,17 +242,85 @@ fn readout(
                 canvas.translate((9., 0.));
                 continue;
             }
-            canvas.draw_path(&glyphs[(digit - b'0') as usize], &ink);
+            let index = if digit == b'D' { 10 } else { (digit - b'0') as usize };
+            canvas.draw_path(&glyphs[index], &ink);
             canvas.translate((20., 0.));
         }
     });
     canvas.restore();
 }
+// DrawnUI points, shared by painting and touch dispatch.
+pub(super) const PEDAL_WIDTH: f32 = 72.;
+pub(super) const PEDAL_HEIGHT: f32 = 84.;
+pub(super) const PEDAL_STEP: f32 = PEDAL_HEIGHT + 12.;
+
+fn pedal(c: &drawnui::skia::Canvas, gas: bool, down: bool) {
+    let mut shape = drawnui::skia::PathBuilder::new();
+    if gas {
+        shape.move_to((-11., -40.)).quad_to((1., -43.), (14., -40.))
+            .quad_to((19., -39.), (19., -33.)).line_to((14., 34.))
+            .quad_to((14., 40.), (9., 40.)).line_to((-12., 40.))
+            .quad_to((-18., 40.), (-18., 34.)).line_to((-17., -32.))
+            .quad_to((-17., -39.), (-11., -40.));
+    } else {
+        shape.move_to((-31., -20.)).quad_to((0., -26.), (31., -20.))
+            .quad_to((36., -19.), (35., -13.)).line_to((30., 16.))
+            .quad_to((29., 21.), (24., 21.)).line_to((-24., 21.))
+            .quad_to((-29., 21.), (-30., 16.)).line_to((-35., -13.))
+            .quad_to((-36., -19.), (-31., -20.));
+    }
+    shape.close();
+    let face = shape.detach();
+    c.save();
+    c.translate((PEDAL_WIDTH * 0.5, PEDAL_HEIGHT * 0.5 + if down { 2. } else { 0. }));
+    let mut p = Paint::default();
+    p.set_anti_alias(true).set_color(Color::from_argb(if down { 62 } else { 42 }, 4, 9, 16));
+    c.save();
+    c.translate((0., 2.5));
+    c.draw_path(&face, &p);
+    c.restore();
+    let steel = if down && !gas { (255, 107, 83) } else { (227, 239, 248) };
+    p.set_color(Color::from_argb(if down { 136 } else { 49 }, steel.0, steel.1, steel.2));
+    c.draw_path(&face, &p);
+    p.set_style(Style::Stroke).set_stroke_width(1.35)
+        .set_color(Color::from_argb(if down { 196 } else { 87 }, 245, 250, 255));
+    c.draw_path(&face, &p);
+    p.set_style(Style::Fill).set_color(Color::from_argb(if down { 151 } else { 68 }, 7, 14, 23));
+    if gas {
+        c.rotate(2.5, None);
+        for x in [-10., -1., 8.] {
+            c.draw_round_rect(Rect::from_xywh(x - 2.4, -30., 4.8, 59.), 2.4, 2.4, &p);
+        }
+    } else {
+        for i in 0..4 {
+            let w = 26. - i as f32;
+            for x in [-w, 3.] {
+                c.draw_round_rect(Rect::from_xywh(x, -15. + 8. * i as f32, w - 3., 4.5), 2., 2., &p);
+            }
+        }
+    }
+    c.restore();
+}
+
 pub struct Instruments(pub drive::Controls);
 impl drawnui::Control for Instruments {
     fn paint(&self, cx: &mut drawnui::PaintCx) {
         let c = cx.canvas;
         let state = &self.0;
+        if state.pedal_bounds.get().is_some() {
+            // Convert points to canvas pixels once, independently of gauge and scene resolution.
+            let unit = cx.scale;
+            let left = cx.rect.left + 8. * unit;
+            let top = cx.rect.bottom - (2. + PEDAL_HEIGHT + PEDAL_STEP) * unit;
+            state.pedal_bounds.set(Some([left, top, PEDAL_WIDTH * unit, PEDAL_HEIGHT * unit]));
+            c.save();
+            c.translate((left, top));
+            c.scale((unit, unit));
+            pedal(c, true, state.pedals.get() & 4 != 0);
+            c.translate((0., PEDAL_STEP));
+            pedal(c, false, state.pedals.get() & 8 != 0);
+            c.restore();
+        }
         let scale = cx
             .scale
             .min(cx.rect.width() / 850.)
@@ -329,7 +402,9 @@ impl drawnui::Control for Instruments {
         let speed = state.speed.get();
         let (gear, rpm) = drive::rev_band(speed);
         c.save();
-        c.translate((w - 125., h - 175.));
+        // Keep scaled dial above fixed-height controls even in narrow portrait.
+        let dial_bottom = (175. * scale).max(104. * scale + 60. * cx.scale);
+        c.translate((w - 125., h - dial_bottom / scale));
         c.save_layer_alpha_f(Some(Rect::from_xywh(-108., -108., 216., 216.)), 0.80);
         let digits = Color::from_argb(223, 223, 229, 230);
         let etched = Color::from_argb(179, 205, 213, 217);
@@ -391,8 +466,8 @@ impl drawnui::Control for Instruments {
         p.set_color(Color::from_rgb(67, 135, 125));
         c.draw_round_rect(Rect::from_xywh(-24.5, 44.5, 49., 23.), 3., 3., &p);
         let lcd = Color::from_rgb(26, 29, 31);
-        label("AT", -9., 60., 12., lcd);
-        number(c, (gear + 1) as u32, (9., 56.), 0.56, lcd);
+        readout(c, "D", (-7., 56.), 0.56, lcd);
+        number(c, (gear + 1) as u32, (7., 56.), 0.56, lcd);
         glass(c, state.map.get());
         c.restore();
         c.restore();
