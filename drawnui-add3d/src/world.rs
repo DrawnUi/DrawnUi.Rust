@@ -345,6 +345,9 @@ pub struct Resolution {
     pub target_ms: Option<f32>,
     /// Lower bound for adaptive detail on smaller displays. Never supersample.
     pub minimum_pixels: u32,
+    /// Adaptive scale uses at most this many reference pixels before scaling.
+    /// Zero uses full viewport. HUD and fixed-resolution draws are unaffected.
+    pub reference_pixels: u32,
     elapsed: f32,
     samples: u32,
     fast: u32,
@@ -356,10 +359,18 @@ impl Resolution {
         self.fast = 0;
     }
     pub(super) fn effective_scale(&self, width: f32, height: f32) -> f32 {
-        let floor = if self.target_ms.is_some() {
-            (self.minimum_pixels as f32 / (width * height).max(1.)).sqrt().min(1.)
-        } else { 0. };
-        self.scale.clamp(0.25, 1.).max(floor)
+        let scale = self.scale.clamp(0.25, 1.);
+        if self.target_ms.is_none() {
+            return scale;
+        }
+        let area = (width * height).max(1.);
+        let reference = if self.reference_pixels == 0 {
+            area
+        } else {
+            area.min(self.reference_pixels as f32)
+        };
+        let pixels = (reference * scale * scale).max(self.minimum_pixels as f32);
+        (pixels / area).min(1.).sqrt()
     }
     pub fn sample(&mut self, ms: f32) {
         let Some(target) = self.target_ms.filter(|v| v.is_finite() && *v > 0.) else {
@@ -464,6 +475,7 @@ impl World3D {
                 minimum: 0.6,
                 target_ms: None,
                 minimum_pixels: 0,
+                reference_pixels: 0,
                 elapsed: 0.,
                 samples: 0,
                 fast: 0,

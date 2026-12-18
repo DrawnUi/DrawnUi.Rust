@@ -523,17 +523,16 @@ fn animate(
     halos: Vec<[NodeId; 2]>,
 ) -> Build<SkiaWorld3D> {
     let mobile = mobile_profile();
-    let web_mobile = mobile && cfg!(target_os = "emscripten");
-    #[cfg(target_os = "emscripten")]
+    const MOBILE_START: f32 = 0.65;
     let mut previous_adaptive = mobile;
     if mobile {
         app.adaptive.set(true);
         w.msaa = false;
-        w.resolution.scale = if web_mobile { 0.65 } else { 0.72 };
-        if web_mobile {
-            w.resolution.minimum = 0.55;
-            w.resolution.minimum_pixels = 520_000;
-        }
+        w.resolution.scale = MOBILE_START;
+        w.resolution.minimum = 0.55;
+        w.resolution.minimum_pixels = 520_000;
+        // Match mobileBudget in index.html without downscaling native HUD.
+        w.resolution.reference_pixels = 1_800_000;
     }
     let harbor = harbor::Harbor::new(&mut w);
     let embers = sparks::Sparks::nodes(&mut w);
@@ -594,6 +593,15 @@ fn animate(
             pace = 0.;
         }
         let d = drive.progress.rem_euclid(LAP as f64) as f32;
+        #[cfg(target_os = "android")]
+        if option_env!("COAST_TRACE") == Some("1") && frame > 1 && frame < 2400 && !bench {
+            let now = std::time::Instant::now();
+            let ms = now.duration_since(mark).as_secs_f32() * 1000.;
+            mark = now;
+            let stats = w.stats.get();
+            let inside = (tunnel::ENTRY..tunnel::EXIT).contains(&d);
+            eprintln!("CoastLive {} {:.3} {} {} {} {} {:.1}", frame, ms, stats.width, stats.height, inside, app.adaptive.get(), d);
+        }
         w.time = t;
         harbor.update(w, t);
         w.shutter = if app.pause.get() || app.sharp.get() {
@@ -648,7 +656,7 @@ fn animate(
         if mobile {
             w.msaa = !reduced;
             if reduced {
-                w.resolution.scale = w.resolution.scale.min(if web_mobile { 0.8 } else { 0.72 });
+                w.resolution.scale = w.resolution.scale.min(0.8);
             }
         }
         w.shadow = (!app.shadow_off.get()).then_some(ShadowMap3D {
@@ -658,17 +666,25 @@ fn animate(
             bias: 0.00015,
             normal_bias: 0.033,
         });
-        w.resolution.target_ms = app.adaptive.get().then_some(if web_mobile { 1000. / 30. } else { 16.667 });
-        #[cfg(target_os = "emscripten")]
+        w.resolution.target_ms = app.adaptive.get().then_some(if mobile { 1000. / 30. } else { 16.667 });
         if mobile && previous_adaptive != reduced {
             previous_adaptive = reduced;
-            if reduced { w.resolution.scale = 0.65; }
-            unsafe extern "C" {
-                fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+            if reduced {
+                w.resolution.scale = MOBILE_START;
             }
-            let script = if reduced { c"globalThis.coastCanvas?.(true);0" } else { c"globalThis.coastCanvas?.(false);0" };
-            // Static script schedules resize after current draw returns.
-            unsafe { emscripten_run_script_int(script.as_ptr()); }
+            #[cfg(target_os = "emscripten")]
+            {
+                unsafe extern "C" {
+                    fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+                }
+                let script = if reduced {
+                    c"globalThis.coastCanvas?.(true);0"
+                } else {
+                    c"globalThis.coastCanvas?.(false);0"
+                };
+                // Schedule canvas resize after current draw returns.
+                unsafe { emscripten_run_script_int(script.as_ptr()); }
+            }
         }
         if !app.adaptive.get() {
             w.resolution.scale = 1.;

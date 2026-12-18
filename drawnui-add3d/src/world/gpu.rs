@@ -1455,6 +1455,25 @@ mod tests {
         assert_eq!(r.effective_scale(800., 500.), 0.5);
     }
     #[test]
+    fn adaptive_reference_matches_capped_canvas_and_preserves_full_res() {
+        let (mut w, _, _) = setup();
+        let r = &mut w.resolution;
+        r.target_ms = Some(1000. / 30.);
+        r.reference_pixels = 1_800_000;
+        r.minimum_pixels = 520_000;
+        for scale in [0.55, 0.65, 0.8] {
+            r.scale = scale;
+            let native = r.effective_scale(2186., 996.);
+            let area = 2186. * 996. * native * native;
+            assert!((area - 1_800_000. * scale * scale).abs() < 1.);
+            assert!((r.effective_scale(1800., 1000.) - scale).abs() < 1e-6);
+        }
+        assert_eq!(r.effective_scale(800., 500.), 1.);
+        r.target_ms = None;
+        r.scale = 1.;
+        assert_eq!(r.effective_scale(2186., 996.), 1.);
+    }
+    #[test]
     fn scale_hysteresis() {
         let (mut w, _, _) = setup();
         let r = &mut w.resolution;
