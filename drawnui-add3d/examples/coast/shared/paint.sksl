@@ -7,7 +7,7 @@ float3 mutedColor(float3 c){
 float reflectionFill(float amount,float4 field,float visibilitySun,float3 n){
     float outdoor=mix(.22,1.,visibilitySun);
     float overhead=smoothstep(.035,.54,field.g);
-    float tunnel=mix(.095,.84,overhead);
+    float tunnel=mix(.38,.86,overhead);
     float ground=mix(.47,1.,smoothstep(-.75,.25,n.y));
     return mix(1.,ground*mix(tunnel,outdoor,field.a),amount);
 }
@@ -19,4 +19,16 @@ void coastCoat(float3 pigment,inout float3 env,inout float3 bounce,float lacquer
     float3 response=mix(float3(.32),float3(.67),pigment);
     env+=coatBalance*(mutedColor(broad)*response-broad);
     bounce=mix(bounce,mutedColor(bounce)*(.14+.16*pigment),coatBalance);
+}
+
+// Directional radiance between fixtures. Reflect dark asphalt, brushed wall,
+// amber spill and cool ceiling in track space. Lamp cores remain separate.
+float3 coastInterior(float3 ray,float wallHeight,float wash,float wallDistance){
+    float wallHit=(1.-smoothstep(7.8,9.,wallHeight)) * (1.-smoothstep(24.,44.,wallDistance));
+    float wallLight=1.-smoothstep(.08,.85,abs(wallHeight-1.4));
+    float3 concrete=float3(.16,.19,.23)*smoothstep(-.1,.55,wallHeight);
+    concrete+=float3(1.,.31,.035)*wallLight;
+    float3 road=float3(.038,.049,.067);
+    float3 roof=float3(.068,.09,.13)+float3(.54,.72,.92)*wash;
+    return mix(mix(road,roof,smoothstep(-.02,.16,ray.y)),concrete,wallHit*smoothstep(-.2,.1,wallHeight));
 }

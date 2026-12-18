@@ -68,6 +68,21 @@ Open http://127.0.0.1:47835/ and refresh after rebuilding. Set SKIA_BINARIES_URL
 
 Coast demonstrates perspective camera and culling, hierarchical transforms, custom vertex and fragment stages, instance attributes, directional and hemisphere lighting, cubemap reflection, fog, billboards, instancing, partial buffer updates, MSAA, adjustable resolution and directional PCF shadows on both backends. One DrawnUI canvas hosts controls and 3D scene. Camera and lighting use shared Rust code.
 
+### Adaptive resolution
+
+New worlds default to `Quality3D::Desktop` on Windows and desktop browsers, or `Quality3D::Mobile` on Android and mobile browsers. Frame timing drives 3D resolution. DrawnUI controls keep host resolution.
+
+| Profile | Target | Linear scale | MSAA | Shadow size |
+| --- | --- | --- | --- | --- |
+| Desktop | 60 FPS | 60–100% | On | 2048 |
+| Mobile | 30 FPS | 55–80% | Off | 1024 |
+| Full | Fixed | 100% | On | 2048 |
+
+Mobile starts at 65% of a viewport capped at 1.8 million pixels. Its 520,000-pixel floor never exceeds viewport size. Targets guide scaling and do not cap FPS.
+
+Call `world.set_quality(Quality3D::Full)` for fixed full resolution or `world.set_quality(Quality3D::default())` to restore adaptive defaults. Switch only when settings change. Each call resets timing, scale bounds, MSAA and existing shadow map size. Use `quality.shadow_size()` when creating optional shadows later. Apply custom overrides after switching.
+
+
 Curved coupe surfaces, wheel profiles and distance bands belong to example. Player and first three opponents use detailed geometry, remaining traffic uses simplified geometry. Wheel pairs rotate around local X by distance traveled divided by tire radius, excluding loop teleport. No automatic LOD selection or physical car simulation.
 
 ## Minimal scene
@@ -114,9 +129,9 @@ Positive `exposure` applies ACES filmic approximation per material before fog. Z
 
 ## Shader contract
 
-`World3D.scene_uniforms` supplies shared values to color passes. Material uniforms override shared values with matching names. Coast packs up to 16 nearby car poses and beam ranges into five matrices. Paired headlights follow steering and fade at tunnel portals. They illuminate road, lower walls and vehicles up to 31 m ahead. First car near beam center shortens both beams. For nearby headlights, shaft.frag integrates scattered light across ten samples inside depth-tested bounds up to 11 m long. Both cones share one box per vehicle. Entry depth and nearest car determine visibility approximately. No per-light shadow maps or scene-wide fog pass.
+`World3D.scene_uniforms` supplies shared values to color passes. Material uniforms override shared values with matching names. Coast packs up to 16 nearby car poses and beam ranges into five matrices. Paired headlights follow steering and fade at tunnel portals. They illuminate road, lower walls and vehicles up to 31 m ahead. First car near beam center shortens both beams. For nearby headlights, shaft shader integrates scattered light across ten samples inside depth-tested bounds up to 11 m long. Both cones share one box per vehicle. Entry depth and nearest car determine visibility approximately. No per-light shadow maps or scene-wide fog pass.
 
-GLSL 330 core supports either stage override on Material3D. See src/world/standard.vert and standard.frag. Renderer prefixes default fragment body with version directive. Coast prepends reflections.glsl to same body for custom environment shading. Built-in colors use linear values and output display RGB premultiplied by alpha. Texture uploads use RGBA8. Supply linear color data or decode in custom shaders. Use premultiplied output with Alpha and Additive modes.
+GLSL 330 core supports either stage override on Material3D. See src/world/standard.vert and standard.frag. Renderer prefixes default fragment body with version directive. Coast prepends paint functions to this body for custom environment shading. Shared shader functions live in `examples/coast/shared/` with overrides in `shared/tuned/`. Original comparison shaders live in `examples/coast/bak/` and compile when `coast-sksl` is disabled. Web builds use `coast-tuned` unless invoked with `-LegacyShaders`. Built-in colors use linear values and output display RGB premultiplied by alpha. Texture uploads use RGBA8. Supply linear color data or decode in custom shaders. Use premultiplied output with Alpha and Additive modes.
 
 | Locations | Input |
 |---|---|

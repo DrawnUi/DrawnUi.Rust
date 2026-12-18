@@ -14,7 +14,7 @@ macro_rules! coast_types {
 #[cfg(not(feature = "coast-sksl"))]
 macro_rules! coast_stage {
     ($legacy:literal, $kernel:tt) => {
-        include_str!($legacy)
+        include_str!(concat!("bak/", $legacy))
     };
 }
 #[cfg(feature = "coast-sksl")]
@@ -138,6 +138,7 @@ struct App {
     hidden: bool,
     shadow_off: Rc<Cell<bool>>,
     adaptive: Rc<Cell<bool>>,
+    scene_size: Rc<Cell<(i32, i32)>>,
     sharp: Rc<Cell<bool>>,
 }
 fn colored(
@@ -523,17 +524,11 @@ fn animate(
     halos: Vec<[NodeId; 2]>,
 ) -> Build<SkiaWorld3D> {
     let mobile = mobile_profile();
-    const MOBILE_START: f32 = 0.65;
-    let mut previous_adaptive = mobile;
-    if mobile {
-        app.adaptive.set(true);
-        w.msaa = false;
-        w.resolution.scale = MOBILE_START;
-        w.resolution.minimum = 0.55;
-        w.resolution.minimum_pixels = 520_000;
-        // Match mobileBudget in index.html without downscaling native HUD.
-        w.resolution.reference_pixels = 1_800_000;
-    }
+    let adaptive = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
+    // Keep fixed-resolution capture runs comparable across builds.
+    app.adaptive.set(mobile || std::env::var_os("COAST_TEST").is_none());
+    let mut quality = if app.adaptive.get() { adaptive } else { Quality3D::Full };
+    w.set_quality(quality);
     let harbor = harbor::Harbor::new(&mut w);
     let embers = sparks::Sparks::nodes(&mut w);
     let contacts = tunnel::contact_shadows(&mut w);
@@ -559,6 +554,10 @@ fn animate(
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     SkiaWorld3D::animated_observed(w, move |w, dt| {
         frame += 1;
+        if !mobile {
+            let stats = w.stats.get();
+            app.scene_size.set((stats.width, stats.height));
+        }
         let dt = if bench {
             let s = w.stats.get();
             let now = std::time::Instant::now();
@@ -652,32 +651,16 @@ fn animate(
             Quat::from_rotation_y(drive.yaw) * v(0., 0., -drive.speed),
         );
         w.node(sky).local = tr(w.camera.eye, Vec3::splat(820.));
-        let reduced = mobile && app.adaptive.get();
-        if mobile {
-            w.msaa = !reduced;
-            if reduced {
-                w.resolution.scale = w.resolution.scale.min(0.8);
-            }
-        }
-        w.shadow = (!app.shadow_off.get()).then_some(ShadowMap3D {
-            resolution: if reduced { 1024 } else { 2048 },
-            span: 105.,
-            center: point(d + 26., 0., 0.),
-            bias: 0.00015,
-            normal_bias: 0.033,
-        });
-        w.resolution.target_ms = app.adaptive.get().then_some(if mobile { 1000. / 30. } else { 16.667 });
-        if mobile && previous_adaptive != reduced {
-            previous_adaptive = reduced;
-            if reduced {
-                w.resolution.scale = MOBILE_START;
-            }
+        let requested = if app.adaptive.get() { adaptive } else { Quality3D::Full };
+        if quality != requested {
+            quality = requested;
+            w.set_quality(quality);
             #[cfg(target_os = "emscripten")]
-            {
+            if mobile {
                 unsafe extern "C" {
                     fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
                 }
-                let script = if reduced {
+                let script = if quality == Quality3D::Mobile {
                     c"globalThis.coastCanvas?.(true);0"
                 } else {
                     c"globalThis.coastCanvas?.(false);0"
@@ -686,12 +669,16 @@ fn animate(
                 unsafe { emscripten_run_script_int(script.as_ptr()); }
             }
         }
-        if !app.adaptive.get() {
-            w.resolution.scale = 1.;
-        }
+        w.shadow = (!app.shadow_off.get()).then_some(ShadowMap3D {
+            resolution: quality.shadow_size(),
+            span: 105.,
+            center: point(d + 26., 0., 0.),
+            bias: 0.00015,
+            normal_bias: 0.033,
+        });
         if bench {
             w.resolution.target_ms = None;
-            w.resolution.scale = if reduced { 0.6 } else { 1. };
+            w.resolution.scale = if quality == Quality3D::Mobile { 0.6 } else { 1. };
         }
         let mut poses = [(Vec3::ZERO, Vec3::ZERO); GRID];
         for (
@@ -699,6 +686,7 @@ fn animate(
             coupe::Car {
                 id,
                 axles,
+                front_right,
                 roof,
                 rear,
                 exhaust,
@@ -728,9 +716,18 @@ fn animate(
                 };
             }
             let braking = braking_time[i] > 0.;
-            w.node(*rear).tint = if braking { Vec4::ONE } else { tint(0xffc4ae) };
+            // Running strip already saturates red. Lift warm core and glow under braking.
+            w.node(*rear).tint = if braking {
+                Vec4::new(1., 0.98, 0.76, 1.)
+            } else {
+                tint(0xffc4ae)
+            };
             for halo in halos[i] {
-                w.node(halo).tint.w = if braking { 1. } else { 0.66 };
+                w.node(halo).tint = if braking {
+                    Vec4::new(2.6, 1.8, 1.2, 1.)
+                } else {
+                    Vec4::new(1., 1., 1., 0.66)
+                };
             }
             // Integrate firing vibration continuously across shifts, independent of road position.
             let (_, revs) = drive::rev_band((speed * 3.6).round() as u32);
@@ -791,13 +788,21 @@ fn animate(
             );
             let body = suspension[i].step(z, lane, yaw - heading(z), pace) * tremor;
             let mounts = body.inverse();
-            for (&axis, offset) in axles.iter().zip([-1.32, 1.32]) {
+            let spin = Quat::from_rotation_x(*phase);
+            let mut wheel = |axis, x, z, rotation| {
                 w.node(axis).data.x = speed / 0.367 * w.shutter;
                 w.node(axis).local = mounts
-                    * Mat4::from_rotation_translation(
-                        Quat::from_rotation_x(*phase),
-                        v(0., 0.359, offset),
-                    );
+                    * Mat4::from_rotation_translation(rotation, v(x, 0.359, z));
+            };
+            wheel(axles[1], 0., 1.32, spin);
+            if let Some(right) = *front_right {
+                let x = coupe::front_hub_x();
+                let angle = if i == 0 { drive.front_angle() } else { 0. };
+                let rotation = Quat::from_rotation_y(angle) * spin;
+                wheel(axles[0], -x, -1.32, rotation);
+                wheel(right, x, -1.32, rotation);
+            } else {
+                wheel(axles[0], 0., -1.32, spin);
             }
             w.node(*id).local =
                 Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), here) * body;
@@ -908,6 +913,7 @@ fn mobile_profile() -> bool {
 
 fn build(a: &mut App) -> Build<SkiaLayout> {
     let compact = mobile_profile() || cfg!(target_os = "android");
+    let mut last_size = (0, 0);
     let toggle = |state: Rc<Cell<bool>>, off: &'static str, on: &'static str| {
         let watch = state.clone();
         SkiaButton::new(off)
@@ -930,7 +936,14 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             .fill()
             .observe(|me, a: &App| me.set_is_visible(!a.hidden))
             .children((
-                SkiaLabel::new("Build 2")
+                SkiaLabel::new("Build 3")
+                    .observe(move |me, a: &App| {
+                        let size = a.scene_size.get();
+                        if !compact && size != last_size && size.0 > 0 {
+                            last_size = size;
+                            me.set_text(format!("Build 3  ·  3D {} × {}", size.0, size.1));
+                        }
+                    })
                     .horizontal_options(LayoutOptions::End)
                     .margin((0., if cfg!(target_os = "android") { 64. } else { 105. }, 20., 0.))
                     .padding((8, 3, 8, 3))

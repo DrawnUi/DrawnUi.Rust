@@ -83,6 +83,9 @@ const SILVER: u32 = 0xbcc4cf;
 fn bell(x: f32) -> f32 {
     (-x * x).exp()
 }
+pub(super) fn front_hub_x() -> f32 {
+    width(-1.32) - 0.132
+}
 fn width(z: f32) -> f32 {
     0.959 + 0.101 * bell((z - 1.32) / 0.71) + 0.054 * bell((z + 1.35) / 0.61)
         - 0.068 * (z / 2.2).powi(8)
@@ -133,6 +136,7 @@ fn canopy(x: f32, z: f32) -> Vec3 {
 pub(super) struct Coupe {
     wing: [MeshId; 2],
     axles: [MeshId; 2],
+    front_right: Option<MeshId>,
     pub(super) tire: MaterialId,
     roof: (MeshId, MaterialId),
     rear: (MeshId, MaterialId),
@@ -178,6 +182,7 @@ impl Coupe {
                 ..Default::default()
             },
         );
+        let mut front_right = (!distant).then(Surface::default);
         let mut axles = [
             wheels,
             Surface {
@@ -252,8 +257,14 @@ impl Coupe {
                 deck(k * (0.38 + 0.51 * u), -2.112 + 0.23 * u * u + 0.055 * t) + v(0., 0.012, 0.)
             });
             for (wheels, z) in axles.iter_mut().zip([-1.32, 1.32]) {
-                // Turn tire and rim profiles around common axle.
-                let center = v(k * (width(z) - 0.132), 0., 0.);
+                // Near front wheels pivot at their hubs. Distant cars keep paired meshes.
+                let split = z < 0. && !distant;
+                let wheels = if split && k > 0. {
+                    front_right.as_mut().unwrap()
+                } else {
+                    wheels
+                };
+                let center = if split { Vec3::ZERO } else { v(k * (width(z) - 0.132), 0., 0.) };
                 let profile = [
                     (-0.15, 0.01),
                     (-0.15, 0.317),
@@ -401,6 +412,7 @@ impl Coupe {
             rear: (rear.upload(w), lamp),
             exhaust: (exhaust.upload(w), mirror),
             bore: (bore.upload(w), mat),
+            front_right: front_right.map(|wheel| wheel.upload(w)),
             axles: axles.map(|wheel| wheel.upload(w)),
             tire: w.material(Material3D {
                 fragment: Some(coast_stage!("wheel.frag", "wheel")),
@@ -478,6 +490,7 @@ impl Coupe {
             roof,
             rear: w.add(Some(id), self.rear.0, self.rear.1, Mat4::IDENTITY),
             wing: [blade, plates],
+            front_right: self.front_right.map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)),
             axles: self
                 .axles
                 .map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)),
@@ -489,6 +502,7 @@ impl Coupe {
 pub(super) struct Car {
     pub id: NodeId,
     pub axles: [NodeId; 2],
+    pub front_right: Option<NodeId>,
     pub wing: [NodeId; 2],
     pub roof: NodeId,
     pub rear: NodeId,

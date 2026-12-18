@@ -83,6 +83,7 @@ void main(){
     vec3 view=normalize(eye-P);
     vec3 rgb=diffuse.rgb;
     vec3 localSpecular=vec3(0.);
+    float beamDiffuse=1.;
     // Alpha carries outdoor light transmission. Sample level zero to keep
     // exposed terrain from bleeding through roofs via coarse mip levels.
     vec4 field=vec4(.5,.5,.5,1.);
@@ -104,6 +105,7 @@ void main(){
             vec2 mr=surfaceParams.xy;
             if(hasMR)mr*=texture(metalRoughMap,UV).bg;
             float metal=clamp(mr.x,0.,1.),rough=clamp(mr.y,.085,1.);
+            beamDiffuse=1.-metal;
             float nv=max(.001,dot(n,view));
             vec3 h=normalize(sun+view);
             float nh=max(dot(n,h),0.),vh=max(dot(view,h),0.);
@@ -144,6 +146,11 @@ void main(){
 #ifdef LOCAL_HEADLIGHTS
     if(hasLightField && field.a<.999 && P.y<1.65){
         float light=beamLight(P,n)*(1.-field.a);
+#ifdef LOCAL_REFLECTION
+        // Projected beam contributes diffuse light only. Polished metal
+        // already receives specular light from its environment.
+        light*=beamDiffuse;
+#endif
         vec3 roadLift=vec3(.075,.095,.115)*smoothstep(.78,.97,n.y);
         rgb+=vec3(.83,.93,1.)*light*(diffuse.rgb*.84+vec3(.022)+roadLift);
     }

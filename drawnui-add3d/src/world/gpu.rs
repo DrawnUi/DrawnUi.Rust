@@ -13,7 +13,35 @@ const VS: &str = include_str!("standard.vert");
 const FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
 const DEPTH: &str = include_str!("shadow.frag");
 pub(crate) type Key = (&'static str, &'static str);
-type Program = (gl::Program, HashMap<String, gl::UniformLocation>);
+// Shader sources are static. Avoid hashing several kilobytes on each instanced draw.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) struct ProgramId([usize; 4]);
+impl From<Key> for ProgramId {
+    fn from(k: Key) -> Self {
+        Self([
+            k.0.as_ptr() as usize,
+            k.0.len(),
+            k.1.as_ptr() as usize,
+            k.1.len(),
+        ])
+    }
+}
+// Uniform state belongs to a linked program, unlike texture units and raster state.
+// The cache dies with its GL program, including on context loss.
+type Program = (gl::Program, HashMap<String, (gl::UniformLocation, Option<Uniform>)>);
+
+fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
+    // Preserve signed zero and exact NaN payloads for custom shaders.
+    match (old, new) {
+        (Uniform::Int(a), Uniform::Int(b)) => a == b,
+        (Uniform::Float(a), Uniform::Float(b)) => a.to_bits() == b.to_bits(),
+        (Uniform::Vec2(a), Uniform::Vec2(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
+        (Uniform::Vec3(a), Uniform::Vec3(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
+        (Uniform::Vec4(a), Uniform::Vec4(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
+        (Uniform::Matrix(a), Uniform::Matrix(b)) => a.to_cols_array().map(f32::to_bits) == b.to_cols_array().map(f32::to_bits),
+        _ => false,
+    }
+}
 type Instance = [f32; 24];
 struct Buffers {
     vao: gl::VertexArray,
@@ -87,7 +115,7 @@ struct Resources {
     meshes: Vec<Buffers>,
     maps: Vec<gl::Texture>,
     cube: Option<(gl::Texture, u64)>,
-    programs: HashMap<Key, Program>,
+    programs: HashMap<ProgramId, Program>,
     target: Option<Target>,
     mirror: Option<Target>,
     shadow: Option<Shadow>,
@@ -175,10 +203,14 @@ impl Resources {
         }
     }
 }
-fn uniform(g: &Context, p: &Program, k: &str, v: &Uniform) {
+fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
     unsafe {
-        let Some(loc) = p.1.get(k) else { return };
-        let l = Some(loc);
+        let Some((loc, last)) = p.1.get_mut(k) else { return };
+        if last.as_ref().is_some_and(|old| same_uniform(old, v)) {
+            return;
+        }
+        *last = Some(v.clone());
+        let l = Some(&*loc);
         match v {
             Uniform::Int(x) => g.uniform_1_i32(l, *x),
             Uniform::Float(x) => g.uniform_1_f32(l, *x),
@@ -219,7 +251,7 @@ unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
         for i in 0..g.get_active_uniforms(p) {
             if let Some(a) = g.get_active_uniform(p, i) {
                 if let Some(l) = g.get_uniform_location(p, &a.name) {
-                    u.insert(a.name, l);
+                    u.insert(a.name, (l, None));
                 }
             }
         }
@@ -868,6 +900,12 @@ impl Resources {
         mirror: bool,
         s: &mut Stats,
     ) -> Result<(), String> {
+        // Skia and other passes can change GL state between passes.
+        let mut bound_program = None;
+        let mut bound_material = None;
+        let mut textures = [None; 6];
+        let mut raster = None;
+        let mut bound_mesh = None;
         unsafe {
             batches(w, draws, vp, light, depth, mirror, s, |batch, s| {
                 let Batch {
@@ -879,60 +917,76 @@ impl Resources {
                     values,
                 } = batch;
                 let m = &w.materials[mat.0];
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.programs.entry(key) {
-                    slot.insert(program(g, key)?);
+                if bound_material != Some(mat) {
+                    let p = match self.programs.entry(key.into()) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
+                    };
+                    if bound_program != Some(p.0) {
+                        g.use_program(Some(p.0));
+                        bound_program = Some(p.0);
+                    }
+                    for (unit, id) in m.textures.values().enumerate() {
+                        if textures[unit] != Some(*id) {
+                            g.active_texture(gl::TEXTURE0 + unit as u32);
+                            g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
+                            textures[unit] = Some(*id);
+                        }
+                    }
+                    for (k, v) in values {
+                        uniform(g, p, k, v);
+                    }
+                    bound_material = Some(mat);
                 }
-                let p = &self.programs[&key];
-                g.use_program(Some(p.0));
-                for (unit, id) in m.textures.values().enumerate() {
-                    g.active_texture(gl::TEXTURE0 + unit as u32);
-                    g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
-                }
-                for (k, v) in values {
-                    uniform(g, p, k, v);
-                }
-                if m.double_sided {
-                    g.disable(gl::CULL_FACE)
-                } else {
-                    g.enable(gl::CULL_FACE)
-                }
-                if depth || m.depth_test {
-                    g.enable(gl::DEPTH_TEST)
-                } else {
-                    g.disable(gl::DEPTH_TEST)
-                }
-                g.depth_mask(depth || (opacity == 255 && m.depth_write));
-                if let Some((a, b)) = m.polygon_offset.filter(|_| !depth) {
-                    g.enable(gl::POLYGON_OFFSET_FILL);
-                    g.polygon_offset(a, b)
-                } else {
-                    g.disable(gl::POLYGON_OFFSET_FILL)
-                }
-                if opacity < 255 {
-                    // Keep destination motion depth intact and support custom opaque shaders.
-                    g.enable(gl::BLEND);
-                    g.blend_color(0., 0., 0., opacity as f32 / 255.);
-                    g.blend_func_separate(
-                        gl::CONSTANT_ALPHA,
-                        gl::ONE_MINUS_CONSTANT_ALPHA,
-                        gl::ZERO,
-                        gl::ONE,
-                    );
-                } else if depth || m.blend == Blend::Opaque {
-                    g.disable(gl::BLEND)
-                } else {
-                    g.enable(gl::BLEND);
-                    g.blend_func(
-                        gl::ONE,
-                        if m.blend == Blend::Alpha {
-                            gl::ONE_MINUS_SRC_ALPHA
-                        } else {
-                            gl::ONE
-                        },
-                    );
+                let state = (m.double_sided, m.depth_test, m.depth_write, m.polygon_offset, m.blend, opacity);
+                if raster != Some(state) {
+                    raster = Some(state);
+                    if m.double_sided {
+                        g.disable(gl::CULL_FACE)
+                    } else {
+                        g.enable(gl::CULL_FACE)
+                    }
+                    if depth || m.depth_test {
+                        g.enable(gl::DEPTH_TEST)
+                    } else {
+                        g.disable(gl::DEPTH_TEST)
+                    }
+                    g.depth_mask(depth || (opacity == 255 && m.depth_write));
+                    if let Some((a, b)) = m.polygon_offset.filter(|_| !depth) {
+                        g.enable(gl::POLYGON_OFFSET_FILL);
+                        g.polygon_offset(a, b)
+                    } else {
+                        g.disable(gl::POLYGON_OFFSET_FILL)
+                    }
+                    if opacity < 255 {
+                        // Keep destination motion depth intact and support custom opaque shaders.
+                        g.enable(gl::BLEND);
+                        g.blend_color(0., 0., 0., opacity as f32 / 255.);
+                        g.blend_func_separate(
+                            gl::CONSTANT_ALPHA,
+                            gl::ONE_MINUS_CONSTANT_ALPHA,
+                            gl::ZERO,
+                            gl::ONE,
+                        );
+                    } else if depth || m.blend == Blend::Opaque {
+                        g.disable(gl::BLEND)
+                    } else {
+                        g.enable(gl::BLEND);
+                        g.blend_func(
+                            gl::ONE,
+                            if m.blend == Blend::Alpha {
+                                gl::ONE_MINUS_SRC_ALPHA
+                            } else {
+                                gl::ONE
+                            },
+                        );
+                    }
                 }
                 let b = &mut self.meshes[mesh.0];
-                g.bind_vertex_array(Some(b.vao));
+                if bound_mesh != Some(mesh) {
+                    g.bind_vertex_array(Some(b.vao));
+                    bound_mesh = Some(mesh);
+                }
                 let stream = match b.streams.entry((mat, depth)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => e.insert(Stream {
@@ -1099,10 +1153,10 @@ impl Renderer {
                 && w.camera.ortho_height.is_none()
             {
                 let key = MOTION;
-                if let std::collections::hash_map::Entry::Vacant(slot) = r.programs.entry(key) {
-                    slot.insert(program(g, key)?);
-                }
-                let p = &r.programs[&key];
+                let p = match r.programs.entry(key.into()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
+                };
                 let target = r.target.as_mut().unwrap();
                 g.active_texture(gl::TEXTURE0);
                 if target.post.is_none() {
@@ -1307,6 +1361,29 @@ impl World3D {
 mod tests {
     use super::*;
     #[test]
+    fn uniform_reuse_requires_identical_type_and_bits() {
+        let samples = [
+            Uniform::Int(1),
+            Uniform::Float(1.),
+            Uniform::Float(-0.),
+            Uniform::Float(0.),
+            Uniform::Float(f32::from_bits(0x7fc00001)),
+            Uniform::Float(f32::from_bits(0x7fc00002)),
+            Uniform::Vec2([1., 0.]),
+            Uniform::Vec2([1., -0.]),
+            Uniform::Vec3(Vec3::X),
+            Uniform::Vec4(Vec4::X),
+            Uniform::Matrix(Mat4::IDENTITY),
+            Uniform::Matrix(Mat4::from_translation(Vec3::Y)),
+        ];
+        for (i, previous) in samples.iter().enumerate() {
+            for (j, current) in samples.iter().enumerate() {
+                assert_eq!(same_uniform(previous, current), i == j);
+            }
+        }
+    }
+
+    #[test]
     fn partial_instance_updates() {
         let mut batch = vec![[1.; 24]; 12];
         let prev = batch.clone();
@@ -1472,6 +1549,60 @@ mod tests {
         r.target_ms = None;
         r.scale = 1.;
         assert_eq!(r.effective_scale(2186., 996.), 1.);
+    }
+    #[test]
+    fn quality_switch_resets_resolution_and_limits_mobile_recovery() {
+        let (mut w, _, _) = setup();
+        assert_eq!(w.resolution.target_ms, Some(1000. / 60.));
+        w.shadow = Some(ShadowMap3D {
+            resolution: 2048,
+            span: 50.,
+            center: Vec3::ZERO,
+            bias: 0.001,
+            normal_bias: 0.01,
+        });
+        w.set_quality(Quality3D::Mobile);
+        assert!(!w.msaa);
+        assert_eq!(w.shadow.unwrap().resolution, 1024);
+        assert_eq!(w.resolution.scale, 0.65);
+        assert_eq!(w.resolution.target_ms, Some(1000. / 30.));
+        for _ in 0..600 {
+            w.resolution.sample(14.);
+        }
+        assert_eq!(w.resolution.scale, 0.8);
+        for _ in 0..95 {
+            w.resolution.sample(50.);
+        }
+        assert_eq!(w.resolution.scale, 0.55);
+        w.set_quality(Quality3D::Full);
+        assert!(w.msaa);
+        assert_eq!(w.shadow.unwrap().resolution, 2048);
+        assert_eq!(w.resolution.target_ms, None);
+        assert_eq!(w.resolution.effective_scale(3840., 2160.), 1.);
+        w.set_quality(Quality3D::Desktop);
+        w.resolution.sample(45.);
+        assert_eq!(w.resolution.scale, 1.);
+        assert_eq!(w.resolution.reference_pixels, 0);
+    }
+    #[test]
+    fn desktop_recovers_after_sustained_60hz() {
+        let (mut w, _, _) = setup();
+        w.set_quality(Quality3D::Desktop);
+        let r = &mut w.resolution;
+        for _ in 0..64 {
+            r.sample(30.);
+        }
+        assert_eq!(r.scale, 0.6);
+        for step in 1..=8 {
+            let previous = r.scale;
+            for _ in 0..95 {
+                r.sample(1000. / 60.);
+            }
+            assert_eq!(r.scale, previous);
+            r.sample(1000. / 60.);
+            assert!((r.scale - (0.6 + 0.05 * step as f32)).abs() < 1e-5);
+        }
+        assert_eq!(r.scale, 1.);
     }
     #[test]
     fn scale_hysteresis() {

@@ -339,9 +339,61 @@ pub struct Stats {
     pub uploads: usize,
     pub cpu_ms: f32,
 }
+/// Rendering defaults for World3D. Scale applies only to 3D, never to DrawnUI controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Quality3D {
+    Desktop,
+    Mobile,
+    Full,
+}
+
+impl Default for Quality3D {
+    fn default() -> Self {
+        #[cfg(target_os = "emscripten")]
+        {
+            unsafe extern "C" {
+                fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+            }
+            // Static query runs once per world, on browser thread.
+            let query = c"/Android/i.test(navigator.userAgent) || (matchMedia('(pointer: coarse)').matches && devicePixelRatio >= 2) ? 1 : 0";
+            if unsafe { emscripten_run_script_int(query.as_ptr()) } != 0 {
+                return Self::Mobile;
+            }
+        }
+        if cfg!(target_os = "android") { Self::Mobile } else { Self::Desktop }
+    }
+}
+
+impl Quality3D {
+    /// Suggested size for optional directional shadow maps.
+    pub fn shadow_size(self) -> i32 {
+        if self == Self::Mobile { 1024 } else { 2048 }
+    }
+
+    fn resolution(self) -> Resolution {
+        let mobile = self == Self::Mobile;
+        Resolution {
+            scale: if mobile { 0.65 } else { 1. },
+            minimum: if mobile { 0.55 } else { 0.6 },
+            maximum: if mobile { 0.8 } else { 1. },
+            target_ms: match self {
+                Self::Desktop => Some(1000. / 60.),
+                Self::Mobile => Some(1000. / 30.),
+                Self::Full => None,
+            },
+            minimum_pixels: if mobile { 520_000 } else { 0 },
+            reference_pixels: if mobile { 1_800_000 } else { 0 },
+            elapsed: 0.,
+            samples: 0,
+            fast: 0,
+        }
+    }
+}
+
 pub struct Resolution {
     pub scale: f32,
     pub minimum: f32,
+    pub maximum: f32,
     pub target_ms: Option<f32>,
     /// Lower bound for adaptive detail on smaller displays. Never supersample.
     pub minimum_pixels: u32,
@@ -392,12 +444,13 @@ impl Resolution {
         // At 60 Hz, vsync can hide spare capacity even at full speed.
         let recovery = if target <= 17. { 1.01 } else { 0.97 };
         self.fast = if ratio < recovery { self.fast + 1 } else { 0 };
+        let ceiling = self.maximum.clamp(self.minimum.clamp(0.25, 1.), 1.);
         if ratio > 1.08 {
             // Pixel area scales quadratically with linear resolution.
             let step = (self.scale * (1. - ratio.sqrt().recip()) * 20.).round().clamp(1., 2.);
-            self.scale = (self.scale - step * 0.05).clamp(self.minimum.clamp(0.25, 1.), 1.);
+            self.scale = (self.scale - step * 0.05).clamp(self.minimum.clamp(0.25, 1.), ceiling);
         } else if self.fast >= 6 {
-            self.scale = (self.scale + 0.05).min(1.);
+            self.scale = (self.scale + 0.05).min(ceiling);
             self.fast = 0;
         }
     }
@@ -460,7 +513,18 @@ impl World3D {
         self.lifetime = std::rc::Rc::new(());
     }
 
+    /// Reset sampling history and apply rendering defaults when switching modes.
+    /// Configure custom scale bounds after calling this method.
+    pub fn set_quality(&mut self, quality: Quality3D) {
+        self.resolution = quality.resolution();
+        self.msaa = quality != Quality3D::Mobile;
+        if let Some(shadow) = &mut self.shadow {
+            shadow.resolution = quality.shadow_size();
+        }
+    }
+
     pub fn new(camera: Camera3D) -> Self {
+        let quality = Quality3D::default();
         Self {
             camera,
             sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
@@ -470,17 +534,8 @@ impl World3D {
             fog: None,
             clear: Vec3::new(0.5, 0.8, 1.),
             shadow: None,
-            resolution: Resolution {
-                scale: 1.,
-                minimum: 0.6,
-                target_ms: None,
-                minimum_pixels: 0,
-                reference_pixels: 0,
-                elapsed: 0.,
-                samples: 0,
-                fast: 0,
-            },
-            msaa: true,
+            resolution: quality.resolution(),
+            msaa: quality != Quality3D::Mobile,
             shutter: 0.,
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),

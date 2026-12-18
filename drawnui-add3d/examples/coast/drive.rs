@@ -120,6 +120,7 @@ pub(super) struct Drive {
     pub x: f32,
     pub yaw: f32,
     steer: f32,
+    release_start: f32,
     settle: f32,
     pub(super) camera_shift: f32,
     elapsed: f64,
@@ -289,6 +290,7 @@ impl Default for Drive {
             x: 0.,
             yaw: heading(0.),
             steer: 0.,
+            release_start: 0.,
             settle: 0.,
             camera_shift: 0.,
             elapsed: 0.,
@@ -339,18 +341,41 @@ impl Drive {
         self.steer.signum() * smooth(self.steer.abs()) * (1. - 0.22 * smooth(self.settle))
     }
 
-    // Single peak on turn-in. Cross neutral quickly on
-    // reversal, then ramp in the new direction using remaining step time.
+    fn yaw_limit(&self) -> f32 {
+        1.25 * (self.speed * 0.041).min(0.51 + 0.003 * self.speed)
+    }
+
+    // Bicycle model with 2.64 m wheelbase. Positive input turns toward +X.
+    pub(super) fn front_angle(&self) -> f32 {
+        -(2.64 * self.steering_effort() * self.yaw_limit() / self.speed.max(0.1)).atan()
+    }
+
     fn steering_rate(&mut self, input: f32, mut dt: f32) -> f32 {
-        if input == 0. || input * self.steer < 0. {
-            let release = if input == 0. { 0.1 } else { 0.06 };
-            let neutral = self.steer.abs() * release;
+        if input == 0. {
+            // Unwind even small taps over 100 ms. steering_effort eases into neutral.
+            if self.release_start == 0. {
+                self.release_start = self.steer.abs();
+            }
+            let left = self.steer.abs() - self.release_start * (dt / 0.10);
+            if left <= self.release_start * 1e-6 {
+                self.steer = 0.;
+                self.release_start = 0.;
+                self.settle = 0.;
+            } else {
+                self.steer = left.copysign(self.steer);
+            }
+            return self.steering_effort() * self.yaw_limit();
+        }
+        self.release_start = 0.;
+        // A deliberate reversal crosses neutral faster than a hands-off release.
+        if input * self.steer < 0. {
+            let neutral = self.steer.abs() * 0.06;
             if dt >= neutral {
                 dt -= neutral;
                 self.steer = 0.;
                 self.settle = 0.;
             } else {
-                self.steer -= self.steer.signum() * dt / release;
+                self.steer -= self.steer.signum() * dt / 0.06;
                 dt = 0.;
             }
         }
@@ -359,9 +384,7 @@ impl Drive {
             self.settle = (self.settle + (dt - remaining) / 0.35).min(1.);
         }
         self.steer = (self.steer + input * dt / 0.20).clamp(-1., 1.);
-        let effort = self.steering_effort();
-        let lock = 1.25 * (self.speed * 0.041).min(0.51 + 0.003 * self.speed);
-        effort * lock
+        self.steering_effort() * self.yaw_limit()
     }
 
     // Preview curvature over two intervals so opposite turns don't cancel.
@@ -390,6 +413,7 @@ impl Drive {
             self.camera_shift = 0.;
             self.valid = false;
             self.steer = 0.;
+            self.release_start = 0.;
             self.settle = 0.;
         }
         let manual = c.manual.get();
@@ -460,6 +484,7 @@ impl Drive {
             let err = heading(start + ds) - auto.vx.atan2(self.speed.max(5.)) - self.yaw;
             self.yaw += err.sin().atan2(err.cos()) * (1. - (-13. * dt).exp());
             self.steer = 0.;
+            self.release_start = 0.;
             self.settle = 0.;
         }
         // Follow signed driver input, never collision-induced yaw. Autopilot
@@ -666,6 +691,32 @@ mod tests {
         assert_eq!(c.lap.get(), 2);
         assert_eq!(c.tenths.get(), 0);
     }
+    #[test]
+    fn taps_and_full_turns_center_progressively_in_both_directions() {
+        for fps in [30, 60, 90, 120] {
+            let dt = 1. / fps as f32;
+            for direction in [-1., 1.] {
+                for ticks in [1, fps / 10, fps] {
+                    let mut d = Drive::default();
+                    for _ in 0..ticks {
+                        d.steering_rate(direction, dt);
+                    }
+                    let mut angle = -direction * d.front_angle();
+                    assert!(angle > 0.);
+                    for _ in 1..fps / 10 {
+                        let rate = d.steering_rate(0., dt);
+                        let next = -direction * d.front_angle();
+                        assert!(rate * direction > 0.);
+                        assert!(next > 0. && next < angle);
+                        angle = next;
+                    }
+                    assert_eq!(d.steering_rate(0., dt), 0.);
+                    assert_eq!(d.front_angle(), 0.);
+                }
+            }
+        }
+    }
+
     #[test]
     fn steering_builds_caps_and_releases() {
         for speed in [0., 8., 39., 69.] {

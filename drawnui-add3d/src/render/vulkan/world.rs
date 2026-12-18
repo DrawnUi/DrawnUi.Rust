@@ -3,7 +3,7 @@ use super::*;
 use crate::render::vk_glsl::{self, Translated};
 use crate::world::{
     Blend, Stats, Uniform, World3D,
-    gpu::{self, Key},
+    gpu::{self, Key, ProgramId},
 };
 use vk::{
     AccessFlags as A, DescriptorType as D, PipelineStageFlags as S, ShaderStageFlags as Stage,
@@ -29,19 +29,6 @@ struct State {
     write: bool,
     bias: bool,
     blend: u8,
-}
-// Shader sources are static. Avoid hashing several kilobytes on each instanced draw.
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct ProgramId([usize; 4]);
-impl From<Key> for ProgramId {
-    fn from(k: Key) -> Self {
-        Self([
-            k.0.as_ptr() as usize,
-            k.0.len(),
-            k.1.as_ptr() as usize,
-            k.1.len(),
-        ])
-    }
 }
 struct Program {
     code: Translated,
@@ -485,11 +472,14 @@ impl Resources {
         Ok(pool)
     }
 }
-struct Draw {
+struct MaterialBindings {
     key: ProgramId,
-    pipe: vk::Pipeline,
     blocks: [u64; 4],
     textures: Vec<(vk::ImageView, vk::Sampler)>,
+}
+struct Draw {
+    bindings: usize,
+    pipe: vk::Pipeline,
     mesh: usize,
     offset: u64,
     count: u32,
@@ -500,6 +490,7 @@ struct Pass {
     fb: vk::Framebuffer,
     size: ISize,
     state: State,
+    bindings: Vec<MaterialBindings>,
     draws: Vec<Draw>,
     clear: [f32; 4],
 }
@@ -603,6 +594,7 @@ impl Resources {
                 fb,
                 size: dim,
                 state,
+                bindings: vec![],
                 draws: vec![],
                 clear: if id == 0 {
                     w.clear.extend(1.).to_array()
@@ -610,6 +602,9 @@ impl Resources {
                     [0.; 4]
                 },
             };
+            // Uniforms and textures depend on material and pass only. Mesh, opacity,
+            // pipeline and instance offsets stay per draw, including transparent draws.
+            let mut by_material = HashMap::new();
             let mut emit = |key: Key,
                             values: &[(&str, Uniform)],
                             mat: Option<usize>,
@@ -645,29 +640,32 @@ impl Resources {
                     }
                 };
                 let pipe = program.pipeline(c, state)?;
-                let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
-                let mut textures = Vec::new();
-                for t in &program.code.textures {
-                    let (image, sampler) = match t.name.as_str() {
-                        "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
-                        "shadowMap" => (shadow.img.view, 2),
-                        "planarMap" if !reflected => (view(1), 0),
-                        "sourceImage" if fullscreen => (view(0), 0),
-                        name => match m.and_then(|m| m.textures.get(name)) {
-                            Some(id) => {
-                                (self.textures[id.0].view, w.textures[id.0].repeat as usize)
-                            }
-                            None => (c.blank.img.view, 0),
-                        },
-                    };
-                    textures.push((image, self.samplers[sampler]));
-                }
+                let bindings = *by_material.entry(mat).or_insert_with(|| {
+                    let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
+                    let mut textures = Vec::new();
+                    for t in &program.code.textures {
+                        let (image, sampler) = match t.name.as_str() {
+                            "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
+                            "shadowMap" => (shadow.img.view, 2),
+                            "planarMap" if !reflected => (view(1), 0),
+                            "sourceImage" if fullscreen => (view(0), 0),
+                            name => match m.and_then(|m| m.textures.get(name)) {
+                                Some(id) => {
+                                    (self.textures[id.0].view, w.textures[id.0].repeat as usize)
+                                }
+                                None => (c.blank.img.view, 0),
+                            },
+                        };
+                        textures.push((image, self.samplers[sampler]));
+                    }
+                    let index = pass.bindings.len();
+                    pass.bindings.push(MaterialBindings { key, blocks, textures });
+                    index
+                });
                 let offset = push(&mut data, bytes(instances), 16);
                 pass.draws.push(Draw {
-                    key,
+                    bindings,
                     pipe,
-                    blocks,
-                    textures,
                     mesh,
                     offset,
                     count: instances.len() as u32,
@@ -726,7 +724,7 @@ impl Resources {
         s.uploads += data.len();
         let index = ok(c.slot((data.len() as u64).max(65536)))?;
         let d = &c.prep.device;
-        let pool = self.pool(d, index, passes.iter().map(|p| p.draws.len()).sum())?;
+        let pool = self.pool(d, index, passes.iter().map(|p| p.bindings.len()).sum())?;
         let slot = &mut c.slots[index];
         let cmd = slot.commands;
         let buf = slot.uniforms.buffer;
@@ -828,8 +826,10 @@ impl Resources {
                     }],
                 );
                 d.cmd_set_scissor(cmd, 0, &[rect]);
-                for draw in pass.draws {
-                    let p = &self.programs[&draw.key];
+                // Keep descriptor sets within this pass and its fenced submission slot.
+                let mut descriptors = Vec::with_capacity(pass.bindings.len());
+                for material in pass.bindings {
+                    let p = &self.programs[&material.key];
                     let sets = check(
                         d.allocate_descriptor_sets(
                             &vk::DescriptorSetAllocateInfo::default()
@@ -839,10 +839,10 @@ impl Resources {
                     )?;
                     let buffers: [_; 4] = std::array::from_fn(|i| vk::DescriptorBufferInfo {
                         buffer: buf,
-                        offset: draw.blocks[i],
+                        offset: material.blocks[i],
                         range: p.code.blocks[i].size as u64,
                     });
-                    let images: Vec<_> = draw
+                    let images: Vec<_> = material
                         .textures
                         .iter()
                         .map(|&(image_view, sampler)| vk::DescriptorImageInfo {
@@ -875,17 +875,38 @@ impl Resources {
                         }
                     }
                     d.update_descriptor_sets(&writes, &[]);
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, draw.pipe);
-                    d.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        p.layout,
-                        0,
-                        &sets,
-                        &[],
-                    );
-                    d.cmd_set_depth_bias(cmd, draw.bias.1, 0., draw.bias.0);
-                    d.cmd_set_blend_constants(cmd, &[0., 0., 0., draw.alpha]);
+                    descriptors.push((p.layout, sets));
+                }
+                let mut pipeline = None;
+                let mut bound = None;
+                let mut bias = None;
+                let mut alpha = None;
+                let mut mesh = None;
+                for draw in pass.draws {
+                    if pipeline != Some(draw.pipe) {
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, draw.pipe);
+                        pipeline = Some(draw.pipe);
+                    }
+                    if bound != Some(draw.bindings) {
+                        let (layout, sets) = &descriptors[draw.bindings];
+                        d.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            *layout,
+                            0,
+                            sets,
+                            &[],
+                        );
+                        bound = Some(draw.bindings);
+                    }
+                    if bias != Some(draw.bias) {
+                        d.cmd_set_depth_bias(cmd, draw.bias.1, 0., draw.bias.0);
+                        bias = Some(draw.bias);
+                    }
+                    if alpha != Some(draw.alpha) {
+                        d.cmd_set_blend_constants(cmd, &[0., 0., 0., draw.alpha]);
+                        alpha = Some(draw.alpha);
+                    }
                     if pass.state.post {
                         d.cmd_draw(cmd, 3, 1, 0, 0)
                     } else {
@@ -893,7 +914,10 @@ impl Resources {
                         let (vertex, offset) =
                             dynamic.get(&draw.mesh).map_or((v.buffer, 0), |&o| (buf, o));
                         d.cmd_bind_vertex_buffers(cmd, 0, &[vertex, buf], &[offset, draw.offset]);
-                        d.cmd_bind_index_buffer(cmd, i.buffer, 0, vk::IndexType::UINT32);
+                        if mesh != Some(draw.mesh) {
+                            d.cmd_bind_index_buffer(cmd, i.buffer, 0, vk::IndexType::UINT32);
+                            mesh = Some(draw.mesh);
+                        }
                         let r = &w.meshes[draw.mesh].range;
                         d.cmd_draw_indexed(cmd, r.len() as u32, draw.count, r.start as u32, 0, 0);
                     }
