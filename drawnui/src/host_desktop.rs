@@ -4197,7 +4197,11 @@ mod vulkan {
             }
             // SAFETY: an image acquired for this frame, its drawing submitted.
             match unsafe { self.swapchain_fn.queue_present(self.queue, &info) } {
-                Ok(suboptimal) => self.stale |= suboptimal,
+                // Android can report SUBOPTIMAL on every landscape frame when compositor
+                // rotation handles an IDENTITY swapchain. Images remain usable. Rebuilding
+                // with identical parameters would idle the device every frame. Resize,
+                // surface replacement and OUT_OF_DATE still invalidate the swapchain.
+                Ok(_) => {},
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
                 Err(e) => super::android::log(&format!("drawnui: Vulkan present: {e}")),
             }
@@ -4207,10 +4211,7 @@ mod vulkan {
         fn acquire_image(&mut self) -> Option<u32> {
             // SAFETY: the swapchain is alive; the semaphore is not waited on by a pending frame.
             match unsafe { self.swapchain_fn.acquire_next_image(self.swapchain, u64::MAX, self.acquire[self.next], vk::Fence::null()) } {
-                Ok((index, suboptimal)) => {
-                    self.stale |= suboptimal;
-                    Some(index)
-                }
+                Ok((index, _)) => Some(index),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => None,
                 Err(e) => {
                     super::android::log(&format!("drawnui: Vulkan acquire: {e}"));
