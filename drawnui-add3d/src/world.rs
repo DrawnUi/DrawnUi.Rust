@@ -1,0 +1,659 @@
+//! World coordinates and retained GPU resources for Windows OpenGL 3.3 or Emscripten WebGL2.
+//! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
+mod gpu;
+use crate::Mesh3D;
+use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, PaintCx};
+pub use glam::{Mat4, Quat, Vec3, Vec4};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera3D {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y_degrees: f32,
+    pub near: f32,
+    pub far: f32,
+    pub ortho_height: Option<f32>,
+}
+impl Camera3D {
+    pub fn perspective(fov: f32, near: f32, far: f32) -> Self {
+        assert!(fov > 0. && fov < 180. && near > 0. && far > near);
+        Self {
+            eye: Vec3::Z,
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_degrees: fov,
+            near,
+            far,
+            ortho_height: None,
+        }
+    }
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        let p = match self.ortho_height {
+            Some(h) => Mat4::orthographic_rh_gl(
+                -h * aspect / 2.,
+                h * aspect / 2.,
+                -h / 2.,
+                h / 2.,
+                self.near,
+                self.far,
+            ),
+            None => Mat4::perspective_rh_gl(
+                self.fov_y_degrees.to_radians(),
+                aspect,
+                self.near,
+                self.far,
+            ),
+        };
+        p * Mat4::look_at_rh(self.eye, self.target, self.up)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowMap3D {
+    pub resolution: i32,
+    pub span: f32,
+    pub center: Vec3,
+    pub bias: f32,
+    pub normal_bias: f32,
+}
+impl ShadowMap3D {
+    pub fn matrix(&self, sun: Vec3) -> Mat4 {
+        let r = self.span * 0.5;
+        let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let rotation = Mat4::look_at_rh(Vec3::ZERO, -sun, up);
+        let c = rotation.transform_point3(self.center);
+        let texel = self.span / self.resolution as f32;
+        let center = Vec3::new(
+            (c.x / texel).round() * texel,
+            (c.y / texel).round() * texel,
+            c.z + self.span,
+        );
+        Mat4::orthographic_rh_gl(-r, r, -r, r, 0.01, 2. * self.span)
+            * Mat4::from_translation(-center)
+            * rotation
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    Opaque,
+    Alpha,
+    Additive,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shading {
+    Unlit,
+    Lambert,
+    Phong,
+    MetallicRoughness,
+}
+#[derive(Clone, Debug)]
+pub enum Uniform {
+    Float(f32),
+    Vec2([f32; 2]),
+    Vec3(Vec3),
+    Vec4(Vec4),
+    Matrix(Mat4),
+}
+#[derive(Clone, Debug)]
+pub struct Material3D {
+    pub shading: Shading,
+    pub color: Vec4,
+    pub emissive: Vec3,
+    pub metallic: f32,
+    pub roughness: f32,
+    /// Positive exposure enables ACES filmic fit on this material. Zero preserves legacy output.
+    pub exposure: f32,
+    pub gloss: f32,
+    pub reflectivity: f32,
+    pub blend: Blend,
+    pub alpha_cutoff: f32,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub double_sided: bool,
+    pub polygon_offset: Option<(f32, f32)>,
+    pub order: i32,
+    /// Fraction of hemisphere fill retained in directional shadow.
+    pub shadow_ambient: f32,
+    pub receives_shadow: bool,
+    /// Apply instance data as UV offset (xy) and scale (zw) in built-in vertex stage.
+    pub instance_uv: bool,
+    /// Texture travel during exposure in UV units. Zero keeps single-sample filtering.
+    pub uv_motion: [f32; 2],
+    /// Tag opaque scenery for camera motion blur.
+    pub scenery: bool,
+    /// Include opaque geometry in horizontal reflection pass.
+    pub reflected: bool,
+    pub billboard: bool,
+    /// Full GLSL 330 stages. None selects built-in stage.
+    pub vertex: Option<&'static str>,
+    pub fragment: Option<&'static str>,
+    pub uniforms: BTreeMap<String, Uniform>,
+    /// Built-in sampler names are baseMap, aoMap, emissiveMap, decalMap, normalMap and metalRoughMap. Up to six 2D maps.
+    pub textures: BTreeMap<String, TextureId>,
+}
+impl Default for Material3D {
+    fn default() -> Self {
+        Self {
+            shading: Shading::Lambert,
+            color: Vec4::ONE,
+            emissive: Vec3::ZERO,
+            metallic: 0.,
+            roughness: 0.5,
+            exposure: 0.,
+            gloss: 48.,
+            reflectivity: 0.,
+            blend: Blend::Opaque,
+            alpha_cutoff: 0.,
+            depth_test: true,
+            depth_write: true,
+            double_sided: false,
+            polygon_offset: None,
+            order: 0,
+            shadow_ambient: 1.,
+            receives_shadow: true,
+            instance_uv: false,
+            uv_motion: [0.; 2],
+            scenery: false,
+            reflected: false,
+            billboard: false,
+            vertex: None,
+            fragment: None,
+            uniforms: BTreeMap::new(),
+            textures: BTreeMap::new(),
+        }
+    }
+}
+macro_rules! id {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(usize);
+    };
+}
+id!(MeshId);
+id!(TextureId);
+id!(MaterialId);
+id!(NodeId);
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    parent: Option<NodeId>,
+    geometry: Option<(MeshId, MaterialId)>,
+    pub local: Mat4,
+    pub tint: Vec4,
+    pub data: Vec4,
+    pub casts_shadow: bool,
+    pub visible: bool,
+    pub cull: bool,
+    pub max_distance: f32,
+    /// Color pass fades from this center distance to max_distance when culling is enabled.
+    /// Non-opaque shaders must honor tint alpha.
+    /// Keep shadow range inside fade_start. Disabled by default.
+    pub fade_start: f32,
+}
+/// Interleaved vertex. Locations 0..3 position/normal/UV/color, 4..7 custom streams.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub attributes: [[f32; 4]; 4],
+}
+pub struct Geometry {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    range: Range<usize>,
+    dirty: Cell<Option<(usize, usize)>>,
+    center: Vec3,
+    radius: f32,
+}
+impl Geometry {
+    pub(crate) fn from_parts(
+        pos: Vec<[f32; 3]>,
+        norm: Vec<[f32; 3]>,
+        uv: Vec<[f32; 2]>,
+        idx: Vec<u32>,
+    ) -> Self {
+        assert!(
+            !pos.is_empty()
+                && !idx.is_empty()
+                && idx.len() <= i32::MAX as usize
+                && idx.iter().all(|i| (*i as usize) < pos.len())
+        );
+        let vertices = pos
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Vertex {
+                position: p,
+                normal: norm[i],
+                uv: uv.get(i).copied().unwrap_or([0.; 2]),
+                color: [1.; 4],
+                attributes: [[0.; 4]; 4],
+            })
+            .collect();
+        let mut mesh = Self {
+            vertices,
+            range: 0..idx.len(),
+            indices: idx,
+            dirty: Cell::new(None),
+            center: Vec3::ZERO,
+            radius: 0.,
+        };
+        mesh.rebound();
+        mesh
+    }
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.vertices
+    }
+    pub fn set_draw_range(&mut self, range: Range<usize>) {
+        assert!(
+            range.start <= range.end && range.end <= self.indices.len() && range.len() % 3 == 0
+        );
+        self.range = range;
+    }
+    pub fn edit(&mut self, r: Range<usize>, f: impl FnOnce(&mut [Vertex])) {
+        f(&mut self.vertices[r.clone()]);
+        if r.is_empty() {
+            return;
+        }
+        let (lo, hi) = self.dirty.get().unwrap_or((r.start, r.end));
+        self.dirty.set(Some((lo.min(r.start), hi.max(r.end))));
+        // Conservatively grow bounds on partial edits. Rebound after a large deformation.
+        for v in &self.vertices[r] {
+            self.radius = self
+                .radius
+                .max(self.center.distance(Vec3::from(v.position)));
+        }
+    }
+    pub fn rebound(&mut self) {
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for v in &self.vertices {
+            let p = Vec3::from(v.position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        self.center = (lo + hi) * 0.5;
+        self.radius = hi.distance(self.center);
+    }
+}
+pub struct Texture {
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+    dirty: Cell<Option<[i32; 4]>>,
+    repeat: bool,
+}
+impl Texture {
+    /// Decode embedded image data using same Skia path as glTF textures.
+    pub fn decode(encoded: &[u8], repeat: bool) -> Option<Self> {
+        let (rgba, w, h) = crate::scene::decode_image(encoded)?;
+        Some(Self::rgba(w as i32, h as i32, rgba, repeat))
+    }
+
+    pub fn rgba(w: i32, h: i32, rgba: Vec<u8>, repeat: bool) -> Self {
+        assert!(w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4);
+        Self {
+            w,
+            h,
+            rgba,
+            repeat,
+            dirty: Cell::new(None),
+        }
+    }
+    pub fn update(&mut self, x: i32, y: i32, w: i32, h: i32, pixels: &[u8]) {
+        assert!(
+            x >= 0
+                && y >= 0
+                && w > 0
+                && h > 0
+                && x <= self.w - w
+                && y <= self.h - h
+                && pixels.len() == w as usize * h as usize * 4
+        );
+        for (j, line) in pixels.chunks_exact(w as usize * 4).enumerate() {
+            let i = ((y as usize + j) * self.w as usize + x as usize) * 4;
+            self.rgba[i..i + line.len()].copy_from_slice(line);
+        }
+        let [l, t, r, b] = self.dirty.get().unwrap_or([x, y, x + w, y + h]);
+        self.dirty
+            .set(Some([l.min(x), t.min(y), r.max(x + w), b.max(y + h)]));
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub visible: usize,
+    pub culled: usize,
+    pub batches: usize,
+    pub shadow_batches: usize,
+    pub reflection_batches: usize,
+    pub triangles: usize,
+    pub width: i32,
+    pub height: i32,
+    pub uploads: usize,
+    pub cpu_ms: f32,
+}
+pub struct Resolution {
+    pub scale: f32,
+    pub minimum: f32,
+    pub target_ms: Option<f32>,
+    slow: u32,
+    fast: u32,
+}
+impl Resolution {
+    pub fn sample(&mut self, ms: f32) {
+        let Some(target) = self.target_ms else { return };
+        if ms <= 0. || ms > 150. {
+            return;
+        }
+        self.slow = if ms > target * 1.14 { self.slow + 1 } else { 0 };
+        self.fast = if ms < target * 1.02 { self.fast + 1 } else { 0 };
+        if self.slow >= 12 || self.fast >= 120 {
+            self.scale = (self.scale + if self.slow >= 12 { -0.1 } else { 0.05 })
+                .clamp(self.minimum.clamp(0.25, 1.), 1.);
+            self.slow = 0;
+            self.fast = 0;
+        }
+    }
+}
+/// Local screen refraction along a world-space segment. Radius in metres at source.
+#[derive(Clone, Copy, Debug)]
+pub struct HeatHaze {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub radius: f32,
+    pub strength: f32,
+    /// Apparent downstream speed in metres per second. Zero keeps refraction sharp.
+    pub flow_speed: f32,
+}
+
+pub struct World3D {
+    pub camera: Camera3D,
+    pub sun_direction: Vec3,
+    pub sun_color: Vec3,
+    pub sky_light: Vec3,
+    pub ground_light: Vec3,
+    pub fog: Option<(Vec3, f32, f32)>,
+    pub clear: Vec3,
+    pub shadow: Option<ShadowMap3D>,
+    pub resolution: Resolution,
+    pub msaa: bool,
+    /// Seconds of camera exposure for fully opaque perspective worlds. Zero disables motion blur.
+    pub shutter: f32,
+    /// Two optional plumes share motion pass in opaque perspective scenes.
+    pub heat_haze: [Option<HeatHaze>; 2],
+    /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
+    pub mirror_y: Option<f32>,
+    pub time: f32,
+    pub stats: Cell<Stats>,
+    nodes: Vec<Node>,
+    meshes: Vec<Geometry>,
+    materials: Vec<Material3D>,
+    textures: Vec<Texture>,
+    cube: Option<(i32, [Vec<u8>; 6])>,
+    cube_version: u64,
+    cube_range: f32,
+    capture: RefCell<Option<std::path::PathBuf>>,
+    renderer: RefCell<Option<gpu::Renderer>>,
+}
+impl World3D {
+    pub fn new(camera: Camera3D) -> Self {
+        Self {
+            camera,
+            sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
+            sun_color: Vec3::splat(1.),
+            sky_light: Vec3::splat(0.52),
+            ground_light: Vec3::splat(0.22),
+            fog: None,
+            clear: Vec3::new(0.5, 0.8, 1.),
+            shadow: None,
+            resolution: Resolution {
+                scale: 1.,
+                minimum: 0.6,
+                target_ms: None,
+                slow: 0,
+                fast: 0,
+            },
+            msaa: true,
+            shutter: 0.,
+            heat_haze: [None; 2],
+            mirror_y: None,
+            time: 0.,
+            stats: Cell::default(),
+            nodes: vec![],
+            meshes: vec![],
+            materials: vec![],
+            textures: vec![],
+            cube: None,
+            cube_version: 0,
+            cube_range: 1.,
+            capture: RefCell::default(),
+            renderer: RefCell::default(),
+        }
+    }
+    pub fn mesh(&mut self, m: Mesh3D) -> MeshId {
+        let id = MeshId(self.meshes.len());
+        self.meshes.push(m.into_world());
+        id
+    }
+    pub fn geometry(&mut self, id: MeshId) -> &mut Geometry {
+        &mut self.meshes[id.0]
+    }
+    pub fn texture(&mut self, t: Texture) -> TextureId {
+        let id = TextureId(self.textures.len());
+        self.textures.push(t);
+        id
+    }
+    pub fn texture_mut(&mut self, id: TextureId) -> &mut Texture {
+        &mut self.textures[id.0]
+    }
+    /// Six RGBA8 faces, +X -X +Y -Y +Z -Z.
+    pub fn environment(&mut self, side: i32, faces: [Vec<u8>; 6]) {
+        assert!(
+            side > 0
+                && faces
+                    .iter()
+                    .all(|p| p.len() == side as usize * side as usize * 4)
+        );
+        self.cube_range = 1.;
+        self.cube = Some((side, faces));
+        self.cube_version += 1;
+    }
+    /// Linear radiance. Normalize by shared peak before filtering to retain values above one on WebGL2.
+    pub fn environment_hdr(&mut self, side: i32, faces: [Vec<[f32; 3]>; 6]) {
+        let peak = faces
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .fold(1f32, f32::max);
+        let bytes = faces.map(|face| {
+            face.into_iter()
+                .flat_map(|rgb| {
+                    let [r, g, b] = rgb.map(|c| (c.clamp(0., peak) * 255. / peak).round() as u8);
+                    [r, g, b, 255]
+                })
+                .collect()
+        });
+        self.environment(side, bytes);
+        self.cube_range = peak;
+    }
+    pub fn material(&mut self, m: Material3D) -> MaterialId {
+        let id = MaterialId(self.materials.len());
+        self.materials.push(m);
+        id
+    }
+    pub fn material_mut(&mut self, id: MaterialId) -> &mut Material3D {
+        &mut self.materials[id.0]
+    }
+    pub fn group(&mut self, parent: Option<NodeId>, local: Mat4) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        assert!(parent.is_none_or(|p| p.0 < id.0));
+        self.nodes.push(Node {
+            parent,
+            local,
+            geometry: None,
+            tint: Vec4::ONE,
+            data: Vec4::ZERO,
+            casts_shadow: true,
+            visible: true,
+            cull: true,
+            max_distance: f32::INFINITY,
+            fade_start: f32::INFINITY,
+        });
+        id
+    }
+    pub fn add(
+        &mut self,
+        parent: Option<NodeId>,
+        mesh: MeshId,
+        material: MaterialId,
+        local: Mat4,
+    ) -> NodeId {
+        let id = self.group(parent, local);
+        self.nodes[id.0].geometry = Some((mesh, material));
+        id
+    }
+    pub fn node(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.0]
+    }
+    /// Release scene assets, instances and GPU caches. Discard all previously issued IDs.
+    pub fn clear(&mut self) {
+        self.renderer.take();
+        self.nodes.clear();
+        self.meshes.clear();
+        self.textures.clear();
+        self.materials.clear();
+        self.cube = None;
+        self.stats.set(Stats::default());
+    }
+    /// Schedule one diagnostic JPEG readback on next draw.
+    pub fn capture_jpeg(&self, path: impl Into<std::path::PathBuf>) {
+        self.capture.replace(Some(path.into()));
+    }
+}
+
+fn planes(m: Mat4) -> [Vec4; 6] {
+    let w = m.row(3);
+    [
+        w + m.row(0),
+        w - m.row(0),
+        w + m.row(1),
+        w - m.row(1),
+        w + m.row(2),
+        w - m.row(2),
+    ]
+    .map(|p| p / p.truncate().length())
+}
+fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
+    p.iter().all(|v| v.dot(center.extend(1.)) >= -r)
+}
+
+pub struct SkiaWorld3D {
+    pub world: World3D,
+    offscreen: bool,
+    id: ControlId,
+    last: Option<f64>,
+    animate: Option<Box<dyn FnMut(&mut World3D, f32) -> bool>>,
+}
+impl SkiaWorld3D {
+    pub fn fixed(world: World3D) -> Build<Self> {
+        Self::build(world, None)
+    }
+    pub fn animated(
+        world: World3D,
+        mut step: impl FnMut(&mut World3D, f32) + 'static,
+    ) -> Build<Self> {
+        Self::build(
+            world,
+            Some(Box::new(move |w, dt| {
+                step(w, dt);
+                false
+            })),
+        )
+    }
+    /// Return true on ticks that need to refresh observed HUD state.
+    pub fn animated_observed(
+        world: World3D,
+        step: impl FnMut(&mut World3D, f32) -> bool + 'static,
+    ) -> Build<Self> {
+        Self::build(world, Some(Box::new(step)))
+    }
+    fn build(
+        world: World3D,
+        animate: Option<Box<dyn FnMut(&mut World3D, f32) -> bool>>,
+    ) -> Build<Self> {
+        let mut b = Build::new(Self {
+            world,
+            offscreen: false,
+            id: ControlId::from_bits(0),
+            last: None,
+            animate,
+        });
+        b.control_mut().id = b.id();
+        b
+    }
+}
+fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) -> FrameTick {
+    let mut touched = false;
+    let hidden = cx.visible_rect(id).is_empty();
+    cx.with_control::<SkiaWorld3D, _>(id, state, |me, _, _| {
+        let s = me.control_mut();
+        if hidden {
+            s.last = None;
+            s.offscreen = true;
+            return;
+        }
+        let ms = s
+            .last
+            .replace(time)
+            .map_or(0., |t| (time - t).max(0.) as f32);
+        s.world.resolution.sample(ms);
+        let dt = ms.min(80.) * 0.001;
+        s.world.time += dt;
+        if let Some(step) = s.animate.as_mut() {
+            touched = step(&mut s.world, dt);
+        }
+        me.mark(Dirty::DRAW);
+    });
+    FrameTick {
+        keep: !hidden,
+        state_touched: touched,
+    }
+}
+impl Control for SkiaWorld3D {
+    fn on_props_changed(&mut self, cx: &mut Cx) {
+        if self.animate.is_some() {
+            cx.start_frame_loop(self.id, tick);
+        }
+    }
+    fn arrange(&mut self, cx: &mut drawnui::LayoutCx) {
+        cx.track_viewport();
+        if self.offscreen && !cx.visible_rect().is_empty() {
+            self.offscreen = false;
+            cx.cx().start_frame_loop(self.id, tick);
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        use drawnui::skia::{FilterMode, MipmapMode, Paint, SamplingOptions};
+        let (c, r) = (cx.canvas, cx.rect);
+        let Some(gpu) = cx.gpu() else { return };
+        if r.width() < 1. || r.height() < 1. {
+            return;
+        }
+        if let Some(image) = self.world.render(gpu, r.width(), r.height()) {
+            c.draw_image_rect_with_sampling_options(
+                &image,
+                None,
+                r,
+                SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+                &Paint::default(),
+            );
+        }
+    }
+}

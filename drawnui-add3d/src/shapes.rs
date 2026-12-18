@@ -23,6 +23,30 @@ pub struct Mesh3D {
 }
 
 impl Mesh3D {
+    #[cfg(any(windows, target_os = "emscripten"))]
+    pub(super) fn into_world(self) -> crate::world::Geometry {
+        crate::world::Geometry::from_parts(self.positions,self.normals,self.uvs,self.indices)
+    }
+    /// Indexed triangles with one normal and UV per position. CCW front faces.
+    /// Attributes stay unmodified so callers can reproduce external vertex buffers.
+    pub fn from_indexed(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>, indices: Vec<u32>) -> Result<Self, &'static str> {
+        let count = positions.len();
+        if count == 0 || normals.len() != count || uvs.len() != count {
+            return Err("expected one normal and UV per position");
+        }
+        if indices.is_empty() || indices.len() % 3 != 0 || indices.len() > i32::MAX as usize {
+            return Err("expected nonempty triangle list within GL draw limit");
+        }
+        if indices.iter().any(|&i| i as usize >= count) {
+            return Err("vertex index out of bounds");
+        }
+        if !positions.iter().chain(&normals).flatten().chain(uvs.iter().flatten()).all(|v| v.is_finite()) {
+            return Err("non-finite vertex attribute");
+        }
+        Ok(Self { positions, normals, uvs, indices, outline: Vec::new() })
+    }
+
     /// A quad from its bottom left corner counter-clockwise, seen from outside; `uvs` in that order.
     fn quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, normal: Vec3, uvs: [[f32; 2]; 4]) {
         let base = self.positions.len() as u32;
@@ -565,5 +589,23 @@ mod rounded_cuboid_tests {
                 assert!(uv[1] >= row / 2.0 - 1e-4 && uv[1] <= (row + 1.0) / 2.0 + 1e-4);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod indexed_mesh_tests {
+    use super::Mesh3D;
+
+    #[test]
+    fn validates_buffers_and_preserves_normals() {
+        let make = |indices: Vec<u32>, value: f32, n: usize| Mesh3D::from_indexed(
+            vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]], vec![[0.,0.,value];n],
+            vec![[0.,0.],[1.,0.],[0.,1.]], indices);
+        assert_eq!(make(vec![0,1,2], 2., 3).unwrap().normals[1][2], 2.);
+        assert!(make(vec![0,1,2], 1., 2).is_err());
+        assert!(make(vec![0,1,3], 1., 3).is_err());
+        assert!(make(vec![0,1], 1., 3).is_err());
+        assert!(make(vec![], 1., 3).is_err());
+        assert!(make(vec![0,1,2], f32::NAN, 3).is_err());
     }
 }

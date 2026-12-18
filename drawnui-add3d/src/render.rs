@@ -24,6 +24,8 @@ pub(super) struct Item<'a> {
 
 /// How a control draws its objects: the look, and an outline around every shape.
 pub(super) struct Style {
+    pub(super) fragment: Option<&'static str>,
+    pub(super) params: [f32; 4],
     pub(super) look: super::Look,
     /// Outline width in pixels (0 = none).
     pub(super) outline: f32,
@@ -167,7 +169,11 @@ void main() {
     v_uv = a_uv;
     vec4 world = m * vec4(a_pos, 1.0);
     v_pos = world.xyz;
+#ifdef CUSTOM_FRAGMENT
+    gl_Position = u_view_proj * m * vec4(a_pos, 1.0);
+#else
     gl_Position = u_view_proj * world;
+#endif
     if (u_outline > 0.0) {
         // The outline pass: the back faces pushed out along their smoothed normals (one per
         // position, so hard edges do not split), a fixed number of pixels on screen.
@@ -325,6 +331,8 @@ void main() {
         fn glCompileShader(shader: u32);
         fn glGetShaderiv(shader: u32, name: u32, out: *mut i32);
         fn glGetShaderInfoLog(shader: u32, size: i32, length: *mut i32, log: *mut u8);
+        fn glDeleteShader(shader: u32);
+        fn glDeleteProgram(program: u32);
         fn glCreateProgram() -> u32;
         fn glAttachShader(program: u32, shader: u32);
         fn glLinkProgram(program: u32);
@@ -489,6 +497,7 @@ void main() {
     }
 
     struct Uniforms {
+        params: i32,
         model: i32,
         view_proj: i32,
         joints: i32,
@@ -515,8 +524,8 @@ void main() {
     /// The GL objects of one context: the program and the models uploaded to it.
     struct Context {
         epoch: u32,
-        program: u32,
-        uniforms: Uniforms,
+        // Static shader sources share compiled programs within one GL epoch.
+        programs: HashMap<Option<&'static str>, Option<(u32, Uniforms)>>,
         // ponytail: a model whose scene is gone keeps its GL objects until the context goes; delete
         // them when apps load and drop many different models.
         models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
@@ -557,11 +566,18 @@ void main() {
         }
     }
 
-    fn program() -> (u32, Uniforms) {
+    fn program(fragment: Option<&'static str>) -> Option<(u32, Uniforms)> {
         // SAFETY: as `compile`.
         unsafe {
-            let (program, vs, fs) = STARTED.take().unwrap_or_else(|| {
-                let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, FS));
+            let (program, vs, fs) = fragment.is_none().then(|| STARTED.take()).flatten().unwrap_or_else(|| {
+                // Custom programs compose projection and model before transforming vertices.
+                // Preserve existing operation order for built-in materials.
+                let vertex = if fragment.is_some() {
+                    std::borrow::Cow::Owned(VS.replacen("#version 300 es", "#version 300 es\n#define CUSTOM_FRAGMENT", 1))
+                } else {
+                    std::borrow::Cow::Borrowed(VS)
+                };
+                let (vs, fs) = (compile(0x8B31, &vertex), compile(0x8B30, fragment.unwrap_or(FS)));
                 let program = glCreateProgram();
                 glAttachShader(program, vs);
                 glAttachShader(program, fs);
@@ -570,13 +586,18 @@ void main() {
             });
             check(vs);
             check(fs);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
             if ok == 0 {
-                eprintln!("SkiaModel3D: the shader program did not link");
+                eprintln!("SkiaModel3D: shader program did not link");
+                glDeleteProgram(program);
+                return None;
             }
             let loc = |name: &str| glGetUniformLocation(program, format!("{name}\0").as_ptr());
             let uniforms = Uniforms {
+                params: loc("u_params"),
                 model: loc("u_model"),
                 view_proj: loc("u_view_proj"),
                 joints: loc("u_joints"),
@@ -593,7 +614,7 @@ void main() {
                 outline_pass: loc("u_outline_pass"),
                 outline_color: loc("u_outline_color"),
             };
-            (program, uniforms)
+            Some((program, uniforms))
         }
     }
 
@@ -790,21 +811,22 @@ void main() {
                 *slot = None;
             }
             let context = slot.get_or_insert_with(|| {
-                let (program, uniforms) = program();
-                Context { epoch, program, uniforms, models: HashMap::new(), images: HashMap::new() }
+                Context { epoch, programs: HashMap::new(), models: HashMap::new(), images: HashMap::new() }
             });
+            context.programs.entry(style.fragment).or_insert_with(|| program(style.fragment));
             for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
                 image_texture(context, image);
             }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
+        if !CONTEXT.with_borrow(|ctx| ctx.as_ref().unwrap().programs[&style.fragment].is_some()) { return None; }
         let (resolved, color) = ensure_target(target, epoch, size);
         let msaa = ensure_msaa(target, style.antialias, size);
         let frame = msaa.unwrap_or(resolved);
         let light = Vec3::new(0.4, 0.8, 0.6).normalize();
         CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
-            let u = &context.uniforms;
+            let (program, u) = context.programs[&style.fragment].as_ref().unwrap();
             // SAFETY: as `shader`. Skia's GL state is reset below.
             unsafe {
                 glBindFramebuffer(FRAMEBUFFER, frame);
@@ -821,7 +843,8 @@ void main() {
                 glDepthFunc(LESS);
                 glFrontFace(CCW);
                 glCullFace(BACK);
-                glUseProgram(context.program);
+                glUseProgram(*program);
+                if u.params >= 0 { glUniform4fv(u.params, 1, style.params.as_ptr()); }
                 glUniformMatrix4fv(u.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
                 glUniform3fv(u.light, 1, light.to_array().as_ptr());
                 glUniform4fv(u.eye, 1, super::eye(view_proj).to_array().as_ptr());

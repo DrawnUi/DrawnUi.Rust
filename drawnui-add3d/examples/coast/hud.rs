@@ -1,0 +1,453 @@
+use super::*;
+use drawnui::skia::{
+    Color4f, Point, TileMode,
+    gradient::{self, Gradient, Interpolation},
+};
+
+fn glass(canvas: &drawnui::skia::Canvas, distance: f32) {
+    let mut lens = Paint::default();
+    lens.set_anti_alias(true);
+
+    let arc = heading(distance);
+    let inside = ((distance - tunnel::ENTRY).min(tunnel::EXIT - distance) / 8.).clamp(0., 1.);
+    let lamp = (distance * std::f32::consts::TAU / 12.).cos() * 0.5 + 0.5;
+    let shift = arc.sin() * 17. + inside * lamp * 5.;
+    let sky = 0.098 - 0.07 * inside;
+    let shine = 0.72 * (0.11 + 0.08 * arc.cos() + inside * (0.12 * lamp - 0.06));
+    let stops = [
+        Color4f::new(0.65, 0.81, 0.98, sky),
+        Color4f::new(0.72, 0.86, 1., sky * 0.43),
+        Color4f::new(0.87, 0.94, 1., shine),
+        Color4f::new(0.78, 0.88, 1., shine * 0.22),
+        Color4f::new(0.36, 0.53, 0.73, 0.025),
+        Color4f::new(0.98, 0.63, 0.27, 0.06 * inside),
+    ];
+    let pos = [0., 0.26, 0.36, 0.40, 0.71, 1.];
+    let colors = gradient::Colors::new(&stops, Some(&pos), TileMode::Clamp, None);
+    let g = Gradient::new(colors, Interpolation::default());
+    lens.set_shader(gradient::shaders::linear_gradient(
+        (Point::new(shift - 46., -106.), Point::new(shift + 24., 87.)),
+        &g,
+        None,
+    ));
+    canvas.draw_circle((0., 0.), 101., &lens);
+    let mut rim = Paint::default();
+    rim.set_anti_alias(true)
+        .set_style(Style::Stroke)
+        .set_stroke_width(1.)
+        .set_color(Color::from_argb(54, 201, 219, 235));
+    canvas.draw_circle((0., 0.), 101., &rim);
+}
+use drawnui::skia::{Paint, Rect, paint::Style};
+// Tabular, forward-leaning figures. Build outlines once, including counters.
+fn figures() -> Vec<drawnui::skia::Path> {
+    use drawnui::skia::PathBuilder;
+    let outlines: [&[(i32, i32)]; 10] = [
+        &[
+            (4, 0),
+            (13, 0),
+            (17, 4),
+            (17, 20),
+            (13, 24),
+            (4, 24),
+            (0, 20),
+            (0, 4),
+        ],
+        &[(2, 4), (8, 0), (13, 0), (13, 24), (7, 24), (7, 6), (2, 8)],
+        &[
+            (0, 4),
+            (4, 0),
+            (14, 0),
+            (17, 3),
+            (17, 11),
+            (13, 15),
+            (5, 15),
+            (5, 19),
+            (17, 19),
+            (17, 24),
+            (0, 24),
+            (0, 14),
+            (4, 10),
+            (12, 10),
+            (12, 5),
+            (0, 5),
+        ],
+        &[
+            (0, 0),
+            (14, 0),
+            (17, 3),
+            (17, 10),
+            (15, 12),
+            (17, 14),
+            (17, 21),
+            (14, 24),
+            (0, 24),
+            (0, 19),
+            (12, 19),
+            (12, 14),
+            (4, 14),
+            (4, 10),
+            (12, 10),
+            (12, 5),
+            (0, 5),
+        ],
+        &[
+            (0, 0),
+            (5, 0),
+            (5, 13),
+            (11, 13),
+            (11, 5),
+            (16, 5),
+            (16, 13),
+            (18, 13),
+            (18, 18),
+            (16, 18),
+            (16, 24),
+            (11, 24),
+            (11, 18),
+            (0, 18),
+        ],
+        &[
+            (0, 0),
+            (17, 0),
+            (17, 5),
+            (5, 5),
+            (5, 9),
+            (14, 9),
+            (17, 12),
+            (17, 20),
+            (13, 24),
+            (0, 24),
+            (0, 19),
+            (12, 19),
+            (12, 14),
+            (0, 14),
+        ],
+        &[
+            (4, 0),
+            (17, 0),
+            (17, 5),
+            (5, 5),
+            (5, 9),
+            (14, 9),
+            (17, 12),
+            (17, 21),
+            (14, 24),
+            (3, 24),
+            (0, 21),
+            (0, 4),
+        ],
+        &[(0, 0), (17, 0), (17, 5), (8, 24), (2, 24), (11, 5), (0, 5)],
+        &[
+            (3, 0),
+            (14, 0),
+            (17, 3),
+            (17, 10),
+            (15, 12),
+            (17, 14),
+            (17, 21),
+            (14, 24),
+            (3, 24),
+            (0, 21),
+            (0, 14),
+            (2, 12),
+            (0, 10),
+            (0, 3),
+        ],
+        &[
+            (3, 0),
+            (14, 0),
+            (17, 3),
+            (17, 20),
+            (13, 24),
+            (0, 24),
+            (0, 19),
+            (12, 19),
+            (12, 15),
+            (3, 15),
+            (0, 12),
+            (0, 3),
+        ],
+    ];
+    outlines
+        .iter()
+        .enumerate()
+        .map(|(i, outline)| {
+            let mut path = PathBuilder::new();
+            let mut polygon = |pts: &[(i32, i32)]| {
+                for (j, &(x, y)) in pts.iter().enumerate() {
+                    let pt = (x as f32 + (12. - y as f32) * 0.18, y as f32);
+                    if j == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                }
+                path.close();
+            };
+            polygon(outline);
+            for &(top, bottom) in match i {
+                0 => &[(5, 19)][..],
+                6 => &[(14, 19)],
+                8 => &[(5, 10), (14, 19)],
+                9 => &[(5, 10)],
+                _ => &[],
+            } {
+                polygon(&[(5, top), (5, bottom), (12, bottom), (12, top)]);
+            }
+            path.detach()
+        })
+        .collect()
+}
+fn number(
+    canvas: &drawnui::skia::Canvas,
+    value: u32,
+    center: (f32, f32),
+    scale: f32,
+    color: Color,
+) {
+    readout(canvas, &value.to_string(), center, scale, color)
+}
+fn readout(
+    canvas: &drawnui::skia::Canvas,
+    text: &str,
+    center: (f32, f32),
+    scale: f32,
+    color: Color,
+) {
+    thread_local! {static GLYPHS:Vec<drawnui::skia::Path>=figures();}
+    let mut ink = Paint::default();
+    ink.set_color(color).set_anti_alias(true);
+
+    canvas.save();
+    canvas.translate(center);
+    canvas.scale((scale, scale));
+    let width: f32 = text
+        .bytes()
+        .map(|b| if b.is_ascii_digit() { 20. } else { 9. })
+        .sum();
+    canvas.translate((1.5 - width * 0.5, -12.));
+    GLYPHS.with(|glyphs| {
+        for digit in text.bytes() {
+            if digit == b':' || digit == b'.' {
+                if digit == b':' {
+                    canvas.draw_circle((4., 7.), 2.2, &ink);
+                }
+                canvas.draw_circle((2., if digit == b':' { 18. } else { 22. }), 2.2, &ink);
+                canvas.translate((9., 0.));
+                continue;
+            }
+            canvas.draw_path(&glyphs[(digit - b'0') as usize], &ink);
+            canvas.translate((20., 0.));
+        }
+    });
+    canvas.restore();
+}
+pub struct Instruments(pub drive::Controls);
+impl drawnui::Control for Instruments {
+    fn paint(&self, cx: &mut drawnui::PaintCx) {
+        let c = cx.canvas;
+        let state = &self.0;
+        let scale = cx
+            .scale
+            .min(cx.rect.width() / 850.)
+            .min(cx.rect.height() / 550.);
+        let w = cx.rect.width() / scale;
+        let h = cx.rect.height() / scale;
+        c.save();
+        c.translate((cx.rect.left, cx.rect.top));
+        c.scale((scale, scale));
+        let mut p = Paint::default();
+        p.set_anti_alias(true);
+        let white = Color::from_rgb(247, 251, 255);
+        let secondary = Color::from_argb(205, 222, 229, 238);
+        let gold = Color::from_argb(175, 241, 195, 112);
+        let red = Color::from_rgb(255, 67, 69);
+        let navy = Color::from_argb(148, 6, 14, 26);
+        let label = |text: &str, x: f32, y: f32, size: f32, color: Color| {
+            if let Some(font) = cx.fonts.font("", size * scale) {
+                let mut ink = Paint::default();
+                ink.set_color(color).set_anti_alias(true);
+                c.save();
+                c.translate((x, y));
+                c.scale((1. / scale, 1. / scale));
+                c.draw_str(
+                    text,
+                    (-font.measure_str(text, None).0 * 0.5, 0.),
+                    &font,
+                    &ink,
+                );
+                c.restore();
+            }
+        };
+        // Cache route in track coordinates. Align stroke edges 20 points from both sides.
+        static ROUTE: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+        let route = ROUTE.get_or_init(|| {
+            let pts: Vec<_> = (0..=192)
+                .map(|i| point(i as f32 * LAP / 192., 0., 0.))
+                .collect();
+            let low = pts.iter().copied().reduce(Vec3::min).unwrap();
+            pts.into_iter()
+                .map(|q| ((q.x - low.x) * 0.345, (q.z - low.z) * 0.345))
+                .collect()
+        });
+        c.save();
+        c.translate((22.45, 22.45));
+        c.scale((0.7, 0.7));
+        let route_gold = Color::from_argb(127, 241, 195, 112);
+        for (width, border) in [(7., true), (3., false)] {
+            p.set_stroke_width(width);
+            for i in 0..192 {
+                let d = i as f32 * 8.;
+                p.set_color(if border {
+                    Color::from_argb(68, 5, 12, 24)
+                } else if (tunnel::ENTRY..tunnel::EXIT).contains(&d) {
+                    route_gold
+                } else {
+                    Color::from_argb(109, 237, 242, 247)
+                });
+                c.draw_line(route[i], route[i + 1], &p);
+            }
+        }
+        p.set_style(Style::Fill).set_color(route_gold);
+        let on_map = |s: f32| {
+            let step = s.rem_euclid(LAP) * 192. / LAP;
+            let index = (step as usize).min(191);
+            let (a, b) = (route[index], route[index + 1]);
+            (
+                a.0 + (b.0 - a.0) * step.fract(),
+                a.1 + (b.1 - a.1) * step.fract(),
+            )
+        };
+        c.draw_circle(on_map(START_LINE), 4., &p);
+        let pos = on_map(state.map.get());
+        for (radius, col) in [(8., navy), (6., white), (4.5, red)] {
+            p.set_color(col);
+            c.draw_circle(pos, radius, &p);
+        }
+        c.restore();
+        let speed = state.speed.get();
+        let (gear, rpm) = drive::rev_band(speed);
+        c.save();
+        c.translate((w - 125., h - 175.));
+        c.save_layer_alpha_f(Some(Rect::from_xywh(-108., -108., 216., 216.)), 0.80);
+        let digits = Color::from_argb(223, 223, 229, 230);
+        let etched = Color::from_argb(179, 205, 213, 217);
+        p.set_color(Color::from_argb(176, 7, 14, 23));
+        c.draw_circle((0., 0.), 102., &p);
+        let at = |t: f32, r: f32| {
+            let a = (142. + 256. * t).to_radians();
+            (a.cos() * r, a.sin() * r)
+        };
+        for k in 0..=64 {
+            let t = k as f32 / 64.;
+            let major = k % 8 == 0;
+            let color = if t > 0.86 {
+                Color::from_argb(191, 231, 65, 54)
+            } else if t > rpm {
+                Color::from_argb(85, 140, 150, 163)
+            } else if t > 0.74 {
+                gold
+            } else if major {
+                etched
+            } else {
+                Color::from_argb(137, 202, 210, 220)
+            };
+            p.set_stroke_width(if major { 3.2 } else { 2.4 })
+                .set_color(color);
+            c.draw_line(at(t, if major { 76. } else { 83. }), at(t, 94.), &p);
+            if major {
+                let (x, y) = at(t, 65.);
+                label(&(k / 8).to_string(), x, y + 4., 12., etched);
+            }
+        }
+        // Parallel edges keep needle slim. Light catches one side under glass.
+        let needle = rpm + state.needle.get();
+        let (dx, dy) = at(needle, 1.);
+        let light = (0.83 * dx - 0.55 * dy).clamp(-1., 1.);
+        let edge = |r: f32, w: f32| (dx * r - dy * w, dy * r + dx * w);
+        let mut enamel = Paint::default();
+        enamel.set_anti_alias(true).set_style(Style::Stroke);
+        enamel
+            .set_stroke_width(3.6)
+            .set_color(Color::from_argb(172, 47, 6, 9));
+        c.draw_line(edge(53., 0.35), edge(96., 0.35), &enamel);
+        enamel
+            .set_stroke_width(3.)
+            .set_color(Color::from_rgb(255, 38, 39));
+        c.draw_line(edge(53., 0.), edge(96., 0.), &enamel);
+        enamel.set_stroke_width(0.75);
+        for side in [-1., 1.] {
+            let alpha = (24. + 112. * (-light * side).max(0.)) as u8;
+            enamel.set_color(Color::from_argb(alpha, 255, 215, 211));
+            c.draw_line(edge(54., side), edge(95., side), &enamel);
+        }
+        number(c, speed, (0., -9.), 1.46, digits);
+        label("KM/H", 0., 26., 11., etched);
+        // Recessed gear LCD under same glass as dial.
+        p.set_style(Style::Fill)
+            .set_color(Color::from_rgb(5, 14, 19));
+        c.draw_round_rect(Rect::from_xywh(-26., 43., 52., 26.), 4., 4., &p);
+        p.set_color(Color::from_rgb(67, 135, 125));
+        c.draw_round_rect(Rect::from_xywh(-24.5, 44.5, 49., 23.), 3., 3., &p);
+        let lcd = Color::from_rgb(26, 29, 31);
+        label("AT", -9., 60., 12., lcd);
+        number(c, (gear + 1) as u32, (9., 56.), 0.56, lcd);
+        glass(c, state.map.get());
+        c.restore();
+        c.restore();
+        // Fixed-width timing strip stays centered through digit and position changes.
+        let t = state.tenths.get();
+        c.save();
+        c.translate((w * 0.5, 16.));
+        let panel = |x: f32, end: f32, color: Color| {
+            let mut edge = drawnui::skia::PathBuilder::new();
+            edge.move_to((x + 6., 0.))
+                .line_to((end + 6., 0.))
+                .line_to((end - 6., 57.))
+                .line_to((x - 6., 57.))
+                .close();
+            let mut fill = Paint::default();
+            fill.set_color(color).set_anti_alias(true);
+            c.draw_path(&edge.detach(), &fill);
+        };
+        let base = Color::from_argb(145, 7, 15, 27);
+        let yellow = Color::from_rgb(255, 204, 66);
+        panel(-182., -178., yellow);
+        panel(-175., -96., base);
+        panel(-94., 22., Color::from_argb(157, 16, 28, 44));
+        panel(24., 175., base);
+        for (name, x) in [("L A P", -135.), ("P O S", -36.), ("L A P   T I M E", 100.)] {
+            if let Some(mut font) = cx.fonts.font("", 10. * scale) {
+                font.set_embolden(true);
+                font.set_skew_x(-0.17);
+                let mut ink = Paint::default();
+                ink.set_color(secondary).set_anti_alias(true);
+                c.save();
+                c.translate((x + 2., 16.));
+                c.scale((1. / scale, 1. / scale));
+                c.draw_str(
+                    name,
+                    (-font.measure_str(name, None).0 * 0.5, 0.),
+                    &font,
+                    &ink,
+                );
+                c.restore();
+            }
+        }
+        number(c, state.lap.get().max(1), (-138., 36.), 0.88, white);
+        number(c, state.place.get().max(1), (-60., 36.), 0.9, yellow);
+        p.set_color(secondary).set_stroke_width(1.6);
+        c.draw_line((-36., 46.), (-28., 26.), &p);
+        number(c, GRID as u32, (-12., 38.), 0.64, secondary);
+        readout(
+            c,
+            &format!("{:02}:{:02}.{}", t / 600, t / 10 % 60, t % 10),
+            (96., 36.),
+            0.85,
+            white,
+        );
+        c.restore();
+        c.restore();
+    }
+}

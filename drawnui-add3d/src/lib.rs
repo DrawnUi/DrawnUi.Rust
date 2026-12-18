@@ -13,6 +13,8 @@
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
 // tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
 
+#[cfg(any(windows, target_os = "emscripten"))]
+pub mod world;
 mod layer;
 mod player;
 mod render;
@@ -26,6 +28,8 @@ pub use shapes::{Mesh3D, Model3D};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
+    #[cfg(any(windows, target_os = "emscripten"))]
+    pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D};
     pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, SkiaModel3D, SkiaScene3D, Texture3D};
 }
 
@@ -133,6 +137,10 @@ fn linear(c: Color) -> [f32; 4] {
 
 /// A glTF scene drawn in 3D (see the module docs).
 pub struct SkiaModel3D {
+    ortho: Option<f64>,
+    fragment: Option<&'static str>,
+    params: [f32; 4],
+    transform: Option<Mat4>,
     id: ControlId,
     scene: Option<Rc<Scene>>,
     /// The file could not be read: why.
@@ -269,6 +277,7 @@ impl SkiaModel3D {
             dragged: false,
             orbit: true,
             zoom: 1.0,
+            ortho: None, fragment: None, params: [0.; 4], transform: None,
             frame_margin: 0.0,
             frame_animations: None,
             framing: RefCell::new(None),
@@ -341,7 +350,7 @@ impl SkiaModel3D {
         }
         let (fx, fy) = ((clip.x / clip.w + 1.0) / 2.0, (1.0 - clip.y / clip.w) / 2.0);
         let (from, dir) = scene::ray(camera, fx, fy);
-        let pose = scene.world(&self.locals(scene));
+        let pose = self.world_pose(scene);
         let (lo, hi) = scene.bounds;
         // A hit closer than the point by more than a hair of the scene's size covers it.
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
@@ -510,6 +519,14 @@ impl SkiaModel3D {
     }
 
     /// The local transform of every node for this frame: the animations', then what code set.
+    fn world_pose(&self, scene: &Scene) -> Vec<Mat4> {
+        let mut pose = scene.world(&self.locals(scene));
+        if let Some(root) = self.transform {
+            for m in &mut pose { *m = root * *m; }
+        }
+        pose
+    }
+
     fn locals(&self, scene: &Scene) -> Vec<(Vec3, Quat, Vec3)> {
         let mut local = self.player.locals(scene);
         for (l, o) in local.iter_mut().zip(&self.nodes) {
@@ -538,6 +555,17 @@ impl SkiaModel3D {
     /// the camera.
     fn camera(&self, scene: &Rc<Scene>, size: (f32, f32)) -> Mat4 {
         let aspect = size.0 / size.1.max(1.0);
+        if let Some(half) = self.ortho {
+            // Center at world origin. Keep shorter dimension constant across resizes.
+            let step = half * self.zoom as f64 / size.0.min(size.1).max(1.) as f64;
+            let (x,y) = (size.0 as f64 * step, size.1 as f64 * step);
+            let proj = glam::DMat4::orthographic_rh_gl(-x, x, -y, y, 0.1, 30.);
+            let rot = glam::DQuat::from_rotation_y((self.yaw as f64).to_radians())
+                * glam::DQuat::from_rotation_x(-(self.pitch as f64).to_radians());
+            let view = glam::DMat4::from_translation(glam::DVec3::new(0.,0.,-10.))
+                * glam::DMat4::from_quat(rot.conjugate());
+            return (proj * view).as_mat4();
+        }
         let margin = self.frame_margin;
         let mut framing = self.framing.borrow_mut();
         if framing.as_ref().is_none_or(|f| !Rc::ptr_eq(&f.scene, scene)) {
@@ -562,7 +590,7 @@ impl SkiaModel3D {
     /// What the ray through this point of the control (pixels from its corner) meets first.
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> Option<ModelHit> {
         let scene = self.scene.as_ref()?;
-        let pose = scene.world(&self.locals(scene));
+        let pose = self.world_pose(scene);
         let (from, dir) = scene::ray(self.camera(scene, size), x / size.0, y / size.1);
         let (node, primitive, t) = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
         Some(ModelHit { node: scene.nodes[node].name.clone(), material: scene.material_of(node, primitive), point: (from + dir * t).to_array() })
@@ -673,10 +701,10 @@ impl SkiaModel3D {
             return None;
         }
         let scene = self.scene.as_ref()?;
-        let pose = scene.world(&self.locals(scene));
+        let pose = self.world_pose(scene);
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let style = render::Style { look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias };
+        let style = render::Style { fragment: self.fragment, params: self.params, look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias };
         let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)?;
         self.gpu_ready.set(true);
@@ -686,7 +714,7 @@ impl SkiaModel3D {
 
 impl Control for SkiaModel3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
-        render::start_program();
+        if self.fragment.is_none() { render::start_program(); }
         if self.scene.is_some() {
             self.start_named_animation();
         }
@@ -871,6 +899,13 @@ pub trait Model3DBuild: Sized {
     /// Distance as a factor of the one that fits the scene (below 1: closer).
     fn zoom(self, zoom: f32) -> Self;
 
+    /// Orthographic half-span along shorter dimension, centered at origin.
+    /// Camera distance 10, near 0.1, far 30. Zoom multiplies span.
+    fn orthographic(self, half_span: f64) -> Self;
+    /// Full GLSL ES 3.00 fragment stage on GL/WebGL2. Inputs v_nrm, v_pos, v_uv.
+    /// Write premultiplied display RGB. Other backends retain built-in look.
+    fn fragment_shader(self, source: &'static str) -> Self;
+
     /// Drags turn the scene (on by default).
     fn orbit(self, on: bool) -> Self;
 
@@ -980,6 +1015,16 @@ impl Model3DBuild for Build<SkiaModel3D> {
         if let Some(i) = model.material_named(name) {
             model.materials[i].image = Some(image);
         }
+        self
+    }
+
+    fn orthographic(mut self, half_span: f64) -> Self {
+        assert!(half_span.is_finite() && half_span > 0.);
+        self.control_mut().ortho = Some(half_span);
+        self
+    }
+    fn fragment_shader(mut self, source: &'static str) -> Self {
+        self.control_mut().fragment = Some(source);
         self
     }
 
@@ -1160,6 +1205,12 @@ pub trait Model3DSet {
 
     /// Distance to the model: 1 = it fits, less = closer. Becomes the home zoom.
     fn set_zoom(&mut self, zoom: f32);
+    /// Change orthographic half-span. None restores perspective framing.
+    fn set_orthographic(&mut self, half_span: Option<f64>);
+    /// Set u_params for custom fragment stage.
+    fn set_fragment_params(&mut self, values: [f32; 4]);
+    /// World transform applied after animation, in column-major order.
+    fn set_model_matrix(&mut self, matrix: [f32; 16]);
 
     /// Glides (300 ms) back to the home view: the angles and zoom the app set last.
     fn reset_view(&mut self);
@@ -1293,6 +1344,20 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn set_antialias(&mut self, on: bool) {
         self.control_mut().antialias = on;
+        self.mark(Dirty::DRAW);
+    }
+
+    fn set_orthographic(&mut self, half_span: Option<f64>) {
+        assert!(half_span.is_none_or(|v| v.is_finite() && v > 0.));
+        self.control_mut().ortho = half_span;
+        self.mark(Dirty::DRAW_APPLY);
+    }
+    fn set_fragment_params(&mut self, values: [f32; 4]) {
+        self.control_mut().params = values;
+        self.mark(Dirty::DRAW);
+    }
+    fn set_model_matrix(&mut self, matrix: [f32; 16]) {
+        self.control_mut().transform = Some(Mat4::from_cols_array(&matrix));
         self.mark(Dirty::DRAW);
     }
 
