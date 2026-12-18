@@ -4,6 +4,12 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.10 (crates.io, 2026-12-18)
+
+### Changed
+
+- Web: long press on the canvas never selects it or opens the iOS menu, in every gestures mode (0e47b09).
+
 ## 1.8.9 (crates.io, 2026-12-18)
 
 ### Changed
