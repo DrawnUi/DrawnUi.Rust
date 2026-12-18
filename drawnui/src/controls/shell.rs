@@ -1201,8 +1201,8 @@ fn run(cx: &mut Cx, id: ControlId, state: &mut dyn Any, request: Request) {
         }
         Request::PushModal { content, options } => push_modal(cx, id, state, content, options),
         Request::PopModal { animated } => pop_modal(cx, id, state, animated),
-        Request::ShowToast { content, ms } => show_toast(cx, id, content, ms),
-        Request::CloseAllToasts => close_all_toasts(cx, id),
+        Request::ShowToast { content, ms } => show_toast(cx, id, state, content, ms),
+        Request::CloseAllToasts => close_all_toasts(cx, id, state),
         Request::HistoryMoved { depth, hash } => history_moved(cx, id, state, depth, &hash),
         Request::Done(done) => finish(cx, id, state, done),
     }
@@ -1471,11 +1471,41 @@ fn pop_page(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool) -> 
     if let Some(stack) = shell(cx.tree, id).and_then(|s| s.stacks.get_mut(tab)?.as_mut()) {
         stack.pages.retain(|p| p.host != host);
     }
-    cx.remove(host);
+    discard(cx, state, host);
     show_pages(cx.tree, id, tab);
     route_changed(cx, id, state);
     navigated(cx, id, state, &below_route, NavigationSource::Pop, below_host);
     true
+}
+
+
+/// Takes a view out of the shell for good: `on_removed` runs for every control in it that has
+/// one (the view the app pushed, deepest last), then the view is freed.
+fn discard(cx: &mut Cx, state: &mut dyn Any, root: ControlId) {
+    let mut ids = Vec::new();
+    let mut walk = vec![root];
+    while let Some(id) = walk.pop() {
+        if cx.tree.node(id).is_some_and(|n| n.handlers.input.as_ref().is_some_and(|h| h.removed.is_some())) {
+            ids.push(id);
+        }
+        walk.extend(cx.tree.children(id).iter().rev().copied());
+    }
+    for id in ids {
+        let Some(mut node) = cx.tree.take(id) else { continue };
+        if let Some(control) = node.kind.as_deref_mut()
+            && let Some(handler) = node.handlers.input.as_deref_mut().and_then(|h| h.removed.as_mut())
+        {
+            let mut queue = Vec::new();
+            let raw = crate::tree::Raw { id, control, base: &mut node.base, queue: &mut queue };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(raw, &mut *state, &mut Cx { tree: &mut *cx.tree })));
+            if ran.is_err() {
+                eprintln!("drawnui: on_removed panicked; navigation goes on");
+            }
+            cx.tree.queue.append(&mut queue);
+        }
+        cx.tree.put_back(node);
+    }
+    cx.remove(root);
 }
 
 fn pop_to_root(cx: &mut Cx, id: ControlId, state: &mut dyn Any, every_tab: bool) {
@@ -1492,19 +1522,20 @@ fn pop_to_root(cx: &mut Cx, id: ControlId, state: &mut dyn Any, every_tab: bool)
     let Some(s) = shell(cx.tree, id) else { return };
     let tabs = if every_tab { 0..s.stacks.len() } else { s.selected..s.selected + 1 };
     for tab in tabs {
-        clear_stack(cx, id, tab);
+        clear_stack(cx, id, state, tab);
     }
     route_changed(cx, id, state);
 }
 
 /// Removes every pushed page of a tab at once.
-fn clear_stack(cx: &mut Cx, id: ControlId, tab: usize) {
+fn clear_stack(cx: &mut Cx, id: ControlId, state: &mut dyn Any, tab: usize) {
     let hosts: Vec<ControlId> = shell(cx.tree, id)
         .and_then(|s| s.stacks.get_mut(tab)?.as_mut())
         .map(|st| st.pages.drain(..).map(|p| p.host).collect())
         .unwrap_or_default();
-    for host in hosts {
-        cx.remove(host);
+    // Top page first, as each would be popped.
+    for host in hosts.into_iter().rev() {
+        discard(cx, state, host);
     }
     show_pages(cx.tree, id, tab);
 }
@@ -1513,7 +1544,7 @@ fn clear_stack(cx: &mut Cx, id: ControlId, tab: usize) {
 /// stack from the URL hash).
 fn rebuild(cx: &mut Cx, id: ControlId, state: &mut dyn Any, routes: &[String]) {
     let Some(tab) = shell(cx.tree, id).map(|s| s.selected) else { return };
-    clear_stack(cx, id, tab);
+    clear_stack(cx, id, state, tab);
     for route in routes {
         let (name, arguments) = split_route(route);
         push_page(cx, id, state, name, route.clone(), arguments, false);
@@ -1886,7 +1917,7 @@ fn close_popup_now(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: Con
         }
         return true;
     }
-    remove_overlay(cx, id, wrapper);
+    remove_overlay(cx, id, state, wrapper);
     navigated(cx, id, state, &route, NavigationSource::Pop, None);
     true
 }
@@ -1897,13 +1928,13 @@ fn backdrop(color: Color) -> Build<SkiaBackdrop> {
 }
 
 /// Removes a popup, modal or toast and forgets it.
-fn remove_overlay(cx: &mut Cx, id: ControlId, wrapper: ControlId) {
+fn remove_overlay(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: ControlId) {
     if let Some(s) = shell(cx.tree, id) {
         for list in [&mut s.popups, &mut s.modals, &mut s.leaving, &mut s.toasts] {
             list.retain(|o| o.wrapper != wrapper);
         }
     }
-    cx.remove(wrapper);
+    discard(cx, state, wrapper);
 }
 
 // ---------------------------------------------------------------- modals
@@ -2001,7 +2032,7 @@ fn pop_modal_now(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool
         d.set_is_open(false);
         return true;
     }
-    remove_overlay(cx, id, wrapper);
+    remove_overlay(cx, id, state, wrapper);
     navigated(cx, id, state, &route, NavigationSource::Pop, None);
     true
 }
@@ -2035,12 +2066,12 @@ fn modal_closing(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: Contr
 fn modal_closed(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: ControlId) {
     // It left the stack when it started closing: only its view goes now.
     if shell(cx.tree, id).is_some_and(|s| s.leaving.iter().any(|m| m.wrapper == wrapper)) {
-        remove_overlay(cx, id, wrapper);
+        remove_overlay(cx, id, state, wrapper);
         return;
     }
     let Some(m) = shell(cx.tree, id).and_then(|s| s.modals.iter_mut().find(|m| m.wrapper == wrapper)) else { return };
     if m.closing {
-        remove_overlay(cx, id, wrapper);
+        remove_overlay(cx, id, state, wrapper);
         let route = current_route(cx.tree, id);
         navigated(cx, id, state, &route, NavigationSource::Pop, None);
         return;
@@ -2049,13 +2080,13 @@ fn modal_closed(cx: &mut Cx, id: ControlId, state: &mut dyn Any, wrapper: Contro
         set_overlay_history(cx.tree, id, wrapper, false);
         return;
     }
-    remove_overlay(cx, id, wrapper);
+    remove_overlay(cx, id, state, wrapper);
 }
 
 // ---------------------------------------------------------------- toasts
 
-fn show_toast(cx: &mut Cx, id: ControlId, content: Detached, ms: f32) {
-    close_all_toasts(cx, id);
+fn show_toast(cx: &mut Cx, id: ControlId, state: &mut dyn Any, content: Detached, ms: f32) {
+    close_all_toasts(cx, id, state);
     let Some(layer) = shell(cx.tree, id).and_then(|s| s.parts).map(|p| p.toasts) else { return };
     let toast = SkiaLayer::new()
         .vertical_options(LayoutOptions::End)
@@ -2105,10 +2136,10 @@ fn close_toast(cx: &mut Cx, id: ControlId, toast: ControlId) {
     });
 }
 
-fn close_all_toasts(cx: &mut Cx, id: ControlId) {
+fn close_all_toasts(cx: &mut Cx, id: ControlId, state: &mut dyn Any) {
     let toasts: Vec<ControlId> = shell(cx.tree, id).map(|s| s.toasts.drain(..).map(|t| t.wrapper).collect()).unwrap_or_default();
     for toast in toasts {
-        cx.remove(toast);
+        discard(cx, state, toast);
     }
 }
 
@@ -2137,7 +2168,7 @@ fn finish(cx: &mut Cx, id: ControlId, state: &mut dyn Any, done: Done) {
                 st.pages.remove(i);
                 Some((tab, route, view))
             });
-            cx.remove(host);
+            discard(cx, state, host);
             if let Some((tab, route, view)) = found {
                 show_pages(cx.tree, id, tab);
                 route_changed(cx, id, state);
@@ -2162,13 +2193,13 @@ fn finish(cx: &mut Cx, id: ControlId, state: &mut dyn Any, done: Done) {
             navigated(cx, id, state, &route, NavigationSource::Push, Some(content));
         }
         Done::PopupClosed(wrapper) => {
-            remove_overlay(cx, id, wrapper);
+            remove_overlay(cx, id, state, wrapper);
             let route = current_route(cx.tree, id);
             navigated(cx, id, state, &route, NavigationSource::Pop, None);
         }
         Done::ModalClosed(wrapper) => modal_closed(cx, id, state, wrapper),
         Done::ModalClosing(wrapper) => modal_closing(cx, id, state, wrapper),
         Done::ToastDue(toast) => close_toast(cx, id, toast),
-        Done::ToastClosed(toast) => remove_overlay(cx, id, toast),
+        Done::ToastClosed(toast) => remove_overlay(cx, id, state, toast),
     }
 }

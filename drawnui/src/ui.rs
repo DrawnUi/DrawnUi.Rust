@@ -37,6 +37,7 @@ pub(crate) type KeyHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &
 pub(crate) type FocusHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, bool)>;
 pub(crate) type GestureHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &Gesture) -> bool>;
 pub(crate) type PressHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, Point)>;
+pub(crate) type RemovedHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>)>;
 
 /// The per-control input handlers besides `tapped`, boxed together on the node.
 #[derive(Default)]
@@ -54,6 +55,8 @@ pub(crate) struct InputHandlers {
     /// `Build::on_down` / `on_up`: a press and its release reached the control.
     pub down: Option<PressHandler>,
     pub up: Option<PressHandler>,
+    /// `Build::on_removed`: a shell took the view out of its stack for good.
+    pub removed: Option<RemovedHandler>,
     /// Gets every key while mounted (`Build::listen_keys`).
     pub listen_keys: bool,
     /// Gets the browser's history moves while mounted (`Build::listen_history`).
@@ -4023,6 +4026,19 @@ impl<T: Control> Build<T> {
         self.input().hovered = Some(Box::new(move |raw, state, cx, on| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
             f(&mut raw.typed(), state, cx, on)
+        }));
+        self
+    }
+
+    /// A shell removed the view from its stack (DrawnUI IVisibilityAware.OnRemoved): a popped page,
+    /// also by pop-to-root, a closed popup, modal or toast. Runs once per removal, after the exit
+    /// animation and before the view is freed; never for a page that is only covered or a tab switch.
+    /// Set it on the view the app pushed; a panic in it is logged and navigation goes on (in
+    /// builds that unwind on panic).
+    pub fn on_removed<S: Any>(mut self, mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.input().removed = Some(Box::new(move |raw, state, cx| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
+            f(&mut raw.typed(), state, cx)
         }));
         self
     }
