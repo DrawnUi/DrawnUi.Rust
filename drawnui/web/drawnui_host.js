@@ -202,8 +202,10 @@ window.DrawnUi = {
     // alone leaves the page's own gestures (Safari's rubber band and its pull-down) free to start on
     // it; a touchmove that is not passive and cancelled stops them. Taps stay untouched: they focus
     // the hidden textarea (soft keyboard) and the accessibility overlay.
+    // Every mode: a long press never selects the canvas or opens the system callout.
+    Object.assign(canvas.style, { userSelect: "none", webkitUserSelect: "none", webkitTouchCallout: "none" });
     if (module._dui_gestures_lock?.(app)) {
-      Object.assign(canvas.style, { touchAction: "none", userSelect: "none", webkitUserSelect: "none", webkitTouchCallout: "none" });
+      canvas.style.touchAction = "none";
       document.documentElement.style.overscrollBehavior = "none";
       document.body.style.overscrollBehavior = "none";
       canvas.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
