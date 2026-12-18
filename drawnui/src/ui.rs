@@ -37,7 +37,17 @@ pub(crate) type KeyHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &
 pub(crate) type FocusHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, bool)>;
 pub(crate) type GestureHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, &Gesture) -> bool>;
 pub(crate) type PressHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, Point)>;
-pub(crate) type RemovedHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>)>;
+pub(crate) type LifeHandler = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>)>;
+
+/// The navigation lifecycle a shell reports to the views it shows (DrawnUI IVisibilityAware).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Life {
+    Appearing,
+    Appeared,
+    Disappearing,
+    Disappeared,
+    Removed,
+}
 
 /// The per-control input handlers besides `tapped`, boxed together on the node.
 #[derive(Default)]
@@ -55,8 +65,8 @@ pub(crate) struct InputHandlers {
     /// `Build::on_down` / `on_up`: a press and its release reached the control.
     pub down: Option<PressHandler>,
     pub up: Option<PressHandler>,
-    /// `Build::on_removed`: a shell took the view out of its stack for good.
-    pub removed: Option<RemovedHandler>,
+    /// `Build::on_appearing` ... `on_removed`, by `Life`: what a shell reports to the view.
+    pub life: [Option<LifeHandler>; 5],
     /// Gets every key while mounted (`Build::listen_keys`).
     pub listen_keys: bool,
     /// Gets the browser's history moves while mounted (`Build::listen_history`).
@@ -4030,17 +4040,44 @@ impl<T: Control> Build<T> {
         self
     }
 
+    /// A shell is about to show the view (DrawnUI IVisibilityAware.OnAppearing): a page, tab root,
+    /// popup or modal, before its entrance animation.
+    pub fn on_appearing<S: Any>(self, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_life(Life::Appearing, f)
+    }
+
+    /// The view became the topmost one of its shell (OnAppeared): after its entrance, or when what
+    /// covered it went.
+    pub fn on_appeared<S: Any>(self, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_life(Life::Appeared, f)
+    }
+
+    /// The view starts to leave (OnDisappearing): a pop, a close or a tab switch begins.
+    pub fn on_disappearing<S: Any>(self, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_life(Life::Disappearing, f)
+    }
+
+    /// The view stopped being the topmost one (OnDisappeared): covered by a page, popup or modal,
+    /// another tab shown, or removed (then `on_removed` follows).
+    pub fn on_disappeared<S: Any>(self, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_life(Life::Disappeared, f)
+    }
+
+    fn on_life<S: Any>(mut self, kind: Life, mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.input().life[kind as usize] = Some(Box::new(move |raw, state, cx| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
+            f(&mut raw.typed(), state, cx)
+        }));
+        self
+    }
+
     /// A shell removed the view from its stack (DrawnUI IVisibilityAware.OnRemoved): a popped page,
     /// also by pop-to-root, a closed popup, modal or toast. Runs once per removal, after the exit
     /// animation and before the view is freed; never for a page that is only covered or a tab switch.
     /// Set it on the view the app pushed; a panic in it is logged and navigation goes on (in
     /// builds that unwind on panic).
-    pub fn on_removed<S: Any>(mut self, mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
-        self.input().removed = Some(Box::new(move |raw, state, cx| {
-            let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
-            f(&mut raw.typed(), state, cx)
-        }));
-        self
+    pub fn on_removed<S: Any>(self, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_life(Life::Removed, f)
     }
 
     /// The control became `Ui::focused` (true) or lost it (false).
