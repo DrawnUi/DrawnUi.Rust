@@ -328,6 +328,29 @@ library to it: [`solved-win.md`](solved-win.md), [`solved-wasm.md`](solved-wasm.
 - `templates/app/`: starter app.
 - `dev/`: build, release and platform scripts.
 
+## CC0 assets
+
+All 7 recordings use [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+| Coast sound | Freesound recording | Creator |
+| --- | --- | --- |
+| Grandstands | [MLB Crowd Cheer - 09032022.wav](https://freesound.org/people/tylermyers1992/sounds/649156/) | tylermyers1992 |
+| Gulls | [seagull.wav](https://freesound.org/people/speakingmusic/sounds/586831/) | speakingmusic |
+| Exhaust | [Car Antilag (No cleanup, 32float)](https://freesound.org/people/modusmogulus/sounds/797835/) | modusmogulus |
+| Body impact | [S37-14 Two cars crash foley; good metallic bump.wav](https://freesound.org/people/craigsmith/sounds/675466/) | craigsmith |
+| Barrier impact | [metallic crash.wav](https://freesound.org/people/BehanSean/sounds/422438/) | BehanSean |
+| Sliding contact | [Metal Scrape](https://freesound.org/people/dslrguide/sounds/321480/) | dslrguide |
+| Tire squeal | [Chrysler LHS tire squeal 03 (04-25-2009).wav](https://freesound.org/people/audible-edge/sounds/71738/) | audible-edge |
+
+See [Coast sound files and processing](drawnui-add3d/examples/coast/audio/README.md) for details.
+
+- **Coast** uses [Aerial Grass Rock](https://polyhaven.com/a/aerial_grass_rock), [Cliff Side](https://polyhaven.com/a/cliff_side) and [Asphalt 05](https://polyhaven.com/a/asphalt_05) from [Poly Haven](https://polyhaven.com/license).
+- **Gallery3D and Model3D** use Chest, Animated Platformer Character, Pink Slime and [Dragon Evolved](examples/model3d/assets/dragon.glb.LICENSE.txt) by Quaternius. Gallery3D also uses Sofa 01, Mid Century Lounge Chair, Arm Chair 01, Ottoman 01, Modern Coffee Table 01, Vintage Wooden Drawer 01, Brown Leather, Poly Wool Herringbone, Velour Velvet and Rough Linen from Poly Haven. See [model and texture credits](examples/gallery3d/assets/MODELS-LICENSE.txt) for individual sources.
+
+## Spatial audio credits
+
+Binaural positioning uses [KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin, copyright 1994 MIT Media Laboratory. These measurements require separate credit for research or commercial use.
+
 ## License
 
 MIT, see [`LICENSE`](LICENSE).

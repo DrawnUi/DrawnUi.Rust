@@ -282,13 +282,16 @@ pub(super) struct Afterfire {
 impl Afterfire {
     const REARM_SECONDS: f64 = 3.;
 
-    pub fn step(&mut self, dt: f32, press: bool, held: bool) {
-        if dt <= 0. { return; }
+    // Return ignition edge once so sound and both exhaust jets share timing.
+    pub fn step(&mut self, dt: f32, press: bool, held: bool) -> bool {
+        if dt <= 0. { return false; }
         self.age = self.age.map(|a| a + dt).filter(|&a| a < 0.38);
-        if press && self.coast >= Self::REARM_SECONDS {
+        let ignite = press && self.coast >= Self::REARM_SECONDS;
+        if ignite {
             self.age = Some(0.);
         }
         self.coast = if press || held { 0. } else { (self.coast + f64::from(dt)).min(Self::REARM_SECONDS) };
+        ignite
     }
 
     pub fn draw(&self, w: &mut World3D, nodes: &[NodeId; TOTAL], pipes: Mat4, speed: f32, driver: bool) {
@@ -368,11 +371,11 @@ fn exhaust_requires_three_seconds_off_gas_and_new_press() {
     fx.step(0.016, true, true);
     assert!(fx.age.is_none());
     for _ in 0..180 { fx.step(1. / 60., false, false); }
-    fx.step(0.016, true, true);
+    assert!(fx.step(0.016, true, true));
     assert_eq!(fx.age, Some(0.));
-    fx.step(0., false, false);
+    assert!(!fx.step(0., false, false));
     assert_eq!(fx.age, Some(0.));
-    fx.step(0.4, false, true);
+    assert!(!fx.step(0.4, false, true));
     fx.step(6., false, true);
     fx.step(0.016, true, true);
     assert!(fx.age.is_none());

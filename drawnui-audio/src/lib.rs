@@ -25,6 +25,10 @@
 mod mixer;
 mod ring;
 mod sample;
+#[cfg(feature = "spatial")]
+mod spatial;
+#[cfg(feature = "spatial")]
+pub use spatial::{SpatialGenerator, Spatializer};
 
 #[cfg(not(target_os = "emscripten"))]
 mod native;

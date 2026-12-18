@@ -14,7 +14,9 @@ use crate::{AudioError, Output};
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const FRAMES: usize = 512;
-const BUFFERS: usize = 8;
+// Keep default latency for interactive audio. Heavy scenes can opt into
+// 149 ms of queued audio to survive occasional stalls on the page thread.
+const BUFFERS: usize = if cfg!(feature = "web-long-buffer") { 14 } else { 8 };
 
 const ALC_FREQUENCY: i32 = 0x1007;
 const AL_SOURCE_STATE: i32 = 0x1010;
@@ -206,6 +208,9 @@ impl Web {
     unsafe fn start(&mut self) {
         // SAFETY: OpenAL calls on the page's thread.
         unsafe {
+            // Emscripten otherwise schedules only 100 ms of queued OpenAL buffers.
+            #[cfg(feature = "web-long-buffer")]
+            emscripten_run_script(c"AL.QUEUE_LOOKAHEAD=0.15".as_ptr());
             let device = alcOpenDevice(std::ptr::null());
             if device.is_null() {
                 return;

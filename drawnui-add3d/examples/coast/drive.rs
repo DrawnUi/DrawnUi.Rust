@@ -34,13 +34,19 @@ pub(super) fn point(s: f32, x: f32, y: f32) -> Vec3 {
 }
 
 pub(super) fn rev_band(speed: u32) -> (usize, f32) {
+    continuous_revs(speed as f32)
+}
+
+// Keep gear changes on HUD boundaries while audio follows fractional km/h.
+pub(super) fn continuous_revs(speed: f32) -> (usize, f32) {
+    let rounded = speed.round() as u32;
     let gear = [46, 85, 126, 167, 211]
         .iter()
-        .filter(|&&x| speed > x)
+        .filter(|&&x| rounded > x)
         .count();
     (
         gear,
-        (speed as f32 / [49., 90., 133., 176., 220., 253.][gear]).clamp(0.11, 1.),
+        (speed / [49., 90., 133., 176., 220., 253.][gear]).clamp(0.11, 1.),
     )
 }
 #[derive(Clone, Default)]
@@ -126,7 +132,31 @@ impl Controls {
         self.gas_press.set(false);
     }
 }
+// Hold contact across physics substeps, with separate release times per car.
+// Slot 0 represents roadside barriers.
+#[derive(Default)]
+pub(super) struct Contacts {
+    release: [f32; GRID],
+    pub hit: f32,
+    pub wall: bool,
+    pub scrape: f32,
+    pub skid: f32,
+}
+
+impl Contacts {
+    fn touch(&mut self, id: usize, closing: f32, slip: f32) {
+        if self.release[id] <= 0. && closing > 0.65 && closing > self.hit {
+            self.hit = closing;
+            self.wall = id == 0;
+        }
+        self.release[id] = 0.13;
+        self.scrape = self.scrape.max((slip / 38.).clamp(0., 1.));
+    }
+}
+
 pub(super) struct Drive {
+    pub contacts: Contacts,
+    pub load: f32,
     pub progress: f64,
     pub traffic: [Rival; GRID],
     pub speed: f32,
@@ -134,6 +164,11 @@ pub(super) struct Drive {
     pub yaw: f32,
     steer: f32,
     settle: f32,
+    hard_brake_time: f32,
+    last_hard_turn: f32,
+    turn_memory: f32,
+    countersteered: bool,
+    reversal: f32,
     pub(super) camera_shift: f32,
     elapsed: f64,
     lap_start: f64,
@@ -319,10 +354,17 @@ impl Default for Drive {
             progress: 0.,
             traffic: std::array::from_fn(Rival::new),
             speed: SPEED,
+            load: 0.4,
+            contacts: Default::default(),
             x: 0.,
             yaw: heading(0.),
             steer: 0.,
             settle: 0.,
+            hard_brake_time: 0.,
+            last_hard_turn: 0.,
+            turn_memory: 0.,
+            countersteered: false,
+            reversal: 0.,
             camera_shift: 0.,
             elapsed: 0.,
             lap_start: 0.,
@@ -346,6 +388,11 @@ impl Drive {
         d
     }
     pub fn update(&mut self, c: &Controls, dt: f32) {
+        self.contacts.hit = 0.;
+        for remaining in &mut self.contacts.release {
+            *remaining = (*remaining - dt).max(0.);
+        }
+        self.contacts.scrape = (self.contacts.scrape - dt * 6.).max(0.);
         // Limit collision travel at 69 m/s even if redraw stalls.
         let steps = (dt * 120.).ceil().max(1.) as usize;
         for _ in 0..steps {
@@ -465,9 +512,43 @@ impl Drive {
         let start = old.rem_euclid(LAP as f64) as f32;
         let mut ds = travel;
         let mut x = self.x;
+        self.contacts.skid = 0.;
+        self.turn_memory = (self.turn_memory - dt).max(0.);
+        if !manual || self.speed < 20. || self.turn_memory == 0. {
+            self.last_hard_turn = 0.;
+            self.countersteered = false;
+            self.reversal = 0.;
+        }
+        self.reversal = (self.reversal - dt).max(0.);
+        self.hard_brake_time = if manual && held & 8 != 0 && self.speed > 22. {
+            self.hard_brake_time + dt
+        } else { 0. };
         if manual {
             // Free world-space yaw. Road projection measures progress, never supplies steering.
-            let turn = self.steering_rate(steering, dt) * dt;
+            let rate = self.steering_rate(steering, dt);
+            // Estimate lateral demand before collision corrections. Remember only
+            // committed steering so quick taps do not count as direction changes.
+            if self.steer.abs() > 0.68 && self.speed > 20. && steering * self.steer > 0. {
+                let side = self.steer.signum();
+                if self.last_hard_turn != side {
+                    // Count distinct turns, never refresh window by holding one side.
+                    if self.countersteered {
+                        self.reversal = 0.32;
+                    }
+                    self.countersteered = self.last_hard_turn != 0.;
+                    self.last_hard_turn = side;
+                    self.turn_memory = 0.58;
+                }
+            }
+            let corner = if self.reversal > 0. {
+                ((self.speed * rate.abs() - 13.) / 7.).clamp(0., 1.)
+                    * ((self.steer.abs() - 0.68) / 0.22).clamp(0., 1.)
+            } else { 0. };
+            // Brakes are binary. Require sustained pressure at speed.
+            let braking = ((self.hard_brake_time - 0.16) / 0.07).clamp(0., 1.)
+                * ((self.speed - 22.) / 9.).clamp(0., 1.);
+            self.contacts.skid = corner.max(0.84 * braking);
+            let turn = rate * dt;
             let mid = self.yaw - turn * 0.5;
             self.yaw -= turn;
             let dest = point(start, x, 0.) + v(-mid.sin(), 0., -mid.cos()) * travel;
@@ -479,6 +560,8 @@ impl Drive {
             let (sn, cs) = heading(s).sin_cos();
             x = (dest - point(s, 0., 0.)).dot(v(cs, 0., -sn));
             if x.abs() > 5.18 {
+                let closing = ((x - self.x) * x.signum() / dt.max(1e-5)).max(0.);
+                self.contacts.touch(0, closing, self.speed);
                 x = x.clamp(-5.18, 5.18);
                 self.sparks.scrape(
                     s,
@@ -506,6 +589,12 @@ impl Drive {
             self.steer = 0.;
             self.settle = 0.;
         }
+        // Estimate cruise pedal from acceleration plus road drag, before collisions.
+        self.load = if manual {
+            if thrust > 0. { 1. } else { 0. }
+        } else {
+            (((self.speed - prev) / dt.max(0.001) + 1.4 + 0.0019 * prev * prev) / 12.).clamp(0., 1.)
+        };
         // Follow signed driver input, never collision-induced yaw. Autopilot
         // has no steering key, so use its smoothed angular velocity instead.
         let demand = if manual {
@@ -546,6 +635,7 @@ impl Drive {
                 if separation.abs() >= 2.179 || (g.abs() < 4.849 && separation.abs() > 1.85) {
                     let side = separation.signum();
                     let closing = ((separation.abs() - (r.x - x).abs()) / dt.max(1e-5)).max(0.);
+                    self.contacts.touch(i, closing, (r.speed - self.speed).abs() + closing);
                     self.sparks.scrape(
                         start + ds + ahead * 0.45,
                         old_side + side * 1.09,
@@ -577,6 +667,7 @@ impl Drive {
                         // Equal mass impulse, restitution 0.16. Apply only for
                         // remaining part of step, never rewind either car.
                         let closing = relative / dt.max(1e-6);
+                        self.contacts.touch(i, closing, 0.);
                         let after = (relative - (g.abs() - 4.85).max(0.)).max(0.);
                         let impulse = (0.58 * closing)
                             .min(if sign > 0. {
@@ -819,6 +910,48 @@ mod tests {
         }
     }
     #[test]
+    fn tire_demand_tracks_speed_and_steering() {
+        let mut d = Drive::default();
+        let c = Controls::default();
+        let pause = Cell::new(false);
+        d.speed = 40.;
+        c.key("KeyD", true, &pause, false);
+        d.update(&c, 0.04);
+        assert_eq!(d.contacts.skid, 0.);
+        for _ in 0..4 { d.update(&c, 1. / 60.); }
+        assert_eq!(d.contacts.skid, 0.);
+        for _ in 0..8 { d.update(&c, 1. / 60.); }
+        assert_eq!(d.contacts.skid, 0.);
+        c.key("KeyD", false, &pause, false);
+        for _ in 0..8 { d.update(&c, 1. / 60.); }
+        assert_eq!(d.contacts.skid, 0.);
+        c.key("KeyS", true, &pause, false);
+        d.update(&c, 0.12);
+        assert_eq!(d.contacts.skid, 0.);
+        d.update(&c, 0.12);
+        assert!((0.80..=0.84).contains(&d.contacts.skid));
+        d.speed = 7.;
+        d.update(&c, 0.02);
+        assert_eq!(d.contacts.skid, 0.);
+    }
+    #[test]
+    fn quick_reversal_breaks_grip_at_moderate_speed() {
+        let mut d = Drive::default();
+        d.speed = 30.;
+        let c = Controls::default();
+        let pause = Cell::new(false);
+        for (index, key) in ["KeyA", "KeyD", "KeyA"].into_iter().enumerate() {
+            c.key(key, true, &pause, false);
+            for _ in 0..16 { d.update(&c, 1. / 60.); }
+            if index < 2 {
+                assert_eq!(d.contacts.skid, 0.);
+            } else {
+                assert!(d.contacts.skid > 0.6);
+            }
+            c.key(key, false, &pause, false);
+        }
+    }
+    #[test]
     fn gentle_tap_and_wall_slide() {
         let mut d = Drive::default();
         let c = Controls::default();
@@ -830,14 +963,20 @@ mod tests {
         }
         assert!((d.yaw - yaw).abs() < 0.02);
         let mut touched = false;
+        let mut wall_hits = 0;
         for _ in 0..100 {
             let (last, angle) = (d.progress, d.yaw);
             d.update(&c, 1. / 60.);
             touched |= d.x > 5.17;
+            if d.contacts.wall && d.contacts.hit > 0. {
+                wall_hits += 1;
+            }
             assert!(d.progress - last > 0.4);
             assert!((angle - d.yaw).abs() < 0.025);
         }
         assert!(touched);
+        assert_eq!(wall_hits, 1);
+        assert!(d.contacts.scrape > 0.);
         assert!(d.sparks.active());
     }
     #[test]
@@ -861,6 +1000,7 @@ mod tests {
                 assert!(sign * (d.traffic[1].speed - d.speed) > 1.);
                 assert!((d.speed + d.traffic[1].speed - 60.).abs() < 0.25);
                 assert!(gap(d.progress, d.traffic[1].s).abs() >= 4.849);
+                assert!(d.contacts.hit > 15. && !d.contacts.wall);
                 assert!(d.sparks.active());
             }
         }

@@ -232,6 +232,14 @@ fn strip(
     let id = w.add(None, mesh, mat, Mat4::IDENTITY);
     w.node(id).casts_shadow = false;
 }
+pub(super) const GRANDSTANDS: [(i32, i32); 5] = [
+    (0, STAND_END),
+    (256, 320),
+    (384, 492),
+    (640, 704),
+    (768, 876),
+];
+
 pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> MaterialId {
     let mut surface = |size, bytes, cut| {
         let tex = w.texture(Texture::rgba(size, size, bytes, true));
@@ -321,13 +329,7 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
         }),
         0.,
     );
-    for (start, end) in [
-        (0, STAND_END),
-        (256, 320),
-        (384, 492),
-        (640, 704),
-        (768, 876),
-    ] {
+    for (start, end) in GRANDSTANDS {
         strip(w, crowd, start, end, (-8.4, 0.6), (-18., 6.7), 12.);
         strip(w, fence, start, end, (-6.85, 0.71), (-6.85, 3.1), 3.);
         strip(w, banner, start, end, (-8., 8.35), (-8., 9.12), 8.);

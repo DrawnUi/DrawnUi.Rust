@@ -122,6 +122,51 @@ emscripten's OpenAL (Web Audio) by itself; no build flag is needed.
 symphonia, pure Rust; about 650 KB more in a browser build). An app that only pushes streams or
 makes samples in code can leave it out: `default-features = false`.
 
+### Positioning moving sounds
+
+Enable `spatial` for binaural rendering on stereo output. This optional feature includes
+about 193 KB of measurements. With `default-features = false`, it works without file decoders.
+Use headphones for clearest elevation cues. Mono output loses ear separation.
+
+```rust
+use drawnui_audio::Audio;
+
+let audio = Audio::null(48_000, 2);
+let mut phase = 0.0_f32;
+let step = 440.0 / audio.sample_rate() as f32;
+let source = audio.spatial_generator([3., 2., 6.], 2., move |mono| {
+    for x in mono {
+        *x = (phase * std::f32::consts::TAU).sin() * 0.1;
+        phase = (phase + step).fract();
+    }
+});
+source.set_position([-2., 4., 6.]);
+source.set_volume(0.6);
+let stereo = audio.render(512);
+```
+
+Use `Audio::open()` for live output. Keep source handle alive. Feed mono at output rate.
+Update position once per game frame. Subtract listener position from source position, then
+take dot products with listener's unit right, up and forward vectors, in that order.
+Use consistent units. Gain stays constant inside reference distance and halves with each
+doubling beyond it. Direction changes crossfade over 10 ms. For custom mixing, create
+1 `Spatializer::new(rate, reference_distance)` per source outside callback, call
+`set_position` per block and `process(mono)` per frame. This feature leaves existing
+channel pan, pitch, reverberation and scene occlusion under app control.
+
+`src/kemar.bin` contains 368 diffuse-field responses from **Bill Gardner and Keith Martin**,
+[HRTF Measurements of a KEMAR Dummy-Head Microphone](https://sound.media.mit.edu/resources/KEMAR.html),
+copyright 1994 MIT Media Laboratory. Data may be used freely with author citation in research
+or commercial applications. Keep this credit when distributing applications using `spatial`.
+Each record stores 3 little-endian f32 direction components followed by 128 stereo i16
+frames at 44.1 kHz from `diffuse.zip`. Generic ear geometry approximates perceived location.
+
+### Browser scheduling
+
+Enable `web-long-buffer` if measured rendering stalls cause audio gaps. At 48 kHz this
+queues 14 × 512 frames (149 ms) instead of 8 × 512 (85 ms), trading about 64 ms of input
+response for extra scheduling time. Longer stalls can still interrupt playback.
+
 ## Tests
 
 `Audio::null(rate, speakers)` is an output with no device: `render(frames)` mixes everything on the

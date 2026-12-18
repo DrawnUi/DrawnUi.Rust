@@ -675,6 +675,7 @@ version = "0.1.0"
 dependencies = [
  "drawnui",
  "drawnui-add3d",
+ "drawnui-audio",
  "glam",
 ]
 
@@ -898,6 +899,7 @@ version = "1.0.1"
 dependencies = [
  "ash",
  "drawnui",
+ "drawnui-audio",
  "glam",
  "glow",
  "gltf",

@@ -148,6 +148,8 @@ fn wind_phase(p: Vec3) -> f32 {
     p.dot(wind) * 0.43 + p.dot(wind.cross(Vec3::Y)) * 0.07
 }
 
+mod sound;
+mod traffic_sound;
 mod harbor;
 mod hud;
 mod landscape;
@@ -166,6 +168,8 @@ struct App {
     controls: drive::Controls,
     zoom: Rc<Cell<f32>>,
     pause: Rc<Cell<bool>>,
+    muted: Rc<Cell<bool>>,
+    sound: Option<Rc<sound::Sound>>,
     fullscreen: bool,
     hidden: bool,
     settings: bool,
@@ -630,12 +634,16 @@ fn animate(
         } else {
             pace = 0.;
         }
-        afterfire.step(
+        let ignite = afterfire.step(
             if app.pause.get() { 0. } else { dt.min(0.1) },
             app.controls.gas_press.replace(false),
             app.controls.gas_held(),
         );
         let d = drive.progress.rem_euclid(LAP as f64) as f32;
+        if let Some(sound) = &app.sound {
+            sound.contact(&drive.contacts, app.pause.get() || app.muted.get());
+            sound.update(drive.speed, drive.load, d, app.pause.get() || app.muted.get(), ignite);
+        }
         #[cfg(target_os = "android")]
         if option_env!("COAST_TRACE") == Some("1") && frame > 1 && frame < 2400 && !bench {
             let now = std::time::Instant::now();
@@ -646,7 +654,7 @@ fn animate(
             eprintln!("CoastLive {} {:.3} {} {} {} {} {:.1}", frame, ms, stats.width, stats.height, inside, app.adaptive.get(), d);
         }
         w.time = t;
-        harbor.update(w, t);
+        let gulls = harbor.update(w, t);
         w.shutter = if app.pause.get() || app.sharp.get() {
             0.
         } else {
@@ -875,6 +883,19 @@ fn animate(
                     })
                 });
             }
+        }
+        if let Some(sound) = &app.sound {
+            let silent = app.pause.get() || app.muted.get();
+            sound.traffic.update(&drive, &poses, silent);
+            let (ear, forward) = poses[0];
+            let mut delta = gulls[0] - ear;
+            if gulls[1].distance_squared(ear) < delta.length_squared() {
+                delta = gulls[1] - ear;
+            }
+            sound.gulls.set_position([delta.dot(forward.cross(Vec3::Y)), delta.y - 1.2, delta.dot(forward)]);
+            // Spatializer handles normal distance falloff. Fade only at outer edge.
+            let proximity = ((155. - delta.length()) / 40.).clamp(0., 1.);
+            sound.gulls.set_volume(if silent { 0. } else { proximity });
         }
         tunnel::headlights(w, &poses, &shafts);
         if frame == 35
@@ -1170,6 +1191,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                             .width_request(198).font_size(11).text_color(ink)
                             .observe(move |me, _: &App| me.set_is_visible(screen.help().is_some())),
                         toggle(a.pause.clone(), "Pause", "Resume"),
+                        toggle(a.muted.clone(), "Audio on", "Audio off"),
                         toggle(a.shadow_off.clone(), "Shadows on", "Shadows off"),
                         toggle(a.adaptive.clone(), "Full resolution", "Adaptive resolution"),
                         toggle(a.sharp.clone(), "Motion blur on", "Motion blur off"),
@@ -1208,7 +1230,11 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
     ))
 }
 fn ui() -> Ui<App> {
-    with_pedals(Ui::new(App::default(), build), mobile_profile() || cfg!(target_os = "android"))
+    let app = App {
+        sound: if cfg!(test) { None } else { sound::Sound::open().map(Rc::new) },
+        ..App::default()
+    };
+    with_pedals(Ui::new(app, build), mobile_profile() || cfg!(target_os = "android"))
 }
 
 fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
@@ -1252,6 +1278,11 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
     } else { ui };
     ui.on_canvas_resized(|a, size, _| a.canvas_width = size.width)
         .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
+        .on_visibility_changed(|a, visible, _| {
+            if let Some(sound) = &a.sound {
+                sound.audio.set_paused(!visible);
+            }
+        })
         .on_window_focus(|a, focus, _| {
             if !focus {
                 a.controls.clear();
@@ -1339,6 +1370,10 @@ fn settings_and_camera_buttons() {
     assert!(host.ui.state.settings);
     tap(&mut host, 1023., 94.);
     assert_eq!(host.take_fullscreen_request(), Some(true));
+    tap(&mut host, 1023., 178.);
+    assert!(host.ui.state.muted.get());
+    tap(&mut host, 1023., 178.);
+    assert!(!host.ui.state.muted.get());
     tap(&mut host, 300., 200.);
     assert!(!host.ui.state.settings);
     tap(&mut host, 644., 613.);

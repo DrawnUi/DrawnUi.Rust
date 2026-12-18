@@ -244,7 +244,8 @@ impl Harbor {
             .collect();
         Self { boats, birds }
     }
-    pub fn update(&self, w: &mut World3D, t: f32) {
+    pub fn update(&self, w: &mut World3D, t: f32) -> [Vec3; 2] {
+        let mut callers = [Vec3::ZERO; 2];
         for (i, (s, x, yaw)) in [(121., 27., -1.04), (560., 29., 0.97)]
             .into_iter()
             .enumerate()
@@ -276,6 +277,10 @@ impl Harbor {
                         4. * (k * 8.).sin() + 1.9 * (a * 2.).cos(),
                         34. * a.sin(),
                     );
+            // Follow 1 high-flying caller in each flock.
+            if i == 1 || i == 8 {
+                callers[usize::from(i == 8)] = center;
+            }
             w.node(*id).local = Mat4::from_rotation_translation(
                 path * Quat::from_rotation_y((21. * a.sin()).atan2(-34. * a.cos()))
                     * Quat::from_rotation_z(0.27),
@@ -296,5 +301,6 @@ impl Harbor {
                 );
             }
         }
+        callers
     }
 }

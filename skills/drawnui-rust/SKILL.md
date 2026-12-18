@@ -1394,6 +1394,21 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
 - Tests: `Audio::null(rate, speakers)` has no device; `render(frames)` mixes everything on the spot
   and returns the samples, `recorded()` all of them.
 
+### Spatial audio for Rust games (unreleased)
+
+Check that selected `drawnui-audio` source declares feature `spatial` before enabling it.
+For moving mono sounds use `audio.spatial_generator([right, up, forward], reference_distance, fill)`.
+Fill mono samples at `audio.sample_rate()` without locking or allocating. Keep returned
+`SpatialGenerator` alive and update `set_position([x, y, z])` and `set_volume(gain)` from game loop.
+Project source minus listener onto listener's unit right, up and forward vectors. Use consistent
+units. Gain halves for each distance doubling beyond reference distance. Direction changes
+crossfade over 10 ms. Use headphones to judge elevation. For custom mixers allocate 1
+`Spatializer::new(rate, reference_distance)` per source before callback, set position per
+block and call `process(mono)` for each frame. Keep Doppler and occlusion in game logic.
+Credit Bill Gardner and Keith Martin, MIT Media Laboratory, 1994, for
+[KEMAR responses](https://sound.media.mit.edu/resources/KEMAR.html). See `drawnui-audio/README.md`
+and Coast gulls in `drawnui-add3d/examples/coast/traffic_sound.rs`.
+
 ## Add-on controls (controls in another crate)
 
 A control made in another crate implements `Control` and gives its builder and handler methods as

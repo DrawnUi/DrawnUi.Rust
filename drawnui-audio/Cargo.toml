@@ -12,6 +12,10 @@ include = ["src/**/*", "build.rs", "README.md", "CHANGELOG.md"]
 
 [features]
 default = ["files"]
+# Extra scheduling headroom for WebGL apps with long main-thread frames.
+web-long-buffer = []
+# Listener-relative binaural rendering with measured KEMAR responses.
+spatial = []
 # Samples and music from WAV, MP3, OGG Vorbis and FLAC files (symphonia, pure Rust).
 files = ["dep:symphonia"]
 
