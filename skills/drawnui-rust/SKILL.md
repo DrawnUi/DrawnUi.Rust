@@ -1698,3 +1698,50 @@ VoiceOver.
 A field the soft keyboard would cover moves above it only inside a scroll that asks for it:
 `SkiaScroll::new().adapt_to_keyboard_auto(true).adapt_to_keyboard_gap(16)` (off by default, as C#
 `AdaptToKeyboardAuto`). Give it to the page scroll of every screen with text fields.
+
+## Maps (drawnui-maps add-on)
+
+`SkiaMap` draws OpenStreetMap (or any slippy-map) tiles on the canvas: drag pans, pinch, wheel and
+double tap zoom, pins with labels and taps.
+
+```rust
+use drawnui_maps::prelude::*;
+
+SkiaMap::new(TileSource::open_street_map("MyApp/1.2 (+https://myapp.com)"))
+    .map_center(44.8125, 20.4612)        // latitude, longitude
+    .map_zoom(12.0)                      // 0 = whole world, each level doubles
+    .pins(vec![MapPin::new(44.8125, 20.4612).label("Belgrade")])
+    .on_moved(|_me, app: &mut App, _cx, lat, lon, zoom| { /* center + zoom changed */ })
+    .layers(vec![MapLayer::polyline(vec![(44.81, 20.46), (48.86, 2.35)], Color::BLUE, 4.0)])
+    .on_pin_tapped(|me, _app: &mut App, _cx, index| me.fly_to(44.8125, 20.4612, 14.0))
+    .accessibility_can_interact(true)    // Tab reaches it: arrows pan, + / - zoom
+    .fill()
+```
+
+- Pins: `MapPin::new(lat, lon).label(..).icon(PinIcon::new("assets/pin.png", 32.0, 40.0))` with
+  `z_index`, `visible`; the icon's anchor defaults to its bottom middle. Any control as a pin: make
+  it a child of the map (`.children(..)`) and give the pin `.view(handle)`; it follows the map by
+  translation, without new layouts.
+- Lines and areas take the short way across the date line.
+- Layers: `MapLayer::polyline(points, color, width)`, `MapLayer::polygon(points, fill, stroke, width)`.
+- A drag let go flings (`.fling(false)` turns it off); `fly_to` glides 700 ms, `set_center` /
+  `set_zoom` jump.
+- Dense screens load the tile level matching their pixels (sharp at 3x).
+
+- **User-Agent is required** for OpenStreetMap: name your app and a contact URL. Without it OSM
+  answers "Access blocked" tiles. `SkiaMap::new` sends it with downloads from the tile server only
+  (`Images::set_user_agent_for`); the browser always sends its own.
+- Tiles come from the single host `tile.openstreetmap.org`, levels 0 to 19 (the view zooms 2 levels
+  further by enlarging level 19). Never use the old a/b/c subdomains.
+- Tiles load through the engine's image pipeline: worker threads, never the UI thread; the disk
+  cache keeps them for the server's Cache-Control max-age, a week without one (desktop, phones), the
+  browser's HTTP cache on the web. A failed tile is asked for again after 1, 2, 4... seconds, up to
+  a minute; a loaded parent tile stands in meanwhile.
+- "© OpenStreetMap contributors" is drawn in the bottom-right corner; keep it visible.
+- Other servers: `TileSource::custom("https://host/{z}/{x}/{y}.png", user_agent, attribution)`.
+- Tinted or filtered tiles: `.render_tile(|canvas, image, rect| ...)` on the source draws each tile
+  your way.
+- From a handler: `cx.get_mut(map)` then `fly_to`, `set_center`, `set_zoom`, `set_pins`, `set_layers` (`MapSet`, in the prelude).
+- Builder names are `map_center` / `map_zoom`: `center()` is the layout alignment every control has.
+- Heavy use (many users, offline packs, bulk download) needs your own tile server or a paid provider:
+  OSM's servers are for light interactive use.
