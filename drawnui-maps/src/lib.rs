@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use drawnui::skia::{Canvas, Color, Font, Image, Paint, PaintStyle, PathBuilder, Point, Rect, SamplingOptions};
-use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Handled, Images, KeyEvent, KeyKind, LayoutCx, Mut, PaintCx, VelocityAccumulator, downcast_state};
+use drawnui::{Build, Container, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Handled, Images, KeyEvent, KeyKind, LayoutCx, Mut, PaintCx, VelocityAccumulator, downcast_state};
 
 pub use tiles::{Placed, TileKey};
 
@@ -126,6 +126,11 @@ pub struct MapPin {
     pub address: Option<String>,
     pub color: Color,
     pub icon: Option<PinIcon>,
+    /// A control drawn for the pin (.NET `MapPin.Icon`): one of the map's children, placed with
+    /// its `anchor` point on the location. Wins over `icon`.
+    pub view: Option<ControlId>,
+    /// The point of `view` on the location, 0..1 of its size (0.5, 1 = bottom middle).
+    pub view_anchor: (f32, f32),
     /// Pins with a higher z-index are drawn over the others and tapped first.
     pub z_index: i32,
     pub is_visible: bool,
@@ -133,7 +138,7 @@ pub struct MapPin {
 
 impl MapPin {
     pub fn new(lat: f64, lon: f64) -> MapPin {
-        MapPin { id: String::new(), lat, lon, label: None, address: None, color: Color::from_rgb(0xE5, 0x39, 0x35), icon: None, z_index: 0, is_visible: true }
+        MapPin { id: String::new(), lat, lon, label: None, address: None, color: Color::from_rgb(0xE5, 0x39, 0x35), icon: None, view: None, view_anchor: (0.5, 1.0), z_index: 0, is_visible: true }
     }
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
@@ -148,6 +153,18 @@ impl MapPin {
 
     pub fn icon(mut self, icon: PinIcon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Shows `control` (a child of the map: `SkiaMap::new(..).children(..)`) for the pin, its
+    /// bottom middle on the location; any DrawnUI control, as .NET `MapPin.Icon`.
+    pub fn view(mut self, control: impl Into<ControlId>) -> Self {
+        self.view = Some(control.into());
+        self
+    }
+
+    pub fn view_anchor(mut self, x: f32, y: f32) -> Self {
+        self.view_anchor = (x, y);
         self
     }
 
@@ -237,6 +254,8 @@ pub struct SkiaMap {
     velocity: VelocityAccumulator,
     dragged: bool,
     focused: bool,
+    /// Measured sizes of pin views, points.
+    view_sizes: HashMap<ControlId, (f64, f64)>,
     size: (f64, f64),
     /// Pixels per point: a dense screen loads the level whose pixels match its own.
     scale: f64,
@@ -276,6 +295,7 @@ impl SkiaMap {
             velocity: VelocityAccumulator::default(),
             dragged: false,
             focused: false,
+            view_sizes: HashMap::new(),
             size: (0.0, 0.0),
             scale: 1.0,
             shown: Vec::new(),
@@ -343,6 +363,7 @@ impl SkiaMap {
     /// in meanwhile), ones no longer in view let go.
     fn refresh(&mut self, cx: &mut Cx) {
         let Some(id) = self.id else { return };
+        self.place_views(cx);
         self.shown.clear();
         if self.size.0 <= 0.0 || self.size.1 <= 0.0 {
             return;
@@ -417,6 +438,20 @@ impl SkiaMap {
         }
     }
 
+    /// Pin views follow their pins: moved by translation (no new layout), hidden with their pin.
+    fn place_views(&self, cx: &mut Cx) {
+        for pin in &self.pins {
+            let Some(view) = pin.view else { continue };
+            let (x, y) = self.to_view(pin.lat, pin.lon);
+            let Some(mut me) = cx.any_mut(view) else { continue };
+            me.set_translation_x(x as f32);
+            me.set_translation_y(y as f32);
+            if me.base().p.is_visible != pin.is_visible {
+                me.set_is_visible(pin.is_visible);
+            }
+        }
+    }
+
     /// Pin indices in drawing order: z-index, then list order.
     fn pin_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.pins.len()).filter(|i| self.pins[*i].is_visible).collect();
@@ -428,6 +463,11 @@ impl SkiaMap {
         self.pin_order().into_iter().rev().find(|i| {
             let pin = &self.pins[*i];
             let (px, py) = self.to_view(pin.lat, pin.lon);
+            if let Some(view) = pin.view {
+                let Some((w, h)) = self.view_sizes.get(&view).copied() else { return false };
+                let (left, top) = (px - w * pin.view_anchor.0 as f64, py - h * pin.view_anchor.1 as f64);
+                return x >= left && x <= left + w && y >= top && y <= top + h;
+            }
             match &pin.icon {
                 Some(icon) => {
                     let (w, h) = (icon.size.0 as f64, icon.size.1 as f64);
@@ -555,6 +595,24 @@ impl Control for SkiaMap {
             let (center, zoom) = (self.center, self.zoom);
             self.set_view(center, zoom);
         }
+        // Children: a pin's view at its natural size, its anchor on the map's top left (the pin's
+        // place comes as a translation); any other child covers the map.
+        for i in 0..cx.child_count() {
+            let child = cx.child(i);
+            let anchor = self.pins.iter().find(|p| p.view == Some(child)).map(|p| p.view_anchor);
+            match anchor {
+                Some((ax, ay)) => {
+                    let size = cx.measure_child(child, f32::INFINITY, f32::INFINITY);
+                    let (w, h) = (size.width, size.height);
+                    self.view_sizes.insert(child, (w as f64 / scale, h as f64 / scale));
+                    cx.arrange_child(child, Rect::from_xywh(rect.left - w * ax, rect.top - h * ay, w, h));
+                }
+                None => {
+                    cx.measure_child(child, rect.width(), rect.height());
+                    cx.arrange_child(child, rect);
+                }
+            }
+        }
         self.refresh(&mut cx.cx());
     }
 
@@ -680,10 +738,24 @@ impl Control for SkiaMap {
             }
         }
         for layer in &self.layers {
+            // Each step goes the short way round (across the date line when shorter); the shape is
+            // drawn again one world to the left and right, so every copy in view shows.
+            let world = tiles::world_size(self.zoom);
             let path = |points: &[(f64, f64)], close: bool| {
                 let mut b = PathBuilder::new();
+                let mut prev: Option<f64> = None;
                 for (i, (lat, lon)) in points.iter().enumerate() {
-                    let at = self.view_px(*lat, *lon, rect, scale);
+                    let (mut ux, uy) = tiles::to_unit(*lat, *lon);
+                    if let Some(p) = prev {
+                        ux += (p - ux).round();
+                    } else {
+                        ux += (self.center.0 - ux).round();
+                    }
+                    prev = Some(ux);
+                    let at = Point::new(
+                        rect.left + (((ux - self.center.0) * world + self.size.0 / 2.0) as f32) * scale,
+                        rect.top + (((uy - self.center.1) * world + self.size.1 / 2.0) as f32) * scale,
+                    );
                     if i == 0 { b.move_to(at); } else { b.line_to(at); }
                 }
                 if close {
@@ -691,6 +763,7 @@ impl Control for SkiaMap {
                 }
                 b.detach()
             };
+            let shift = (world as f32) * scale;
             match layer {
                 MapLayer::Polyline { points, color, width } => {
                     let mut p = fill(*color);
@@ -698,22 +771,37 @@ impl Control for SkiaMap {
                     p.set_stroke_width(width * scale);
                     p.set_stroke_cap(drawnui::skia::PaintCap::Round);
                     p.set_stroke_join(drawnui::skia::PaintJoin::Round);
-                    canvas.draw_path(&path(points, false), &p);
+                    let line = path(points, false);
+                    for k in [-1.0f32, 0.0, 1.0] {
+                        canvas.save();
+                        canvas.translate((k * shift, 0.0));
+                        canvas.draw_path(&line, &p);
+                        canvas.restore();
+                    }
                 }
                 MapLayer::Polygon { points, fill: inside, stroke, stroke_width } => {
                     let shape = path(points, true);
-                    canvas.draw_path(&shape, &fill(*inside));
-                    if *stroke_width > 0.0 {
-                        let mut p = fill(*stroke);
-                        p.set_style(PaintStyle::Stroke);
-                        p.set_stroke_width(stroke_width * scale);
-                        canvas.draw_path(&shape, &p);
+                    for k in [-1.0f32, 0.0, 1.0] {
+                        canvas.save();
+                        canvas.translate((k * shift, 0.0));
+                        canvas.draw_path(&shape, &fill(*inside));
+                        if *stroke_width > 0.0 {
+                            let mut p = fill(*stroke);
+                            p.set_style(PaintStyle::Stroke);
+                            p.set_stroke_width(stroke_width * scale);
+                            canvas.draw_path(&shape, &p);
+                        }
+                        canvas.restore();
                     }
                 }
             }
         }
+        cx.paint_children();
         let font = cx.fonts.default_alias().and_then(|a| cx.fonts.font(a, 11.0 * scale)).unwrap_or_else(|| Font::default().with_size(11.0 * scale).unwrap_or_default());
         for pin in self.pin_order().into_iter().map(|i| &self.pins[i]) {
+            if pin.view.is_some() {
+                continue;
+            }
             let Point { x: px, y: py } = self.view_px(pin.lat, pin.lon, rect, scale);
             if let Some(icon) = &pin.icon {
                 if let Some(image) = self.icons.get(&icon.source) {
@@ -770,6 +858,8 @@ fn draw_label(canvas: &Canvas, font: &Font, label: &str, left: f32, bottom: f32,
     canvas.draw_round_rect(back, 4.0 * scale, 4.0 * scale, &fill(Color::from_argb(230, 255, 255, 255)));
     canvas.draw_str(label, Point::new(back.left + 5.0 * scale, back.bottom - 5.0 * scale), font, &fill(Color::from_rgb(0x21, 0x21, 0x21)));
 }
+
+impl Container for SkiaMap {}
 
 /// Building a `SkiaMap` (`use drawnui_maps::prelude::*`).
 pub trait MapBuild: Sized {

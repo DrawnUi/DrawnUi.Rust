@@ -193,3 +193,63 @@ fn layers_and_icon_pins_are_drawn() {
     let (x, y) = host.ui.tree.cx().get_mut(map).unwrap().control_mut().to_view(20.0, 30.0);
     assert_eq!(host.pixel(x as i32, y as i32 - 16), Color::YELLOW, "icon above its point");
 }
+
+#[derive(Default)]
+struct ViewApp {
+    map: Handle<SkiaMap>,
+    badge: Handle<SkiaShape>,
+    tapped: Option<usize>,
+}
+
+#[test]
+fn a_control_as_pin_icon_sits_on_its_point_and_follows_the_map() {
+    let ui = Ui::new(ViewApp::default(), |app: &mut ViewApp| {
+        let badge = SkiaShape::new().width_request(20.0).height_request(20.0).background_color(Color::from_rgb(0, 200, 0)).assign(&mut app.badge);
+        let pin = MapPin::new(20.0, 30.0).view(app.badge);
+        SkiaLayout::new().fill().children((SkiaMap::new(TileSource::open_street_map("DrawnUiMapsTest/1.0"))
+            .map_center(0.0, 0.0)
+            .map_zoom(3.0)
+            .fling(false)
+            .pins(vec![pin])
+            .on_pin_tapped(|_me, app: &mut ViewApp, _cx, i| app.tapped = Some(i))
+            .children((badge,))
+            .fill()
+            .assign(&mut app.map),))
+    });
+    let mut host = Headless::new(ui, 512, 512, 1.0);
+    host.settle();
+    host.deliver_images(|_| Some(png(Color::WHITE)));
+    host.settle();
+    let map = host.ui.state.map;
+    let (x, y) = host.ui.tree.cx().get_mut(map).unwrap().control_mut().to_view(20.0, 30.0);
+    // Bottom middle on the point: the badge is just above it.
+    assert_eq!(host.pixel(x as i32, y as i32 - 10), Color::from_rgb(0, 200, 0), "at {x},{y}");
+    assert_eq!(host.pixel(x as i32, y as i32 + 5), Color::WHITE);
+    host.tap(x as f32, y as f32 - 10.0);
+    host.settle();
+    assert_eq!(host.ui.state.tapped, Some(0));
+    // The map moves: the badge goes with it.
+    host.pan((300.0, 300.0), (250.0, 300.0), 100.0, 5);
+    host.settle();
+    let (x2, y2) = host.ui.tree.cx().get_mut(map).unwrap().control_mut().to_view(20.0, 30.0);
+    assert!((x2 - (x - 50.0)).abs() < 2.0, "{x} -> {x2}");
+    assert_eq!(host.pixel(x2 as i32, y2 as i32 - 10), Color::from_rgb(0, 200, 0));
+}
+
+#[test]
+fn a_line_across_the_date_line_takes_the_short_way() {
+    let ui = Ui::new(App::default(), |app: &mut App| {
+        SkiaLayout::new().fill().children((SkiaMap::new(TileSource::open_street_map("DrawnUiMapsTest/1.0"))
+            .map_center(0.0, 180.0)
+            .map_zoom(3.0)
+            .layers(vec![MapLayer::polyline(vec![(0.0, 170.0), (0.0, -170.0)], Color::from_rgb(255, 0, 255), 6.0)])
+            .fill()
+            .assign(&mut app.map),))
+    });
+    let mut host = Headless::new(ui, 512, 512, 1.0);
+    host.settle();
+    host.deliver_images(|_| Some(png(Color::WHITE)));
+    host.settle();
+    assert_eq!(host.pixel(256, 256), Color::from_rgb(255, 0, 255), "crosses the view's middle at 180°");
+    assert_eq!(host.pixel(256, 200), Color::WHITE);
+}

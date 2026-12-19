@@ -4,8 +4,9 @@ Done on branch `maps`: tile retry with backoff, fling, animated fly-to, pin icon
 polygon layers, keyboard pan and zoom, Cache-Control expiry, per-map User-Agent, density-aware
 tile level.
 
+Done after: any control as a pin (`MapPin::view`, the map's child), lines and areas across the
+date line.
+
 Left:
-- Pin icons are pictures (`PinIcon`); .NET `MapPin.Icon` takes any SkiaControl.
-- Lines and areas crossing the date line are drawn the long way around.
-- Fly-to moves in a straight line; a zoom-out-then-in arc (as big map apps do) for long jumps.
-- iOS run not done yet; web and Android checked after the first version only.
+- Fly-to moves in a straight line; a zoom-out-then-in arc for long jumps (skipped for now).
+- iOS run.

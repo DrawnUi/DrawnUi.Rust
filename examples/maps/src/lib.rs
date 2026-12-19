@@ -20,6 +20,7 @@ const ACCENT: Color = Color::from_rgb(0x3D, 0x8B, 0xFD);
 struct App {
     map: Handle<SkiaMap>,
     status: Handle<SkiaLabel>,
+    tokyo: Handle<SkiaShape>,
 }
 
 fn status_text(lat: f64, lon: f64, zoom: f64) -> String {
@@ -42,13 +43,24 @@ fn city_button(index: usize) -> Build<SkiaButton> {
 }
 
 fn build(app: &mut App) -> Build<SkiaLayout> {
-    let pins = CITIES.iter().map(|(name, lat, lon)| MapPin::new(*lat, *lon).label(*name)).collect();
+    // Tokyo's pin is a control of its own (any DrawnUI control can be a pin).
+    let tokyo = SkiaShape::new()
+        .corner_radius(8.0)
+        .background_color(ACCENT)
+        .padding((8.0, 4.0))
+        .children((SkiaLabel::new("Tokyo").font_size(12.0).text_color(Color::WHITE),))
+        .assign(&mut app.tokyo);
+    let pins = CITIES
+        .iter()
+        .map(|(name, lat, lon)| if *name == "Tokyo" { MapPin::new(*lat, *lon).view(app.tokyo) } else { MapPin::new(*lat, *lon).label(*name) })
+        .collect();
     let (_, lat, lon) = CITIES[0];
     SkiaLayout::new().fill().children((
         SkiaMap::new(TileSource::open_street_map("DrawnUiMapsSample/0.1 (+https://github.com/DrawnUi/DrawnUi.Rust)"))
             .map_center(lat, lon)
             .map_zoom(5.0)
             .pins(pins)
+            .children((tokyo,))
             // A route through the European cities.
             .layers(vec![MapLayer::polyline(CITIES[..3].iter().map(|(_, lat, lon)| (*lat, *lon)).collect(), ACCENT, 4.0)])
             .fill()
@@ -77,7 +89,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             .children((SkiaLayout::column().spacing(10.0).horizontal_options(LayoutOptions::Start).children((
                 SkiaLabel::new("Maps").font_size(20.0).text_color(Color::WHITE).accessibility_role(Aria::HEADING),
                 SkiaLabel::new(status_text(lat, lon, 5.0)).font_size(13.0).text_color(Color::from_rgb(0xB8, 0xBE, 0xCC)).assign(&mut app.status),
-                SkiaLayout::row().spacing(8.0).accessibility_role(Aria::TOOLBAR).children((0..CITIES.len()).map(city_button).collect::<Vec<_>>()),
+                SkiaLayout::wrap().spacing(8.0).accessibility_role(Aria::TOOLBAR).children((0..CITIES.len()).map(city_button).collect::<Vec<_>>()),
             )),)),
     ))
 }

@@ -17,7 +17,9 @@ SkiaMap::new(TileSource::open_street_map("MyApp/1.2 (+https://myapp.com)"))
 
 - Drag pans and flings, pinch / wheel / double tap zoom, arrow keys pan and + / - zoom when the map
   has the keyboard (`accessibility_can_interact(true)` makes it a Tab stop).
-- Pins: a dot with a label, or a picture (`PinIcon`), with z-index and visibility.
+- Pins: a dot with a label, a picture (`PinIcon`), or any control (`MapPin::view`: a child of the
+  map, its bottom middle on the place), with z-index and visibility.
+- Lines and areas take the short way across the date line.
 - Layers: polylines and polygons in latitude, longitude.
 - `fly_to(lat, lon, zoom)` glides there; `set_center` / `set_zoom` jump.
 - A failed tile is asked for again after 1, 2, 4... seconds, up to a minute.
