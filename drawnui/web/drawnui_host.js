@@ -34,7 +34,9 @@ async function drawnUiDecodeImage(url, width, height, frames, signal) {
   // (browsers without OffscreenCanvas, such as Safari before 16.4, decode on the page).
   const canvas2d = (w, h) =>
     (typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h })).getContext("2d", { willReadFrequently: true });
-  const response = await fetch(url, { signal });
+  // A worker made from a blob sends no Referer; tile servers (OpenStreetMap) refuse such requests.
+  const referrer = typeof drawnUiReferrer === "string" ? drawnUiReferrer : undefined;
+  const response = await fetch(url, referrer ? { signal, referrer } : { signal });
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const blob = await response.blob();
   if (signal?.aborted) throw new DOMException("dropped", "AbortError");
@@ -242,7 +244,8 @@ window.DrawnUi = {
     const dropLoad = new Map();
     if (imageWorker && window.Worker && window.OffscreenCanvas) {
       // A load no control waits for anymore is aborted ([key] alone): its download stops.
-      const source = `${drawnUiDecodeImage}
+      const source = `const drawnUiReferrer = ${JSON.stringify(location.href)};
+${drawnUiDecodeImage}
         const loads = new Map();
         onmessage = ({ data: [key, url, width, height, frames] }) => {
           if (url === undefined) return loads.get(key)?.abort();

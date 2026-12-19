@@ -26,6 +26,8 @@ pub(crate) type Want = (u32, u32);
 
 pub(crate) const FULL: Want = (0, 0);
 
+static USER_AGENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// A bitmap decoded for `have` is good for `want`.
 pub(crate) fn within(want: Want, have: Want) -> bool {
     have == FULL || (want != FULL && want.0 <= have.0 && want.1 <= have.1)
@@ -221,6 +223,37 @@ impl Images {
         return crate::image_disk_cache::enabled();
         #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
         false
+    }
+
+    /// Downloaded files whose address starts with `prefix` are loaded again once older than `age`
+    /// (map tiles: a week). Other addresses never expire.
+    pub fn set_disk_cache_max_age_for(prefix: &str, age: Duration) {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::set_max_age_for(prefix, age);
+        let _ = (prefix, age);
+    }
+
+    /// The User-Agent sent with every download on the desktop and phones (feature `http`), such as
+    /// "MyApp/1.2 (+https://myapp.com)"; tile servers ask apps to name themselves. Unset: the HTTP
+    /// client's own. The browser always sends its own.
+    pub fn set_user_agent(agent: &str) {
+        *USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()) = (!agent.is_empty()).then(|| agent.to_owned());
+    }
+
+    pub fn user_agent() -> Option<String> {
+        USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A control of an add-on wants a source whole: the bitmap when one is loaded; else the load
+    /// is queued and the control gets `on_props_changed` (Dirty::DRAW_APPLY) when it arrives,
+    /// where `get` returns it. Pair with `unwant` when the control shows it no longer.
+    pub fn want(&mut self, source: &str, control: ControlId) -> Option<Image> {
+        self.request(source, control, FULL).map(|(image, _)| image)
+    }
+
+    /// The control no longer waits for `source`: its load is dropped if nobody else waits.
+    pub fn unwant(&mut self, source: &str, control: ControlId) {
+        self.release(source, control);
     }
 
     pub fn set_use_disk_cache(on: bool) {
@@ -663,6 +696,13 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     for (control, want) in loading.waiting {
         if tree.find::<SkiaGif>(control).is_some_and(|gif| gif.resolved == source) {
             events.extend(SkiaGif::arrived(tree, control, &source, played.clone()));
+            continue;
+        }
+        // An add-on's control (`Images::want`): it picks the bitmap up in `on_props_changed`.
+        if tree.find::<SkiaImage>(control).is_none() {
+            if tree.node(control).is_some() {
+                tree.invalidate(control, Dirty::DRAW_APPLY);
+            }
             continue;
         }
         // A control removed meanwhile left a stale id behind.

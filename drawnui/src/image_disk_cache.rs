@@ -16,6 +16,23 @@ static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Bytes in the folder as last counted plus what was added since; -1 before the first count.
 static KNOWN_BYTES: AtomicI64 = AtomicI64::new(-1);
 static TRIMMING: AtomicBool = AtomicBool::new(false);
+/// Address prefixes whose files expire, with their age (`Images::set_disk_cache_max_age_for`).
+static EXPIRING: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+pub(crate) fn set_max_age_for(prefix: &str, age: Duration) {
+    let mut list = EXPIRING.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|(p, _)| p != prefix);
+    list.push((prefix.to_owned(), age));
+}
+
+/// A file of an expiring address older than its age (from when it was written) is gone.
+// ponytail: file creation time; where the file system has none, such files never expire.
+fn expired(url: &str, path: &Path) -> bool {
+    let list = EXPIRING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, age)) = list.iter().find(|(p, _)| url.starts_with(p.as_str())) else { return false };
+    let written = std::fs::metadata(path).and_then(|m| m.created());
+    written.ok().and_then(|w| SystemTime::now().duration_since(w).ok()).is_some_and(|a| a > *age)
+}
 
 /// Whether downloaded pictures are saved on disk and loaded from there later, also after the app
 /// restarts. Default true.
@@ -88,6 +105,10 @@ pub(crate) fn path(url: &str) -> PathBuf {
 /// The cached bytes of an address, marked as used now (the order the trim deletes in).
 pub(crate) fn load(url: &str) -> Option<Vec<u8>> {
     let path = path(url);
+    if expired(url, &path) {
+        forget(url);
+        return None;
+    }
     let bytes = std::fs::read(&path).ok()?;
     if let Ok(file) = std::fs::File::options().write(true).open(&path) {
         let _ = file.set_modified(SystemTime::now());
@@ -196,6 +217,16 @@ mod tests {
         assert!(path("https://a/1.jpg").exists() && path("https://a/3.jpg").exists());
         forget("https://a/1.jpg");
         assert!(load("https://a/1.jpg").is_none());
+        // Addresses with an age expire after it (map tiles); others never.
+        set_max_age_for("https://tiles/", Duration::ZERO);
+        store("https://tiles/1/0/0.png", &[4; 10]);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(load("https://tiles/1/0/0.png").is_none(), "expired tile is loaded again");
+        assert!(!path("https://tiles/1/0/0.png").exists());
+        assert!(load("https://a/3.jpg").is_some());
+        set_max_age_for("https://tiles/", Duration::from_secs(3600));
+        store("https://tiles/1/0/0.png", &[4; 10]);
+        assert!(load("https://tiles/1/0/0.png").is_some(), "fresh tile comes from disk");
         clear();
         assert!(!dir.exists());
         set_max_bytes(250 << 20);

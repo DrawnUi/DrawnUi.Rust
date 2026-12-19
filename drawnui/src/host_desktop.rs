@@ -781,7 +781,11 @@ const DROPPED: &str = "dropped: no control waits for it";
 #[cfg(feature = "http")]
 fn fetch(url: &str, dropped: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let mut request = ureq::get(url);
+    if let Some(agent) = crate::Images::user_agent() {
+        request = request.header("User-Agent", agent);
+    }
+    let mut response = request.call().map_err(|e| e.to_string())?;
     let mut reader = response.body_mut().with_config().limit(256 << 20).reader();
     let (mut bytes, mut chunk) = (Vec::new(), vec![0u8; 64 << 10]);
     loop {
