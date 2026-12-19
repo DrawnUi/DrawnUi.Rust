@@ -782,10 +782,16 @@ const DROPPED: &str = "dropped: no control waits for it";
 fn fetch(url: &str, dropped: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut request = ureq::get(url);
-    if let Some(agent) = crate::Images::user_agent() {
+    if let Some(agent) = crate::Images::user_agent_for(url) {
         request = request.header("User-Agent", agent);
     }
     let mut response = request.call().map_err(|e| e.to_string())?;
+    // Files that expire keep the server's lifetime (Cache-Control max-age) on disk.
+    if crate::image_disk_cache::expires(url)
+        && let Some(age) = response.headers().get("cache-control").and_then(|v| v.to_str().ok()).and_then(max_age)
+    {
+        crate::image_disk_cache::note_server_age(url, std::time::Duration::from_secs(age));
+    }
     let mut reader = response.body_mut().with_config().limit(256 << 20).reader();
     let (mut bytes, mut chunk) = (Vec::new(), vec![0u8; 64 << 10]);
     loop {
@@ -797,6 +803,22 @@ fn fetch(url: &str, dropped: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
             n => bytes.extend_from_slice(&chunk[..n]),
         }
     }
+}
+
+/// The `max-age` seconds of a Cache-Control value (`no-store` / `no-cache` give 0).
+#[cfg(feature = "http")]
+fn max_age(value: &str) -> Option<u64> {
+    let parts = value.split(',').map(str::trim);
+    let mut age = None;
+    for part in parts {
+        if part.eq_ignore_ascii_case("no-store") || part.eq_ignore_ascii_case("no-cache") {
+            return Some(0);
+        }
+        if let Some(v) = part.strip_prefix("max-age=") {
+            age = v.trim_matches('"').parse().ok();
+        }
+    }
+    age
 }
 
 /// An image source's bytes: a web address is downloaded (feature `http`), anything else is a file

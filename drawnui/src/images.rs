@@ -27,6 +27,7 @@ pub(crate) type Want = (u32, u32);
 pub(crate) const FULL: Want = (0, 0);
 
 static USER_AGENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static USER_AGENTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// A bitmap decoded for `have` is good for `want`.
 pub(crate) fn within(want: Want, have: Want) -> bool {
@@ -244,11 +245,33 @@ impl Images {
         USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The User-Agent for downloads whose address starts with `prefix` (a tile server), over the
+    /// app's own (`set_user_agent`) for those only. An empty agent removes the prefix.
+    pub fn set_user_agent_for(prefix: &str, agent: &str) {
+        let mut list = USER_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(p, _)| p != prefix);
+        if !agent.is_empty() {
+            list.push((prefix.to_owned(), agent.to_owned()));
+        }
+    }
+
+    /// The User-Agent a download of `url` sends: the longest matching prefix's, else the app's.
+    pub fn user_agent_for(url: &str) -> Option<String> {
+        let list = USER_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let best = list.iter().filter(|(p, _)| url.starts_with(p.as_str())).max_by_key(|(p, _)| p.len());
+        best.map(|(_, a)| a.clone()).or_else(Self::user_agent)
+    }
+
     /// A control of an add-on wants a source whole: the bitmap when one is loaded; else the load
     /// is queued and the control gets `on_props_changed` (Dirty::DRAW_APPLY) when it arrives,
     /// where `get` returns it. Pair with `unwant` when the control shows it no longer.
     pub fn want(&mut self, source: &str, control: ControlId) -> Option<Image> {
         self.request(source, control, FULL).map(|(image, _)| image)
+    }
+
+    /// A load of `source` is queued or out with the host.
+    pub fn is_loading(&self, source: &str) -> bool {
+        self.entries.get(source).is_some_and(|entry| entry.loading.is_some())
     }
 
     /// The control no longer waits for `source`: its load is dropped if nobody else waits.
