@@ -4,11 +4,23 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## 1.8.10 (crates.io, 2026-12-18)
+## 1.8.10 (crates.io, 2026-12-19)
+
+### Added
+
+- New `drawnui-maps` add-on 0.1.0: OpenStreetMap maps in your app, on desktop, Android, iOS and web.
+  Pan, pinch and wheel zoom, double tap, fling, smooth fly-to. Pins with labels, pictures or any
+  control as their icon. Route lines and areas, also across the date line. Keyboard pan and zoom
+  with screen reader support. Map tiles cached on disk and sharp on every screen density.
+- `Images::set_user_agent_for` / `user_agent_for`: a User-Agent for downloads from one address
+  prefix, the app's own kept for the rest.
+- `Images::is_loading`, `Cx::invalidate_after`.
+- The disk image cache keeps the server's Cache-Control max-age for addresses registered with
+  `set_disk_cache_max_age_for`.
 
 ### Changed
 
-- Web: long press on the canvas never selects it or opens the iOS menu, in every gestures mode (0e47b09).
+- Web: long press on the canvas keeps the app's own gestures, in every gestures mode (0e47b09).
 
 ## 1.8.9 (crates.io, 2026-12-18)
 

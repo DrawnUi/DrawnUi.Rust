@@ -3413,6 +3413,7 @@ fn mac_no_animation(window: &Window) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn popup_attributes(main: &Window) -> WindowAttributes {
     let attributes = WindowAttributes::default()
         .with_title("")
