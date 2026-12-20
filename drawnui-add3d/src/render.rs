@@ -68,7 +68,7 @@ pub(super) use android::{Target, draw, start_program};
 
 #[cfg(target_os = "android")]
 pub(crate) mod vulkan;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
 #[allow(dead_code)]
 mod vk_glsl;
 
@@ -945,4 +945,4 @@ void main() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-mod metal;
+pub(crate) mod metal;

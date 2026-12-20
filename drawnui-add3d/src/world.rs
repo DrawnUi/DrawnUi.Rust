@@ -1,4 +1,4 @@
-//! World coordinates and retained GPU resources for Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
+//! World coordinates and retained GPU resources for Apple Metal, Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
 pub(crate) mod gpu;
 use crate::Mesh3D;
@@ -494,12 +494,12 @@ pub struct World3D {
     pub(crate) cube: Option<(i32, [Vec<u8>; 6])>,
     pub(crate) cube_version: u64,
     cube_range: f32,
-    capture: RefCell<Option<std::path::PathBuf>>,
+    pub(crate) capture: RefCell<Option<std::path::PathBuf>>,
     #[cfg(target_os="android")]
     pub(crate) lifetime: std::rc::Rc<()>,
     #[cfg(target_os = "android")]
     pub(crate) vulkan_pack: &'static [u8],
-    renderer: RefCell<Option<gpu::Renderer>>,
+    pub(crate) renderer: RefCell<Option<gpu::Renderer>>,
 }
 impl World3D {
     /// Supply precompiled Vulkan stages before first draw. Missing stages use Naga.

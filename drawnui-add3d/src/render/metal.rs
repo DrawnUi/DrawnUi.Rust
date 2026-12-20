@@ -267,6 +267,8 @@ struct Context {
     /// A white pixel, bound where nothing is textured.
     blank: Texture,
     // ponytail: a model whose scene is gone keeps its buffers until the context goes, as on WebGL.
+    // Skia borrows World3D resolves through frame completion, even after clear or resize.
+    world_images: Vec<(u64, Texture)>,
     models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
     /// Images put on materials from code (`set_material_image`), by their pixels' address.
     images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Texture)>,
@@ -304,7 +306,11 @@ fn cpu_storage() -> MTLStorageMode {
 
 /// One RGBA image as a mipmapped texture; the mipmaps are made on `queue` before any later work.
 fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, w, h): &(Vec<u8>, u32, u32)) -> Option<Texture> {
-    let (w, h) = ((*w).max(1) as usize, (*h).max(1) as usize);
+    upload_rgba(device, queue, rgba, *w as usize, *h as usize)
+}
+
+fn upload_rgba(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, rgba: &[u8], w: usize, h: usize) -> Option<Texture> {
+    let (w, h) = (w.max(1), h.max(1));
     if rgba.len() < w * h * 4 {
         return None;
     }
@@ -316,7 +322,7 @@ fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, 
     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
     // SAFETY: `rgba` holds w x h RGBA pixels, rows of 4 x w bytes.
     unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(rgba.as_ptr() as *mut c_void)?, 4 * w) };
-    if let Some(commands) = queue.commandBuffer()
+    if t.mipmapLevelCount() > 1 && let Some(commands) = queue.commandBuffer()
         && let Some(blit) = commands.blitCommandEncoder()
     {
         blit.generateMipmapsForTexture(&t);
@@ -365,7 +371,7 @@ impl Context {
         s.setMaxAnisotropy(8);
         let sampler = device.newSamplerStateWithDescriptor(&s)?;
         let blank = texture(&device, &queue, &(vec![255; 4], 1, 1))?;
-        Some(Self { epoch, queue, program, depth, sampler, blank, models: HashMap::new(), images: HashMap::new() })
+        Some(Self { epoch, queue, program, depth, sampler, blank, world_images: Vec::new(), models: HashMap::new(), images: HashMap::new() })
     }
 
     fn device(&self) -> &Device {
@@ -476,11 +482,7 @@ fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T
     }
 }
 
-/// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
-pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
-    if size.width <= 0 || size.height <= 0 {
-        return None;
-    }
+fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> Option<T>) -> Option<T> {
     let epoch = gpu.epoch();
     CONTEXT.with_borrow_mut(|slot| {
         if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
@@ -490,6 +492,20 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             *slot = Context::new(gpu, epoch);
         }
         let context = slot.as_mut()?;
+        if !context.world_images.is_empty() {
+            let completed = gpu.completed_serial();
+            context.world_images.retain(|(serial, _)| *serial > completed);
+        }
+        draw(context, gpu)
+    })
+}
+
+/// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
+pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    if size.width <= 0 || size.height <= 0 {
+        return None;
+    }
+    with_context(gpu, |context, gpu| {
         for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
             context.image(image);
         }
@@ -620,3 +636,5 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         unsafe { gpu.import_metal_texture(color, size, SurfaceOrigin::TopLeft, ColorType::RGBA8888) }
     })
 }
+
+pub(crate) mod world;

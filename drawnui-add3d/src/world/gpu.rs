@@ -1,12 +1,18 @@
-//! Shared visibility, batches and motion uniforms feed both Android Vulkan and GL.
+//! Shared visibility, batches and motion uniforms feed Metal, Vulkan and GL.
 //! GL calls run on DrawnUI paint thread while host context is current.
 //! All handles are local to that context. Skia borrows resolved color until frame submission.
 use super::*;
 use drawnui::{
-    GlTarget, Gpu,
-    skia::{self, ColorType, ISize, gpu::SurfaceOrigin},
+    Gpu,
+    skia::{self, ISize},
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(super) use crate::render::metal::world::Renderer;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use drawnui::{GlTarget, skia::{ColorType, gpu::SurfaceOrigin}};
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use std::collections::HashMap;
 
 const VS: &str = include_str!("standard.vert");
@@ -28,8 +34,10 @@ impl From<Key> for ProgramId {
 }
 // Uniform state belongs to a linked program, unlike texture units and raster state.
 // The cache dies with its GL program, including on context loss.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 type Program = (gl::Program, HashMap<String, (gl::UniformLocation, Option<Uniform>)>);
 
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
     // Preserve signed zero and exact NaN payloads for custom shaders.
     match (old, new) {
@@ -43,6 +51,7 @@ fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
     }
 }
 type Instance = [f32; 24];
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Buffers {
     vao: gl::VertexArray,
     vbo: gl::Buffer,
@@ -50,11 +59,13 @@ struct Buffers {
     streams: HashMap<(MaterialId, bool), Stream>,
 }
 // Separate retained streams for each mesh/material/pass. Only changed spans travel to GL.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Stream {
     buffer: gl::Buffer,
     previous: Vec<Instance>,
     capacity: usize,
 }
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 fn changed(old: &[Instance], new: &[Instance]) -> Range<usize> {
     let first = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let last = new.len().min(old.len());
@@ -64,6 +75,7 @@ fn changed(old: &[Instance], new: &[Instance]) -> Range<usize> {
     }
     first..end
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Stream {
     unsafe fn sync(&mut self, g: &Context, data: &[Instance]) -> usize {
         unsafe {
@@ -92,11 +104,13 @@ impl Stream {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Post {
     fbo: gl::Framebuffer,
     texture: gl::Texture,
     vao: gl::VertexArray,
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Target {
     post: Option<Post>,
     fbo: gl::Framebuffer,
@@ -105,11 +119,13 @@ struct Target {
     ms: Option<(gl::Framebuffer, gl::Renderbuffer)>,
     size: (i32, i32, i32),
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Shadow {
     fbo: gl::Framebuffer,
     depth: gl::Texture,
     size: i32,
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[derive(Default)]
 struct Resources {
     meshes: Vec<Buffers>,
@@ -121,6 +137,7 @@ struct Resources {
     shadow: Option<Shadow>,
     previous: Option<(Mat4, Vec3, f32)>,
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) struct Renderer {
     ctx: Context,
     epoch: u32,
@@ -157,9 +174,11 @@ fn current() -> usize {
 fn current() -> usize {
     unsafe { wglGetCurrentContext() as usize }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 thread_local! {
     static RETIRED:RefCell<Vec<(usize,u32,Resources)>>=const{RefCell::new(Vec::new())};
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Drop for Renderer {
     fn drop(&mut self) {
         // Controls can be removed outside paint. Never issue GL calls on an unrelated context.
@@ -171,6 +190,7 @@ impl Drop for Renderer {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Resources {
     unsafe fn free(self, g: &Context) {
         unsafe {
@@ -203,6 +223,7 @@ impl Resources {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
     unsafe {
         let Some((loc, last)) = p.1.get_mut(k) else { return };
@@ -221,6 +242,7 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
     unsafe {
         let p = g.create_program()?;
@@ -259,10 +281,12 @@ unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
     }
 }
 // Only used for packed arrays of numbers and repr(C) Vertex (28 f32, no padding).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 unsafe fn bytes<T>(s: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
 }
 const _: () = assert!(size_of::<Vertex>() == 112);
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Buffers {
     unsafe fn new(g: &Context, m: &Geometry) -> Result<Self, String> {
         unsafe {
@@ -295,6 +319,7 @@ impl Buffers {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 unsafe fn texture(
     g: &Context,
     w: i32,
@@ -352,6 +377,7 @@ unsafe fn texture(
         Ok(t)
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 unsafe fn complete(g: &Context) -> Result<(), String> {
     unsafe {
         let code = g.check_framebuffer_status(gl::FRAMEBUFFER);
@@ -361,6 +387,7 @@ unsafe fn complete(g: &Context) -> Result<(), String> {
         Ok(())
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Target {
     unsafe fn new(g: &Context, size: (i32, i32, i32)) -> Result<Self, String> {
         unsafe {
@@ -433,6 +460,7 @@ impl Target {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Shadow {
     unsafe fn new(g: &Context, size: i32) -> Result<Self, String> {
         unsafe {
@@ -465,6 +493,7 @@ impl Shadow {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Resources {
     unsafe fn upload(&mut self, g: &Context, w: &World3D, s: &mut Stats) -> Result<(), String> {
         unsafe {
@@ -888,6 +917,7 @@ pub(crate) fn motion(
 }
 pub(crate) const MOTION: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
 
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Resources {
     unsafe fn pass(
         &mut self,
@@ -1014,6 +1044,7 @@ impl Resources {
         }
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Renderer {
     unsafe fn frame(
         &mut self,
@@ -1249,6 +1280,20 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let result = crate::render::metal::world::draw(self, gpu, size, width / height, &mut stats);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        return self.render_gl(gpu, size, width, height, stats, start);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;
+            self.stats.set(stats);
+            result
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn render_gl(&self, gpu: &mut Gpu, size: ISize, width: f32, height: f32, mut stats: Stats, start: std::time::Instant) -> Option<skia::Image> {
         let mut slot = self.renderer.borrow_mut();
         let epoch = gpu.epoch();
         let handle = current();

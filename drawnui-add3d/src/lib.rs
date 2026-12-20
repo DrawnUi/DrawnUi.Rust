@@ -13,7 +13,7 @@
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
 // tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
 
-#[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
+#[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
 pub mod world;
 mod layer;
 mod player;
@@ -28,7 +28,7 @@ pub use shapes::{Mesh3D, Model3D};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
-    #[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
     pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D,Quality3D};
     pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, SkiaModel3D, SkiaScene3D, Texture3D};
 }

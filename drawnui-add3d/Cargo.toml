@@ -28,8 +28,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
     "MTLDepthStencil", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass",
-    "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes", "MTLArgument",
+    "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes", "MTLArgument", "MTLVertexDescriptor",
 ] }
+
+naga = { version = "=27.0.3", default-features = false, features = ["glsl-in", "msl-out", "spv-out"] }
 
 # Vulkan on Android (its default GPU API): the device and queue Skia draws with, through ash.
 [target.'cfg(target_os = "android")'.dependencies]
