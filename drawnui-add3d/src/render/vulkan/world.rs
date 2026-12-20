@@ -30,6 +30,41 @@ struct State {
     bias: bool,
     blend: u8,
 }
+impl State {
+    fn material(mut self, m: &crate::world::Material3D, fading: bool) -> Self {
+        self.cull = !m.double_sided;
+        self.test = self.depth || m.depth_test;
+        self.write = self.depth || (!fading && m.depth_write);
+        self.bias = !self.depth && m.polygon_offset.is_some();
+        self.blend = if fading {
+            3
+        } else if self.depth || m.blend == Blend::Opaque {
+            0
+        } else if m.blend == Blend::Alpha {
+            1
+        } else {
+            2
+        };
+        self
+    }
+}
+
+fn pipeline<'a>(
+    programs: &'a mut HashMap<ProgramId, Program>,
+    c: &Context,
+    w: &World3D,
+    source: Key,
+    state: State,
+) -> Result<(&'a Program, vk::Pipeline)> {
+    use std::collections::hash_map::Entry;
+    let program = match programs.entry(ProgramId::from(source)) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(Program::new(&c.prep.dev.device, source, w.vulkan_pack)?),
+    };
+    let pipe = program.pipeline(c, state)?;
+    Ok((program, pipe))
+}
+
 struct Program {
     code: Translated,
     layouts: [vk::DescriptorSetLayout; 2],
@@ -609,6 +644,15 @@ impl Resources {
                     [0.; 4]
                 },
             };
+            // First use of Vulkan constant-alpha pipelines can block for hundreds
+            // of milliseconds. Prepare only variants requested by distance fades.
+            if id == 0 && self.previous.is_none() {
+                for mat in gpu::fade_materials(w) {
+                    let m = &w.materials[mat.0];
+                    let source = gpu::material_key(w, m, false);
+                    pipeline(&mut self.programs, c, w, source, state.material(m, true))?;
+                }
+            }
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
@@ -619,34 +663,11 @@ impl Resources {
                             opacity: u8,
                             instances: &[[f32; 24]]|
              -> Result<()> {
-                let mut state = state;
                 let m = mat.map(|i| &w.materials[i]);
-                let mut bias = None;
-                if let Some(m) = m {
-                    state.cull = !m.double_sided;
-                    state.test = depth || m.depth_test;
-                    state.write = depth || (opacity == 255 && m.depth_write);
-                    bias = m.polygon_offset.filter(|_| !depth);
-                    state.bias = bias.is_some();
-                    state.blend = if opacity < 255 {
-                        3
-                    } else if depth || m.blend == Blend::Opaque {
-                        0
-                    } else if m.blend == Blend::Alpha {
-                        1
-                    } else {
-                        2
-                    };
-                }
-                let source = key;
-                let key = ProgramId::from(source);
-                let program = match self.programs.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Program::new(&c.prep.dev.device, source, w.vulkan_pack)?)
-                    }
-                };
-                let pipe = program.pipeline(c, state)?;
+                let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
+                let state = m.map_or(state, |m| state.material(m, opacity < 255));
+                let (program, pipe) = pipeline(&mut self.programs, c, w, key, state)?;
+                let key = ProgramId::from(key);
                 let bindings = *by_material.entry(mat).or_insert_with(|| {
                     let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
                     let mut textures = Vec::new();
@@ -943,6 +964,7 @@ impl Resources {
             slot.busy = true;
         }
         if self.previous.is_none() {
+            save_pipelines(&c.prep.dev);
             eprintln!(
                 "Add3D Vulkan World3D: submitted {} programs, {} main, {} shadow, {} reflection batches",
                 self.programs.len(),

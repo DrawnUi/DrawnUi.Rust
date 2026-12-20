@@ -882,7 +882,26 @@ pub(crate) fn batches(
 ) -> Result<(), String> {
     batches_at(w, draws, vp, light, depth, if mirror { w.mirror_y } else { None }, s, emit)
 }
-fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
+/// Opaque distance fades use constant-alpha blending and disable depth writes.
+/// Include distant LOD even if current camera cannot see it yet.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
+    let mut seen = vec![false; w.materials.len()];
+    let mut ids = Vec::new();
+    for n in &w.nodes {
+        if !n.cull || !n.max_distance.is_finite() || !(n.fade_start < n.max_distance) {
+            continue;
+        }
+        for (_, id) in n.geometry.into_iter().chain(n.distant.as_ref().map(|lod| lod.geometry)) {
+            if !seen[id.0] && w.materials[id.0].blend == Blend::Opaque {
+                seen[id.0] = true;
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
     (m.vertex.unwrap_or(VS), if depth { DEPTH } else { m.fragment.unwrap_or(fs) })
 }
@@ -1899,6 +1918,23 @@ mod tests {
         assert_eq!(collect(&w, vp, None, &mut Stats::default()).0[0].mesh, mesh);
     }
 
+    #[test]
+    fn fade_pipeline_selection() {
+        let (mut world, mesh, mat) = setup();
+        let lod = world.material(Material3D::default());
+        let ignored = world.material(Material3D::default());
+        world.add(None, mesh, ignored, Mat4::IDENTITY);
+        for _ in 0..2 {
+            let id = world.add(None, mesh, mat, Mat4::IDENTITY);
+            let node = world.node(id);
+            node.max_distance = 30.;
+            node.fade_start = 20.;
+            node.set_distant_lod(9., 11., mesh, lod);
+        }
+        assert_eq!(fade_materials(&world), vec![mat, lod]);
+        world.material_mut(lod).blend = Blend::Additive;
+        assert_eq!(fade_materials(&world), vec![mat]);
+    }
     #[test]
     fn distance_fade_bounds() {
         let (mut w, mesh, mat) = setup();
