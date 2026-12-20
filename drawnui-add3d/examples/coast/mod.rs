@@ -23,6 +23,7 @@ macro_rules! coast_stage {
         concat!(
             "#version 330 core\n",
             coast_types!(),
+            "#define COAST_GLAZING\n",
             coast_kernel!("paint"),
             include_str!("shared/probe.glsl"),
             include_str!("shared/paint.glsl")
@@ -87,8 +88,8 @@ fn tr(p: Vec3, s: Vec3) -> Mat4 {
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
 }
-const GRID: usize = 16;
-const LAP: f32 = 1536.;
+const GRID: usize = 12;
+const LAP: f32 = 2304.;
 const STAND_END: i32 = 108;
 const GRID_FRONT: f32 = 2.83;
 const STRIPE_OFFSET: f32 = 0.63;
@@ -96,10 +97,26 @@ const STRIPE_OFFSET: f32 = 0.63;
 const START_LINE: f32 = drive::GRID_ORIGIN + drive::grid_slot(GRID - 1).0 + GRID_FRONT + 3.;
 const SPEED: f32 = 39.;
 const SUN_POWER: f32 = 0.85;
+macro_rules! lit_stage {
+    () => {
+        concat!("\n#define main coastBase\n",include_str!("../../src/world/standard.frag"),
+                "\n",include_str!("shared/night.glsl"))
+    };
+}
+mod lamps;
+mod brakes;
 mod drive;
+mod morning;
+mod daylight;
+use daylight::TimeOfDay;
+mod weather;
+use weather::Weather;
+mod woodland;
 mod sparks;
+mod spray;
 mod suspension;
-use drive::{heading, point};
+use drive::{altitude, grade, heading, point, road_rotation};
+mod crossing;
 fn noise(i: i32) -> f32 {
     let mut x = (i as u32).wrapping_mul(0x9e3779b9);
     x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
@@ -119,8 +136,8 @@ fn quad() -> Mesh3D {
     )
     .unwrap()
 }
-// 348 equal dash intervals around the lap, 3 per asphalt tile.
-const ROAD_TILE: f32 = LAP / 116.;
+// 522 equal dash intervals around the lap, 3 per asphalt tile.
+const ROAD_TILE: f32 = LAP / 174.;
 fn ribbon(x: f32, width: f32, y: f32) -> Mesh3D {
     let (mut p, mut uv, mut idx) = (vec![], vec![], vec![]);
     for i in 0..=LAP as u32 {
@@ -134,9 +151,16 @@ fn ribbon(x: f32, width: f32, y: f32) -> Mesh3D {
             idx.extend([a, a + 1, a + 2, a + 2, a + 1, a + 3]);
         }
     }
-    Mesh3D::from_indexed(p, vec![[0., 1., 0.]; uv.len()], uv, idx).unwrap()
+    let normals = (0..=LAP as u32).flat_map(|i| {
+        let s = i as f32;
+        [(road_rotation(s, heading(s)) * Vec3::Y).to_array(); 2]
+    }).collect();
+    Mesh3D::from_indexed(p, normals, uv, idx).unwrap()
 }
 mod circuit;
+mod gantry;
+mod graphics;
+use graphics::Graphics;
 mod coupe;
 // Flag mesh runs along local +X. Wind is fixed in world space.
 fn wind_rotation() -> Quat {
@@ -163,8 +187,17 @@ fn tex(side: i32, f: impl Fn(i32, i32) -> [u8; 4]) -> Vec<u8> {
     }
     bytes
 }
+const PAINTS: [(&str, u32); 6] = [
+    ("Corsa red", 0xd3120f), ("Pearl white", 0xe6e8e9), ("Sun yellow", 0xffbf12),
+    ("Racing blue", 0x1155ca), ("British green", 0x05604e), ("Graphite", 0x343a44),
+];
+
 #[derive(Default, Clone)]
 struct App {
+    garage: Rc<Cell<bool>>,
+    azimuth: Rc<Cell<f32>>,
+    color: Rc<Cell<usize>>,
+    race_mark: Rc<Cell<usize>>, // 0 is blank, 1..=100 encode 00..99
     controls: drive::Controls,
     zoom: Rc<Cell<f32>>,
     pause: Rc<Cell<bool>>,
@@ -174,11 +207,82 @@ struct App {
     hidden: bool,
     settings: bool,
     canvas_width: f32,
+    canvas_height: f32,
     shadow_off: Rc<Cell<bool>>,
     adaptive: Rc<Cell<bool>>,
     scene_size: Rc<Cell<(i32, i32)>>,
     sharp: Rc<Cell<bool>>,
+    skip_object_motion: bool,
+    analytic_fog: bool,
+    reflections: Rc<Cell<u8>>,
+    planar_divisor: u32,
+    hold_grid: bool,
+    planar_rivals: Option<usize>,
+    graphics: Rc<Cell<Graphics>>,
+    air: u8,
+    weather: Rc<Cell<Weather>>,
+    time_of_day: Rc<Cell<TimeOfDay>>,
+    skip_finish: bool,
+    depth_focus: bool,
+    woodland: bool,
+    shafts: Rc<Cell<bool>>,
+    legacy_paint: Rc<Cell<bool>>,
+    paint_view: Rc<Cell<u8>>,
 }
+impl App {
+    fn toggle_garage(&mut self) {
+        self.controls.clear();
+        self.settings = false;
+        self.azimuth.set(0.73);
+        self.garage.set(!self.garage.get());
+    }
+
+    fn edit_digit(&self, digit: usize) {
+        let old = self.race_mark.get();
+        let n = old.saturating_sub(1);
+        let mark = match digit {
+            10 => 1 + (n + 10) % 100,
+            1 => 1 + n / 10 * 10 + (n + 1) % 10,
+            _ => 0,
+        };
+        self.race_mark.set(mark);
+        #[cfg(target_os = "emscripten")]
+        Self::save_choice("saveCoastMark", mark);
+    }
+
+    fn choose_color(&self, index: usize) {
+        self.color.set(index);
+    }
+
+    fn select_weather(&mut self, mode: Weather) {
+        self.apply_weather(mode);
+        #[cfg(target_os = "emscripten")]
+        Self::save_choice("saveCoastWeather", mode as usize);
+    }
+
+    fn cycle_time(&self) {
+        let time = self.time_of_day.get().next();
+        self.time_of_day.set(time);
+        #[cfg(target_os = "emscripten")]
+        Self::save_choice("saveCoastTime", time as usize);
+    }
+
+    #[cfg(target_os = "emscripten")]
+    fn save_choice(callback: &str, index: usize) {
+        unsafe extern "C" {
+            fn emscripten_run_script(code: *const std::ffi::c_char);
+        }
+        let js = std::ffi::CString::new(format!("globalThis.{callback}?.({index})")).unwrap();
+        unsafe { emscripten_run_script(js.as_ptr()) }
+    }
+
+    fn apply_weather(&mut self, mode: Weather) {
+        self.weather.set(mode);
+        let wet = matches!(mode, Weather::Wet | Weather::Rain);
+        self.reflections.set((self.reflections.get() & !2) | ((wet as u8) << 1));
+    }
+}
+
 fn colored(
     w: &mut World3D,
     parent: Option<NodeId>,
@@ -204,11 +308,6 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     unsafe {
         w.set_vulkan_shader_pack(include_bytes!("shared/coast.vkpack"));
     }
-    w.sun_direction = v(0.45, 0.287, -0.89).normalize();
-    w.sun_color = v(1.43, 1.405, 1.36) * SUN_POWER;
-    w.sky_light = v(0.69, 0.81, 0.96);
-    w.ground_light = v(0.22, 0.19, 0.24);
-    w.fog = Some((v(0.34, 0.46, 0.62), 44., 450.));
     let cube = w.mesh(Mesh3D::cuboid(1., 1., 1.));
     let billboard = w.mesh(quad());
     let mat = w.material(Material3D::default());
@@ -232,7 +331,6 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         w.texture(Texture::decode(include_bytes!("sponsor.jpg"), false).unwrap()),
     );
     let sponsor = w.material(sponsor);
-    circuit::gantry(&mut w, cube, billboard, roadside);
     let mirror = w.material(Material3D {
         shading: Shading::MetallicRoughness,
         metallic: 0.97,
@@ -241,13 +339,19 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         exposure: 0.76,
         ..Default::default()
     });
-    let coupe = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, false);
+    let coupe = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, coupe::Detail::Player);
 
-    let traffic = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, true);
+    let traffic = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, coupe::Detail::Traffic);
+    let far = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, coupe::Detail::Far);
     let curb = circuit::grandstand(&mut w, cube, roadside);
     let sky = w.material(Material3D {
         fragment: Some(concat!(
             coast_stage!("atmosphere.glsl", "sky"),
+            "\n",
+            include_str!("shared/types.glsl"),
+            "\n",
+            include_str!("shared/morning.sksl"),
+            "\n//!include world/atmosphere.glsl\n",
             include_str!("sky.frag")
         )),
         order: 90,
@@ -263,18 +367,24 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         order: 80,
         fragment: Some(concat!(
             coast_stage!("atmosphere.glsl", "sky"),
+            "\n",
+            include_str!("shared/types.glsl"),
+            "\n",
+            include_str!("shared/morning.sksl"),
+            "\n//!include world/atmosphere.glsl\n",
             include_str!("sea.frag")
         )),
         ..Default::default()
     };
     sea.textures.insert("waveMap".into(), ripples);
     let sea = w.material(sea);
+    app.weather.get().light(&mut w, app.time_of_day.get().light(app.air), [sky, sea]);
     for id in [sky, sea, coupe.tire, traffic.tire] {
         w.material_mut(id)
             .uniforms
             .insert("sunPower".into(), Uniform::Float(SUN_POWER));
     }
-    let ocean = w.add(None, cube, sea, tr(v(130., -5., 0.), v(1200., 1., 1400.)));
+    let ocean = w.add(None, cube, sea, tr(v(-45., -5., 350.), v(2600., 1., 2600.)));
     w.node(ocean).casts_shadow = false;
     let asphalt = w.texture(Texture::rgba(512, 512, tex(512, landscape::asphalt), true));
     let ao = w.texture(Texture::rgba(
@@ -288,6 +398,17 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     ));
     let mut m = Material3D::default();
     m.shading = Shading::MetallicRoughness;
+    // Vulkan splits sampler bindings after declarations and requires callees
+    // before callers. Compose once and retain stable program source.
+    static ROAD_SHADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    m.fragment = Some(ROAD_SHADER.get_or_init(|| concat!(
+        "#version 330 core\n",
+        coast_stage!("headlights.glsl", "beam"),
+        "\n", include_str!("shared/types.glsl"),
+        include_str!("shared/ripple.sksl"),
+        include_str!("shared/ripple.glsl"),
+        lit_stage!()
+    ).replacen("void main(){", concat!(include_str!("shared/snow_decal.glsl"), "\nvoid main(){"), 1)));
     m.roughness = 0.84;
     m.shadow_ambient = 0.48;
     m.reflectivity = 0.18;
@@ -328,8 +449,10 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         w.node(id).casts_shadow = false;
     }
     circuit::braking_zones(&mut w);
-    landscape::build(&mut w);
-    tunnel::build(
+    let mut detail = graphics::Scenery::default();
+    let grove = landscape::build(&mut w, &mut detail);
+    if app.woodland { woodland::build(&mut w, &mut detail, &grove); }
+    let interior = tunnel::build(
         &mut w,
         &[
             asphalt_mat,
@@ -346,19 +469,14 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         [paint, glass, mirror],
         [coupe.tire, traffic.tire],
     );
+    // Isotropic texels on asphalt. A square texture compressed to 32 by
+    // 2 checks made mip selection blur transverse edges at grazing angles.
     let mut finish = Material3D::default();
-    finish.textures.insert(
-        "baseMap".into(),
-        w.texture(Texture::rgba(
-            128,
-            128,
-            tex(128, |x, y| {
-                let c = if (x / 4 + y / 64) % 2 == 0 { 231 } else { 6 };
-                [c, c, c, 255]
-            }),
-            false,
-        )),
-    );
+    let checks = (0..512 * 32).flat_map(|i| {
+        let c = if (i % 512 / 16 + i / (512 * 16)) % 2 == 0 { 231 } else { 6 };
+        [c,c,c,255]
+    }).collect();
+    finish.textures.insert("baseMap".into(), w.texture(Texture::rgba(512,32,checks,false)));
     let finish = w.material(finish);
     let line = w.add(
         None,
@@ -419,16 +537,26 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         .insert("sunPower".into(), Uniform::Float(SUN_POWER));
     let flag = w.mesh(landscape::fabric());
     let (post, steel) = circuit::rail_post(&mut w, mirror);
+    let guard_pipe = w.mesh(circuit::guard_pipe());
+    let plain_post = w.mesh(Mesh3D::cuboid(0.21, 1.12, 0.18));
+    let mesh = w.geometry(plain_post);
+    mesh.edit(0..mesh.vertices().len(), |vertices| {
+        for v in vertices { v.position[1] += 0.43; }
+    });
+    detail.post_lod = Some((plain_post, roadside));
+    gantry::build(&mut w, steel);
+    crossing::build(&mut w, cube, steel);
     for i in 0..(LAP as usize / 2) {
         let d = i as f32 * 2.;
 
         for k in [-1., 1.] {
+            let bridge = crossing::span(d);
             let p = point(d, k * 6.65, 0.);
             let delta = point(d + 2., k * 6.65, 0.) - p;
             let beam = |y: f32, x: f32, h: f32| {
                 Mat4::from_scale_rotation_translation(
                     v(x, h, delta.length() + 0.035),
-                    Quat::from_rotation_y((-delta.x).atan2(-delta.z)),
+                    Quat::from_rotation_y((-delta.x).atan2(-delta.z)) * Quat::from_rotation_x((delta.y / delta.length()).asin()),
                     p + delta * 0.5 + Vec3::Y * y,
                 )
             };
@@ -436,19 +564,22 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
                 &mut w,
                 None,
                 cube,
-                roadside,
-                beam(0.52, 0.18, 0.48),
-                if i % 4 < 2 { 0xf05536 } else { 0xfff4cd },
+                if bridge { steel } else { roadside },
+                beam(0.52, 0.18, if bridge { 0.17 } else { 0.48 }),
+                if bridge { 0x48515b } else if i % 4 < 2 { 0xf05536 } else { 0xfff4cd },
             );
             colored(
                 &mut w,
                 None,
-                cube,
-                roadside,
-                beam(0.93, 0.14, 0.09),
-                0xd3e1de,
+                guard_pipe,
+                steel,
+                beam(if bridge { 0.39 } else { 0.93 }, 0.105, 0.105),
+                if bridge { 0x687587 } else { 0xd3e1de },
             );
-            colored(
+            // Continuous toe below panels. Overlap coping and subdeck on
+            // both grades. Align to same chord as rail above each segment.
+            colored(&mut w, None, cube, roadside, beam(0.11, 0.22, 0.44), 0x716f69);
+            let support = colored(
                 &mut w,
                 None,
                 post,
@@ -456,17 +587,25 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
                 Mat4::from_rotation_translation(Quat::from_rotation_y(heading(d)), p),
                 0x667481,
             );
-            if i % 3 == 0 && !(tunnel::ENTRY..tunnel::EXIT).contains(&d) {
+            detail.posts.push(support);
+            if bridge {
+                colored(&mut w,None,cube,steel,beam(0.61,0.19,0.035),0x9d9d98);
+            }
+            if bridge && i % 4 == 0 {
+                colored(&mut w,None,cube,lamp,tr(p + Vec3::Y * 0.78, v(0.08,0.09,0.075)),if k>0. {0xff3720} else {0xffdfab});
+            }
+            if i % 3 == 0 && !crossing::span(d) && !(tunnel::ENTRY..tunnel::EXIT).contains(&d) {
+                let depth = p.y + 8.;
                 colored(
                     &mut w,
                     None,
                     cube,
                     roadside,
-                    tr(p - Vec3::Y * 4., v(0.6, 8., 0.66)),
+                    tr(p - Vec3::Y * (0.5 * depth), v(0.6, depth, 0.66)),
                     0x566176,
                 );
             }
-            if i % 24 == 0
+            if i % 24 == 0 && (!bridge || (d - crossing::MID).abs() > 124.)
                 && !(tunnel::ENTRY - 12.0..tunnel::EXIT + 12.).contains(&d)
                 && (i / 24) % 2 == (k > 0.) as usize
             {
@@ -503,57 +642,28 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
         m.vertex = Some(include_str!("wing.vert"));
         w.material(m)
     });
-    let cars: Vec<_> = (0..GRID)
-        .map(|i| {
-            (if i < 4 { &coupe } else { &traffic }).spawn(
-                &mut w,
-                [
-                    0xf61928, 0x0082bd, 0xf5b119, 0xeee8da, 0x263d7c, 0x32c598, 0xe03236,
-                ][i % 7],
-                i % 4,
-                wing_materials,
-            )
-        })
-        .collect();
-    let glow = w.texture(Texture::rgba(
-        32,
-        32,
-        tex(32, |x, y| {
-            let d = ((x as f32 - 15.5).powi(2) + (y as f32 - 15.5).powi(2)).sqrt() / 16.;
-            [255, 61, 9, (140. * (1. - d).max(0.).powi(2)) as u8]
-        }),
-        false,
-    ));
-    let mut glowmat = Material3D {
-        shading: Shading::Unlit,
-        blend: Blend::Additive,
-        depth_write: false,
-        billboard: true,
-        double_sided: true,
-        ..Default::default()
-    };
-    glowmat.textures.insert("baseMap".into(), glow);
-    let gm = w.material(glowmat);
-    let halos = cars
-        .iter()
-        .map(|car| {
-            let id = car.id;
-            [-1., 1.].map(|k| {
-                let n = w.add(
-                    Some(id),
-                    billboard,
-                    gm,
-                    tr(v(k * 0.593, 0.719, 2.23), v(1.12, 0.46, 1.)),
-                );
-                w.node(n).casts_shadow = false;
-                w.node(n).fade_start = 75.;
-                w.node(n).max_distance = 135.;
-                n
-            })
-        })
-        .collect();
+    // Capture belongs to player. Rivals retain original environment.
+    let player_body = w.material_mut(paint).clone();
+    let player_paint = w.material(player_body);
+    // Preserve original near models for every preset. Only distant rival meshes vary.
+    let cars: Vec<_> = (0..GRID).map(|i| {
+        let color = PAINTS[i % PAINTS.len()].1;
+        let model = if i < 4 { &coupe } else { &traffic };
+        model.spawn(&mut w,color,i % 4,wing_materials,
+            (i == 0).then_some(player_paint), (i != 0).then_some(&far))
+    }).collect();
+    let halos = cars.iter().map(|car| lamps::rear(&mut w, car.id)).collect();
     let harbor = harbor::Harbor::new(&mut w, flag, flag_mat);
-    animate(w, app, cars, sky_id, asphalt_mat, halos, harbor)
+    animate(w, app, cars, sky_id, [sky, sea], asphalt_mat, [paint, player_paint], halos, harbor, detail, interior)
+}
+
+// Both shader paths use lacquer to adjust road lighting and broad reflections.
+// Keep tunnel emitters active but never stack old tint over physical coat.
+fn paint_finish(material: &mut Material3D, legacy: bool) {
+    material.set_clearcoat((!legacy).then_some((0.85, 0.12)));
+    // Clear coat adds its own environment lobe. Retain red under bright sky.
+    material.reflectivity = if legacy { 0.82 } else { 0.42 };
+    material.uniforms.insert("lacquer".into(), Uniform::Float(if legacy { 1. } else { 0. }));
 }
 
 fn animate(
@@ -561,28 +671,91 @@ fn animate(
     app: App,
     cars: Vec<coupe::Car>,
     sky: NodeId,
+    skies: [MaterialId; 2],
     asphalt: MaterialId,
+    paints: [MaterialId; 2],
     halos: Vec<[NodeId; 2]>,
     harbor: harbor::Harbor,
+    detail: graphics::Scenery,
+    interior: [NodeId; 2],
 ) -> Build<SkiaWorld3D> {
+    if !app.skip_object_motion {
+        for rival in cars.iter().skip(1) {
+            w.set_object_motion(rival.id, true);
+        }
+    }
+    let mut last_view = None;
+    let mut lamps = lamps::Lamps::new(&mut w, harbor.roots());
     let mobile = mobile_profile();
     let adaptive = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
     // Keep fixed-resolution capture runs comparable across builds.
-    app.adaptive.set(mobile || std::env::var_os("COAST_TEST").is_none());
-    let mut quality = if app.adaptive.get() { adaptive } else { Quality3D::Full };
-    w.set_quality(quality);
+    app.adaptive.set(app.paint_view.get() == 0 && (mobile || std::env::var_os("COAST_TEST").is_none()));
+    let mut legacy = app.legacy_paint.get();
+    for paint in paints { paint_finish(w.material_mut(paint), legacy); }
+    let mut weather = app.weather.get();
+    let mut blend = weather::WeatherMix::new(weather);
+    let mut source = blend;
+    let mut transition = 4f32;
+    let mut abs_tail = 0f32;
+    let mut audio_queue = 0f32;
+    let mut clock = app.time_of_day.get();
+    let mut air = clock.light(app.air);
+    let mut reflections = 0;
+    let road = w.material_mut(asphalt);
+    let shoulder = road.textures["aoMap"];
+    let original = (road.textures["baseMap"], road.textures["wearMap"], road.uniforms["detailParams"].clone());
+    let mut winter_maps = None;
+    let mut snow_road = false;
+    let mut graphics = None;
+    let mut settling_frames = 0u8;
+    let mut previous_scale = None;
+    #[cfg(target_os = "emscripten")]
+    let mut reported_size = {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        (unsafe { emscripten_run_script_int(c"typeof globalThis.coastSceneSize === 'function' ? 1 : 0".as_ptr()) } != 0)
+            .then_some((0, 0))
+    };
+    let mut quality = app.graphics.get().quality(adaptive, app.adaptive.get());
+    app.graphics.get().configure(&mut w, quality);
     let embers = sparks::Sparks::nodes(&mut w);
     let mut afterfire = sparks::Afterfire::default();
     let contacts = tunnel::contact_shadows(&mut w);
     let shafts = tunnel::shafts(&mut w);
+    let mut snow = None;
+    let mut rain: [Option<weather::Rain>; 3] = [None, None, None];
+    let mut spray = spray::Spray::default();
+    let mut deposits = [weather::Deposit::default(); GRID];
     let mut last_speed = [None::<f32>; GRID];
     let mut braking_time = [0f32; GRID];
     let mut was_manual = false;
     let mut suspension = [suspension::Ride::default(); GRID];
-    let mut motors: Vec<f32> = (0..cars.len()).map(|i| i as f32 * 2.41).collect();
-    let mut travel = vec![(None::<Vec3>, 0f32); cars.len()];
+    let mut motors: Vec<f32> = (0..GRID).map(|i| i as f32 * 2.41).collect();
+    let mut travel = vec![(None::<Vec3>, 0f32); GRID];
     let mut t = 0f32;
-    let mut drive = drive::Drive::rolling_start();
+    let mut race = drive::Drive::standing_start(&app.controls);
+    // Finish fixture uses real crossing, result timer and subsequent redraw.
+    if let view @ 58..=60 = app.paint_view.get() {
+        app.paint_view.set(0);
+        let place = match view { 59 => 1, 60 => GRID, _ => 3 };
+        race.prepare_finish(&app.controls, place);
+    }
+    // Use separate pose on bridge so orbit never intersects barriers or traffic.
+    let mut display = drive::Drive::default();
+    display.progress = (crossing::MID - 20.) as f64;
+    display.yaw = heading(crossing::MID - 20.);
+    display.speed = 0.;
+    display.load = 0.;
+    for (i, rival) in display.traffic.iter_mut().enumerate() {
+        rival.s = 300. + 12. * i as f64;
+        rival.speed = 0.;
+    }
+    let mut last_color = None;
+    let mut last_draw = None;
+    let mut last_mark = None;
+    let mut grid_visible = !cfg!(target_os = "emscripten");
+    let mut pass_frame = 0;
     let mut pace = 0f32;
     let mut motor_gain = 1f32;
     let mut zoom = 1f32;
@@ -595,11 +768,135 @@ fn animate(
     let mut mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
-    SkiaWorld3D::animated_observed(w, move |w, dt| {
+    let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
-        if !mobile {
+        let preset = app.graphics.get();
+        let first_frame = graphics.is_none();
+        let changed = graphics != Some(preset);
+        let lightweight = preset == Graphics::Low;
+        let reduced_fx = lightweight || (mobile && preset == Graphics::Medium);
+        if changed {
+            detail.apply(w, preset);
+            w.mirror_y = (!reduced_fx).then_some(-4.5);
+            for car in &cars { car.set_detail(w, preset); }
+            graphics = Some(preset);
+            w.reset_motion_history();
+        }
+        if legacy != app.legacy_paint.get() {
+            legacy = app.legacy_paint.get();
+            for paint in paints { paint_finish(w.material_mut(paint), legacy); }
+        }
+        if weather != app.weather.get() {
+            source = blend;
+            transition = 0.;
+            weather = app.weather.get();
+        }
+        let fading = transition < 4.;
+        if fading {
+            transition = (transition + dt.clamp(0., 0.1)).min(4.);
+            blend = source.toward(weather, transition);
+        }
+        let snow_amount = blend.weight(Weather::Snow);
+        let rainfall = blend.weight(Weather::Rain);
+        let fog = blend.weight(Weather::Fog);
+        let water = (blend.weight(Weather::Wet) + rainfall).min(1.);
+        if fading || clock != app.time_of_day.get() || (clock == TimeOfDay::Local && frame % 60 == 0) {
+            clock = app.time_of_day.get();
+            let next = clock.light(app.air);
+            weather.lighting(w, next, skies, blend);
+            // Rebuild expensive environment only once per completed transition.
+            if air != next || (fading && transition >= 4.) {
+                circuit::environment(w, weather, next);
+            }
+            air = next;
+        }
+        if snow_amount > 0. && winter_maps.is_none() {
+            winter_maps = Some((w.texture(Texture::rgba(256, 256, tex(256, landscape::packed_snow), true)),
+                                w.texture(landscape::snow_cover())));
+        }
+        if snow_road != (snow_amount >= 1.) {
+            snow_road = snow_amount >= 1.;
+            let (base, wear, detail) = if snow_road {
+                let (base, wear) = winter_maps.unwrap();
+                (base, wear, Uniform::Vec4(Vec4::new(3., ROAD_TILE / 4., 1.55, 0.57)))
+            } else {
+                original.clone()
+            };
+            let road = w.material_mut(asphalt);
+            road.textures.insert("baseMap".into(), base);
+            road.textures.insert("wearMap".into(), wear);
+            road.uniforms.insert("detailParams".into(), detail);
+        }
+        let road = w.material_mut(asphalt);
+        if snow_amount > 0. && !snow_road {
+            // Tunnel lightField occupies slot 6. Approximate shoulder shade
+            // analytically while using AO slot for snow coverage.
+            road.textures.remove("aoMap");
+            road.textures.insert("decalMap".into(), winter_maps.unwrap().1);
+        } else {
+            road.textures.remove("decalMap");
+            road.textures.insert("aoMap".into(), shoulder);
+        }
+        road.reflectivity = 0.18 * (1. - snow_amount);
+        road.roughness = 0.84 + 0.14 * snow_amount;
+        road.uniforms.insert("snowBlend".into(), Uniform::Float(snow_amount));
+        road.uniforms.insert("rainFilm".into(), Uniform::Float(rainfall));
+        let next = (app.reflections.get() & !2) | if water > 0. { 2 } else { 0 };
+        if changed || reflections != next {
+            if first_frame || (next ^ reflections) & 1 != 0 {
+                let enabled = next & 1 != 0;
+                w.material_mut(paints[1]).set_probe_strength(if enabled { 0.85 } else { 0. });
+                w.set_reflection_probe(enabled.then(|| {
+                    let mut probe = ReflectionProbe::new(Vec3::ZERO, 12., 64, 2).unwrap();
+                    for car in cars.iter().skip(1) { probe.include(car.id); }
+                    probe
+                }));
+            }
+            if changed || (next ^ reflections) & 6 != 0 {
+                let wet = next & 2 != 0;
+                let planar = wet && !reduced_fx && next & 4 != 0;
+                w.screen_reflections = (wet && !lightweight).then(|| {
+                    if reduced_fx {
+                        ScreenReflections { steps: 12, distance: 12., ..Default::default() }
+                    } else {
+                        ScreenReflections::default()
+                    }
+                });
+                // Reflect selected cars at road level without moving sea mirror.
+                w.set_planar_reflection(planar.then(|| {
+                    PlanarReflection::new(0., app.planar_divisor).unwrap()
+                }));
+                let road = w.material_mut(asphalt);
+                road.planar_receiver = planar;
+                // Retain a little aggregate relief even through pooled water.
+                // Reuse the road normal and existing roughness filter.
+
+            }
+            reflections = next;
+        }
+        if changed || fading || first_frame {
+            w.material_mut(asphalt).set_wetness((water > 0.).then_some((0.93 * water, 0.16, 0.50, 0.93)));
+        }
+        {
             let stats = w.stats.get();
-            app.scene_size.set((stats.width, stats.height));
+            let size = (stats.width, stats.height);
+            app.scene_size.set(size);
+            // Stats describe the last completed frame, not the incoming preset.
+            #[cfg(target_os = "emscripten")]
+            if let Some(last) = &mut reported_size {
+                if changed {
+                    *last = (0, 0);
+                } else if size != *last && size.0 > 0 && size.1 > 0 {
+                    unsafe extern "C" {
+                        fn emscripten_run_script(code: *const std::ffi::c_char);
+                    }
+                    let js = std::ffi::CString::new(format!(
+                        "globalThis.coastSceneSize({},{},{})", preset as usize, size.0, size.1
+                    )).unwrap();
+                    unsafe { emscripten_run_script(js.as_ptr()); }
+                    *last = size;
+                }
+            }
         }
         let dt = if bench {
             let s = w.stats.get();
@@ -617,7 +914,123 @@ fn animate(
         } else {
             dt
         };
-        if !app.pause.get() {
+        let garage = app.garage.get();
+        let drive = if garage { &mut display } else { &mut race };
+        let paused = garage || app.pause.get();
+        let mark = app.race_mark.get();
+        if last_mark.replace(mark) != Some(mark) {
+            w.material_mut(paints[1]).uniforms.insert("raceMark".into(), Uniform::Float(mark as f32));
+        }
+        let view = app.paint_view.get();
+        if view != 0 {
+            // Identical poses on both sides of a material switch. Views 4–6
+            // sample a pass at fixed offsets, independent of render cadence.
+            let s = match view {
+                2 => tunnel::ENTRY + 120.,
+                3 => tunnel::ENTRY + 126.,
+                9 => 32.,
+                10 => 435.,
+                11 => tunnel::ENTRY - 30.,
+                12 => tunnel::ENTRY + 12.,
+                13 => tunnel::EXIT - 18.,
+                14 => tunnel::EXIT + 14.,
+                15 => 155.,
+                16 => 547.,
+                17 => tunnel::ENTRY - 59.,
+                // Broad pools naturally present under chase camera.
+                20 => tunnel::ENTRY - 23.5,
+                21 => 348.5,
+                22 => tunnel::EXIT + 13.,
+                26 => crossing::MID - 168.,
+                27 => crossing::MID - 20.,
+                28 => crossing::MID + 162.,
+                29 => crossing::MID - 278.,
+                30 => crossing::MID,
+                31 => 24.,
+                32 => crossing::MID - 208.,
+                33 => crossing::MID - 63.,
+                34 => 74.,
+                35..=38 => crossing::MID - 20.,
+                39 => crossing::MID + 264.,
+                40 => 308.,
+                41 => START_LINE - 3.,
+                42 => 350.,
+                43 => 385.,
+                44 => 410.,
+                45 => 61.,
+                46 => crossing::MID - 38.,
+                47 => crossing::MID + 120.,
+                48 => crossing::MID - 248.,
+                49 => 812.,
+                50 => crossing::MID + 160.,
+                51 => 877.,
+                52 => 190.,
+                53 => 238.,
+                54 => 316.,
+                55 => tunnel::EXIT + 52.,
+                56 => 1530.,
+                57 => 665.,
+                _ => 180.,
+            };
+            drive.x = 0.;
+            drive.progress = s as f64;
+            drive.yaw = heading(s);
+            drive.speed = 0.;
+            for (i, car) in drive.traffic.iter_mut().enumerate().skip(1) {
+                car.s = drive.progress + 260. + 12. * i as f64;
+                car.speed = 0.;
+                car.vx = 0.;
+            }
+            if view == 25 {
+                // Repeating impact to inspect shared sparks and smoke, including decay.
+                t += 1. / 60.;
+                drive.sparks.step(1. / 60.);
+                if pass_frame == 0 {
+                    drive.sparks.impact(s - 2.4, 0., 1., 0., 18., 1.);
+                }
+                pass_frame = (pass_frame + 1) % 60;
+            }
+            if view == 24 {
+                // Repeating 48 m/s pass. Advance renderer clock even though
+                // simulation is frozen so previous-frame exposure is valid.
+                if pass_frame == 0 { w.reset_motion_history(); }
+                t += 1. / 60.;
+                drive.traffic[1].s = drive.progress - 24. + pass_frame as f64 * 0.8;
+                drive.traffic[1].speed = 48.;
+                drive.traffic[1].x = 3.2;
+                pass_frame = (pass_frame + 1) % 120;
+            }
+            if view == 23 {
+                // Close inspection of reduced traffic mesh from above front quarter.
+                drive.traffic[4].s = drive.progress;
+                drive.traffic[4].x = 3.2;
+            }
+            if view == 22 {
+                // Straight after tunnel. Isolate one pair beyond legacy 135 m cutoff.
+                drive.traffic[1].s = drive.progress + 170.;
+                drive.traffic[1].x = 2.8;
+            }
+            if view == 19 {
+                // Same dense grid for repeatable reflection cost measurements.
+                for (i, car) in drive.traffic.iter_mut().enumerate().skip(1) {
+                    car.s = drive.progress + (i / 2) as f64 * 6.2;
+                    car.x = if i % 2 == 0 { 0. } else { 3.2 };
+                }
+            }
+            if (4..=8).contains(&view) {
+                let offset = if view == 7 {
+                    // Repeat identical 120-frame passes for both paint modes.
+                    let offset = pass_frame as f64 * 0.2 - 12.;
+                    pass_frame = (pass_frame + 1) % 120;
+                    drive.traffic[1].speed = 12.;
+                    offset
+                } else {
+                    if view == 8 { 2.8 } else { (view as f64 - 5.) * 4. }
+                };
+                drive.traffic[1].s = drive.progress + offset;
+                drive.traffic[1].x = 3.2;
+            }
+        } else if !paused {
             // Filter isolated scheduling jitter and cap catch-up after a suspended frame.
             let interval = dt.min(0.05);
             pace = if pace == 0. {
@@ -629,20 +1042,76 @@ fn animate(
             if !app.controls.manual.get() {
                 app.controls.clear();
             }
-            drive.update(&app.controls, pace);
+            if app.controls.discontinuity() { w.reset_motion_history(); }
+            // Leave animation, weather and adaptive frame pacing active during grid profiling.
+            if !grid_visible {
+                // Shader compilation and splash fade must not consume starting time.
+                #[cfg(target_os = "emscripten")]
+                unsafe {
+                    unsafe extern "C" {
+                        fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+                    }
+                    grid_visible = emscripten_run_script_int(
+                        c"document.getElementById('loader') ? 0 : 1".as_ptr()
+                    ) != 0;
+                }
+                #[cfg(not(target_os = "emscripten"))]
+                { grid_visible = true; }
+            } else if !app.hold_grid {
+                drive.drive_mixed(&app.controls, pace, weather, blend);
+            }
             motor_gain = 1. - ((pace - 0.019) * 67.).clamp(0., 0.88);
         } else {
             pace = 0.;
         }
+        if view == 0 && !garage && last_draw.replace(drive.draw) != Some(drive.draw) {
+            w.reset_motion_history();
+            travel.fill((None,0.));
+            suspension.fill(suspension::Ride::default());
+            last_speed.fill(None);
+            braking_time.fill(0.);
+            app.color.set(drive.teams[0]);
+            last_color = None;
+            for (i,car) in cars.iter().enumerate().skip(1) {
+                let [shell,_,roof,blade] = car.exposed;
+                for part in [shell,roof,blade] {
+                    w.node(part).tint = tint(PAINTS[drive.teams[i]].1);
+                }
+            }
+        }
+        let color = app.color.get();
+        if last_color.replace(color) != Some(color) {
+            let [shell, _, roof, blade] = cars[0].exposed;
+            for part in [shell, roof, blade] {
+                w.node(part).tint = tint(PAINTS[color].1);
+            }
+        }
         let ignite = afterfire.step(
-            if app.pause.get() { 0. } else { dt.min(0.1) },
+            if paused { 0. } else { dt.min(0.1) },
             app.controls.gas_press.replace(false),
             app.controls.gas_held(),
         );
-        let d = drive.progress.rem_euclid(LAP as f64) as f32;
+        // Photo finish is presentation only. Keep clocks and official standings frozen.
+        let finished = app.controls.finish_ms.get() != 0;
+        let elapsed = if finished { app.controls.result_age.get() } else { 0. };
+        let result = elapsed >= drive::FINISH_HOLD;
+        let age = (elapsed - drive::FINISH_HOLD).max(0.);
+        let coast = drive::finish_travel(elapsed, drive.speed);
+        let d = (drive.progress + coast as f64).rem_euclid(LAP as f64) as f32;
+        let yaw = if finished {
+            let line = drive.progress.rem_euclid(LAP as f64) as f32;
+            let delta = drive.yaw - heading(line);
+            heading(d) + delta.sin().atan2(delta.cos()) * (1. - elapsed / drive::FINISH_HOLD).max(0.)
+        } else { drive.yaw };
+        // Interior is occluded by solid rock around the opposite half of lap.
+        let outside = (tunnel::ENTRY - d).rem_euclid(LAP).min((d - tunnel::EXIT).rem_euclid(LAP));
+        let visible = !lightweight || (tunnel::ENTRY..=tunnel::EXIT).contains(&d) || outside < 285.;
+        for id in interior { w.node(id).visible = visible; }
+        // Unlock on first gesture, but keep startup stalls silent behind splash.
+        let silent = !grid_visible || paused || app.muted.get() || result;
         if let Some(sound) = &app.sound {
-            sound.contact(&drive.contacts, app.pause.get() || app.muted.get());
-            sound.update(drive.speed, drive.load, d, app.pause.get() || app.muted.get(), ignite);
+            sound.contact(&drive.contacts, silent || finished);
+            sound.update(drive.speed, drive.load, d, silent, ignite);
         }
         #[cfg(target_os = "android")]
         if option_env!("COAST_TRACE") == Some("1") && frame > 1 && frame < 2400 && !bench {
@@ -654,18 +1123,11 @@ fn animate(
             eprintln!("CoastLive {} {:.3} {} {} {} {} {:.1}", frame, ms, stats.width, stats.height, inside, app.adaptive.get(), d);
         }
         w.time = t;
-        let gulls = harbor.update(w, t);
-        w.shutter = if app.pause.get() || app.sharp.get() {
-            0.
-        } else {
-            1. / 165.
-        };
-        let shutter = if app.pause.get() || app.sharp.get() {
-            0.
-        } else {
-            drive.speed / 150.
-        };
-        w.material_mut(asphalt).uv_motion = [0., shutter / ROAD_TILE];
+        let gulls = harbor.update(w, t, air);
+        let blur = !result && !reduced_fx && !paused && !app.sharp.get();
+        w.shutter = if blur { 1. / 165. } else { 0. };
+        let road_motion = if blur { drive.speed / (150. * ROAD_TILE) } else { 0. };
+        w.material_mut(asphalt).uv_motion = [0., road_motion];
         let x = drive.x;
         let manual = app.controls.manual.get();
         if manual && !was_manual && app.controls.camera.get() != 3 {
@@ -673,7 +1135,11 @@ fn animate(
         }
         was_manual = manual;
         let center = point(d, x, 0.);
-        let mode = app.controls.camera.get();
+        let mode = if garage || result { 2 } else { app.controls.camera.get() };
+        let current_view = (mode, view, garage, result, w.shutter > 0.);
+        if last_view.replace(current_view) != Some(current_view) {
+            w.reset_motion_history();
+        }
         // Keep wide view fixed. Shift both eye and aim into turns in chase views.
         let shift = if mode == 1 { 0. } else { drive.camera_shift };
         // Smooth optical zoom even while paused. Keep HUD and camera clearance fixed.
@@ -681,10 +1147,79 @@ fn animate(
         zoom += (target - zoom) * (1. - (-15. * dt.min(0.1)).exp());
         let base_fov: f32 = if mode == 3 { 66. } else { 57. };
         w.camera.fov_y_degrees = 2. * ((base_fov.to_radians() * 0.5).tan() / zoom).atan().to_degrees();
-        if mode == 3 {
+        if result {
+            let (width, height) = app.scene_size.get();
+            let aspect = width.max(1) as f32 / height.max(1) as f32;
+            let wide = aspect >= 1.2;
+            let u = age / drive::RESULT_SECONDS;
+            let angle = 0.34 + 0.84 * u * (1.6 - 0.6 * u);
+            // Orbit on infield side of car to stay clear of barriers.
+            let side = if x > 0. { -1. } else { 1. };
+            let rot = road_rotation(d, yaw);
+            let eye = center + rot * v(side * angle.sin() * 6.4, 0.78 + u * 0.66, -angle.cos() * 6.4);
+            let aim = center + rot * v(0., 0.72, -0.28);
+            let right = (aim - eye).cross(Vec3::Y).normalize();
+            let span = if wide { (0.79 / aspect).max(0.29) } else { (0.54 / aspect).max(0.55) };
+            w.camera.fov_y_degrees = 2. * span.atan().to_degrees();
+            w.camera.eye = eye;
+            w.camera.target = if wide { aim - right * if side > 0. { 1.62 } else { 1.92 } } else { aim + Vec3::Y * (1.7 * span) };
+        } else if garage {
+            let (sin, cos) = app.azimuth.get().sin_cos();
+            let (width, height) = app.scene_size.get();
+            let aspect = width.max(1) as f32 / height.max(1) as f32;
+            let short = aspect > 1.87 || height < 470;
+            let span = (0.49 / aspect.max(0.25)).max(if short { 0.32 } else { 0.282 });
+            w.camera.fov_y_degrees = 2. * span.atan().to_degrees();
+            w.camera.eye = center + road_rotation(d, yaw) * v(6.*sin, 1.52, -6.*cos);
+            w.camera.target = center + Vec3::Y * if short { 0.17 } else { 0.39 };
+        } else if (35..=37).contains(&view) {
+            let rot = road_rotation(d, yaw);
+            let offset = match view {
+                35 => v(3.8,1.56,-5.45),
+                36 => v(0.,0.88,-5.3),
+                _ => v(-4.8,1.12,-3.8),
+            };
+            w.camera.fov_y_degrees = 30.;
+            w.camera.eye = center + rot * offset;
+            w.camera.target = center + rot * v(0.,0.62,-0.20);
+        } else if view == 46 {
+            w.camera.eye = point(d, -4.5, 2.1);
+            w.camera.target = point(d + 6., -7.28, 1.75);
+        } else if view == 34 {
+            let (station, offset, yaw) = harbor::START_YACHT;
+            let bow = point(station, offset, -4.5);
+            let frame = Quat::from_rotation_y(heading(station) + yaw);
+            w.camera.eye = bow + frame * v(-32., 7., -19.);
+            w.camera.target = bow + Vec3::Y * 3.;
+        } else if (38..=40).contains(&view) {
+            let side = if view==39 { 1. } else { -1. };
+            w.camera.eye = point(d, side*4.85, 1.23);
+            w.camera.target = point(d+2.7, side*6.45, 0.47);
+        } else if view == 32 {
+            w.camera.eye = point(d, -4.8, 0.31);
+            w.camera.target = point(d + 3.8, -6., 0.07);
+        } else if view == 30 {
+            let rot = Quat::from_rotation_y(heading(d));
+            w.camera.eye = center + rot * v(124., 38., 130.);
+            w.camera.target = center - Vec3::Y * 4.;
+        } else if view == 23 {
+            let rot = road_rotation(d, yaw);
+            let rival = point(d, 3.2, 0.);
+            w.camera.eye = rival + rot * v(-1.45, 1.65, -3.4);
+            w.camera.target = rival + rot * v(-0.2, 0.48, -1.65);
+        } else if view == 18 {
+            // Raised inspection fixture for checking underside winding and seams.
+            let rot = road_rotation(d, yaw);
+            w.camera.eye = center + rot * v(0.75, 0.25, 3.95);
+            w.camera.target = center + rot * v(0., 2.84, 0.53);
+        } else if view == 8 {
+            let rot = road_rotation(d, yaw);
+            w.camera.eye = center + rot * v(2.05, 0.78, 1.65);
+            w.camera.target = center + rot * v(0.95, 0.67, 0.35);
+        } else if mode == 3 {
             // Windshield view follows driver heading, not track tangent.
             // Keep the horizon stable while suspension moves the hood.
-            let rot = Quat::from_rotation_y(drive.yaw);
+            let rot = road_rotation(d, yaw);
             w.camera.eye = center + rot * v(shift * 0.075, 1.23 - RIDE_DROP, -0.34);
             w.camera.target = w.camera.eye + rot * v(shift * 0.46, -0.84, -12.);
         } else {
@@ -693,7 +1228,7 @@ fn animate(
                 2 => (6.6, 2.48, 0.),
                 _ => (5.85, 1.94, 1.44 * (1. - (x / 5.2).powi(2))),
             };
-            let rot = Quat::from_rotation_y(if mode == 2 { drive.yaw } else { heading(d) });
+            let rot = road_rotation(d, if mode == 2 { yaw } else { heading(d) });
             let back = rot * v(side + shift, height, dist);
             // Pull camera inward near walls while keeping sight line behind player.
             let cross = Quat::from_rotation_y(heading(d)) * Vec3::X;
@@ -701,41 +1236,78 @@ fn animate(
             w.camera.eye = center + back + cross * (off.clamp(-6.25, 6.25) - off);
             w.camera.target = center + rot * v(shift * 1.25, 0.86, -3.1);
         }
-        drive.sparks.draw(
-            w,
-            &embers,
-            Quat::from_rotation_y(drive.yaw) * v(0., 0., -drive.speed),
-        );
+        drive.sparks.draw(w, &embers);
         w.node(sky).local = tr(w.camera.eye, Vec3::splat(820.));
-        let requested = if app.adaptive.get() { adaptive } else { Quality3D::Full };
-        if quality != requested {
+        let requested = preset.quality(adaptive, app.adaptive.get() && !garage);
+        if changed || quality != requested {
             quality = requested;
-            w.set_quality(quality);
-            #[cfg(target_os = "emscripten")]
-            if mobile {
-                unsafe extern "C" {
-                    fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
-                }
-                let script = if quality == Quality3D::Mobile {
-                    c"globalThis.coastCanvas?.(true);0"
-                } else {
-                    c"globalThis.coastCanvas?.(false);0"
-                };
-                // Schedule canvas resize after current draw returns.
-                unsafe { emscripten_run_script_int(script.as_ptr()); }
-            }
+            preset.configure(w, quality);
+            // Discard transition costs from resizing render targets and
+            // activating passes before sampling steady frame intervals.
+            settling_frames = if first_frame { 0 } else { 2 };
+        } else if settling_frames > 0 {
+            w.resolution.sample(0.); // discard timing history, keep preset scale
+            settling_frames -= 1;
         }
-        w.shadow = (!app.shadow_off.get()).then_some(ShadowMap3D {
-            resolution: quality.shadow_size(),
+        preset.limit_downstep(w, quality);
+        // Past both portal sight lines, tunnel lighting comes from baked
+        // lamps. Keep tire contacts, but skip outdoor sun casters with reduced effects.
+        let deep_inside = (tunnel::ENTRY + 105. ..tunnel::EXIT - 105.).contains(&d);
+        let sheltered = reduced_fx && deep_inside;
+        // Wear alpha is zero here. Skip both road SSR and planar car capture
+        // while neither portal can be seen. Keep weather and paint unchanged.
+        w.material_mut(asphalt).screen_reflection =
+            if reflections & 2 != 0 && !deep_inside { 0.90 * water } else { 0. };
+        // Preserve long shadows and full approach distance across presets.
+        w.shadow = (!app.shadow_off.get() && !sheltered).then_some(ShadowMap3D {
+            resolution: if reduced_fx { 512 } else { quality.shadow_size() },
             span: 105.,
             center: point(d + 26., 0., 0.),
             bias: 0.00015,
             normal_bias: 0.033,
         });
+        {
+            let forward = Quat::from_rotation_y(heading(d)) * Vec3::NEG_Z;
+            let eye_station = d + (w.camera.eye - center).dot(forward);
+            let shafts = app.shafts.get() && quality != Quality3D::Mobile && w.shadow.is_some();
+            let volume = fog > 0. && !reduced_fx && !app.analytic_fog
+                && cfg!(any(target_os = "emscripten", target_os = "windows"));
+            w.atmosphere = blend.mist(eye_station, shafts, air, volume);
+            w.volumetric_fog = if volume {
+                Weather::Fog.atmosphere(eye_station, false, air).map(|m| {
+                    let mut v = weather::volume(eye_station, m, quality == Quality3D::Mobile);
+                    v.strength *= fog;
+                    v
+                })
+            } else { None };
+            if snow_amount > 0. {
+                snow.get_or_insert_with(|| weather::Snow::new(w)).update(w, eye_station, t, snow_amount);
+            } else if let Some(layer) = &snow {
+                w.node(layer.node).visible = false;
+            }
+            // Keep one lazy rain mesh set per density so slider changes reuse GPU resources.
+            let density = if !mobile || !reduced_fx { 2 } else if lightweight { 0 } else { 1 };
+            for (i, layer) in rain.iter_mut().enumerate() {
+                if rainfall > 0. && i == density {
+                    let drops = [320, 500, if mobile { 800 } else { 1560 }][i];
+                    let layer = layer.get_or_insert_with(|| weather::Rain::new(w, mobile, drops));
+                    let velocity = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * drive.speed;
+                    layer.update(w, eye_station, t, velocity, air, rainfall);
+                } else if let Some(layer) = layer {
+                    layer.hide(w);
+                }
+            }
+            w.post_processing = if app.skip_finish || reduced_fx {
+                None
+            } else {
+                Some(weather::finish(air, app.depth_focus))
+            };
+        }
         if bench {
             w.resolution.target_ms = None;
             w.resolution.scale = if quality == Quality3D::Mobile { 0.6 } else { 1. };
         }
+        let mut roads = [(0., 0., 0.); GRID];
         let mut poses = [(Vec3::ZERO, Vec3::ZERO); GRID];
         for (
             i,
@@ -746,19 +1318,27 @@ fn animate(
                 roof,
                 rear,
                 exhaust,
+                exposed,
                 wing,
+                ..
             },
         ) in cars.iter().enumerate()
         {
             // Exterior canopy intersects deck at windshield base.
             w.node(*roof).visible = i != 0 || mode != 3;
             let (z, lane, yaw, speed) = if i == 0 {
-                (d, x, drive.yaw, drive.speed)
+                (d, x, yaw, drive.speed)
             } else {
                 let r = drive.traffic[i];
-                let z = r.s.rem_euclid(LAP as f64) as f32;
+                let z = (r.s + drive::finish_travel(elapsed, r.speed) as f64).rem_euclid(LAP as f64) as f32;
                 (z, r.x, heading(z) - r.vx.atan2(r.speed.max(5.)), r.speed)
             };
+            let [rain, frost] = deposits[i].step(weather, z, speed, if view == 0 { pace } else { 30. });
+            for part in exposed {
+                let data = &mut w.node(*part).data;
+                data.x = (data.x * 2.).floor() * 0.5 + 0.25 * rain;
+                data.y = (data.y * 2.).floor() * 0.5 + 0.25 * frost;
+            }
             // Brake pedal drives player LEDs immediately. For AI, ignore small
             // cruise variations and bridge brief gaps in deceleration.
             let previous = last_speed[i].replace(speed).unwrap_or(speed);
@@ -774,17 +1354,19 @@ fn animate(
             let braking = braking_time[i] > 0.;
             // Running strip already saturates red. Lift warm core and glow under braking.
             w.node(*rear).tint = if braking {
-                Vec4::new(1., 0.98, 0.76, 1.)
+                Vec4::new(2.05, 1.10, 0.78, 1.)
             } else {
-                tint(0xffc4ae)
+                Vec4::new(1., 0.56, 0.45, 1.)
             };
-            for halo in halos[i] {
-                w.node(halo).tint = if braking {
-                    Vec4::new(2.6, 1.8, 1.2, 1.)
-                } else {
-                    Vec4::new(1., 1., 1., 0.66)
-                };
+            let here = point(z, lane, 0.);
+            let distance = here.distance(w.camera.eye);
+            let visibility = weather::transmission(w.atmosphere, w.camera.eye, here);
+            let mut glow = lamps::rear_tint(distance, braking, air >= 5, matches!(weather, Weather::Rain | Weather::Fog));
+            if weather == Weather::Fog && w.volumetric_fog.is_none() {
+                // Luminous cores outlast the body, but disappear into dense fog.
+                glow.w *= (1. + 1.9 * (1. - visibility)) * visibility.sqrt();
             }
+            for halo in halos[i] { w.node(halo).tint = glow; }
             // Integrate firing vibration continuously across shifts, independent of road position.
             let (_, revs) = drive::rev_band((speed * 3.6).round() as u32);
             let hz = 11. + revs * 11. + noise(i as i32 + 52) * 1.7;
@@ -808,33 +1390,45 @@ fn animate(
                 data.z = flex;
                 data.w = twist;
             }
-            let here = point(z, lane, 0.);
-            poses[i] = (here, Quat::from_rotation_y(yaw) * Vec3::NEG_Z);
+            let rotation = road_rotation(z, yaw);
+            poses[i] = (here, rotation * Vec3::NEG_Z);
+            roads[i] = (z, lane, speed);
             // Use road pose before suspension and engine motion.
             let opacity = tunnel::enclosure(z);
-            w.node(shafts[i]).tint.w = opacity;
-            let shadows = w.shadow.is_some();
+            let beam = if air >= 5 { 1. } else { opacity };
+            w.node(shafts[i]).tint.w = if fog > 0. {
+                let mist = w.volumetric_fog.map(|f| f.strength).or_else(|| w.atmosphere.map(|m| m.strength * fog)).unwrap_or(0.);
+                (beam + mist * if air >= 5 { 0.95 } else { 0.55 }) * visibility
+            } else { beam };
+            let shadows = sheltered || w.shadow.is_some();
             let contact = w.node(contacts[i]);
-            contact.visible = shadows && (cfg!(feature = "coast-tuned") || opacity > 0.);
+            // Contact darkens only transmitted pavement light. Attenuate
+            // more in display space to leave scattered skylight untouched.
+            let contrast = visibility * visibility;
+            contact.visible = shadows && contrast > 0.003;
             if contact.visible {
-                // Outdoor map handles car shadow, short tire occlusion remains at ground.
+                // Chassis blocks skylight even on matte roads and snow.
+                // Keep this independent of screen reflections and sun direction.
+                let outdoor = 0.48 - 0.02 * water + 0.24 * snow_amount;
+                let body = outdoor + (1. - outdoor) * opacity;
                 contact.tint = if cfg!(feature = "coast-tuned") {
-                    Vec4::new(opacity, 1., 1., 0.86 + 0.14 * opacity)
+                    Vec4::new(body, 1., 1., (0.86 + 0.14 * opacity) * contrast)
                 } else {
-                    Vec4::new(1., 1., 1., opacity)
+                    Vec4::new(1., 1., 1., body * contrast)
                 };
                 contact.local = Mat4::from_scale_rotation_translation(
-                    v(3.2, 5.6, 1.),
-                    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-FRAC_PI_2),
+                    v(3.2, 6.6, 1.),
+                    rotation * Quat::from_rotation_x(-FRAC_PI_2),
                     here + Vec3::Y * 0.012,
                 );
             }
+            let rolling = if i == 0 && !finished { drive.brakes.rolling() } else { 1. };
             let (previous, phase) = &mut travel[i];
             if let Some(last) = previous.replace(here) {
                 let delta = here - last;
                 let ds = delta.length();
                 if ds < 10. {
-                    *phase = (*phase - ds / 0.367) % std::f32::consts::TAU;
+                    *phase = (*phase - ds * rolling / 0.367) % std::f32::consts::TAU;
                 }
             }
             // Isolate hubs from engine tremor as well as suspension travel.
@@ -846,7 +1440,7 @@ fn animate(
             let mounts = body.inverse();
             let spin = Quat::from_rotation_x(*phase);
             let mut wheel = |axis, x, z, rotation| {
-                w.node(axis).data.x = speed / 0.367 * w.shutter;
+                w.node(axis).data.x = speed * rolling / 0.367 * w.shutter;
                 w.node(axis).local = mounts
                     * Mat4::from_rotation_translation(rotation, v(x, 0.359, z));
             };
@@ -861,13 +1455,13 @@ fn animate(
                 wheel(axles[0], 0., -1.32, spin);
             }
             w.node(*id).local = Mat4::from_rotation_translation(
-                Quat::from_rotation_y(yaw),
-                here - Vec3::Y * RIDE_DROP,
+                rotation,
+                here + Vec3::Y * if view == 18 && i == 0 { 2.4 } else { -RIDE_DROP },
             ) * body;
             if i == 0 {
                 let pipes = w.node(*id).local * w.node(*exhaust).local;
                 afterfire.draw(w, &embers, pipes, speed, mode == 3);
-                if mode == 3 {
+                if reduced_fx || mode == 3 {
                     w.heat_haze = [None; 2];
                     continue;
                 }
@@ -884,20 +1478,66 @@ fn animate(
                 });
             }
         }
+        spray.update(w, weather, t, &poses, &roads, quality == Quality3D::Mobile);
         if let Some(sound) = &app.sound {
-            let silent = app.pause.get() || app.muted.get();
-            sound.traffic.update(&drive, &poses, silent);
+            sound.traffic.update(drive, &poses, silent);
             let (ear, forward) = poses[0];
             let mut delta = gulls[0] - ear;
-            if gulls[1].distance_squared(ear) < delta.length_squared() {
-                delta = gulls[1] - ear;
+            for caller in &gulls[1..] {
+                if caller.distance_squared(ear) < delta.length_squared() { delta = *caller - ear; }
             }
             sound.gulls.set_position([delta.dot(forward.cross(Vec3::Y)), delta.y - 1.2, delta.dot(forward)]);
             // Spatializer handles normal distance falloff. Fade only at outer edge.
             let proximity = ((155. - delta.length()) / 40.).clamp(0., 1.);
-            sound.gulls.set_volume(if silent { 0. } else { proximity });
+            sound.gulls.set_volume(if silent { 0. } else { proximity * harbor::gull_gain(air, weather) });
+            // WebGL target allocation can delay the browser's regular audio timer.
+            let resizing = previous_scale.replace(w.resolution.scale) != Some(w.resolution.scale);
+            let reserve = mobile && (resizing || changed);
+            sound.audio.prepare_frame(if reserve { 400 } else { 0 });
+            // Match DrawnUI web-long-buffer queue plus final 78 ms valve sample.
+            audio_queue = if cfg!(target_os = "emscripten") {
+                if reserve { 0.406 } else { (audio_queue - dt).max(0.150) }
+            } else { 0. };
+            abs_tail = if silent || drive.grip >= 1. || drive.speed < 3.5 || app.controls.abs_off.get() {
+                0.
+            } else if drive.contacts.abs_pulse > 0. {
+                audio_queue + 0.078
+            } else { (abs_tail - dt).max(0.) };
+            app.controls.abs_tail.set(abs_tail > 0.);
         }
-        tunnel::headlights(w, &poses, &shafts);
+        // Only waterfront sector shares Y=0. SSR follows actual depth on grades.
+        if let Some(plane) = w.planar_reflection_mut() {
+            plane.clear();
+            if altitude(d) == 0. {
+                plane.include(cars[0].id);
+                let mut nearby = [(0f32, 0usize); GRID - 1];
+                let mut count = 0;
+                for i in 1..GRID {
+                    let distance = poses[i].0.distance_squared(poses[0].0);
+                    if distance <= 36. * 36. && poses[i].0.y == 0. {
+                        nearby[count] = (distance, i);
+                        count += 1;
+                    }
+                }
+                let limit = app.planar_rivals.unwrap_or(GRID - 1);
+                if count > limit {
+                    nearby[..count].sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+                }
+                for &(_, i) in &nearby[..count.min(limit)] {
+                    plane.include(cars[i].id);
+                }
+            }
+        }
+        if let Some(probe) = w.reflection_probe_mut() {
+            probe.center = poses[0].0 + Vec3::Y * 0.85;
+        }
+        lamps.update(w, air >= 5, reduced_fx, weather == Weather::Fog && w.volumetric_fog.is_none(), &poses, &braking_time);
+        let beam_budget = match (mobile, preset) {
+            (true, Graphics::Low) => 2,
+            (true, Graphics::Medium) => 4,
+            _ => GRID,
+        };
+        tunnel::headlights(w, &poses, &shafts, beam_budget);
         if frame == 35
             && let Some(p) = path.as_ref()
         {
@@ -946,11 +1586,55 @@ fn animate(
             }
         }
         frame % 3 == 0
-    })
+    };
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        let enabled = unsafe {
+            emscripten_run_script_int(c"globalThis.coastWarmup ? (globalThis.coastWarmup(0,0,false,false),1) : 0".as_ptr()) != 0
+        };
+        if enabled {
+            // Configure weather, shadow, reflection and finish passes before enumeration.
+            let mut step = step;
+            step(&mut w, 0.);
+            w.warm_up_shaders();
+            let mut last = None;
+            let mut done = false;
+            return SkiaWorld3D::animated_observed(w, move |w, dt| {
+                if !done {
+                    match w.shader_warmup() {
+                        Some(Ok(status)) => {
+                            if last != Some(status) {
+                                let js = std::ffi::CString::new(format!(
+                                    "globalThis.coastWarmup({},{},{},{});0",
+                                    status.ready, status.total, status.parallel, status.complete
+                                )).unwrap();
+                                unsafe { emscripten_run_script_int(js.as_ptr()); }
+                                last = Some(status);
+                            }
+                            if !status.complete { return false; }
+                        }
+                        other => {
+                            eprintln!("Coast shader warm-up stopped: {other:?}");
+                            w.cancel_shader_warmup();
+                            unsafe { emscripten_run_script_int(c"globalThis.coastWarmup(0,0,false,true);0".as_ptr()); }
+                        }
+                    }
+                    done = true;
+                }
+                step(w, dt)
+            });
+        }
+    }
+    SkiaWorld3D::animated_observed(w, step)
 }
 // One finger holds steering until lift or a deliberate reversal. Track
 // displacement from the latest extreme, not from the initial press.
 struct RoadInput {
+    garage: Rc<Cell<bool>>,
+    azimuth: Rc<Cell<f32>>,
     zoom: Rc<Cell<f32>>,
     controls: drive::Controls,
     anchor: f32,
@@ -980,6 +1664,14 @@ impl RoadInput {
 impl drawnui::Control for RoadInput {
     fn on_gesture(&mut self, cx: &mut drawnui::GestureCx, g: &drawnui::Gesture) -> drawnui::Handled {
         use drawnui::{GestureKind, Handled};
+        if self.garage.get() {
+            match g.kind {
+                GestureKind::Down => self.anchor = self.azimuth.get(),
+                GestureKind::Panning => self.azimuth.set(self.anchor + g.total.x * 0.011 / cx.base().scale.max(0.1)),
+                _ => {}
+            }
+            return Handled::Yes;
+        }
         let step = match g.kind {
             GestureKind::Wheel if !g.wheel_horizontal => g.wheel * 0.095,
             GestureKind::Down if g.is_primary() => {
@@ -1115,25 +1807,47 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             .observe(move |me, _: &App| me.set_text(if watch.get() { on } else { off }))
             .on_tapped(move |_, _: &mut App, _| state.set(!state.get()))
     };
-    let button_width = if compact { 108 } else { 128 };
+    let digit = |place: usize| {
+        SkiaButton::new("-").width_request(38).height_request(40).corner_radius(11)
+            .accessibility_label(if place == 10 { "Tens" } else { "Ones" })
+            .text_color(ink).background_color(row).font_size(19).padding(0)
+            .observe(move |me, a: &App| {
+                let mark = a.race_mark.get();
+                me.set_text(if mark == 0 { "-".to_string() } else { ((mark-1)/place%10).to_string() });
+            })
+            .on_tapped(move |_, a: &mut App, _| a.edit_digit(place))
+    };
+    let swatch = |i: usize| {
+        let (name, rgb) = PAINTS[i];
+        SkiaButton::new("").width_request(38).height_request(38).padding(0).corner_radius(19)
+            .accessibility_label(name).font_size(19)
+            .background_color(Color::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+            .text_color(if i == 1 || i == 2 { Color::BLACK } else { Color::WHITE })
+            .observe(move |me, a: &App| me.set_text(if a.color.get() == i { "•" } else { "" }))
+            .on_tapped(move |_, a: &mut App, _| a.choose_color(i))
+    };
+    let button_width = if compact { 86 } else { 116 };
     let gear = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#dbe8f7" stroke-opacity="0.847" stroke-width="1.8" stroke-linejoin="round">
         <path d="M10 2h4l.6 2.5 2 .9 2.2-1.3 2.7 3-1.4 2.2.7 2 2.2.6-.4 4-2.5.3-1.1 1.7.8 2.2-3.4 2-1.7-1.9-2 .2-1.1 2.1-3.8-1 .1-2.5-1.6-1.3-2.4.5-1.7-3.6 2.1-1.4v-2.1L2 9.5l1.8-3.6 2.4.6 1.7-1.3z"/>
         <circle cx="12" cy="12" r="3.4"/></svg>"##;
     SkiaLayout::new().fill().children((
         scene(a.clone()).fill(),
         Build::new(RoadInput {
+            garage: a.garage.clone(), azimuth: a.azimuth.clone(),
             zoom: a.zoom.clone(), controls: a.controls.clone(), anchor: 0., pinch: false,
         }).fill(),
+        Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true)
+            .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get())),
         SkiaLayout::new()
             .fill()
-            .observe(|me, a: &App| me.set_is_visible(!a.hidden))
+            .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get() && a.controls.finish_ms.get() == 0))
             .children((
-                Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true),
                 SkiaLabelFps::new()
                     .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::End)
                     .margin((0., 0., 16., 14.)).padding((8, 4, 8, 4)).font_size(12)
                     .observe(move |me, a: &App| {
-                        let narrow = compact && a.canvas_width < 390.;
+                        let narrow = a.canvas_width < 490.;
+                        me.set_is_visible(!a.settings || (a.canvas_height >= 470. && !narrow));
                         me.set_vertical_options(if narrow { LayoutOptions::Start } else { LayoutOptions::End });
                         me.set_margin((0., if narrow { 62. } else { 0. }, 16., 14.));
                     })
@@ -1141,33 +1855,51 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .background_color(Color::from_argb(125, 9, 22, 36)).input_transparent(true),
                 SkiaLayout::row()
                     .horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
-                    .margin((0., 0., 0., 16.)).spacing(8)
+                    .margin((0., 0., 0., 16.)).spacing(6)
                     .observe(move |me, a: &App| {
                         // Shift buttons clear of fixed pedals and FPS on narrow phones.
-                        let narrow = compact && a.canvas_width < 390.;
-                        me.set_horizontal_options(if narrow { LayoutOptions::Start } else { LayoutOptions::Center });
-                        me.set_margin((if narrow { 84. } else { 0. }, 0., 0., 16.));
+                        let narrow = a.canvas_width < 490.;
+                        me.set_horizontal_options(if narrow && compact { LayoutOptions::Start } else { LayoutOptions::Center });
+                        me.set_spacing(if compact && a.canvas_width < 374. { 3. } else { 6. });
+                        me.set_margin((if narrow && compact { 84. } else { 0. }, 0., 0., 16.));
                     })
                     .children((
                         SkiaButton::new("Autopilot on")
-                            .width_request(button_width).height_request(38)
-                            .corner_radius(19).font_size(13).text_color(hud_text).background_color(dial)
-                            .observe(|me, a: &App| {
-                                me.set_text(if a.controls.manual.get() { "Autopilot off" } else { "Autopilot on" })
+                            .width_request(button_width).height_request(38).padding((2, 4))
+                            .corner_radius(19).font_size(if compact { 12 } else { 13 }).text_color(hud_text).background_color(dial)
+                            .observe(move |me, a: &App| {
+                                let short = compact && a.canvas_width < 374.;
+                                me.set_width_request(if short { 57. } else { button_width as f32 });
+                                let labels = if short { ["Auto on", "Auto off"] } else { ["Autopilot on", "Autopilot off"] };
+                                me.set_text(labels[a.controls.manual.get() as usize])
                             })
                             .on_tapped(|_, a: &mut App, _| {
                                 a.controls.clear();
                                 a.controls.manual.set(!a.controls.manual.get());
                             }),
                         SkiaButton::new("Camera")
-                            .width_request(button_width).height_request(38)
-                            .corner_radius(19).font_size(13).text_color(hud_text).background_color(dial)
+                            .width_request(if compact { 68 } else { 100 }).height_request(38).padding((2, 4))
+                            .corner_radius(19).font_size(if compact { 12 } else { 13 }).text_color(hud_text).background_color(dial)
                             .observe(move |me, a: &App| {
-                                me.set_text(
-                                    ["Camera A", "Camera B", "Camera C", "Camera D"][a.controls.camera.get() as usize],
-                                )
+                                let short = compact && a.canvas_width < 374.;
+                                me.set_width_request(if short { 48. } else if compact { 68. } else { 100. });
+                                let labels = if short { ["Cam A", "Cam B", "Cam C", "Cam D"] }
+                                    else { ["Camera A", "Camera B", "Camera C", "Camera D"] };
+                                me.set_text(labels[a.controls.camera.get() as usize])
                             })
                             .on_tapped(|_, a: &mut App, _| a.controls.cycle_view()),
+                        SkiaButton::new("Weather")
+                            .width_request(if compact { 48 } else { 86 }).height_request(38).padding((2, 4))
+                            .corner_radius(19).font_size(if compact { 12 } else { 13 })
+                            .text_color(hud_text).background_color(dial)
+                            .observe(|me, a: &App| me.set_text(a.weather.get().label()))
+                            .on_tapped(|_, a: &mut App, _| a.select_weather(a.weather.get().next())),
+                        SkiaButton::new("Time")
+                            .width_request(if compact { 68 } else { 94 }).height_request(38).padding((2, 4))
+                            .corner_radius(19).font_size(if compact { 12 } else { 13 })
+                            .text_color(hud_text).background_color(dial)
+                            .observe(|me, a: &App| me.set_text(a.time_of_day.get().label()))
+                            .on_tapped(|_, a: &mut App, _| a.cycle_time()),
                     )),
                 SkiaShape::new().fill().background_color(Color::from_argb(48, 3, 9, 16))
                     .observe(|me, a: &App| me.set_is_visible(a.settings))
@@ -1177,8 +1909,14 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .width_request(226).margin((0., 62., 16., 0.)).padding(14)
                     .corner_radius(17).stroke_width(1.).stroke_color(Color::from_argb(76, 179, 208, 234))
                     .background_color(Color::from_argb(246, 12, 25, 40))
-                    .observe(|me, a: &App| me.set_is_visible(a.settings))
-                    .children(SkiaLayout::column().spacing(6).children((
+                    .observe(|me, a: &App| {
+                        me.set_is_visible(a.settings);
+                        me.set_margin(if a.canvas_height < 299. { (0., 6., 66., 0.) }
+                                      else { (0., 62., 16., 0.) });
+                    })
+                    .children(SkiaLayout::column().spacing(6)
+                        .observe(|me, a: &App| me.set_spacing(if a.canvas_height < 239. { 3. } else { 6. }))
+                        .children((
                         SkiaButton::new("Fullscreen")
                             .corner_radius(9).font_size(13).height_request(36).width_request(198)
                             .background_color(row).text_color(ink)
@@ -1190,13 +1928,37 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                         SkiaLabel::new(screen.help().unwrap_or_default())
                             .width_request(198).font_size(11).text_color(ink)
                             .observe(move |me, _: &App| me.set_is_visible(screen.help().is_some())),
-                        toggle(a.pause.clone(), "Pause", "Resume"),
-                        toggle(a.muted.clone(), "Audio on", "Audio off"),
-                        toggle(a.shadow_off.clone(), "Shadows on", "Shadows off"),
-                        toggle(a.adaptive.clone(), "Full resolution", "Adaptive resolution"),
-                        toggle(a.sharp.clone(), "Motion blur on", "Motion blur off"),
+                        SkiaLayout::row().spacing(6).children((
+                            toggle(a.pause.clone(), "Pause", "Resume").width_request(96),
+                            toggle(a.controls.abs_off.clone(), "ABS on", "ABS off").width_request(96),
+                        )),
+                        SkiaLayout::row().spacing(6).children((
+                            toggle(a.muted.clone(), "Audio on", "Audio off").width_request(96),
+                            SkiaButton::new("Race 3 laps").width_request(96).height_request(36)
+                                .padding((2,4)).corner_radius(9).font_size(13)
+                                .background_color(Color::from_rgb(255,204,66)).text_color(row)
+                                .on_tapped(|_,a: &mut App,_| {
+                                    a.settings = false;
+                                    a.controls.race(&a.pause);
+                                }),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50).children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(3).step(1).end(a.graphics.get() as usize as f32)
+                                .accessibility_label("Graphics quality")
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let level = Graphics::level(value.round() as usize);
+                                    if a.graphics.replace(level) != level { level.save(); }
+                                }),
+                            Build::new(graphics::GraphicsDial(a.graphics.clone())).fill().input_transparent(true),
+                        )),
                         SkiaLabel::new("Build 4")
                             .observe(move |me, a: &App| {
+                                me.set_is_visible(a.canvas_height >= 239.);
                                 let size = a.scene_size.get();
                                 if size != last_size && size.0 > 0 {
                                     last_size = size;
@@ -1218,6 +1980,35 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .children(SkiaSvg::from_string(gear).width_request(23).height_request(23)
                         .center().input_transparent(true)),
             )),
+        SkiaLayout::row().horizontal_options(LayoutOptions::Start).vertical_options(LayoutOptions::Start)
+            .margin((12.,13.,0.,0.)).spacing(4)
+            .observe(|me,a: &App| me.set_is_visible(a.garage.get()))
+            .children((
+                digit(10), digit(1),
+                SkiaButton::new("Clear").width_request(65).height_request(40).corner_radius(11)
+                    .padding(0).text_color(ink).background_color(dial).font_size(13)
+                    .on_tapped(|_,a: &mut App,_| a.edit_digit(0)),
+            )),
+        SkiaButton::new("Garage")
+            .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::Start)
+            .width_request(84).height_request(40).margin((0.,13.,66.,0.)).corner_radius(20)
+            .background_color(dial).text_color(ink).font_size(14)
+            .observe(|me, a: &App| {
+                me.set_is_visible(!a.hidden && !a.settings && a.controls.finish_ms.get() == 0);
+                me.set_text(if a.garage.get() { "Back" } else { "Garage" });
+            })
+            .on_tapped(|_, a: &mut App, _| a.toggle_garage()),
+        SkiaShape::new().horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
+            .width_request(288).margin((0.,0.,0.,12.)).padding(10).corner_radius(23).background_color(row)
+            .observe(|me, a: &App| me.set_is_visible(a.garage.get()))
+            .children(SkiaLayout::column().spacing(7).children((
+                SkiaLabel::new("Paint").font_size(13).text_color(ink)
+                    .horizontal_options(LayoutOptions::Center)
+                    .observe(|me,a: &App| me.set_text(format!("Shaka  ·  {}  ·  Drag to rotate", PAINTS[a.color.get()].0))),
+                SkiaLayout::row().spacing(8).children((
+                    swatch(0), swatch(1), swatch(2), swatch(3), swatch(4), swatch(5),
+                )),
+            ))),
         std::env::var_os("COAST_CAPTURE")
             .map(|p| {
                 Build::new(Capture(Cell::new(0), p.into()))
@@ -1230,9 +2021,95 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
     ))
 }
 fn ui() -> Ui<App> {
+    #[cfg(target_os = "emscripten")]
+    let (legacy, view, reflections, air, woodland) = {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        unsafe {
+            (emscripten_run_script_int(c"new URLSearchParams(location.search).get('paint')==='legacy'?1:0".as_ptr()) != 0,
+             emscripten_run_script_int(c"Number(new URLSearchParams(location.search).get('paintTest'))".as_ptr()).clamp(0, 60) as u8,
+             emscripten_run_script_int(c"((p)=>(p.get('probe')==='1'?1:0)+(p.get('ssr')==='1'?2:0)+(p.get('planar')==='0'?0:4))(new URLSearchParams(location.search))".as_ptr()) as u8,
+             emscripten_run_script_int(c"Number(new URLSearchParams(location.search).get('atmosphere')??3)".as_ptr()).clamp(0, 3) as u8,
+             emscripten_run_script_int(c"new URLSearchParams(location.search).get('forest')==='0'?0:1".as_ptr()) != 0)
+        }
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    let (legacy, view, reflections, air, woodland) = (std::env::var_os("COAST_LEGACY_PAINT").is_some(),
+        std::env::var("COAST_PAINT_TEST").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(25),
+        std::env::var_os("COAST_PROBE").is_some() as u8 | (((std::env::var("COAST_SSR").as_deref() == Ok("1")) as u8) << 1)
+            | (((std::env::var("COAST_PLANAR").as_deref() != Ok("0")) as u8) << 2),
+        std::env::var("COAST_ATMOSPHERE").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3),
+        std::env::var("COAST_FOREST").as_deref() != Ok("0"));
     let app = App {
-        sound: if cfg!(test) { None } else { sound::Sound::open().map(Rc::new) },
+        air: if matches!(air, 1 | 2) { 3 } else { air },
+        time_of_day: Rc::new(Cell::new(if matches!(air, 1 | 2) { TimeOfDay::Sunrise } else { TimeOfDay::Midday })),
+        weather: Rc::new(Cell::new(if reflections & 2 != 0 { Weather::Wet } else { Weather::Dry })),
+        woodland,
+        shafts: Rc::new(Cell::new(air >= 2)),
+        reflections: Rc::new(Cell::new(reflections)),
+        planar_divisor: 2,
+        planar_rivals: None,
+        depth_focus: true,
+        graphics: Rc::new(Cell::new(Graphics::load())),
+        legacy_paint: Rc::new(Cell::new(legacy)),
+        paint_view: Rc::new(Cell::new(view)),
+        hidden: view != 0 && view < 58,
+        sharp: Rc::new(Cell::new(view != 0 && view != 24)),
+        sound: if cfg!(test) || view != 0 { None } else { sound::Sound::open().map(Rc::new) },
         ..App::default()
+    };
+    #[cfg(target_os = "emscripten")]
+    let app = {
+        let mut app = app;
+        unsafe {
+            unsafe extern "C" { fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32; }
+            app.hold_grid = view == 0 && emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('grid')==='1'?1:0".as_ptr()
+            ) != 0;
+            app.skip_finish = emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('post')==='0'?1:0".as_ptr()
+            ) != 0;
+            app.depth_focus = emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('dof')==='0'?0:1".as_ptr()
+            ) != 0;
+            app.analytic_fog = emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('volume')==='0'?1:0".as_ptr()
+            ) != 0;
+            app.skip_object_motion = emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('motion')==='0'?1:0".as_ptr()
+            ) != 0;
+            app.planar_divisor = emscripten_run_script_int(
+                c"Number(new URLSearchParams(location.search).get('planarDivisor')??(globalThis.coastMobile?3:2))".as_ptr()
+            ).clamp(1,4) as u32;
+            if view != 0 {
+                app.controls.camera.set(emscripten_run_script_int(
+                    c"Number(new URLSearchParams(location.search).get('camera')??0)".as_ptr()
+                ).clamp(0, 3) as u8);
+                let limit = emscripten_run_script_int(
+                    c"Number(new URLSearchParams(location.search).get('planarRivals')??-1)".as_ptr()
+                );
+                app.planar_rivals = usize::try_from(limit).ok();
+            }
+            let index = emscripten_run_script_int(
+                c"globalThis.coastWeather ?? -1".as_ptr());
+            if let Some(&preset) = [Weather::Dry, Weather::Wet, Weather::Rain, Weather::Snow, Weather::Fog].get(index as usize) {
+                app.apply_weather(preset);
+            } else if matches!(index, 5 | 6) {
+                app.apply_weather(Weather::Dry);
+                app.time_of_day.set(if index == 5 { TimeOfDay::Sunrise } else { TimeOfDay::Sundown });
+            }
+            if view == 0 {
+                let mark = emscripten_run_script_int(c"globalThis.coastMark ?? 0".as_ptr());
+                if (0..=100).contains(&mark) { app.race_mark.set(mark as usize); }
+            }
+            let index = emscripten_run_script_int(
+                c"globalThis.coastTime ?? -1".as_ptr());
+            if let Some(&time) = TimeOfDay::ALL.get(index as usize) {
+                app.time_of_day.set(time);
+            }
+        }
+        app
     };
     with_pedals(Ui::new(app, build), mobile_profile() || cfg!(target_os = "android"))
 }
@@ -1252,7 +2129,7 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
                         c.pedals.set(c.pedals.get() & !(4 << i));
                     }
                 }
-                if a.settings || a.hidden { return false; }
+                if a.garage.get() || a.settings || a.hidden || c.finish_ms.get() != 0 { return false; }
                 let [left, top, width, height] = c.pedal_bounds.get().unwrap();
                 if x < left || x >= left + width { return false; }
                 for (i, owner) in owners.iter_mut().enumerate() {
@@ -1276,7 +2153,10 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
             false
         })
     } else { ui };
-    ui.on_canvas_resized(|a, size, _| a.canvas_width = size.width)
+    ui.on_canvas_resized(|a, size, _| {
+        a.canvas_width = size.width;
+        a.canvas_height = size.height;
+    })
         .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
         .on_visibility_changed(|a, visible, _| {
             if let Some(sound) = &a.sound {
@@ -1289,6 +2169,54 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
             }
         })
         .on_key_down(|a, e, cx| {
+            if a.controls.finish_ms.get() != 0 && e.key != "KeyR" { return false; }
+            if !a.hidden && !e.modifiers().ctrl && !e.modifiers().meta && !e.repeat
+                && (e.key == "KeyG" || (a.garage.get() && e.key == "Escape")) {
+                a.toggle_garage();
+                return true;
+            }
+            if a.garage.get() {
+                match e.key {
+                    "ArrowLeft" => a.azimuth.set(a.azimuth.get() - 0.12),
+                    "ArrowRight" => a.azimuth.set(a.azimuth.get() + 0.12),
+                    _ => return false,
+                }
+                return true;
+            }
+            if !e.modifiers().ctrl && !e.modifiers().meta && !e.repeat {
+                if e.key == "KeyN" {
+                    a.reflections.set(a.reflections.get() ^ 4);
+                    return true;
+                }
+                if e.key == "KeyB" || e.key == "KeyJ" {
+                    if e.key == "KeyB" {
+                        a.reflections.set(a.reflections.get() ^ 1);
+                    } else {
+                        a.select_weather(if a.reflections.get() & 2 == 0 { Weather::Wet } else { Weather::Dry });
+                    }
+                    return true;
+                }
+                if e.key == "KeyH" && a.air != 0 {
+                    a.shafts.set(!a.shafts.get());
+                    return true;
+                }
+                if e.key == "KeyL" {
+                    a.legacy_paint.set(!a.legacy_paint.get());
+                    return true;
+                }
+                if a.paint_view.get() != 0 {
+                    if let Some(n) = e.key.strip_prefix("Digit").and_then(|s| s.parse::<u8>().ok())
+                        && (1..=9).contains(&n)
+                    {
+                        a.paint_view.set(n);
+                    } else if e.key == "BracketRight" {
+                        a.paint_view.set(a.paint_view.get() % 17 + 1);
+                    } else if e.key == "BracketLeft" {
+                        a.paint_view.set((a.paint_view.get() + 15) % 17 + 1);
+                    }
+                    return true;
+                }
+            }
             if e.key == "Escape" && a.settings {
                 a.settings = false;
                 return true;
@@ -1320,6 +2248,18 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
 }
 pub fn run() {
     drawnui::run_sized("Coast / DrawnUI World3D", 1152., 648., || Box::new(ui()));
+}
+
+#[cfg(test)]
+#[test]
+fn paint_switch_keeps_only_one_coat() {
+    let mut m = Material3D { shading: Shading::MetallicRoughness, ..Default::default() };
+    for legacy in [false, true, false] {
+        paint_finish(&mut m, legacy);
+        assert_eq!(m.clearcoat, if legacy { [0., 0.] } else { [0.85, 0.12] });
+        assert_eq!(m.reflectivity, if legacy { 0.82 } else { 0.42 });
+        assert!(matches!(m.uniforms["lacquer"], Uniform::Float(x) if x == if legacy { 1. } else { 0. }));
+    }
 }
 
 #[cfg(test)]
@@ -1359,6 +2299,32 @@ fn steering_drag_release_pinch_and_keyboard() {
 
 #[cfg(test)]
 #[test]
+fn garage_orbits_without_steering_and_keeps_paint() {
+    let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
+    host.frame();
+    host.ui.state.pause.set(true);
+    host.pan((1044.,33.),(1044.,33.),16.,1);
+    assert!(host.ui.state.garage.get());
+    let angle = host.ui.state.azimuth.get();
+    host.pan((400.,300.),(630.,300.),200.,10);
+    assert!((host.ui.state.azimuth.get()-angle).abs()>1.);
+    assert_eq!(host.ui.state.controls.pan.get(), 0);
+    for (x, expected) in [(31.,11), (73.,12), (128.,0)] {
+        host.pan((x,33.),(x,33.),16.,1);
+        assert_eq!(host.ui.state.race_mark.get(), expected);
+    }
+    for i in 0..PAINTS.len() {
+        let pos = (461.+46.*i as f32,607.);
+        host.pan(pos,pos,16.,1);
+        assert_eq!(host.ui.state.color.get(),i);
+    }
+    host.pan((1044.,33.),(1044.,33.),16.,1);
+    assert!(!host.ui.state.garage.get());
+    assert!(host.ui.state.pause.get());
+    assert_eq!(host.ui.state.color.get(),5);
+}
+
+#[test]
 fn settings_and_camera_buttons() {
     let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
     host.frame();
@@ -1368,18 +2334,62 @@ fn settings_and_camera_buttons() {
     }
     tap(&mut host, 1115., 33.);
     assert!(host.ui.state.settings);
+    assert!(host.ui.state.depth_focus);
+    assert_eq!(host.ui.state.graphics.get(), Graphics::Medium);
+    let saved = host.ui.state.adaptive.get();
+    for (x, expected) in [(1106., Graphics::Ultra), (941., Graphics::Low), (1051., Graphics::High), (996., Graphics::Medium)] {
+        tap(&mut host, x, 237.);
+        assert_eq!(host.ui.state.graphics.get(), expected);
+        assert_eq!(host.ui.state.adaptive.get(), saved);
+        assert!(!host.ui.state.shadow_off.get());
+        assert!(!host.ui.state.sharp.get());
+    }
     tap(&mut host, 1023., 94.);
     assert_eq!(host.take_fullscreen_request(), Some(true));
-    tap(&mut host, 1023., 178.);
+    assert!(!host.ui.state.controls.abs_off.get());
+    tap(&mut host, 1074., 136.);
+    assert!(host.ui.state.controls.abs_off.get());
+    assert!(!host.ui.state.pause.get());
+    tap(&mut host, 1074., 136.);
+    assert!(!host.ui.state.controls.abs_off.get());
+    tap(&mut host, 972., 178.);
     assert!(host.ui.state.muted.get());
-    tap(&mut host, 1023., 178.);
+    tap(&mut host, 972., 178.);
     assert!(!host.ui.state.muted.get());
     tap(&mut host, 300., 200.);
     assert!(!host.ui.state.settings);
-    tap(&mut host, 644., 613.);
+    assert_eq!(host.ui.state.time_of_day.get(), TimeOfDay::Midday);
+    assert_eq!(host.ui.state.weather.get(), Weather::Dry);
+    for mode in [Weather::Wet, Weather::Rain, Weather::Snow, Weather::Fog, Weather::Dry] {
+        tap(&mut host, 636., 613.);
+        for expected in TimeOfDay::ALL.into_iter().cycle().skip(TimeOfDay::Midday as usize + 1).take(6) {
+            tap(&mut host, 734., 613.);
+            assert_eq!(host.ui.state.time_of_day.get(), expected);
+            assert_eq!(host.ui.state.weather.get(), mode);
+        }
+        assert_eq!(host.ui.state.weather.get(), mode);
+        assert_eq!(host.ui.state.reflections.get() & 2 != 0, matches!(mode, Weather::Wet | Weather::Rain));
+    }
+    tap(&mut host, 534., 613.);
     assert_eq!(host.ui.state.controls.camera.get(), 1);
-    tap(&mut host, 508., 613.);
+    tap(&mut host, 424., 613.);
     assert!(host.ui.state.controls.manual.get());
+    tap(&mut host, 1115., 33.);
+    tap(&mut host, 1074., 178.);
+    assert!(host.ui.state.controls.racing.get());
+    assert!(!host.ui.state.settings && !host.ui.state.muted.get());
+}
+
+#[cfg(test)]
+#[test]
+fn reflection_switches_are_independent() {
+    let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
+    let start = host.ui.state.reflections.get();
+    for (key, mask) in [("KeyB", 1), ("KeyN", 5), ("KeyJ", 7), ("KeyB", 6), ("KeyJ", 4), ("KeyN", 0)] {
+        assert!(host.key_down(key, Default::default()));
+        host.key_up(key, Default::default());
+        assert_eq!(host.ui.state.reflections.get(), start ^ mask);
+    }
 }
 
 #[cfg(test)]
@@ -1402,7 +2412,13 @@ fn shared_kernels_compile_as_sksl() {
         coast_kernel!("shaft"),
         coast_kernel!("contact"),
         coast_kernel!("paint"),
+        include_str!("shared/ripple.sksl"),
+        include_str!("shared/headlamp.sksl"),
+        include_str!("shared/vinyl.sksl"),
+        include_str!("shared/surface.sksl"),
         coast_kernel!("sky"),
+        include_str!("shared/morning.sksl"),
+        include_str!("shared/woodland.sksl"),
         coast_kernel!("wheel"),
     ] {
         let code = format!("{source}\nhalf4 main(float2 p) {{ return half4(1); }}");

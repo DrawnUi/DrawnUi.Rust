@@ -49,7 +49,7 @@ impl Ride {
 }
 #[test]
 fn crossing_repair_and_missing_it() {
-    let (s, x) = (0..1536)
+    let (s, x) = (0..super::LAP as i32)
         .find_map(|s| {
             (-40..41).find_map(|i| {
                 let x = i as f32 * 0.1;

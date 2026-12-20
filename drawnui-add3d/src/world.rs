@@ -1,6 +1,44 @@
 //! World coordinates and retained GPU resources for Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
 pub(crate) mod gpu;
+/// Perspective screen-space reflections on GL and WebGL2. Other backends retain
+/// original shading. Choose distance and allowable depth error in world units.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenReflections {
+    /// Ray samples before refinement, clamped to 4..=64.
+    pub steps: u8,
+    pub distance: f32,
+    pub thickness: f32,
+}
+impl Default for ScreenReflections {
+    fn default() -> Self {
+        Self { steps: 24, distance: 25., thickness: 0.35 }
+    }
+}
+
+mod rain;
+pub use rain::Rain3D;
+mod particles;
+pub use particles::ParticleSystem3D;
+mod post_processing;
+pub use post_processing::PostProcessing3D;
+mod lights;
+pub use lights::{PointLight3D,Glow3D};
+mod coverage;
+mod scatter;
+pub use scatter::{Scatter2D, ScatterPoint};
+mod probe;
+mod planar;
+pub use planar::PlanarReflection;
+pub use probe::ReflectionProbe;
+mod volume;
+pub use volume::VolumetricFog3D;
+mod atmosphere;
+pub use atmosphere::Atmosphere;
+mod environment;
+pub use environment::{LocalEnvironment, ReflectedStrip};
+mod ribbon;
+pub use ribbon::Ribbon;
 use crate::Mesh3D;
 use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, PaintCx};
 pub use glam::{Mat4, Quat, Vec3, Vec4};
@@ -107,6 +145,19 @@ pub struct Material3D {
     pub emissive: Vec3,
     pub metallic: f32,
     pub roughness: f32,
+    /// Strength and roughness. Prefer [Self::set_clearcoat] for validated input.
+    pub clearcoat: [f32; 2],
+    /// Wear alpha response. Configure with set_wetness.
+    pub wetness: Vec4,
+    /// Opt into dynamic reflections. See [Material3D::set_probe_strength].
+    pub probe_strength: f32,
+    /// Screen-space reflection weight (0..1). Requires standard vertex stage,
+    /// opaque depth-writing geometry without cutouts and World3D::screen_reflections.
+    pub screen_reflection: f32,
+    /// Composite selected planar subjects in this SSR receiver.
+    pub planar_receiver: bool,
+    /// Normal-map distortion for screen reflections. 0 disables, 1 default, 2 maximum.
+    pub screen_normal_strength: f32,
     /// Positive exposure enables ACES filmic fit on this material. Zero preserves legacy output.
     pub exposure: f32,
     pub gloss: f32,
@@ -137,6 +188,29 @@ pub struct Material3D {
     /// Built-in sampler names are baseMap, aoMap, emissiveMap, decalMap, normalMap and metalRoughMap. Up to six 2D maps.
     pub textures: BTreeMap<String, TextureId>,
 }
+impl Material3D {
+    /// Wear alpha drives (strength, target roughness, darkening, normal flattening).
+    /// None or nonfinite inputs disable wetness. Set wearRepeat on wearMap materials.
+    pub fn set_wetness(&mut self, wet: Option<(f32, f32, f32, f32)>) {
+        self.wetness = match wet {
+            Some((s, r, d, n)) if [s,r,d,n].iter().all(|x| x.is_finite()) && s > 0. =>
+                Vec4::new(s, r, d, n).clamp(Vec4::ZERO, Vec4::ONE),
+            _ => Vec4::ZERO,
+        };
+    }
+
+    /// Set dielectric coating (strength, perceptual roughness) on metallic-roughness surfaces.
+    /// Values clamp to 0..1. None, zero strength or non-finite input disables coating.
+    /// Custom fragments receive the same pair as uniform vec2 clearcoatParams.
+    pub fn set_clearcoat(&mut self, coat: Option<(f32, f32)>) {
+        self.clearcoat = match coat {
+            Some((s, r)) if s.is_finite() && r.is_finite() && s > 0.0 => {
+                [s.min(1.0), r.clamp(0.0, 1.0)]
+            }
+            _ => [0.0; 2],
+        };
+    }
+}
 impl Default for Material3D {
     fn default() -> Self {
         Self {
@@ -145,6 +219,12 @@ impl Default for Material3D {
             emissive: Vec3::ZERO,
             metallic: 0.,
             roughness: 0.5,
+            clearcoat: [0.; 2],
+            wetness: Vec4::ZERO,
+            probe_strength: 0.,
+            screen_reflection: 0.,
+            planar_receiver: false,
+            screen_normal_strength: 1.,
             exposure: 0.,
             gloss: 48.,
             reflectivity: 0.,
@@ -184,6 +264,7 @@ id!(NodeId);
 pub struct Node {
     parent: Option<NodeId>,
     geometry: Option<(MeshId, MaterialId)>,
+    distant: Option<Box<DistanceLod>>,
     pub local: Mat4,
     pub tint: Vec4,
     pub data: Vec4,
@@ -196,6 +277,46 @@ pub struct Node {
     /// Keep shadow range inside fade_start. Disabled by default.
     pub fade_start: f32,
 }
+#[derive(Clone, Debug)]
+struct DistanceLod {
+    geometry: (MeshId, MaterialId),
+    near2: f32,
+    far2: f32,
+    active: Cell<bool>,
+}
+
+impl Node {
+    /// Replace mesh and material beyond far distance in world units. Switch back
+    /// inside near distance to avoid flicker. Both meshes must share a local origin.
+    /// Main, reflection and shadow passes use distance from camera to node origin.
+    pub fn set_distant_lod(&mut self, near: f32, far: f32, mesh: MeshId, material: MaterialId) {
+        assert!(self.geometry.is_some(), "LOD requires a mesh node");
+        assert!(near > 0. && near <= far && far.is_finite());
+        self.distant = Some(Box::new(DistanceLod {
+            geometry: (mesh, material),
+            near2: near * near,
+            far2: far * far,
+            active: Cell::new(false),
+        }));
+    }
+
+    pub fn clear_distant_lod(&mut self) {
+        self.distant = None;
+    }
+
+    fn geometry_at(&self, matrix: Mat4, eye: Vec3) -> Option<(MeshId, MaterialId)> {
+        if let Some(lod) = &self.distant {
+            let threshold = if lod.active.get() { lod.near2 } else { lod.far2 };
+            let distant = matrix.w_axis.truncate().distance_squared(eye) >= threshold;
+            lod.active.set(distant);
+            if distant {
+                return Some(lod.geometry);
+            }
+        }
+        self.geometry
+    }
+}
+
 /// Interleaved vertex. Locations 0..3 position/normal/UV/color, 4..7 custom streams.
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -289,6 +410,7 @@ pub struct Texture {
     pub(crate) rgba: Vec<u8>,
     pub(crate) dirty: Cell<Option<[i32; 4]>>,
     pub(crate) repeat: bool,
+    pub(crate) coverage: Option<u8>,
 }
 impl Texture {
     /// Decode embedded image data using same Skia path as glTF textures.
@@ -304,6 +426,7 @@ impl Texture {
             h,
             rgba,
             repeat,
+            coverage: None,
             dirty: Cell::new(None),
         }
     }
@@ -333,6 +456,13 @@ pub struct Stats {
     pub batches: usize,
     pub shadow_batches: usize,
     pub reflection_batches: usize,
+    /// Additional opaque batches drawn for screen-space reflections.
+    pub ssr_batches: usize,
+    /// Selected mirror draws including SSR exclusion mask.
+    pub planar_batches: usize,
+    /// Cubemap faces refreshed and draw batches submitted for them in this frame.
+    pub probe_faces: usize,
+    pub probe_batches: usize,
     pub triangles: usize,
     pub width: i32,
     pub height: i32,
@@ -466,19 +596,44 @@ pub struct HeatHaze {
     pub flow_speed: f32,
 }
 
+/// Snapshot of GL program availability. Does not include Skia composition or texture uploads.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ShaderWarmup {
+    pub ready: usize,
+    pub total: usize,
+    pub parallel: bool,
+    pub complete: bool,
+}
+impl World3D {
+    /// Call after scene setup and before mounting. Paint drives preparation on active GL context.
+    pub fn warm_up_shaders(&mut self) {
+        if !self.warming_shaders(){*self.warmup.get_mut()=Some(Ok(ShaderWarmup::default()));}
+    }
+    pub fn shader_warmup(&self)->Option<Result<ShaderWarmup,String>>{self.warmup.borrow().clone()}
+    pub fn warming_shaders(&self)->bool{matches!(&*self.warmup.borrow(),Some(Ok(s)) if !s.complete)}
+    /// Abandon outstanding links on next render. Already prepared programs remain cached.
+    pub fn cancel_shader_warmup(&mut self){ self.warmup.take(); }
+}
 pub struct World3D {
+    warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
     pub sky_light: Vec3,
     pub ground_light: Vec3,
     pub fog: Option<(Vec3, f32, f32)>,
+    /// Some replaces legacy fog. Fade strength to zero indoors. None restores fog.
+    pub atmosphere: Option<Atmosphere>,
+    pub volumetric_fog: Option<VolumetricFog3D>,
     pub clear: Vec3,
     pub shadow: Option<ShadowMap3D>,
     pub resolution: Resolution,
     pub msaa: bool,
     /// Seconds of camera exposure for fully opaque perspective worlds. Zero disables motion blur.
     pub shutter: f32,
+    motion_roots: std::collections::BTreeSet<NodeId>,
+    motion_epoch: u64,
+    pub post_processing: Option<PostProcessing3D>,
     /// Two optional plumes share motion pass in opaque perspective scenes.
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
@@ -493,7 +648,14 @@ pub struct World3D {
     pub(crate) textures: Vec<Texture>,
     pub(crate) cube: Option<(i32, [Vec<u8>; 6])>,
     pub(crate) cube_version: u64,
+    /// Multiplier for reflected environment radiance, independent of sky background.
+    pub environment_intensity: f32,
     cube_range: f32,
+    lighting: lights::Lighting,
+    local_environment: Option<LocalEnvironment>,
+    pub screen_reflections: Option<ScreenReflections>,
+    reflection_probe: Option<ReflectionProbe>,
+    planar_reflection: Option<PlanarReflection>,
     capture: RefCell<Option<std::path::PathBuf>>,
     #[cfg(target_os="android")]
     pub(crate) lifetime: std::rc::Rc<()>,
@@ -532,11 +694,16 @@ impl World3D {
             sky_light: Vec3::splat(0.52),
             ground_light: Vec3::splat(0.22),
             fog: None,
+            atmosphere: None,
+            volumetric_fog: None,
             clear: Vec3::new(0.5, 0.8, 1.),
             shadow: None,
             resolution: quality.resolution(),
             msaa: quality != Quality3D::Mobile,
             shutter: 0.,
+            motion_roots: Default::default(),
+            motion_epoch: 0,
+            post_processing: None,
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             mirror_y: None,
@@ -548,13 +715,20 @@ impl World3D {
             textures: vec![],
             cube: None,
             cube_version: 0,
+            environment_intensity: 1.,
             cube_range: 1.,
+            lighting: lights::Lighting::default(),
+            local_environment: None,
+            screen_reflections: None,
+            reflection_probe: None,
+            planar_reflection: None,
             capture: RefCell::default(),
             #[cfg(target_os="android")]
             lifetime: std::rc::Rc::new(()),
             #[cfg(target_os = "android")]
             vulkan_pack: &[],
             renderer: RefCell::default(),
+            warmup: RefCell::default(),
         }
     }
     pub fn mesh(&mut self, m: Mesh3D) -> MeshId {
@@ -619,6 +793,7 @@ impl World3D {
             parent,
             local,
             geometry: None,
+            distant: None,
             tint: Vec4::ONE,
             data: Vec4::ZERO,
             casts_shadow: true,
@@ -646,8 +821,13 @@ impl World3D {
     /// Release scene assets, instances and GPU caches. Discard all previously issued IDs.
     pub fn clear(&mut self) {
         self.renderer.take();
+        self.warmup.take();
         #[cfg(target_os="android")]
         { self.lifetime=std::rc::Rc::new(()); }
+        self.reflection_probe = None;
+        self.planar_reflection = None;
+        self.local_environment = None;
+        self.lighting = lights::Lighting::default();
         self.nodes.clear();
         self.meshes.clear();
         self.textures.clear();
@@ -724,15 +904,24 @@ impl SkiaWorld3D {
 }
 fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) -> FrameTick {
     let mut touched = false;
+    let mut active=false;
     let hidden = cx.visible_rect(id).is_empty();
     cx.with_control::<SkiaWorld3D, _>(id, state, |me, _, _| {
         let s = me.control_mut();
+        active=s.animate.is_some() || s.world.warming_shaders();
         if hidden {
             s.last = None;
             s.world.resolution.reset();
             s.offscreen = true;
             return;
         }
+        if s.world.warming_shaders() {
+            if let Some(step)=s.animate.as_mut(){touched=step(&mut s.world,0.);}
+            s.last=None;
+            me.mark(Dirty::DRAW);
+            return;
+        }
+        if s.animate.is_none() { return; }
         let ms = s
             .last
             .replace(time)
@@ -746,13 +935,13 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
         me.mark(Dirty::DRAW);
     });
     FrameTick {
-        keep: !hidden,
+        keep: !hidden && active,
         state_touched: touched,
     }
 }
 impl Control for SkiaWorld3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
-        if self.animate.is_some() {
+        if self.animate.is_some() || self.world.warming_shaders() {
             cx.start_frame_loop(self.id, tick);
         }
     }
@@ -780,4 +969,14 @@ impl Control for SkiaWorld3D {
             );
         }
     }
+}
+impl World3D {
+    /// GL/WebGL2: inherit rigid velocity from this root for opaque, standard-vertex descendants.
+    /// Closest marked ancestor wins. Removing a root restores ancestor inheritance.
+    pub fn set_object_motion(&mut self,root:NodeId,enabled:bool){
+        let changed=if enabled {self.motion_roots.insert(root)} else {self.motion_roots.remove(&root)};
+        if changed {self.reset_motion_history();}
+    }
+    /// Invalidate camera and object history on scene jumps, camera changes and teleports.
+    pub fn reset_motion_history(&mut self){self.motion_epoch=self.motion_epoch.wrapping_add(1);}
 }

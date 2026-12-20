@@ -1,0 +1,1019 @@
+//! Experimental Windows OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
+//! No pointer survives a call. Host borrows resolved RGBA8 until next render/dispose.
+use super::*;
+use std::{
+    ffi::{CString, c_char, c_void},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(windows)]
+#[link(name = "opengl32")]
+unsafe extern "system" {
+    fn wglGetProcAddress(name: *const c_char) -> *const c_void;
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+}
+
+struct Host {
+    w: World3D,
+    r: Renderer,
+    nodes: Vec<NodeId>,
+    glows: Vec<NodeId>,
+    particles: Vec<NodeId>,
+    rain: Vec<NodeId>,
+}
+thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn access(id: u64, f: impl FnOnce(&mut Host) -> u32) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        HOSTS.with_borrow_mut(|hosts| {
+            let Some(h) = hosts.get_mut(&id) else {
+                return 0;
+            };
+            if !h.r.is_current() || h.r.failed {
+                return 0;
+            }
+            f(h)
+        })
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_create_v1() -> u64 {
+    create(false)
+}
+
+// WPF and MAUI own ANGLE. Never create a second context or load another EGL runtime.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_create_angle_v1() -> u64 {
+    create(true)
+}
+
+#[cfg(windows)]
+unsafe fn angle_context() -> Option<(Context,usize,unsafe extern "system" fn()->usize)> {
+    unsafe {
+        for (name, current, proc) in [
+            (c"libEGL.dll",c"eglGetCurrentContext",c"eglGetProcAddress"),
+            (c"av_libglesv2.dll",c"EGL_GetCurrentContext",c"EGL_GetProcAddress")
+        ] {
+            let module = GetModuleHandleA(name.as_ptr());
+            if module.is_null() {continue;}
+            let get = GetProcAddress(module,current.as_ptr());
+            let load = GetProcAddress(module,proc.as_ptr());
+            if get.is_null() || load.is_null() {continue;}
+            let get:unsafe extern "system" fn()->usize=std::mem::transmute(get);
+            let handle=get();
+            if handle==0 {continue;}
+            let load:unsafe extern "system" fn(*const c_char)->*const c_void=std::mem::transmute(load);
+            let ctx=Context::from_loader_function_cstr(|n| {
+                let ptr=load(n.as_ptr());
+                if ptr.is_null(){GetProcAddress(module,n.as_ptr())}else{ptr}
+            });
+            if ctx.version().is_embedded && ctx.version().major>=3 {
+                return Some((ctx,handle,get));
+            }
+        }
+        None
+    }
+}
+
+fn create(_angle:bool) -> u64 {
+    std::panic::catch_unwind(|| {
+        #[cfg(windows)]
+        let angle=if _angle {unsafe{angle_context()}} else {None};
+        #[cfg(windows)]
+        let handle=if _angle {angle.as_ref().map_or(0,|x|x.1)}else{current()};
+        #[cfg(not(windows))]
+        let handle = current();
+        if handle == 0 {
+            return 0;
+        }
+        #[cfg(target_os = "emscripten")]
+        let ctx = unsafe {
+            Context::from_loader_function(|name| {
+                emscripten_webgl_get_proc_address(CString::new(name).unwrap().as_ptr())
+            })
+        };
+        #[cfg(windows)]
+        let egl_current=angle.as_ref().map(|x|x.2);
+        #[cfg(windows)]
+        let ctx = if let Some((ctx,_,_))=angle {ctx} else { unsafe {
+            Context::from_loader_function(|name| {
+                let n = CString::new(name).unwrap();
+                let p = wglGetProcAddress(n.as_ptr());
+                if matches!(p as isize, -1..=3) {
+                    GetProcAddress(GetModuleHandleA(c"opengl32.dll".as_ptr()), n.as_ptr())
+                } else {
+                    p
+                }
+            })
+        }};
+        let samples = unsafe { ctx.get_parameter_i32(gl::MAX_SAMPLES) }.clamp(1, 4);
+        let r = Renderer {
+            ctx,
+            #[cfg(windows)]
+            egl_current,
+            handle,
+            samples,
+            res: Resources::default(),
+            epoch: 0,
+            failed: false,
+            check: false,
+        };
+        let w = World3D::new(Camera3D::perspective(45., 0.05, 500.));
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        HOSTS.with_borrow_mut(|all| {
+            all.insert(
+                id,
+                Host {
+                    w,
+                    r,
+                    nodes: Vec::new(),
+                    glows: Vec::new(),
+                    particles: Vec::new(),
+                    rain: Vec::new(),
+                },
+            )
+        });
+        id
+    })
+    .unwrap_or(0)
+}
+
+// SAFETY: out points to 3 writable u32 values. Return 0 error, 1 pending, 2 ready.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])->u32{
+    access(id,|h|{
+        if flags&1!=0 {h.r.cancel_queue();return 2;}
+        if out.is_null(){return 0}
+        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
+        match h.r.poll_queue(&h.w){
+            Ok(s)=>{
+                unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
+                if s.complete {2}else{1}
+            }
+            Err(e)=>{eprintln!("World3D shader warm-up: {e}");0}
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_free_v1(id: u64) -> u32 {
+    std::panic::catch_unwind(|| {
+        HOSTS.with_borrow_mut(|all| {
+            if all.get(&id).is_some_and(|h| h.r.is_current()) {
+                all.remove(&id);
+                1
+            } else {
+                0
+            }
+        })
+    })
+    .unwrap_or(0)
+}
+
+/// Context already lost. Never delete old GPU names on a replacement context.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_abandon_v1(id: u64) -> u32 {
+    HOSTS.with_borrow_mut(|all| {
+        let Some(mut host) = all.remove(&id) else {
+            return 0;
+        };
+        host.r.res = Resources::default();
+        host.r.handle = 0;
+        1
+    })
+}
+
+// SAFETY: caller pins position/normal/optional UV arrays of length n, indices of length count,
+// and 8 material floats. All copied before return. Index validation precedes upload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_mesh_v1(
+    id: u64,
+    n: u32,
+    pos: *const [f32; 3],
+    nor: *const [f32; 3],
+    uv: *const [f32; 2],
+    idx: *const u32,
+    count: u32,
+    params: *const [f32; 8],
+    copies: u32,
+) -> u32 {
+    access(id, |h| {
+        if n == 0
+            || n > 10_000_000
+            || count == 0
+            || count > 30_000_000
+            || copies == 0
+            || copies > 1_000_000
+            || pos.is_null()
+            || nor.is_null()
+            || idx.is_null()
+            || params.is_null()
+        {
+            return 0;
+        }
+        let n = n as usize;
+        let (geo, p) = unsafe {
+            use std::slice::from_raw_parts as read;
+            (
+                Mesh3D::from_indexed(
+                    read(pos, n).to_vec(),
+                    read(nor, n).to_vec(),
+                    if uv.is_null() {
+                        vec![[0.; 2]; n]
+                    } else {
+                        read(uv, n).to_vec()
+                    },
+                    read(idx, count as usize).to_vec(),
+                ),
+                *params,
+            )
+        };
+        let Ok(mesh) = geo else { return 0 };
+        if !p.iter().all(|x| x.is_finite()) {
+            return 0;
+        }
+        let mut m = Material3D::default();
+        m.shading = Shading::MetallicRoughness;
+        m.color = Vec4::new(p[0], p[1], p[2], 1.);
+        m.metallic = p[3].clamp(0., 1.);
+        m.roughness = p[4].clamp(0., 1.);
+        m.set_clearcoat(Some((p[5], p[6])));
+        m.screen_reflection = p[7].clamp(0., 1.);
+        let mat = h.w.material(m);
+        let mesh = h.w.mesh(mesh);
+        for _ in 0..copies {
+            h.nodes.push(h.w.add(None, mesh, mat, Mat4::IDENTITY));
+        }
+        1
+    })
+}
+
+// SAFETY: transforms points to count consecutive System.Numerics matrices, args to 12 floats.
+// Output is a GL name, never a CPU pixel buffer. Zero indicates failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_frame_v1(
+    id: u64,
+    width: i32,
+    height: i32,
+    transforms: *const [f32; 16],
+    count: u32,
+    args: *const [f32; 12],
+) -> u32 {
+    access(id, |h| {
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || count as usize != h.nodes.len()
+            || transforms.is_null()
+            || args.is_null()
+        {
+            return 0;
+        }
+        let (matrices, a) = unsafe {
+            (
+                std::slice::from_raw_parts(transforms, count as usize),
+                *args,
+            )
+        };
+        if !a.iter().all(|v| v.is_finite())
+            || a[6] <= 0.
+            || a[6] >= 180.
+            || a[7] <= 0.
+            || a[8] <= a[7]
+        {
+            return 0;
+        }
+        let mut cam = Camera3D::perspective(a[6], a[7], a[8]);
+        cam.eye = Vec3::new(a[0], a[1], a[2]);
+        cam.target = Vec3::new(a[3], a[4], a[5]);
+        if (cam.eye - cam.target).cross(cam.up).length_squared() < 1e-12 {
+            return 0;
+        }
+        for (&node, matrix) in h.nodes.iter().zip(matrices) {
+            let m = Mat4::from_cols_array(matrix);
+            if !m.is_finite() {
+                return 0;
+            }
+            h.w.node(node).local = m;
+        }
+        h.w.camera = cam;
+        h.w.time = a[9];
+        h.w.msaa = a[10] > 0.;
+        h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
+        let size = ISize::new(width, height);
+        let mut stats = Stats {
+            width,
+            height,
+            ..Default::default()
+        };
+        let result = unsafe {
+            h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats)
+        };
+        unsafe {
+            reset_after_frame(&h.r.ctx);
+        }
+        h.w.stats.set(stats);
+        match result {
+            Ok(tex) => tex,
+            Err(e) => {
+                h.r.failed = true;
+                eprintln!("World3D frame: {e}");
+                0
+            }
+        }
+    })
+}
+
+// Configuration calls never retain managed addresses. Scene mutations happen only after validation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_light_v1(
+    id: u64,
+    input: *const [f32; 22],
+    size: u32,
+    steps: u32,
+) -> u32 {
+    access(id, |h| {
+        if input.is_null()
+            || (size != 0 && (!size.is_power_of_two() || !(64..=4096).contains(&size)))
+            || steps > 12
+        {
+            return 0;
+        }
+        let a = unsafe { *input };
+        if !a.iter().all(|v| v.is_finite()) || (size != 0 && a[15] <= 0.01) {
+            return 0;
+        }
+        let v = |i: usize| Vec3::new(a[i], a[i + 1], a[i + 2]);
+        let Some(sun) = v(0).try_normalize() else {
+            return 0;
+        };
+        h.w.sun_direction = sun;
+        h.w.sun_color = v(3);
+        h.w.sky_light = v(6);
+        h.w.ground_light = v(9);
+        h.w.clear = v(12);
+        h.w.shadow = (size != 0).then(|| ShadowMap3D {
+            resolution: size as i32,
+            span: a[15],
+            center: v(16),
+            bias: 0.00035,
+            normal_bias: 0.002,
+        });
+        h.w.atmosphere = (a[19] > 0.).then(|| Atmosphere {
+            density: a[19],
+            height_falloff: a[20],
+            shaft_strength: a[21],
+            shaft_samples: steps as u8,
+            ..Default::default()
+        });
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_capture_v1(
+    id: u64,
+    kind: u32,
+    selection: *const u32,
+    count: u32,
+    input: *const [f32; 4],
+    size: u32,
+    budget: u32,
+) -> u32 {
+    access(id, |h| {
+        if kind > 1 || input.is_null() || count as usize > h.nodes.len() {
+            return 0;
+        }
+        if count == 0 {
+            if kind == 0 {
+                h.w.set_planar_reflection(None)
+            } else {
+                h.w.set_reflection_probe(None)
+            }
+            return 1;
+        }
+        if selection.is_null() {
+            return 0;
+        }
+        let ids = unsafe { std::slice::from_raw_parts(selection, count as usize) };
+        if ids.iter().any(|&i| i as usize >= h.nodes.len()) {
+            return 0;
+        }
+        let a = unsafe { *input };
+        if kind == 0 {
+            let Ok(mut p) = PlanarReflection::new(a[0], size) else {
+                return 0;
+            };
+            for &i in ids {
+                p.include(h.nodes[i as usize]);
+            }
+            h.w.set_planar_reflection(Some(p));
+        } else {
+            if budget > 6 {
+                return 0;
+            }
+            let Ok(mut p) =
+                ReflectionProbe::new(Vec3::new(a[0], a[1], a[2]), a[3], size, budget as u8)
+            else {
+                return 0;
+            };
+            for &i in ids {
+                p.include(h.nodes[i as usize]);
+            }
+            h.w.set_reflection_probe(Some(p));
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_receiver_v1(id: u64, index: u32, planar: u32, probe: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        let material = h.w.material_mut(mat);
+        material.planar_receiver = planar != 0;
+        material.set_probe_strength(probe);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_stats_v1(id: u64, out: *mut [u64; 8]) -> u32 {
+    access(id, |h| {
+        if out.is_null() {
+            return 0;
+        }
+        let s = h.w.stats.get();
+        unsafe {
+            *out = [
+                s.visible,
+                s.batches,
+                s.shadow_batches,
+                s.ssr_batches,
+                s.planar_batches,
+                s.probe_faces,
+                s.probe_batches,
+                s.triangles,
+            ]
+            .map(|n| n as u64);
+        }
+        1
+    })
+}
+
+// SAFETY: rgba points to length bytes pinned for this call. Each material owns its slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_map_v1(
+    id: u64,
+    index: u32,
+    slot: u32,
+    width: i32,
+    height: i32,
+    rgba: *const u8,
+    length: u32,
+    repeat: u32,
+) -> u32 {
+    access(id, |h| {
+        let Some(&key) = [
+            "baseMap",
+            "normalMap",
+            "metalRoughMap",
+            "aoMap",
+            "emissiveMap",
+            "wearMap",
+        ]
+        .get(slot as usize) else {
+            return 0;
+        };
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        if rgba.is_null()
+            || !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || width * height * 4 != length as i32
+        {
+            return 0;
+        }
+        let pixels = unsafe { std::slice::from_raw_parts(rgba, length as usize) };
+        let previous = h.w.material_mut(mat).textures.get(key).copied();
+        if let Some(t) = previous {
+            let image = h.w.texture_mut(t);
+            if image.w != width || image.h != height || image.repeat != (repeat != 0) {
+                return 0;
+            }
+            image.update(0, 0, width, height, pixels);
+        } else {
+            let mut tex = Texture::rgba(width, height, pixels.to_vec(), repeat != 0);
+            let cutoff = h.w.material_mut(mat).alpha_cutoff;
+            if slot == 0 && cutoff > 0. {
+                tex = tex.with_alpha_coverage(cutoff);
+            }
+            let t = h.w.texture(tex);
+            let m = h.w.material_mut(mat);
+            m.textures.insert(key.into(), t);
+            if slot == 5 {
+                m.uniforms
+                    .insert("wearRepeat".into(), Uniform::Vec2([1., 1.]));
+            }
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_wet_v1(id: u64, index: u32, params: *const [f32; 6]) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        if params.is_null() {
+            return 0;
+        }
+        let p = unsafe { *params };
+        if !p.iter().all(|x| x.is_finite()) {
+            return 0;
+        }
+        let m = h.w.material_mut(mat);
+        if p[0] > 0. && !m.textures.contains_key("wearMap") {
+            return 0;
+        }
+        m.set_wetness((p[0] > 0.).then_some((p[0], p[1], p[2], p[3])));
+        m.uniforms
+            .insert("wearRepeat".into(), Uniform::Vec2([p[4], p[5]]));
+        1
+    })
+}
+
+// SAFETY: caller pins 3*width*height linear RGB floats and separate 4*width*height RGBA output.
+// Map orientation matches EnvReader.Direction. Limit peaks before shared-range RGBA8 packing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_panorama_v1(
+    id: u64,
+    width: usize,
+    height: usize,
+    pixels: *const [f32; 3],
+    output: *mut [u8; 4],
+    side: usize,
+    exposure: f32,
+    peak: f32,
+) -> u32 {
+    access(id, |h| {
+        if !(8..=2048).contains(&height)
+            || width != 2 * height
+            || pixels.is_null()
+            || output.is_null()
+            || !(16..=512).contains(&side)
+            || !exposure.is_finite()
+            || exposure <= 0.
+            || !(1.0..=64.0).contains(&peak)
+        {
+            return 0;
+        }
+        let rgb = unsafe { std::slice::from_raw_parts(pixels, width * height) };
+        let sky = unsafe { std::slice::from_raw_parts_mut(output, width * height) };
+        for (dst, src) in sky.iter_mut().zip(rgb) {
+            let [r, g, b] = src.map(|x| {
+                let v = (x * exposure).max(0.);
+                (255. * (v / (1. + v)).sqrt()) as u8
+            });
+            *dst = [r, g, b, 255];
+        }
+        let faces = std::array::from_fn(|face| {
+            let mut data = Vec::with_capacity(side * side);
+            for row in 0..side {
+                for col in 0..side {
+                    let u = (2 * col + 1) as f32 / side as f32 - 1.;
+                    let v = (2 * row + 1) as f32 / side as f32 - 1.;
+                    let ray = match face {
+                        0 => Vec3::new(1., -v, -u),
+                        1 => Vec3::new(-1., -v, u),
+                        2 => Vec3::new(u, 1., v),
+                        3 => Vec3::new(u, -1., -v),
+                        4 => Vec3::new(u, -v, 1.),
+                        _ => Vec3::new(-u, -v, -1.),
+                    }
+                    .normalize();
+                    let x = ((0.5 + ray.z.atan2(ray.x) / std::f32::consts::TAU) * width as f32)
+                        as usize
+                        % width;
+                    let y = ((ray.y.acos() / std::f32::consts::PI * height as f32) as usize)
+                        .min(height - 1);
+                    data.push(rgb[y * width + x].map(|x| (x * exposure).max(0.).min(peak)));
+                }
+            }
+            data
+        });
+        h.w.environment_hdr(side as i32, faces);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_surface_v1(
+    id: u64,
+    index: usize,
+    reflectivity: f32,
+    exposure: f32,
+    cutoff: f32,
+    flags: u32,
+) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        if !(0.0..=1.0).contains(&reflectivity)
+            || !(0.0..=1.0).contains(&cutoff)
+            || !exposure.is_finite()
+            || exposure < 0.
+        {
+            return 0;
+        }
+        let m = h.w.material_mut(mat);
+        m.reflectivity = reflectivity;
+        m.exposure = exposure;
+        m.alpha_cutoff = cutoff;
+        m.double_sided = flags & 1 != 0;
+        m.blend = if flags & 16 != 0 {
+            Blend::Alpha
+        } else {
+            Blend::Opaque
+        };
+        m.depth_write = flags & 16 == 0;
+        m.shading = if flags & 2 != 0 {
+            Shading::Unlit
+        } else {
+            Shading::MetallicRoughness
+        };
+        m.receives_shadow = flags & 4 != 0;
+        if let Some(&t) = m.textures.get("baseMap") {
+            let image = h.w.texture_mut(t);
+            let limit = (cutoff > 0.).then(|| (cutoff * 255.).ceil() as u8);
+            if image.coverage != limit {
+                image.coverage = limit;
+                image.dirty.set(Some([0, 0, image.w, image.h]));
+            }
+        }
+        for &id in &h.nodes {
+            let item = h.w.node(id);
+            if item.geometry.is_some_and(|(_, material)| material == mat) {
+                item.casts_shadow = flags & 8 != 0;
+            }
+        }
+        1
+    })
+}
+
+// SAFETY: C# pins count contiguous groups of eight floats. Null allowed only for empty list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_points_v1(id: u64, input: *const [f32; 8], count: u32) -> u32 {
+    access(id, |h| {
+        if count == 0 {
+            h.w.set_point_lights(&[]);
+            return 1;
+        }
+        if input.is_null() || count as usize > isize::MAX as usize / 32 {
+            return 0;
+        }
+        let rows = unsafe { std::slice::from_raw_parts(input, count as usize) };
+        h.w.replace_points(rows.iter().map(|a| PointLight3D {
+            position: Vec3::from_slice(&a[..3]),
+            color: Vec3::from_slice(&a[3..6]),
+            intensity: a[6],
+            radius: a[7],
+        }));
+        1
+    })
+}
+
+// SAFETY: one pinned block of 15 floats. Glow handles do not consume mesh transform slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_glow_v1(id: u64, parent: i32, params: *const [f32; 15]) -> u32 {
+    access(id, |h| {
+        if params.is_null() || h.glows.len() >= 1_000_000 {
+            return 0;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        let root = match parent {
+            -1 => None,
+            i => match h.nodes.get(i as usize) {
+                Some(&n) => Some(n),
+                None => return 0,
+            },
+        };
+        let node = h.w.add_glow(
+            root,
+            Vec3::from_slice(&a),
+            Glow3D {
+                color: Vec3::from_slice(&a[3..]),
+                intensity: a[6],
+                size: a[7],
+                min_pixels: a[8],
+                fade_start: a[9],
+                max_distance: a[10],
+                direction: Vec3::from_slice(&a[11..]),
+                power: a[14],
+            },
+        );
+        h.glows.push(node);
+        h.glows.len() as u32
+    })
+}
+
+// SAFETY: colors points to count linear RGB/intensity tuples. Validate before mutation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_glow_tints_v1(
+    id: u64,
+    first: u32,
+    colors: *const [f32; 4],
+    count: u32,
+) -> u32 {
+    access(id, |h| {
+        let Some(nodes) = h
+            .glows
+            .get(first as usize..)
+            .and_then(|v| v.get(..count as usize))
+        else {
+            return 0;
+        };
+        if nodes.is_empty() {
+            return 1;
+        }
+        if colors.is_null() {
+            return 0;
+        }
+        let tints = unsafe { std::slice::from_raw_parts(colors, nodes.len()) };
+        if !tints.iter().flatten().all(|v| v.is_finite() && *v >= 0.) {
+            return 0;
+        }
+        for (&node, &color) in nodes.iter().zip(tints) {
+            let n = h.w.node(node);
+            n.tint = Vec4::from_array(color);
+            n.visible = color[3] > 0.;
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_finish_v1(id: u64, params: *const [f32; 11]) -> u32 {
+    access(id, |h| {
+        if params.is_null() {
+            h.w.post_processing = None;
+            return 1;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        h.w.post_processing = PostProcessing3D {
+            bloom: a[0],
+            threshold: a[1],
+            focus_distance: a[2],
+            focus_range: a[3],
+            blur_pixels: a[4],
+            exposure: a[5],
+            contrast: a[6],
+            saturation: a[7],
+            balance: Vec3::from_slice(&a[8..]),
+        }
+        .active();
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_tint_v1(id: u64, index: u32, rgba: *const [f32; 4]) -> u32 {
+    access(id, |h| {
+        let Some(&n) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        if rgba.is_null() {
+            return 0;
+        }
+        let c = Vec4::from_array(unsafe { *rgba });
+        if !c.is_finite() {
+            return 0;
+        }
+        h.w.node(n).tint = c;
+        1
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_particles_v1(
+    id: u64,
+    parent: i32,
+    count: u32,
+    seed: u32,
+    params: *const [f32; 24],
+) -> u32 {
+    access(id, |h| {
+        if params.is_null() {
+            return 0;
+        }
+        let a = unsafe { *params };
+        let root = match parent {
+            -1 => None,
+            i => match h.nodes.get(i as usize) {
+                Some(&n) => Some(n),
+                None => return 0,
+            },
+        };
+        let v = |i: usize| Vec3::from_slice(&a[i..]);
+        let opts = ParticleSystem3D {
+            count,
+            seed,
+            extent: v(3),
+            velocity: v(6),
+            spread: v(9),
+            acceleration: v(12),
+            lifetime: a[15],
+            size: [a[16], a[17]],
+            aspect: a[18],
+            color: Vec4::from_slice(&a[19..]),
+            additive: a[23] > 0.,
+        };
+        let Ok(n) = h.w.add_particles(root, v(0), opts) else {
+            return 0;
+        };
+        h.particles.push(n);
+        h.particles.len() as u32
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_particle_state_v1(
+    id: u64,
+    index: u32,
+    params: *const [f32; 5],
+) -> u32 {
+    access(id, |h| {
+        let Some(&n) = h.particles.get(index as usize) else {
+            return 0;
+        };
+        if params.is_null() {
+            return 0;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        h.w.set_particle_state(n, Vec3::from_slice(&a), a[3], a[4]);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_ambient_v1(id: u64, params: *const [f32; 7]) -> u32 {
+    access(id, |h| {
+        if params.is_null() {
+            return 0;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite() && *v >= 0.) {
+            return 0;
+        }
+        h.w.environment_intensity = a[0];
+        if let Some(air) = h.w.atmosphere.as_mut() {
+            air.color = Vec3::from_slice(&a[1..]);
+            air.sun_color = Vec3::from_slice(&a[4..]);
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_object_motion_v1(id: u64, index: u32, enabled: u32) -> u32 {
+    access(id, |h| {
+        let Some(&n) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        h.w.set_object_motion(n, enabled != 0);
+        1
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_shutter_v1(id: u64, seconds: f32, reset: u32) -> u32 {
+    access(id, |h| {
+        if !seconds.is_finite() || seconds < 0. {
+            return 0;
+        }
+        h.w.shutter = seconds;
+        if reset != 0 {
+            h.w.reset_motion_history();
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_volume_v1(id: u64, params: *const [f32; 23]) -> u32 {
+    access(id, |h| {
+        if params.is_null() {
+            h.w.volumetric_fog = None;
+            return 1;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        let v = |i: usize| Vec3::from_slice(&a[i..]);
+        h.w.volumetric_fog = VolumetricFog3D {
+            density: a[0],
+            base_height: a[1],
+            height_falloff: a[2],
+            start: a[3],
+            strength: a[4],
+            color: v(5),
+            sun_color: v(8),
+            offset: v(11),
+            wind: v(14),
+            scale: a[17],
+            variation: a[18],
+            distance: a[19],
+            steps: a[20] as u8,
+            divisor: a[21] as u8,
+            light_scatter: a[22],
+        }
+        .active();
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_rain_v1(
+    id: u64,
+    count: u32,
+    seed: u32,
+    params: *const [f32; 16],
+) -> u32 {
+    access(id, |h| {
+        if params.is_null() {
+            return 0;
+        }
+        let a = unsafe { *params };
+        let opts = Rain3D {
+            count,
+            seed,
+            half_width: a[3],
+            half_depth: a[4],
+            height: a[5],
+            wind: [a[6], a[7]],
+            fall_speed: a[8],
+            shutter: a[9],
+            width: a[10],
+            ripple_radius: a[11],
+            color: Vec4::from_slice(&a[12..]),
+        };
+        let Ok(n) = h.w.add_rain(Vec3::from_slice(&a), opts) else {
+            return 0;
+        };
+        h.rain.push(n);
+        h.rain.len() as u32
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_rain_state_v1(
+    id: u64,
+    index: u32,
+    params: *const [f32; 7],
+) -> u32 {
+    access(id, |h| {
+        let Some(&n) = h.rain.get(index as usize) else {
+            return 0;
+        };
+        if params.is_null() {
+            return 0;
+        }
+        let a = unsafe { *params };
+        if !a.iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        h.w.set_rain_state(n, Vec3::from_slice(&a), a[3], a[4], a[5], a[6]);
+        1
+    })
+}

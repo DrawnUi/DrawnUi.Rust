@@ -1,0 +1,22 @@
+// Bilateral reconstruction. Avoid spreading distant mist over foreground silhouettes.
+float3 fogComposite(float2 coord,float3 color){
+    float2 p=coord*volumeSize-0.5;
+    float2 base=floor(p),f=fract(p);
+    float depth=1.0-sourceDepth(coord);
+    float sum=0.0;
+    float4 mist=float4(0.0);
+    for(int i=0;i<4;i++){
+        float2 corner=float2(float(i-2*(i/2)),float(i/2));
+        float2 q=(base+corner+0.5)/volumeSize;
+        float2 blend=1.0-abs(corner-f);
+        float other=1.0-sourceDepth(q);
+        // Relative inverse-depth difference stays bounded even with sky behind thin leaves.
+        float edge=abs(depth-other)/max(max(depth,other),0.00001);
+        float weight=blend.x*blend.y/(1.0+64.0*edge*edge);
+        float4 tap=readVolume(q);
+        mist+=float4(tap.rgb*tap.rgb,tap.a)*weight;
+        sum+=weight;
+    }
+    mist/=max(0.00001,sum);
+    return pow(max(pow(max(color,float3(0.0)),float3(2.2))*(1.0-mist.a)+mist.rgb,float3(0.0)),float3(1.0/2.2));
+}

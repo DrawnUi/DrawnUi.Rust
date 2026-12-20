@@ -332,6 +332,11 @@ impl Context {
 
     /// Upload one RGBA map or six cubemap faces and generate all mip levels.
     fn upload_rgba(&self,rgba:&[u8],w:u32,h:u32,layers:u32)->Option<Img>{
+        self.upload_levels(rgba,w,h,layers,false)
+    }
+
+    // Packed chains contain tightly packed RGBA levels in descending size.
+    fn upload_levels(&self,rgba:&[u8],w:u32,h:u32,layers:u32,packed:bool)->Option<Img>{
         let (w, h) = (w.max(1), h.max(1));
         if rgba.len() < (w * h * 4 * layers) as usize {
             return None;
@@ -339,7 +344,21 @@ impl Context {
         let levels = 32 - w.max(h).leading_zeros();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let img = self.layered_image(COLOR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR,layers)?;
-        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &rgba[..(w * h * 4 * layers) as usize])?;
+        let mut copies = Vec::new();
+        let mut offset = 0usize;
+        for level in 0..if packed { levels } else { 1 } {
+            let width = (w >> level).max(1);
+            let height = (h >> level).max(1);
+            copies.push(vk::BufferImageCopy::default()
+                .buffer_offset(offset as u64)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(layers))
+                .image_extent(vk::Extent3D { width, height, depth: 1 }));
+            offset += width as usize * height as usize * 4 * layers as usize;
+        }
+        let Some(staging) = rgba.get(..offset).and_then(|data| self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, data)) else {
+            self.free_image(&img);
+            return None;
+        };
         let image = img.image;
         let device = &self.prep.device;
         let barrier = |commands, level: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags, src_stage, dst_stage| {
@@ -359,11 +378,12 @@ impl Context {
         let uploaded = self.once(|commands| {
             let transfer = vk::PipelineStageFlags::TRANSFER;
             barrier(commands, 0, levels, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
-            let copy = [vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(layers))
-                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
-            // SAFETY: recording into `commands`.
-            unsafe { device.cmd_copy_buffer_to_image(commands, staging.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy) };
+            // SAFETY: disjoint mip regions cover exactly the checked staging slice.
+            unsafe { device.cmd_copy_buffer_to_image(commands, staging.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            if packed {
+                barrier(commands, 0, levels, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::FRAGMENT_SHADER);
+                return;
+            }
             // Each level from the one above, halved with linear filtering.
             for level in 1..levels {
                 barrier(commands, level - 1, 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ, transfer, transfer);

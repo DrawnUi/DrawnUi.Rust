@@ -1,12 +1,19 @@
 float4 coastContact(float2 UV, float4 C){
     // Rounded chassis footprint in metres. Tighten contact at tire patches.
-    float2 p=abs(UV-.5)*float2(3.2,5.6);
+    float2 p=abs(UV-.5)*float2(3.2,6.6);
     float2 q=p-float2(.66,1.88);
     float d=length(max(q,float2(0.)))+min(max(q.x,q.y),0.)-.31;
-    float body=.80*(1.-smoothstep(-.20,.49,d));
+    // Rear diffuser blocks skylight past bumper, even under stadium lights.
+    // UV.y decreases toward rear. Keep front cutoff and wheel centers fixed.
+    float rear=1.-smoothstep(.30,.48,UV.y);
+    float body=.86*(1.-smoothstep(-.20,.49,d));
+    float apron=(1.-smoothstep(.54,1.26,p.x))*(1.-smoothstep(1.96,2.98,p.y));
+    body=max(body,.91*rear*apron);
     float2 wheel=(p-float2(.885,1.32))/float2(.21,.29);
     float tires=.96*(1.-smoothstep(.32,1.38,length(wheel)));
-    // Outdoor shadow map already covers chassis. Keep only short tire occlusion there.
-    float a=C.a*max(tires,body*C.x);
+    // Treat tight diffuser occlusion independently of broad outdoor shade.
+    float2 edge=max(p-float2(.48,1.79),float2(0.));
+    float core=rear*(1.-smoothstep(.33,.90,length(edge*float2(1.33,1.))));
+    float a=C.a*max(tires,max(body*C.x,.82*core));
     return float4(float3(.006,.009,.018)*a,a);
 }

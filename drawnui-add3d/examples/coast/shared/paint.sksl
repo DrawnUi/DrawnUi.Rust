@@ -42,3 +42,25 @@ float3 rimChrome(float3 env,float3 lamps,float4 pool,float3 n,float height){
     float3 c=(env*fill*1.12+scatter+lamps*mix(.68,1.,fill))*occlusion;
     return clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);
 }
+
+// Reflect crossing.rs portals even when outside screen-space capture.
+// Approximate truss as twin flanges with a softer web between them.
+float portalOcclusion(float3 p,float3 r,float4 portal,float rough){
+    float2 right=portal.zw;
+    float2 along=float2(right.y,-right.x);
+    float d=dot(r.xz,along);
+    if(abs(d)<.01)return 0.;
+    float t=dot(portal.xy-p.xz,along)/d;
+    if(t<=0.||t>80.)return 0.;
+    float y=p.y-24.+t*r.y;
+    float x=abs(dot(p.xz+t*r.xz-portal.xy,right));
+    float edge=abs(x-(8.85-.154*y));
+    float feather=.045+t*(.004+rough*rough*.62);
+    float post=1.-smoothstep(.56,.78+feather,edge);
+    float u=x/7.464;
+    float arch=abs(y-14.16+4.5*u*u);
+    float rib=1.-smoothstep(.16,.24+feather,abs(arch-.66));
+    float web=1.-smoothstep(.65,.87+feather,arch);
+    float steel=max(post,max(rib,.43*web)*(1.-smoothstep(.96,1.05,u)));
+    return steel*(1.-smoothstep(34.,35.,y))*smoothstep(0.,1.,y)/(1.+feather);
+}

@@ -9,21 +9,98 @@ use drawnui::{
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
 use std::collections::HashMap;
 
-const VS: &str = include_str!("standard.vert");
-const FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
-const DEPTH: &str = include_str!("shadow.frag");
+#[cfg(all(feature="net-world",any(windows,target_os="emscripten")))]
+mod net_world;
+mod probe_capture;
+mod probe_selection;
+mod object_motion;
+mod volume_pass;
+mod warmup;
+use probe_selection::Selection;
+use probe_capture::Capture;
+#[path = "ssr.rs"]
+mod ssr;
+#[path="finish.rs"] mod finish;
+
+static VS: &str = include_str!("standard.vert");
+static FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
+// Expand once per program compilation, after static program cache lookup.
+// Includes custom compositions of standard.frag, without modifying unrelated shaders.
+pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = std::borrow::Cow::Borrowed(src);
+    for (marker, body) in [
+        ("//!include world/atmosphere.glsl", include_str!("atmosphere.glsl")),
+        ("//!include world/shadow_edge.sksl", include_str!("shadow_edge.sksl")),
+        ("//!include world/wetness.sksl", include_str!("wetness.sksl")),
+        ("//!include world/clearcoat.sksl", include_str!("clearcoat.sksl")),
+        ("//!include world/reflection.sksl", include_str!("reflection.sksl")),
+        ("//!include world/environment.sksl", include_str!("environment.sksl")),
+    ] {
+        if out.contains(marker) {
+            out = std::borrow::Cow::Owned(out.replace(marker, body));
+        }
+    }
+    if out.contains("//!include world/rain.sksl") {
+        let body=include_str!("rain.sksl").replace("float3","vec3").replace("float2","vec2");
+        out=out.replace("//!include world/rain.sksl",&body).into();
+    }
+    if out.contains("//!include world/particles.sksl") {
+        let body=include_str!("particles.sksl").replace("float3","vec3").replace("float2","vec2");
+        out=out.replace("//!include world/particles.sksl",&body).into();
+    }
+    if out.contains("//!include world/object_motion.sksl") {
+        let body=include_str!("object_motion.sksl").replace("float3","vec3").replace("float2","vec2");
+        out=out.replace("//!include world/object_motion.sksl",&body).into();
+    }
+    for (marker,source) in [
+        ("//!include world/volume.sksl",include_str!("volume.sksl")),
+        ("//!include world/volume_composite.sksl",include_str!("volume_composite.sksl"))
+    ] {
+        if out.contains(marker) {
+            let body=source.replace("float4","vec4").replace("float3","vec3").replace("float2","vec2");
+            out=out.replace(marker,&body).into();
+        }
+    }
+    if out.contains("//!include world/finish.sksl") {
+        let body=include_str!("finish.sksl").replace("float3","vec3").replace("float2","vec2");
+        out=out.replace("//!include world/finish.sksl",&body).into();
+    }
+    if out.contains("//!include world/lights.sksl") {
+        let body = include_str!("lights.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
+        out = out.replace("//!include world/lights.sksl", &body).into();
+    }
+    if out.contains("//!include world/atmosphere.sksl") {
+        let body = include_str!("atmosphere.sksl").replace("float3", "vec3");
+        out = out.replace("//!include world/atmosphere.sksl", &body).into();
+    }
+    out
+}
+static ENV_FS: &str = concat!(
+    "#version 330 core\n",
+    include_str!("environment.glsl"),
+    include_str!("standard.frag")
+);
+static DEPTH: &str = include_str!("shadow.frag");
 pub(crate) type Key = (&'static str, &'static str);
-// Shader sources are static. Avoid hashing several kilobytes on each instanced draw.
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(crate) struct ProgramId([usize; 4]);
+// Equal shader text can occupy different addresses across codegen units.
+// Keep hash cost independent of source length and compare bytes only on a pointer miss.
+#[derive(Clone, Copy, Eq)]
+pub(crate) struct ProgramId(Key);
 impl From<Key> for ProgramId {
-    fn from(k: Key) -> Self {
-        Self([
-            k.0.as_ptr() as usize,
-            k.0.len(),
-            k.1.as_ptr() as usize,
-            k.1.len(),
-        ])
+    fn from(key:Key)->Self { Self(key) }
+}
+impl PartialEq for ProgramId {
+    fn eq(&self,other:&Self)->bool {
+        fn same(a:&str,b:&str)->bool { std::ptr::eq(a,b) || a==b }
+        let (av,af)=self.0;
+        let (bv,bf)=other.0;
+        same(av,bv) && same(af,bf)
+    }
+}
+impl std::hash::Hash for ProgramId {
+    fn hash<H:std::hash::Hasher>(&self,state:&mut H){
+        state.write_usize(self.0.0.len());
+        state.write_usize(self.0.1.len());
     }
 }
 // Uniform state belongs to a linked program, unlike texture units and raster state.
@@ -64,6 +141,34 @@ fn changed(old: &[Instance], new: &[Instance]) -> Range<usize> {
     }
     first..end
 }
+impl Buffers {
+    unsafe fn draw_instances(&mut self, g: &Context, w: &World3D, mesh: MeshId,
+        mat: MaterialId, depth: bool, data: &[Instance], s: &mut Stats) -> Result<(), String> {
+        unsafe {
+            let stream = match self.streams.entry((mat, depth)) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(Stream {
+                    buffer: g.create_buffer()?,
+                    previous: Vec::new(),
+                    capacity: 0,
+                }),
+            };
+            s.uploads += stream.sync(g, data);
+            for i in 0..6 {
+                g.vertex_attrib_pointer_f32(8 + i, 4, gl::FLOAT, false, 96, i as i32 * 16);
+            }
+            let r = &w.meshes[mesh.0].range;
+            g.draw_elements_instanced(
+                gl::TRIANGLES,
+                r.len() as i32,
+                gl::UNSIGNED_INT,
+                (r.start * 4) as i32,
+                data.len() as i32,
+            );
+            Ok(())
+        }
+    }
+}
 impl Stream {
     unsafe fn sync(&mut self, g: &Context, data: &[Instance]) -> usize {
         unsafe {
@@ -98,6 +203,8 @@ struct Post {
     vao: gl::VertexArray,
 }
 struct Target {
+    scene_copy: Option<ssr::SceneCopy>,
+    finish: finish::Finish,
     post: Option<Post>,
     fbo: gl::Framebuffer,
     color: gl::Texture,
@@ -112,17 +219,26 @@ struct Shadow {
 }
 #[derive(Default)]
 struct Resources {
+    warm: Option<warmup::Queue>,
     meshes: Vec<Buffers>,
     maps: Vec<gl::Texture>,
     cube: Option<(gl::Texture, u64)>,
     programs: HashMap<ProgramId, Program>,
     target: Option<Target>,
+    objects: object_motion::History,
+    selection: Selection,
+    capture: Option<Capture>,
+    capture_camera: Option<Camera3D>,
+    probe_programs: HashMap<ProgramId, Program>,
     mirror: Option<Target>,
+    planar: Option<Target>,
     shadow: Option<Shadow>,
     previous: Option<(Mat4, Vec3, f32)>,
 }
 pub(super) struct Renderer {
     ctx: Context,
+    #[cfg(all(windows,feature="net-world"))]
+    egl_current: Option<unsafe extern "system" fn() -> usize>,
     epoch: u32,
     handle: usize,
     res: Resources,
@@ -160,11 +276,20 @@ fn current() -> usize {
 thread_local! {
     static RETIRED:RefCell<Vec<(usize,u32,Resources)>>=const{RefCell::new(Vec::new())};
 }
+impl Renderer {
+    fn is_current(&self) -> bool {
+        #[cfg(all(windows,feature="net-world"))]
+        if let Some(get) = self.egl_current {
+            return self.handle != 0 && self.handle == unsafe { get() };
+        }
+        self.handle != 0 && self.handle == current()
+    }
+}
 impl Drop for Renderer {
     fn drop(&mut self) {
         // Controls can be removed outside paint. Never issue GL calls on an unrelated context.
         let resources = std::mem::take(&mut self.res);
-        if self.handle != 0 && self.handle == current() {
+        if self.is_current() {
             unsafe { resources.free(&self.ctx) }
         } else {
             let _ = RETIRED.try_with(|q| q.borrow_mut().push((self.handle, self.epoch, resources)));
@@ -174,6 +299,14 @@ impl Drop for Renderer {
 impl Resources {
     unsafe fn free(self, g: &Context) {
         unsafe {
+            if let Some(job) = self.warm { job.discard(g); }
+            if let Some(t) = self.capture {
+                t.free(g);
+            }
+            for (_, (p, _)) in self.probe_programs {
+                g.delete_program(p);
+            }
+            if let Some(t) = self.planar { t.free(g) }
             if let Some(t) = self.mirror {
                 t.free(g)
             }
@@ -222,26 +355,41 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
     }
 }
 unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
+    unsafe { program_variant(g, key, false) }
+}
+unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
+    unsafe {
+        let p = submit_program(g,key,receive)?;
+        finish_program(g,p)
+    }
+}
+unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,String>{
     unsafe {
         let p = g.create_program()?;
-        for (stage, src) in [(gl::VERTEX_SHADER, key.0), (gl::FRAGMENT_SHADER, key.1)] {
-            let s = g.create_shader(stage)?;
-            #[cfg(any(target_os = "android", target_os = "emscripten"))]
-            let web = src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1);
-            #[cfg(any(target_os = "android", target_os = "emscripten"))]
-            let src = web.as_str();
+        let mut fragment = world_fragment(key.1);
+        if receive {
+            fragment = fragment.replace("//!world_dynamic_probe", include_str!("probe.glsl"))
+                .replace("//!include world/probe.sksl", include_str!("probe.sksl")).into();
+        }
+        let vertex=world_fragment(key.0);
+        for (stage, src) in [(gl::VERTEX_SHADER, vertex.as_ref()), (gl::FRAGMENT_SHADER, fragment.as_ref())] {
+            let s = g.create_shader(stage).inspect_err(|_|g.delete_program(p))?;
+            let web;
+            let src = if g.version().is_embedded {
+                web = src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1);
+                web.as_str()
+            } else { src };
             g.shader_source(s, src);
             g.compile_shader(s);
-            if !g.get_shader_compile_status(s) {
-                let e = g.get_shader_info_log(s);
-                g.delete_shader(s);
-                g.delete_program(p);
-                return Err(e);
-            }
             g.attach_shader(p, s);
             g.delete_shader(s);
         }
         g.link_program(p);
+        Ok(p)
+    }
+}
+unsafe fn finish_program(g:&Context,p:gl::Program)->Result<Program,String>{
+    unsafe {
         if !g.get_program_link_status(p) {
             let e = g.get_program_info_log(p);
             g.delete_program(p);
@@ -295,13 +443,30 @@ impl Buffers {
         }
     }
 }
-unsafe fn texture(
+unsafe fn texture(g: &Context, w:i32, h:i32, internal:u32, repeat:bool, data:Option<&[u8]>) -> Result<gl::Texture,String> {
+    unsafe { texture_with_mips(g, w, h, internal, repeat, data, None) }
+}
+
+/// Caller binds texture and resets UNPACK_ROW_LENGTH before supplying tightly packed levels.
+unsafe fn upload_coverage(g: &Context, t: &Texture) -> usize {
+    let mut bytes = 0;
+    t.coverage_levels(|level, w, h, rgba| {
+        unsafe {
+            g.tex_image_2d(gl::TEXTURE_2D, level, gl::RGBA8 as i32, w, h, 0, gl::RGBA, gl::UNSIGNED_BYTE, Slice(Some(rgba)));
+        }
+        bytes += rgba.len();
+    });
+    bytes
+}
+
+unsafe fn texture_with_mips(
     g: &Context,
     w: i32,
     h: i32,
     internal: u32,
     repeat: bool,
     data: Option<&[u8]>,
+    cutout: Option<&Texture>,
 ) -> Result<gl::Texture, String> {
     unsafe {
         let t = g.create_texture()?;
@@ -342,7 +507,11 @@ unsafe fn texture(
         );
         g.tex_parameter_i32(ty, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
         if data.is_some() {
-            g.generate_mipmap(ty);
+            if let Some(t) = cutout {
+                upload_coverage(g, t);
+            } else {
+                g.generate_mipmap(ty);
+            }
             if g.supported_extensions()
                 .contains("GL_EXT_texture_filter_anisotropic")
             {
@@ -407,6 +576,8 @@ impl Target {
             );
             complete(g)?;
             Ok(Self {
+                scene_copy: None,
+                finish: Default::default(),
                 post: None,
                 fbo,
                 color,
@@ -418,6 +589,8 @@ impl Target {
     }
     unsafe fn free(self, g: &Context) {
         unsafe {
+            if let Some(copy) = self.scene_copy { copy.free(g); }
+            self.finish.free(g);
             if let Some(post) = self.post {
                 g.delete_texture(post.texture);
                 g.delete_framebuffer(post.fbo);
@@ -485,7 +658,8 @@ impl Resources {
             for (i, t) in w.textures.iter().enumerate() {
                 if i == self.maps.len() {
                     self.maps
-                        .push(texture(g, t.w, t.h, gl::RGBA8, t.repeat, Some(&t.rgba))?);
+                        .push(texture_with_mips(g, t.w, t.h, gl::RGBA8, t.repeat, Some(&t.rgba),
+                            t.coverage.map(|_| t))?);
                     t.dirty.set(None);
                 }
                 if let Some([x, y, r, b]) = t.dirty.take() {
@@ -504,7 +678,11 @@ impl Resources {
                         Slice(Some(&t.rgba[start..])),
                     );
                     g.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
-                    g.generate_mipmap(gl::TEXTURE_2D);
+                    if t.coverage.is_some() {
+                        s.uploads += upload_coverage(g, t);
+                    } else {
+                        g.generate_mipmap(gl::TEXTURE_2D);
+                    }
                     s.uploads += ((r - x) * (b - y) * 4) as usize;
                 }
             }
@@ -540,7 +718,9 @@ impl Resources {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Draw {
+    node: NodeId,
     mesh: MeshId,
     pub(crate) mat: MaterialId,
     instance: Instance,
@@ -574,17 +754,30 @@ pub(crate) fn collect(
     light: Option<Mat4>,
     stats: &mut Stats,
 ) -> (Vec<Draw>, Vec<Draw>) {
+    collect_with(world, view, light, stats, None, |_, _, _, _| true)
+}
+
+fn collect_with(
+    world: &World3D,
+    view: Mat4,
+    light: Option<Mat4>,
+    stats: &mut Stats,
+    extra_view: Option<(Mat4, &mut Vec<Draw>)>,
+    mut observe: impl FnMut(usize, &Node, Mat4, bool) -> bool,
+) -> (Vec<Draw>, Vec<Draw>) {
     let eye = world.camera.eye;
     let main_planes = planes(view);
+    let mut extra = extra_view.map(|(vp, draws)| (planes(vp), draws));
     let shadow_planes = light.map(planes);
     let mut transforms: Vec<(Mat4, bool)> = Vec::with_capacity(world.nodes.len());
     let mut main = Vec::new();
     let mut shadow = Vec::new();
-    for n in &world.nodes {
+    for (index, n) in world.nodes.iter().enumerate() {
         let (parent, visible) = n.parent.map_or((Mat4::IDENTITY, true), |p| transforms[p.0]);
         let matrix = parent * n.local;
         transforms.push((matrix, visible && n.visible));
-        let Some((mesh, mat)) = n.geometry else {
+        if !observe(index, n, matrix, visible && n.visible) { continue; }
+        let Some((mesh, mat)) = n.geometry_at(matrix, eye) else {
             continue;
         };
         let m = &world.meshes[mesh.0];
@@ -616,17 +809,21 @@ pub(crate) fn collect(
             }
         }
         let draw = |opacity| Draw {
+            node:NodeId(index),
             mesh,
             mat,
             instance: data,
             distance,
             opacity,
         };
-        if !n.cull
-            || (inside(&main_planes, center, radius)
-                && opacity > 0
-                && distance <= (radius + n.max_distance).powi(2))
-        {
+        // Selective mirror and its exclusion mask share transforms, not frusta.
+        let in_range = !n.cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
+        if let Some((v, mask)) = &mut extra {
+            if in_range && (!n.cull || inside(v, center, radius)) {
+                mask.push(draw(opacity));
+            }
+        }
+        if in_range && (!n.cull || inside(&main_planes, center, radius)) {
             main.push(draw(opacity));
             stats.visible += 1
         } else {
@@ -681,13 +878,30 @@ pub(crate) fn batches(
     depth: bool,
     mirror: bool,
     s: &mut Stats,
+    emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
+) -> Result<(), String> {
+    batches_at(w, draws, vp, light, depth, if mirror { w.mirror_y } else { None }, s, emit)
+}
+fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
+    let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { m.fragment.unwrap_or(fs) })
+}
+fn batches_at(
+    w: &World3D,
+    draws: &[Draw],
+    vp: Mat4,
+    light: Mat4,
+    depth: bool,
+    plane: Option<f32>,
+    s: &mut Stats,
     mut emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut values = Vec::with_capacity(48);
+    let mirror = plane.is_some();
+    let air = w.atmosphere.map(|a| a.uniforms(w.shadow.is_some()));
+    let mut values = Vec::with_capacity(56);
     let mut data = Vec::new();
     let mut cam = w.camera;
-    if mirror {
-        let y = w.mirror_y.unwrap();
+    if let Some(y) = plane {
         cam.eye.y = 2. * y - cam.eye.y;
         cam.target.y = 2. * y - cam.target.y;
         cam.up.y = -cam.up.y;
@@ -708,15 +922,18 @@ pub(crate) fn batches(
             data.push(draws[i].instance);
             i += 1;
         }
+        if !depth && w.lighting.glow.is_some_and(|(_,id)| mat == id) {
+            for item in &mut data {
+                lights::billboard(item,cam.eye,vp,up,s.height);
+            }
+        }
         let m = &w.materials[mat.0];
-        let key = (
-            m.vertex.unwrap_or(VS),
-            if depth {
-                DEPTH
-            } else {
-                m.fragment.unwrap_or(FS)
-            },
-        );
+        let zone = if !depth && m.fragment.is_none() && m.shading == Shading::MetallicRoughness {
+            w.local_environment.as_ref()
+        } else {
+            None
+        };
+        let key = material_key(w,m,depth);
         values.clear();
         let mut set = |name, v| values.push((name, v));
         macro_rules! int {
@@ -733,6 +950,7 @@ pub(crate) fn batches(
         int!("billboard", m.billboard as i32);
         set("baseColor", Uniform::Vec4(m.color));
         set("alphaCutoff", Uniform::Float(m.alpha_cutoff));
+        int!("opaqueMask", (m.alpha_cutoff>0. && m.blend==Blend::Opaque) as i32);
         int!("hasBase", m.textures.contains_key("baseMap") as i32);
         if m.textures.len() > 6 {
             return Err("maximum six material textures".into());
@@ -767,7 +985,7 @@ pub(crate) fn batches(
             int!("hasMR", m.textures.contains_key("metalRoughMap") as i32);
             set(
                 "surfaceParams",
-                Uniform::Vec4(Vec4::new(m.metallic, m.roughness, m.exposure, w.cube_range)),
+                Uniform::Vec4(Vec4::new(m.metallic, m.roughness, m.exposure, w.cube_range * w.environment_intensity.max(0.))),
             );
             int!("hasEmission", m.textures.contains_key("emissiveMap") as i32);
             int!("hasAO", m.textures.contains_key("aoMap") as i32);
@@ -792,6 +1010,14 @@ pub(crate) fn batches(
             let (fog, a, b) = w.fog.unwrap_or((Vec3::ZERO, 0., 0.));
             set("fogRange", Uniform::Vec2([a, b]));
             set("fogColor", Uniform::Vec3(fog));
+            if let Some([control, medium, tint, sun]) = air {
+                set("airControl", Uniform::Vec4(control));
+                set("airMedium", Uniform::Vec4(medium));
+                set("airTint", Uniform::Vec4(tint));
+                set("airSun", Uniform::Vec4(sun));
+            } else {
+                set("airControl", Uniform::Vec4(Vec4::ZERO));
+            }
             set("sun", Uniform::Vec3(w.sun_direction.normalize()));
             set("sunColor", Uniform::Vec3(w.sun_color));
             set("skyLight", Uniform::Vec3(w.sky_light));
@@ -801,8 +1027,15 @@ pub(crate) fn batches(
                 "shadowAmbient",
                 Uniform::Float(m.shadow_ambient.clamp(0., 1.)),
             );
+            w.lighting.uniforms(|name, value| set(name, value));
             set("gloss", Uniform::Float(m.gloss));
             set("reflection", Uniform::Float(m.reflectivity));
+            // Upload zero too: adjacent draws may share a program with coated paint.
+            set("clearcoatParams", Uniform::Vec2(m.clearcoat));
+            set("wetParams", Uniform::Vec4(m.wetness));
+            if let Some(zone) = zone {
+                zone.uniforms(|name, value| set(name, Uniform::Vec4(value)));
+            }
         }
         if !depth {
             for (k, v) in &w.scene_uniforms {
@@ -886,7 +1119,7 @@ pub(crate) fn motion(
         )),
     );
 }
-pub(crate) const MOTION: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
+pub(crate) static MOTION: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
 
 impl Resources {
     unsafe fn pass(
@@ -897,7 +1130,7 @@ impl Resources {
         vp: Mat4,
         light: Mat4,
         depth: bool,
-        mirror: bool,
+        plane: Option<f32>,
         s: &mut Stats,
     ) -> Result<(), String> {
         // Skia and other passes can change GL state between passes.
@@ -907,7 +1140,8 @@ impl Resources {
         let mut raster = None;
         let mut bound_mesh = None;
         unsafe {
-            batches(w, draws, vp, light, depth, mirror, s, |batch, s| {
+            let mirror = plane.is_some();
+            batches_at(w, draws, vp, light, depth, plane, s, |batch, s| {
                 let Batch {
                     mesh,
                     mat,
@@ -918,9 +1152,14 @@ impl Resources {
                 } = batch;
                 let m = &w.materials[mat.0];
                 if bound_material != Some(mat) {
-                    let p = match self.programs.entry(key.into()) {
+                    // Capture is temporarily removed during face passes, avoiding feedback.
+                    let receiver = w.reflection_probe.as_ref().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
+                        && !depth && !mirror && m.probe_strength > 0.
+                        && m.shading == Shading::MetallicRoughness);
+                    let programs = if receiver.is_some() { &mut self.probe_programs } else { &mut self.programs };
+                    let p = match programs.entry(key.into()) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(program_variant(g, key, receiver.is_some())?),
                     };
                     if bound_program != Some(p.0) {
                         g.use_program(Some(p.0));
@@ -935,6 +1174,22 @@ impl Resources {
                     }
                     for (k, v) in values {
                         uniform(g, p, k, v);
+                    }
+                    if let Some(cam) = self.capture_camera {
+                        let right = (cam.target - cam.eye).cross(cam.up).normalize();
+                        uniform(g, p, "eye", &Uniform::Vec3(cam.eye));
+                        uniform(g, p, "cameraRight", &Uniform::Vec3(right));
+                        uniform(g, p, "cameraUp", &Uniform::Vec3(cam.up));
+                        uniform(g, p, "hasPlanar", &Uniform::Int(0));
+                        uniform(g, p, "scenery", &Uniform::Int(0));
+                        if let Some(air) = w.atmosphere {
+                            uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
+                        }
+                    }
+                    if let Some(probe) = receiver {
+                        uniform(g, p, "dynamicCube", &Uniform::Int(9));
+                        uniform(g, p, "probeBounds", &Uniform::Vec4(probe.center.extend(probe.radius)));
+                        uniform(g, p, "probeParams", &Uniform::Vec2([m.probe_strength, (probe.size as f32).log2()]));
                     }
                     bound_material = Some(mat);
                 }
@@ -987,26 +1242,7 @@ impl Resources {
                     g.bind_vertex_array(Some(b.vao));
                     bound_mesh = Some(mesh);
                 }
-                let stream = match b.streams.entry((mat, depth)) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(Stream {
-                        buffer: g.create_buffer()?,
-                        previous: Vec::new(),
-                        capacity: 0,
-                    }),
-                };
-                s.uploads += stream.sync(g, data);
-                for i in 0..6 {
-                    g.vertex_attrib_pointer_f32(8 + i, 4, gl::FLOAT, false, 96, i as i32 * 16);
-                }
-                let r = &w.meshes[mesh.0].range;
-                g.draw_elements_instanced(
-                    gl::TRIANGLES,
-                    r.len() as i32,
-                    gl::UNSIGNED_INT,
-                    (r.start * 4) as i32,
-                    data.len() as i32,
-                );
+                b.draw_instances(g, w, mesh, mat, depth, data, s)?;
                 Ok(())
             })?;
             g.blend_color(0., 0., 0., 0.);
@@ -1014,6 +1250,24 @@ impl Resources {
         }
     }
 }
+unsafe fn reset_after_frame(g: &Context) {
+    unsafe {
+        g.bind_vertex_array(None);
+        g.bind_buffer(gl::ARRAY_BUFFER, None);
+        g.use_program(None);
+        g.bind_framebuffer(gl::FRAMEBUFFER, None);
+        g.bind_renderbuffer(gl::RENDERBUFFER, None);
+        g.active_texture(gl::TEXTURE0);
+        g.disable(gl::POLYGON_OFFSET_FILL);
+        g.disable(gl::DEPTH_TEST);
+        g.disable(gl::CULL_FACE);
+        g.disable(gl::BLEND);
+        g.depth_mask(true);
+        g.pixel_store_i32(gl::UNPACK_ALIGNMENT, 4);
+        g.pixel_store_i32(gl::PACK_ALIGNMENT, 4);
+    }
+}
+
 impl Renderer {
     unsafe fn frame(
         &mut self,
@@ -1033,9 +1287,10 @@ impl Renderer {
             g.disable(gl::SCISSOR_TEST);
             g.disable(gl::STENCIL_TEST);
             #[cfg(windows)]
-            g.disable(gl::FRAMEBUFFER_SRGB);
-            #[cfg(windows)]
-            g.enable(gl::MULTISAMPLE);
+            if !g.version().is_embedded {
+                g.disable(gl::FRAMEBUFFER_SRGB);
+                g.enable(gl::MULTISAMPLE);
+            }
             g.disable(gl::SAMPLE_ALPHA_TO_COVERAGE);
             g.blend_equation(gl::FUNC_ADD);
             g.color_mask(true, true, true, true);
@@ -1047,7 +1302,17 @@ impl Renderer {
             r.upload(g, w, s)?;
             let vp = w.camera.view_projection(aspect);
             let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-            let (draws, casters) = collect(w, vp, light, s);
+            let (draws, casters) = match &w.reflection_probe {
+                Some(p) if !p.roots.is_empty() && p.center.is_finite() => {
+                    r.selection.gather(w, p, vp, light, s)
+                }
+                _ => {
+                    if r.selection.initialized() {
+                        r.selection = Selection::default();
+                    }
+                    collect(w, vp, light, s)
+                }
+            };
             let (x, y) = (size.width, size.height);
             let samples = if w.msaa { self.samples } else { 1 };
             if r.target.as_ref().is_none_or(|t| t.size != (x, y, samples)) {
@@ -1056,22 +1321,26 @@ impl Renderer {
                 }
 
                 r.target = Some(Target::new(g, (x, y, samples))?);
+                r.previous=None;
             }
-            if r.shadow.as_ref().map(|t| t.size) != w.shadow.map(|sh| sh.resolution) {
+            // WebGL validates comparison samplers before evaluating uniform branches.
+            let shadow_size = w.shadow.map_or(1, |sh| sh.resolution);
+            if r.shadow.as_ref().map(|t| t.size) != Some(shadow_size) {
                 if let Some(old) = r.shadow.take() {
                     old.free(g)
                 }
-                if let Some(sh) = w.shadow {
-                    if !(1..=g.get_parameter_i32(gl::MAX_TEXTURE_SIZE)).contains(&sh.resolution) {
-                        return Err("invalid shadow map size".into());
-                    }
-                    r.shadow = Some(Shadow::new(g, sh.resolution)?);
+                if !(1..=g.get_parameter_i32(gl::MAX_TEXTURE_SIZE)).contains(&shadow_size) {
+                    return Err("invalid shadow map size".into());
+                }
+                r.shadow = Some(Shadow::new(g, shadow_size)?);
+                if w.shadow.is_none() {
+                    g.clear(gl::DEPTH_BUFFER_BIT);
                 }
             }
             // Attachment creation uses unit 0. WebGL validates even inactive material samplers.
             g.active_texture(gl::TEXTURE0);
             g.bind_texture(gl::TEXTURE_2D, None);
-            if let Some(t) = &r.shadow {
+            if let (Some(t), Some(light_vp)) = (&r.shadow, light) {
                 g.active_texture(gl::TEXTURE7);
                 g.bind_texture(gl::TEXTURE_2D, None);
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.fbo));
@@ -1081,10 +1350,10 @@ impl Renderer {
                     g,
                     w,
                     &casters,
-                    light.unwrap(),
+                    light_vp,
                     Mat4::IDENTITY,
                     true,
-                    false,
+                    None,
                     s,
                 )?;
             }
@@ -1092,8 +1361,14 @@ impl Renderer {
             g.bind_texture(gl::TEXTURE_CUBE_MAP, r.cube.map(|c| c.0));
             g.active_texture(gl::TEXTURE7);
             g.bind_texture(gl::TEXTURE_2D, r.shadow.as_ref().map(|t| t.depth));
+            if w.reflection_probe.is_some() || r.capture.is_some() {
+                r.capture_probe(g, w, light.unwrap_or_default(), s)?;
+            }
             g.active_texture(gl::TEXTURE8);
             g.bind_texture(gl::TEXTURE_2D, None);
+            let ssr_settings = ssr::active(w, &draws);
+            let subjects = r.capture_planar(g,w, &draws, vp, light.unwrap_or_default(), (x,y), ssr_settings.is_some(), s)?;
+            g.active_texture(gl::TEXTURE8);
             if let Some(h) = w.mirror_y.filter(|h| w.camera.eye.y > *h) {
                 let dims = ((x / 3).max(1), (y / 3).max(1), 1);
                 if r.mirror.as_ref().is_none_or(|t| t.size != dims) {
@@ -1123,7 +1398,7 @@ impl Renderer {
                     reflected,
                     light.unwrap_or_default(),
                     false,
-                    true,
+                    Some(h),
                     s,
                 );
                 g.front_face(gl::CCW);
@@ -1140,7 +1415,23 @@ impl Renderer {
             g.clear_color(w.clear.x, w.clear.y, w.clear.z, 1.);
             g.depth_mask(true);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-            r.pass(g, w, &draws, vp, light.unwrap_or_default(), false, false, s)?;
+            // Resolve opaque geometry before drawing translucent overlays.
+            r.objects.update(w,&draws,vp,&mut r.previous,(x,y));
+            let split = if ssr_settings.is_some() || r.objects.enabled() {
+                let end = draws.partition_point(|d| d.opacity == 255 && w.materials[d.mat.0].blend == Blend::Opaque);
+                r.pass(g, w, &draws[..end], vp, light.unwrap_or_default(), false, None, s)?;
+                if let Some(settings)=ssr_settings {r.screen_reflections(g, w, &draws[..end], subjects.as_deref(), vp, settings, s)?;}
+                r.blur_objects(g,w,vp,ssr_settings.is_some(),s)?;
+                end
+            } else {
+                if !w.post_processing.and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
+                    if let Some(copy) = r.target.as_mut().unwrap().scene_copy.take() { copy.free(g); }
+                }
+                0
+            };
+            if split < draws.len() {
+                r.pass(g, w, &draws[split..], vp, light.unwrap_or_default(), false, None, s)?;
+            }
             let target = r.target.as_ref().unwrap();
             if target.ms.is_some() {
                 g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(target.fbo));
@@ -1191,7 +1482,9 @@ impl Renderer {
             } else {
                 original
             };
+            let (output,read)=r.finish_scene(g,w,vp,ssr_settings.is_some()||r.objects.enabled(),(output,read),s)?;
             r.previous = Some((vp, w.camera.eye, w.time));
+            #[cfg(not(all(feature="net-world",target_os="emscripten")))]
             if let Some(path) = w.capture.take() {
                 g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(read));
                 g.bind_buffer(gl::PIXEL_PACK_BUFFER, None);
@@ -1243,6 +1536,7 @@ impl World3D {
         };
         #[cfg(target_os = "android")]
         if crate::render::uses_vulkan(gpu) {
+            if self.warming_shaders(){*self.warmup.borrow_mut()=Some(Err("GL warm-up unavailable on Vulkan".into()));}
             let result =
                 crate::render::vulkan::world::draw(self, gpu, size, width / height, &mut stats);
             stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;
@@ -1286,6 +1580,8 @@ impl World3D {
             let samples = unsafe { ctx.get_parameter_i32(gl::MAX_SAMPLES) }.clamp(1, 4);
             *slot = Some(Renderer {
                 ctx,
+                #[cfg(all(windows,feature="net-world"))]
+                egl_current: None,
                 epoch,
                 handle,
                 res: Resources::default(),
@@ -1313,21 +1609,10 @@ impl World3D {
                     }
                 }
             });
+            if !renderer.advance_warmup(self) { return None; }
             let result = renderer.frame(self, size, width / height, &mut stats);
             let g = &renderer.ctx;
-            g.bind_vertex_array(None);
-            g.bind_buffer(gl::ARRAY_BUFFER, None);
-            g.use_program(None);
-            g.bind_framebuffer(gl::FRAMEBUFFER, None);
-            g.bind_renderbuffer(gl::RENDERBUFFER, None);
-            g.active_texture(gl::TEXTURE0);
-            g.disable(gl::POLYGON_OFFSET_FILL);
-            g.disable(gl::DEPTH_TEST);
-            g.disable(gl::CULL_FACE);
-            g.disable(gl::BLEND);
-            g.depth_mask(true);
-            g.pixel_store_i32(gl::UNPACK_ALIGNMENT, 4);
-            g.pixel_store_i32(gl::PACK_ALIGNMENT, 4);
+            reset_after_frame(g);
             if renderer.check {
                 let code = g.get_error();
                 if code != 0 {
@@ -1360,6 +1645,196 @@ impl World3D {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn surface_hook_is_optional_and_precedes_lighting() {
+        let src = world_fragment(include_str!("standard.frag"));
+        let hook = "#ifdef MATERIAL_SURFACE\n    materialSurface(P,UV,A,D,diffuse.rgb,n,coatNormal);\n#endif";
+        let normalized = src.replace("\r\n", "\n");
+        let (before, after) = normalized.split_once(hook).unwrap();
+        assert!(before.contains("n=normalize(n*bump.z"));
+        assert!(!before.contains("#define MATERIAL_SURFACE"));
+        assert!(after.trim_start().starts_with("vec3 view=normalize(eye-P);"));
+        assert!(!after.contains("materialSurface("));
+    }
+
+    #[test]
+    fn shadow_edge_shared_by_visibility_and_shafts() {
+        let src = world_fragment(include_str!("standard.frag"));
+        assert_eq!(src.matches("float worldShadowCoverage(").count(), 1);
+        assert!(src.contains("worldShadowCoverage(q.x,q.y,q.z)"));
+        assert!(src.contains("worldShadowCoverage(uvw.x,uvw.y,uvw.z)"));
+        let kernel = include_str!("shadow_edge.sksl");
+        let code = format!("{kernel}\nhalf4 main(float2 p) {{ return half4(worldShadowCoverage(p.x,p.y,0.5)); }}");
+        drawnui::skia::RuntimeEffect::make_for_shader(&code, None).unwrap();
+    }
+
+    #[test]
+    fn wetness_is_opt_in() {
+        let mut m = Material3D::default();
+        assert_eq!(m.wetness, Vec4::ZERO);
+        m.set_wetness(Some((2., 0.12, -1., 0.8)));
+        assert_eq!(m.wetness, Vec4::new(1., 0.12, 0., 0.8));
+        m.set_wetness(Some((1., f32::NAN, 1., 1.)));
+        assert_eq!(m.wetness, Vec4::ZERO);
+    }
+
+    #[test]
+    fn world_clearcoat_limits_and_shader_composition() {
+        let mut m = Material3D::default();
+        assert_eq!(m.clearcoat, [0.; 2]);
+        for bad in [None, Some((-1., 0.2)), Some((0., 1.)), Some((1., f32::NAN))] {
+            m.set_clearcoat(Some((0.85, 0.12)));
+            assert_eq!(m.clearcoat, [0.85, 0.12]);
+            m.set_clearcoat(bad);
+            assert_eq!(m.clearcoat, [0.; 2]);
+        }
+        m.set_clearcoat(Some((2., -1.)));
+        assert_eq!(m.clearcoat, [1., 0.]);
+        let custom = format!("#define LOCAL_REFLECTION\n{FS}");
+        for src in [FS, custom.as_str()] {
+            let shader = world_fragment(src);
+            assert_eq!(shader.matches("float worldCoatDirect(").count(), 1);
+            assert!(!shader.contains("//!include"));
+        }
+        assert!(matches!(world_fragment(DEPTH), std::borrow::Cow::Borrowed(_)));
+    }
+    #[test]
+    fn clearcoat_uniform_resets_for_shared_custom_program() {
+        let (mut w, mesh, mat) = setup();
+        let m = w.material_mut(mat);
+        m.shading = Shading::MetallicRoughness;
+        m.fragment = Some(concat!("#version 330 core\n#define CUSTOM\n", include_str!("standard.frag")));
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let mut stats = Stats::default();
+        for (coat, expected) in [(Some((0.8, 0.15)), [0.8, 0.15]), (None, [0., 0.])] {
+            w.material_mut(mat).set_clearcoat(coat);
+            let (draws, _) = collect(&w, vp, None, &mut stats);
+            let mut seen = Vec::new();
+            batches(&w, &draws, vp, Mat4::IDENTITY, false, false, &mut stats, |batch, _| {
+                for (name, value) in batch.values {
+                    if let ("clearcoatParams", Uniform::Vec2(v)) = (*name, value) {
+                        seen.push(*v);
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(seen, [expected]);
+        }
+    }
+    #[test]
+    fn zone_validation_and_emitter_removal() {
+        let rect = |v| ReflectedStrip::new(Vec3::Z, Vec3::X, v, Vec3::ONE);
+        for invalid in [Vec3::ZERO, Vec3::X, Vec3::NAN, Vec3::INFINITY] {
+            assert!(rect(invalid).is_err());
+        }
+        let volume = |fade| LocalEnvironment::new(Vec3::ZERO, Vec3::ONE, fade, Vec3::ZERO, Vec3::ONE);
+        for invalid in [0., -1., 1.5, f32::NAN] {
+            assert!(volume(invalid).is_err());
+        }
+        let mut zone = volume(0.5).unwrap();
+        assert!(zone.set_strip(2, None).is_err());
+        zone.set_strip(1, Some(rect(Vec3::Y * 0.2).unwrap())).unwrap();
+        let mut values = BTreeMap::new();
+        zone.uniforms(|k, v| { values.insert(k, v); });
+        assert_eq!(values["strip1V"], Vec3::Y.extend(0.2));
+        assert_eq!(values["strip1Center"], Vec3::Z.extend(1.));
+        zone.set_strip(1, None).unwrap();
+        zone.uniforms(|k, v| { values.insert(k, v); });
+        assert_eq!(values["strip1Center"], Vec4::ZERO);
+    }
+
+    #[test]
+    fn environment_program_is_opt_in_for_builtin_pbr_only() {
+        let (mut w, mesh, mat) = setup();
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let zone = LocalEnvironment::new(Vec3::ZERO, Vec3::ONE, 0.5, Vec3::ZERO, Vec3::ONE).unwrap();
+        let mut stats = Stats::default();
+        for (enabled, pbr, custom, expected) in [
+            (false, true, false, false),
+            (true, true, false, true),
+            (true, true, true, false),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            w.set_local_environment(enabled.then_some(zone));
+            let m = w.material_mut(mat);
+            m.fragment = custom.then_some(FS);
+            m.shading = if pbr { Shading::MetallicRoughness } else { Shading::Lambert };
+            let (draws, _) = collect(&w, vp, None, &mut stats);
+            assert_eq!(draws.len(), 1);
+            for depth in [true, false] {
+                let mut count = 0;
+                batches(&w, &draws, vp, Mat4::IDENTITY, depth, false, &mut stats, |batch, _| {
+                    count += 1;
+                    let src = world_fragment(batch.key.1);
+                    assert_eq!(src.contains("float3 worldEnvironment("), expected && !depth);
+                    assert!(!src.contains("//!include"));
+                    assert_eq!(batch.values.iter().any(|(k, _)| *k == "zoneCenter"), expected && !depth);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(count, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn atmosphere_custom_stage_and_runtime_reset() {
+        let custom = "#version 330 core\n//!include world/atmosphere.glsl\n";
+        let src = world_fragment(custom);
+        assert!(src.contains("uniform sampler2DShadow shadowMap;"));
+        assert!(src.contains("vec3 worldAtmosphere("));
+        assert!(!src.contains("//!include"));
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).fragment = Some(custom);
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp=w.camera.view_projection(1.);
+        let mut stats=Stats::default();
+        let (draws,_) = collect(&w,vp,None,&mut stats);
+        for strength in [Some(1.), Some(0.), None] {
+            w.atmosphere = strength.map(|strength| Atmosphere { strength, ..Default::default() });
+            let mut controls=Vec::new();
+            batches(&w,&draws,vp,Mat4::IDENTITY,false,false,&mut stats,|batch,_| {
+                for (key,value) in batch.values {
+                    if let ("airControl", Uniform::Vec4(v)) = (*key,value) {
+                        controls.push(*v);
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(controls, [Vec4::new(if strength.is_some(){1.}else{0.}, strength.unwrap_or(0.), 0., 0.)]);
+        }
+    }
+
+    #[test]
+    fn atmosphere_uses_shadow_map_even_on_non_receivers() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).receives_shadow = false;
+        w.material_mut(mat).fragment = Some("//!include world/atmosphere.glsl");
+        w.shadow = Some(ShadowMap3D {
+            resolution: 512, span: 80., center: Vec3::ZERO, bias: 0.001, normal_bias: 0.02,
+        });
+        w.atmosphere = Some(Atmosphere {
+            shaft_strength: 0.5, shaft_samples: 4, ..Default::default()
+        });
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let light = w.shadow.unwrap().matrix(w.sun_direction);
+        let mut stats = Stats::default();
+        let (draws, _) = collect(&w, vp, Some(light), &mut stats);
+        assert_eq!(draws.len(), 1);
+        batches(&w, &draws, vp, light, false, false, &mut stats, |batch, _| {
+            let has = |key: &str, value: Uniform| batch.values.iter()
+                .any(|(name, actual)| *name == key && same_uniform(actual, &value));
+            assert!(has("hasShadow", Uniform::Int(0)));
+            assert!(has("shadowMap", Uniform::Int(7)));
+            assert!(has("lightVP", Uniform::Matrix(light)));
+            assert!(has("airControl", Uniform::Vec4(Vec4::new(1., 1., 0., 4.))));
+            Ok(())
+        }).unwrap();
+    }
+
     #[test]
     fn uniform_reuse_requires_identical_type_and_bits() {
         let samples = [
@@ -1400,6 +1875,30 @@ mod tests {
         let mat = w.material(Material3D::default());
         (w, mesh, mat)
     }
+    #[test]
+    fn foliage_lod_tracks_parent_and_camera_in_both_passes() {
+        let (mut w, mesh, mat) = setup();
+        let card = w.mesh(Mesh3D::cuboid(1., 1., 0.01));
+        let leaves = w.material(Material3D::default());
+        let parent = w.group(None, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let tree = w.add(Some(parent), mesh, mat, Mat4::IDENTITY);
+        w.node(tree).set_distant_lod(9., 11., card, leaves);
+        for (z, expected) in [(0., (mesh, mat)), (2., (card, leaves)), (0., (card, leaves)),
+                              (-2., (mesh, mat)), (2., (card, leaves))] {
+            w.camera.eye = Vec3::Z * z;
+            w.camera.target = w.camera.eye - Vec3::Z;
+            let vp = w.camera.view_projection(1.);
+            let (main, shadow) = collect(&w, vp, Some(vp), &mut Stats::default());
+            for draws in [main, shadow] {
+                assert_eq!(draws.len(), 1);
+                assert_eq!((draws[0].mesh, draws[0].mat), expected);
+            }
+        }
+        w.node(tree).clear_distant_lod();
+        let vp = w.camera.view_projection(1.);
+        assert_eq!(collect(&w, vp, None, &mut Stats::default()).0[0].mesh, mesh);
+    }
+
     #[test]
     fn distance_fade_bounds() {
         let (mut w, mesh, mat) = setup();

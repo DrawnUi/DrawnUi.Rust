@@ -1,0 +1,135 @@
+//! Dynamic thick lines and trails built from ordinary indexed triangles.
+use super::{Mesh3D, MeshId, Vec3, World3D};
+
+/// Fixed capacity strip. Attach mesh with World3D::add, then update before drawing.
+/// Supply points in mesh-local space from tail to head. Use a double-sided material
+/// for paths that double back. Widths are in local units, not screen pixels.
+pub struct Ribbon {
+    mesh: MeshId,
+    capacity: usize,
+    path: Vec<(Vec3, f32)>,
+}
+
+impl World3D {
+    /// Allocate once. Unused segments are excluded from draw range.
+    pub fn ribbon(&mut self, capacity: usize) -> Ribbon {
+        assert!((2..=i32::MAX as usize / 6).contains(&capacity));
+        let mut indices = Vec::with_capacity((capacity - 1) * 6);
+        for i in 0..capacity as u32 - 1 {
+            let a = i * 2;
+            indices.extend([a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+        }
+        let n = capacity * 2;
+        let mesh = self.mesh(
+            Mesh3D::from_indexed(
+                vec![[0.; 3]; n],
+                vec![[0.; 3]; n],
+                vec![[0.; 2]; n],
+                indices,
+            )
+            .unwrap(),
+        );
+        self.geometry(mesh).set_draw_range(0..0);
+        Ribbon {
+            mesh,
+            capacity,
+            path: Vec::with_capacity(capacity),
+        }
+    }
+}
+
+impl Ribbon {
+    pub fn mesh(&self) -> MeshId {
+        self.mesh
+    }
+
+    /// Use camera eye minus target for camera-facing lines or ground normal for tire trails.
+    /// Width interpolates along arc length. Excess oldest points are dropped.
+    /// Zero or one distinct point hides the strip. UV runs from (0,0) to (1,1).
+    pub fn update(&mut self, world: &mut World3D, points: &[Vec3], normal: Vec3, widths: [f32; 2]) {
+        let normal = normal
+            .try_normalize()
+            .expect("expected finite nonzero normal");
+        assert!(widths.iter().all(|x| x.is_finite() && *x >= 0.));
+        let path = &mut self.path;
+        path.clear();
+        for &p in &points[points.len().saturating_sub(self.capacity)..] {
+            assert!(p.is_finite());
+            let mut length = 0.;
+            if let Some(&(prev, d)) = path.last() {
+                let step = p.distance(prev);
+                if step <= 1e-6 {
+                    continue;
+                }
+                length = d + step;
+            }
+            path.push((p, length));
+        }
+        let geo = world.geometry(self.mesh);
+        geo.set_draw_range(0..path.len().saturating_sub(1) * 6);
+        if path.len() < 2 {
+            return;
+        }
+        let total = path.last().unwrap().1;
+        let mut prev = normal.any_orthonormal_vector();
+        geo.edit(0..path.len() * 2, |vertices| {
+            for (i, &(p, d)) in path.iter().enumerate() {
+                let t = d / total;
+                let next = path
+                    .get(i + 1)
+                    .and_then(|q| normal.cross(q.0 - p).try_normalize())
+                    .unwrap_or(prev);
+                if i == 0 {
+                    prev = next;
+                }
+                let side = (prev + next).try_normalize().unwrap_or(next);
+                // Bound miter length at tight corners.
+                let offset =
+                    side * (0.5 * (widths[0] * (1. - t) + widths[1] * t) / side.dot(next).max(0.5));
+                for j in 0..2 {
+                    let v = &mut vertices[2 * i + j];
+                    v.position = (if j == 0 { p - offset } else { p + offset }).to_array();
+                    v.normal = normal.to_array();
+                    v.uv = [t, j as f32];
+                }
+                prev = next;
+            }
+        });
+        // Ignore stale tail vertices when shrinking or moving a trail.
+        let active = &geo.vertices[..path.len() * 2];
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for v in active {
+            let p = Vec3::from(v.position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        geo.center = (lo + hi) * 0.5;
+        geo.radius = hi.distance(geo.center);
+    }
+}
+
+#[test]
+fn dynamic_strip() {
+    let mut w = World3D::new(super::Camera3D::perspective(60., 0.1, 100.));
+    let mut r = w.ribbon(4);
+    r.update(
+        &mut w,
+        &[Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::X, Vec3::X * 4.],
+        Vec3::Z,
+        [0., 2.],
+    );
+    let g = w.geometry(r.mesh());
+    assert_eq!(g.range, 0..12);
+    assert_eq!(g.vertices[2].uv, [0.25, 0.]);
+    assert_eq!(g.vertices[5].position, [4., 1., 0.]);
+    r.update(
+        &mut w,
+        &[Vec3::ZERO, Vec3::Z, Vec3::ZERO],
+        Vec3::Z,
+        [1., 1.],
+    );
+    assert!(w.geometry(r.mesh()).radius < 1.);
+    r.update(&mut w, &[], Vec3::Z, [1., 1.]);
+    assert!(w.geometry(r.mesh()).range.is_empty());
+}

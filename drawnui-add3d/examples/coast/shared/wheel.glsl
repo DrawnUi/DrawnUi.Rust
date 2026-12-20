@@ -8,6 +8,7 @@ uniform vec2 fogRange;
 uniform vec4 lightBounds;
 uniform sampler2D lightField;
 out vec4 outputColor;
+//!include world/atmosphere.glsl
 void main(){
     float chrome;
 #ifdef COAST_TUNED
@@ -24,6 +25,7 @@ void main(){
         vec3 lamps=localReflection(P,ray,.115,vec3(.87),lightBounds,env);
         c=mix(c,rimChrome(env,lamps,pool,n,P.y),chrome);
     }
-    c=mix(c,fogColor,smoothstep(fogRange.x,fogRange.y,length(P-eye)));
+    if(airControl.x>0.)c=worldAtmosphere(c,eye,P,sun);
+    else c=mix(c,fogColor,smoothstep(fogRange.x,fogRange.y,length(P-eye)));
     outputColor=vec4(pow(c,vec3(1./2.2)),1.);
 }

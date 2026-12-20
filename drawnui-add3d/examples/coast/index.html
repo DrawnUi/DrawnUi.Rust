@@ -1,15 +1,66 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Coast | DrawnUI World3D</title>
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>3DCARS RUST SAMPLE | DrawnUI Add3D</title>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Coast">
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;background:#0a0d14}canvas{display:block;width:100%;height:100%;touch-action:none}</style>
-<canvas id="canvas"></canvas><script src="coast.js"></script><script src="drawnui_host.js"></script>
+<meta name="apple-mobile-web-app-title" content="3DCARS RUST SAMPLE">
+<meta property="og:image" content="https://3dcars.drawnui.net/banner-0d0024c19ebf.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Red and blue race cars approaching DrawnUI Add3D banner on sunny harbor circuit">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://3dcars.drawnui.net/banner-0d0024c19ebf.jpg">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;background:#0a0d14}canvas{display:block;width:100%;height:100%;touch-action:none}
+#loader{position:fixed;inset:0;display:grid;place-content:center;text-align:center;color:#f5f8ff;background:radial-gradient(ellipse at 50% 112%,#234662,#0c1929 56%,#070e18);font:600 12px/1.5 system-ui,sans-serif;letter-spacing:.13em;text-transform:uppercase;transition:opacity .28s}
+#loader strong{font:italic 1000 clamp(48px,12vw,96px)/1 Arial,sans-serif;letter-spacing:-.065em;padding-right:.1em}
+#loader strong::before{content:"";display:inline-block;width:.38em;height:.72em;transform:skew(-14deg);margin-right:.08em;background:linear-gradient(90deg,#ff4150 40%,transparent 40% 50%,#ffbb32 50% 77%,transparent 77% 87%,#50a4ff 87%)}
+#loader small{color:#9eb8d2;font-size:clamp(9px,3vw,11px);letter-spacing:.32em;margin-bottom:5px}
+#loader strong span{display:block;font:800 clamp(14px,3vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.24em;padding-left:.24em;margin-top:5px;color:#dbeafa}
+#loader .rust{color:#ff873c}
+#loader .track{margin:22px 4px 12px;background:#344663;height:3px;overflow:hidden}
+#loader .track::after{content:"";display:block;height:100%;width:45%;background:linear-gradient(90deg,#ff4150,#ffd068);animation:lap 1.35s ease-in-out infinite}
+#loader .track.progress::after{animation:none;width:var(--ready);transition:width .12s linear}
+@keyframes lap{from{transform:translateX(-100%)}to{transform:translateX(225%)}}
+#loader button{margin:18px auto 0;padding:10px 26px;border:none;border-radius:24px;background:#fff;color:#122235;font:inherit}
+#loader.failed .track{visibility:hidden}
+@media(prefers-reduced-motion:reduce){#loader .track::after{animation:none;width:100%}#loader,#loader .track.progress::after{transition:none}}
+</style>
+<canvas id="canvas"></canvas>
+<div id="loader">
+  <small>DRAWNUI ADD3D ADD-ON</small><strong>3DCARS <span><b class="rust">RUST</b> SAMPLE</span></strong>
+  <div class="track"></div><span role="status">Loading engine...</span>
+  <button hidden onclick="location.reload()">Retry</button>
+</div>
+<script defer src="coast.js"></script><script defer src="drawnui_host.js"></script>
 
 <script>
 const query = new URLSearchParams(location.search);
+const levels = ["low", "medium", "high", "ultra"];
+function savedSetting(key) {
+  try { return localStorage.getItem("3dcars." + key); } catch { return null; }
+}
+function saveSetting(key, value) {
+  try { localStorage.setItem("3dcars." + key, value); } catch {}
+}
+const requested = query.get("graphics") ?? savedSetting("graphics");
+const weatherModes = ["dry", "wet", "rain", "snow", "fog"];
+const timeModes = ["midday", "sundown", "night", "midnight", "local", "sunrise"];
+// Keep capture fixtures and explicit reflection tests independent of saved preferences.
+const weather = query.get("weather") ?? (query.has("paintTest") || query.has("ssr") ? null : savedSetting("weather"));
+const time = query.get("time") ?? (query.has("paintTest") || query.has("atmosphere") || ["sunrise","sunset"].includes(weather) ? null : savedSetting("time"));
+globalThis.coastMark = Number(savedSetting("number"));
+globalThis.saveCoastMark = index => saveSetting("number", String(index));
+globalThis.coastWeather = [...weatherModes, "sunrise", "sunset"].indexOf(weather);
+globalThis.coastTime = timeModes.indexOf(time);
+globalThis.saveCoastWeather = index => saveSetting("weather", weatherModes[index]);
+globalThis.saveCoastTime = index => saveSetting("time", timeModes[index]);
 globalThis.coastMobile = query.has("quality")
   ? query.get("quality") === "mobile"
   : /Android/i.test(navigator.userAgent) || (matchMedia("(pointer: coarse)").matches && devicePixelRatio >= 2);
+const preset = levels.indexOf(requested);
+globalThis.coastGraphics = preset >= 0 ? preset : levels.indexOf(globalThis.coastMobile ? "medium" : "high");
+globalThis.saveCoastGraphics = level => {
+  globalThis.coastGraphics = level;
+  saveSetting("graphics", levels[level]);
+};
 // Let Chrome release orientation lock automatically on fullscreen exit.
 document.addEventListener("fullscreenchange", async () => {
   if (document.fullscreenElement && globalThis.coastMobile && screen.orientation?.lock) {
@@ -17,9 +68,32 @@ document.addEventListener("fullscreenchange", async () => {
   }
 });
 const canvas = document.querySelector("canvas");
+canvas.addEventListener("contextmenu", event => event.preventDefault());
+const loader = document.querySelector("#loader");
+const message = loader.querySelector("[role=status]");
+let warming = false;
+if (query.get("warmup") !== "0") {
+  const track = loader.querySelector(".track");
+  globalThis.coastWarmup = (ready, total, parallel, complete) => {
+    warming = !complete;
+    if (total) {
+      track.classList.add("progress");
+      track.style.setProperty("--ready", (100 * ready / total) + "%");
+      message.textContent = "Compiling shaders... " + ready + " / " + total;
+    }
+    if (total && query.has("profile")) console.info("Coast shaders", {ready, total, parallel, complete});
+  };
+}
+function failed(error) {
+  console.error(error);
+  loader.classList.add("failed");
+  message.textContent = "Couldn't start 3DCARS RUST SAMPLE";
+  loader.querySelector("button").hidden = false;
+}
 async function start() {
   const profile = query.has("profile");
-  let idle = 0, panel;
+  let idle = 0, panel, readout, chain, qualityLabel, sceneScale;
+  const sizes = [];
   if (profile) {
     panel = document.body.appendChild(document.createElement("output"));
     panel.style.cssText = "position:fixed;left:8px;top:30%;padding:6px;color:white;background:#09101dd9;font:12px monospace;white-space:pre;pointer-events:none";
@@ -33,28 +107,95 @@ async function start() {
       last = now;
     }
     idle = Math.round(1000 / gaps.sort((a,b)=>a-b)[15]);
+    panel.hidden = true;
+    readout = document.createTextNode("");
+    chain = document.createElement("span");
+    chain.style.cssText = "color:#9eddf9;font-size:min(11px,2.9vw)";
+    qualityLabel = document.createElement("span");
+    sceneScale = document.createTextNode("");
+    panel.replaceChildren(readout, sceneScale, chain, qualityLabel);
+    globalThis.coastSceneSize = (preset, width, height) => {
+      if (preset !== globalThis.coastGraphics) return;
+      const size = width + "×" + height;
+      if (size === sizes.at(-1)) return;
+      sceneScale.textContent = "   3D " + Math.round(width / canvas.width * 100) + "% of canvas";
+      sizes.push(size);
+      if (sizes.length > 4) sizes.shift();
+      const current = document.createElement("strong");
+      current.style.color = "white";
+      current.textContent = sizes.at(-1);
+      const past = sizes.slice(0, -1);
+      chain.replaceChildren("\n3D " + (past.length ? past.join(" → ") + " → " : ""), current, "\n");
+    };
   }
-  const mobileBudget = 1_800_000;
-  globalThis.coastCanvas = enabled => queueMicrotask(() => globalThis.host?.setMaxCanvasPixels(enabled ? mobileBudget : 0));
-  globalThis.host = await DrawnUi.start({canvas,maxCanvasPixels:globalThis.coastMobile ? mobileBudget : 0,create:createDrawnUi,configure(m) {
+  // Keep HUD at device resolution. World3D budgets scene pixels independently.
+  globalThis.host = await DrawnUi.start({canvas,create:async () => {
+    const engine = await createDrawnUi();
+    message.textContent = "Preparing circuit...";
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return engine;
+  },configure(m) {
     globalThis.engine = m;
-    if (!profile) return;
-    let begin, frames=0, cost=0;
-    const frame=m._dui_frame;
-    m._dui_frame=(app,time)=>{
-      const t=performance.now();
-      const result=frame(app,time);
+    const render = m._dui_frame;
+    let begin, firstMean, frames=0, cost=0, measuredPreset=globalThis.coastGraphics;
+    const times = [];
+    let draws = 0;
+    // Give browser one paint before synchronous WebGL work. Second draw
+    // also links programs, so keep status visible through both draws.
+    m._dui_frame = () => {
+      message.textContent = "Compiling shaders...";
+      // ResizeObserver can also request a synchronous draw before paint.
+      m._dui_frame = () => 1;
+      requestAnimationFrame(() => requestAnimationFrame(() => { m._dui_frame = draw; }));
+      return 1;
+    };
+    function draw(app,time) {
+      const t=profile ? performance.now() : 0;
+      let result;
+      try {
+        result=render(app,time);
+      } catch (error) { failed(error); throw error; }
+      if (warming) return result;
+      if (++draws === 2) {
+        if (!profile) m._dui_frame = render;
+        requestAnimationFrame(() => {
+          loader.style.pointerEvents = "none";
+          loader.style.opacity = 0;
+          setTimeout(() => loader.remove(), 300);
+        });
+      }
+      if (!profile) return result;
+      if (measuredPreset !== globalThis.coastGraphics) {
+        measuredPreset = globalThis.coastGraphics;
+        begin = firstMean = undefined;
+        times.length = frames = cost = 0;
+        sizes.length = 0;
+        readout.textContent = sceneScale.textContent = chain.textContent = "";
+        qualityLabel.textContent = levels[measuredPreset].toUpperCase();
+        return result;
+      }
       if (begin === undefined) { begin=time; return result; }
+      if (document.hidden || time-times.at(-1)>1000) times.length=0;
+      times.push(time);
+      if (firstMean === undefined && time-times[0]>=10000) {
+        firstMean = (1000*(times.length-1)/(time-times[0])).toFixed(2);
+      }
+      while (times.length>1 && time-times[1]>=10000) times.shift();
       cost+=performance.now()-t;
       frames++;
       if (time-begin>=1000) {
-        panel.textContent = (canvas.getContext('webgl2') ? 'WebGL2' : 'Browser')+'   Idle '+idle+' Hz   Scene '+Math.round(1000*frames/(time-begin))+' FPS\n'
+        panel.hidden = false;
+        const level = levels[globalThis.coastGraphics];
+        readout.textContent = (canvas.getContext('webgl2') ? 'WebGL2' : 'Browser')+'   Idle '+idle+' Hz   Scene '+Math.round(1000*frames/(time-begin))+' FPS\n'
+          +(time-times[0]>=10000 ? '10 s mean '+(1000*(times.length-1)/(time-times[0])).toFixed(2)+' FPS\n' : 'Warming up\n')
+          +(firstMean ? 'First 10 s '+firstMean+' FPS\n' : '')
           +canvas.width+' x '+canvas.height+' canvas\nFrame call '+(cost/frames).toFixed(1)+' ms';
+        qualityLabel.textContent = level.toUpperCase();
         frames=0; begin=time; cost=0;
       }
       return result;
-    };
+    }
   }});
 }
-start();
+window.addEventListener("DOMContentLoaded", () => start().catch(failed), {once:true});
 </script></html>

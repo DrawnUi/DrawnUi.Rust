@@ -1,0 +1,16 @@
+// Suppress background and foreground leakage across rigid surface edges.
+float3 blurMoving(float2 here,float2 delta,float span){
+    float2 stride=delta*(min(1.0,20.0/span)/6.0);
+    float depth=motionDepth(here);
+    float3 rgb=motionColor(here)*3.0;
+    float weight=3.0;
+    for(int i=-3;i<=3;i++){
+        if(i==0)continue;
+        float2 q=here+float(i)*stride;
+        float diff=abs(motionDepth(q)-depth)/max(depth,0.00001);
+        float w=(4.0-abs(float(i)))*(1.0-smoothstep(0.06,0.28,diff));
+        rgb+=motionColor(q)*w;
+        weight+=w;
+    }
+    return rgb/weight;
+}

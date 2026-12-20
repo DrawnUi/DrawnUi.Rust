@@ -8,9 +8,9 @@ void main(){
     // March only between entry face and nearest exit plane, never below road.
     vec2 side=vec2(-D.w,D.z);
     vec2 q=P.xz-D.xy;
-    vec3 p=vec3(dot(q,side),P.y,dot(q,D.zw));
+    vec3 p=vec3(dot(q,side),P.y-C.y-C.z*dot(q,D.zw),dot(q,D.zw));
     vec3 ray=normalize(P-eye);
-    vec3 v=vec3(dot(ray.xz,side),ray.y,dot(ray.xz,D.zw));
+    vec3 v=vec3(dot(ray.xz,side),ray.y-C.z*dot(ray.xz,D.zw),dot(ray.xz,D.zw));
     float reach=C.x;
     float extent=.9+.275*reach;
     vec3 edge=mix(vec3(-extent,0.,0.),vec3(extent,1.,reach),step(vec3(0.),v));

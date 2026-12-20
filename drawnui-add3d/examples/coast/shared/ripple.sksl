@@ -1,0 +1,16 @@
+// Stagger drops in world-space cells. Radius never reaches cell edges.
+// Unlit white geometry would hide road color and reflect sky on dry patches.
+float2 coastRipple(float2 world,float clock,float pixel){
+    float2 p=world*2.4;
+    float2 id=floor(p);
+    float3 hash=fract(id.xyx*float3(.1031,.11369,.13787));
+    hash+=float3(dot(hash,hash.yzx+float3(19.19)));
+    hash=fract((hash.xxy+hash.yzz)*hash.zyx);
+    float age=fract(clock*(1.12+.54*hash.z)+hash.y);
+    float2 offset=fract(p)-.5-.39*(hash.xy-.5);
+    float r=length(offset);
+    float width=max(.022,pixel*2.4);
+    float d=(r-.285*sqrt(age))/width;
+    float slope=d*exp(-d*d*1.55);
+    return offset/max(.01,r)*slope*(.022/width)*(1.-age)*smoothstep(0.,.07,age);
+}

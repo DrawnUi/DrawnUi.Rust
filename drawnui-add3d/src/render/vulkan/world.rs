@@ -39,7 +39,7 @@ struct Program {
 }
 impl Program {
     fn new(d: &ash::Device, key: Key, pack: &[u8]) -> Result<Self> {
-        let code = vk_glsl::translate_with_pack(key.0, key.1, pack)?;
+        let code = vk_glsl::translate_with_pack(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1), pack)?;
         let mut layouts = [vk::DescriptorSetLayout::null(); 2];
         let mut modules = [vk::ShaderModule::null(); 2];
         let mut layout = vk::PipelineLayout::null();
@@ -419,7 +419,14 @@ impl Resources {
         for (i, t) in w.textures.iter().enumerate() {
             let dirty = t.dirty.take();
             if i == self.textures.len() || dirty.is_some() {
-                let img = ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?;
+                let img = if t.coverage.is_some() {
+                    let mut pixels = Vec::with_capacity(t.rgba.len() * 2);
+                    pixels.extend_from_slice(&t.rgba);
+                    t.coverage_levels(|_, _, _, level| pixels.extend_from_slice(level));
+                    ok(c.upload_levels(&pixels, t.w as u32, t.h as u32, 1, true))?
+                } else {
+                    ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?
+                };
                 if i == self.textures.len() {
                     self.textures.push(img)
                 } else {

@@ -39,9 +39,13 @@ naga = { version = "=27.0.3", default-features = false, features = ["glsl-in", "
 [target.'cfg(any(windows, target_os = "android", target_os = "emscripten"))'.dependencies]
 glow = "0.17"
 
+[target.'cfg(all(unix, not(target_os = "emscripten")))'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 drawnui-audio = { path = "../drawnui-audio", default-features = false, features = ["web-long-buffer", "spatial"] }
 
 [features]
+net-world = []
 coast-sksl = []
 coast-tuned = ["coast-sksl"]

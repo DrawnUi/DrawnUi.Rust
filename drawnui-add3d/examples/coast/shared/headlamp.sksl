@@ -1,0 +1,22 @@
+// Filter signed distances in screen pixels. Guide retains partial
+// coverage when narrower than one pixel at racing distance.
+float lensLine(float d,float radius,float pixel){
+    return clamp(.5+(radius-d)/pixel,0.,1.)-clamp(.5+(-radius-d)/pixel,0.,1.);
+}
+float4 shakaLamp(float2 p,float2 pixel){
+    float2 edge=min(p,1.-p);
+    float cut=min(edge.x/pixel.x,edge.y/pixel.y);
+    float alpha=clamp(cut+.5,0.,1.);
+    float3 color=mix(float3(.017,.027,.044),float3(.084,.136,.201),1.-p.y);
+    float2 q=float2((abs(p.x-.4225)-.1375)/.091,(p.y-.535)/.311);
+    float r=length(q);
+    float w=max(pixel.x/.091,pixel.y/.311);
+    color+=float3(.39,.43,.46)*lensLine(r-1.,.095,w);
+    color+=float3(.19,.29,.41)*lensLine(r-.68,.19,w);
+    color+=float3(.86,.94,1.)*clamp(.5+(.55-r)/w,0.,1.);
+    float arc=pow(clamp(1.-p.x,0.,1.),7.);
+    float guide=lensLine(p.y-.162-.33*arc,.071,pixel.y+pixel.x*2.31*arc);
+    color+=float3(.81,.96,1.)*guide;
+    color+=float3(.27,.32,.36)*lensLine(p.y-.915,.022,pixel.y);
+    return float4(color,alpha);
+}

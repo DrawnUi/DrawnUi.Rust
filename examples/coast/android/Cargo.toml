@@ -13,6 +13,7 @@ coast-sksl = ["drawnui-add3d/coast-sksl"]
 coast-tuned = ["coast-sksl", "drawnui-add3d/coast-tuned"]
 
 [dependencies]
+libc = "0.2"
 drawnui-audio = { path = "../../../drawnui-audio", default-features = false, features = ["spatial"] }
 drawnui = { path = "../../../drawnui" }
 drawnui-add3d = { path = "../../../drawnui-add3d" }

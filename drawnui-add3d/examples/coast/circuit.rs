@@ -7,7 +7,7 @@ const WHITE: [u8; 4] = [247, 247, 239, 255];
 // Four UV regions cover hood/roof, bumper, flanks and wing.
 fn vinyl(x: i32, y: i32) -> [u8; 4] {
     let index = (x / 512 + 2 * (y / 512)) as usize;
-    let mut ink = panel(2 * (x % 512), 2 * (y % 512), index);
+    let mut ink = panel(2 * (x % 512), 2 * (y % 512));
     if ink == GOLD {
         ink = [
             GOLD,
@@ -18,28 +18,7 @@ fn vinyl(x: i32, y: i32) -> [u8; 4] {
     }
     ink
 }
-fn number(index: usize, x: i32, y: i32) -> [u8; 4] {
-    // Ten digits in five rows, high bit on left.
-    let digits = [
-        [7, 5, 5, 5, 7],
-        [2, 6, 2, 2, 7],
-        [7, 1, 7, 4, 7],
-        [7, 1, 7, 1, 7],
-        [5, 5, 7, 1, 1],
-        [7, 4, 7, 1, 7],
-        [7, 4, 7, 5, 7],
-        [7, 1, 1, 2, 2],
-        [7, 5, 7, 5, 7],
-        [7, 5, 7, 1, 7],
-    ];
-    let id = [[7, 5], [2, 6], [9, 3], [4, 8]][index][(x / 4) as usize];
-    if x % 4 != 3 && digits[id][y as usize] & (4 >> (x % 4)) != 0 {
-        WHITE
-    } else {
-        NAVY
-    }
-}
-fn panel(x: i32, y: i32, index: usize) -> [u8; 4] {
+fn panel(x: i32, y: i32) -> [u8; 4] {
     let row = y / 256;
     let y = y % 256;
     let u = (x - 512).abs();
@@ -52,12 +31,6 @@ fn panel(x: i32, y: i32, index: usize) -> [u8; 4] {
     };
     match row {
         0 => {
-            if u < 236 && (98..156).contains(&y) {
-                let dx = x - 316 + (y - 127) * 2;
-                if (0..392).contains(&dx) {
-                    return number(index, dx * 8 / 392, (y - 98) * 5 / 58);
-                }
-            }
             speed(u - 130 - (y - 128).abs() / 2)
         }
         1 => {
@@ -67,10 +40,6 @@ fn panel(x: i32, y: i32, index: usize) -> [u8; 4] {
             if y < 47 { speed(u - 180) } else { [0; 4] }
         }
         2 => {
-            let a = x + (y - 128) / 3;
-            if (425..600).contains(&a) && (30..204).contains(&y) {
-                return number(index, (a - 425) * 8 / 175, (y - 30) * 5 / 174);
-            }
             if y > 185 {
                 return if y > 218 { NAVY } else { GOLD };
             }
@@ -91,7 +60,29 @@ fn panel(x: i32, y: i32, index: usize) -> [u8; 4] {
         }
     }
 }
-fn probe(face: usize, x: i32, y: i32, sun: Vec3) -> [f32; 3] {
+// Same planar projection, lattice hash and octaves as shared/sky.sksl.
+// Only evaluated when baking environment, never on driving frames.
+fn cloud_cover(ray: Vec3) -> f32 {
+    if ray.y <= 0.025 { return 0.; }
+    let fract = |x: f32| x - x.floor();
+    let hash = |x: f32, y: f32| {
+        let q = v(fract(x * 0.1031), fract(y * 0.1030), fract(x * 0.0973));
+        let q = q + Vec3::splat(q.dot(v(q.y, q.z, q.x) + Vec3::splat(33.33)));
+        fract((q.x + q.y) * q.z)
+    };
+    let ease = |x: f32| x * x * (3. - 2. * x);
+    let octave = |scale: f32| {
+        let x = (ray.x / ray.y * 1.4 + 1.45) * scale;
+        let y = (ray.z / ray.y * 1.4 + 1.) * scale;
+        let (u, t) = (ease(fract(x)), ease(fract(y)));
+        let (x, y) = (x.floor(), y.floor());
+        let row = |j| hash(x, j) * (1. - u) + hash(x + 1., j) * u;
+        row(y) * (1. - t) + row(y + 1.) * t
+    };
+    let n = octave(1.) * 0.59 + octave(2.3) * 0.26 + octave(5.) * 0.11 + octave(11.) * 0.04;
+    ease(((n - 0.48) / 0.28).clamp(0., 1.)) * ease(((ray.y - 0.025) / 0.155).min(1.))
+}
+fn probe(face: usize, x: i32, y: i32, sun: Vec3, weather: Weather, air: u8) -> [f32; 3] {
     let u = (x as f32 + 0.5) / 128. - 1.;
     let t = (y as f32 + 0.5) / 128. - 1.;
     let ray = match face {
@@ -105,46 +96,55 @@ fn probe(face: usize, x: i32, y: i32, sun: Vec3) -> [f32; 3] {
     .normalize();
     let h = ray.y;
     let az = ray.x.atan2(ray.z);
-    let sky = v(0.13, 0.44, 1.12).lerp(v(1.45, 1.68, 1.85), (1. - h.max(0.)).powi(4));
-    let cloud =
-        ((az * 9. + h * 18.).sin() + (az * 13. - h * 41.).sin() + 0.5 * (az * 27. + h * 72.).sin()
-            - 0.75)
-            .max(0.);
-    let col = if h < -0.1 {
-        v(0.075, 0.082, 0.113)
-    } else if h < 0.13 + 0.08 * (az * 9.).sin().abs() {
-        if h < 0. && (az * 23.).sin() > 0. {
-            v(1.9, 1.9, 1.7)
-        } else if (az * 25.).sin() > 0.91 {
-            v(0.96, 1.05, 1.17)
-        } else {
-            v(0.018, 0.045, 0.085)
-        }
+    let (zenith, horizon, light) = if weather.overcast() && air == 3 {
+        (v(0.16, 0.21, 0.29), v(0.44, 0.53, 0.65), Vec3::ZERO)
+    } else if air == 4 {
+        (v(0.058, 0.066, 0.21), v(1.24, 0.43, 0.24), v(1., 0.43, 0.16))
+    } else if matches!(air, 1 | 2) {
+        (v(0.15, 0.31, 0.57), v(1.19, 1.15, 1.04), v(1., 0.72, 0.44))
     } else {
-        sky + Vec3::splat(cloud * 0.81)
+        (v(0.13, 0.44, 1.12), v(1.45, 1.68, 1.85), v(1., 0.975, 0.93))
     };
+    let sky = zenith.lerp(horizon, (1. - h.max(0.)).powi(4));
+    let cover = cloud_cover(ray);
+    let cloud = if weather.overcast() { horizon } else { horizon * 0.55 + light * 0.97 };
+    let sky = sky.lerp(cloud, cover * 0.87);
+    // Low-angle rays on wet roads magnify sharp discontinuities in the
+    // environment. Keep a continuous ridgeline behind real SSR geometry.
+    let ridge = 0.16 + 0.045 * (az * 5.).sin() + 0.023 * (az * 13.).sin()
+        + 0.009 * (az * 39.).sin();
+    let t = ((h - ridge + 0.09) / 0.21).clamp(0., 1.);
+    let bank = v(0.062, 0.078, 0.091) * (0.92 + 0.22 * (az * 8.).cos());
+    let col = bank.lerp(sky, t * t * (3. - 2. * t));
+    if air >= 5 {
+        let level = if air == 6 { 0.024 } else { 0.064 };
+        return (col * v(0.62, 0.74, 1.) * level).to_array();
+    }
+    let light = if weather.overcast() { light * 0.14 } else { light };
     let alignment = ray.dot(sun).clamp(0., 1.);
     (col + SUN_POWER
-        * v(1., 0.975, 0.93)
+        * light
         * (0.65 * alignment.powi(38) + 4. * alignment.powi(550) + 18. * alignment.powi(6800)))
     .to_array()
 }
-pub(super) fn finish(w: &mut World3D) -> (MaterialId, MaterialId) {
+pub(super) fn environment(w: &mut World3D, weather: Weather, air: u8) {
     let sun = w.sun_direction.normalize();
     w.environment_hdr(
         256,
         std::array::from_fn(|i| {
             (0..65536)
-                .map(|j| probe(i, j % 256, j / 256, sun))
+                .map(|j| probe(i, j % 256, j / 256, sun, weather, air))
                 .collect()
         }),
     );
+}
+pub(super) fn finish(w: &mut World3D) -> (MaterialId, MaterialId) {
     let mut paint = Material3D {
         shading: Shading::MetallicRoughness,
         instance_uv: true,
         metallic: 0.21,
         roughness: 0.455,
-        reflectivity: 0.82,
+        // paint_finish sets reflectivity together with coat strength.
         exposure: 0.93,
         ..Default::default()
     };
@@ -169,30 +169,26 @@ pub(super) fn finish(w: &mut World3D) -> (MaterialId, MaterialId) {
     );
     let mut glass = Material3D {
         shading: Shading::MetallicRoughness,
-        metallic: 0.5,
-        roughness: 0.135,
-        reflectivity: 2.35,
-        exposure: 0.83,
+        // Tinted dielectric over dark interior. Let standard Fresnel and
+        // tunnel light probes drive highlights instead of metallic blue tint.
+        metallic: 0.,
+        roughness: 0.088,
+        reflectivity: 1.44,
+        exposure: 0.82,
         ..Default::default()
     };
     glass.textures.insert(
         "decalMap".into(),
         w.texture(Texture::rgba(
-            512,
-            512,
-            tex(512, |x, y| {
-                let y = y % 128;
-                if x < 12 || x > 499 || y < 4 || y > 123 {
-                    NAVY
-                } else if (x - 4 * y).abs() < 5 || (511 - x - 4 * y).abs() < 5 {
-                    [73, 91, 128, 165]
-                } else if (x - 256).abs() < 54 && y > 112 {
-                    [236, 3, 1, 255]
-                } else if y % 13 == 0 {
-                    [4, 5, 8, 76]
-                } else {
-                    [0; 4]
-                }
+            512, 512,
+            tex(512, |x, row| {
+                let y = row % 128;
+                let edge = (x.min(511-x) as f32 * 0.58).min(y.min(127-y) as f32);
+                if edge < 4. { return [3, 5, 6, 255]; }
+                if edge < 8. && (x+y*2)%4 == 0 { return [5, 6, 6, 185]; }
+                if row < 128 && y%11 == 0 { return [54, 43, 34, 20]; }
+                let light = ((1.-y as f32/128.)*11.) as u8;
+                [6+light,10+light,12+light,255]
             }),
             false,
         )),
@@ -201,7 +197,8 @@ pub(super) fn finish(w: &mut World3D) -> (MaterialId, MaterialId) {
 }
 
 pub(super) fn stands(d: f32) -> bool {
-    (0.0..108.).contains(&d.rem_euclid(384.)) || (256.0..320.).contains(&d.rem_euclid(384.))
+    let station = d.rem_euclid(LAP);
+    GRANDSTANDS.iter().any(|&(start,end)| (start as f32..end as f32).contains(&station))
 }
 
 // Follow bends with continuous UVs along each bank of seats and fence.
@@ -253,38 +250,48 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
         m.textures.insert("baseMap".into(), tex);
         w.material(m)
     };
+    let spectator = |x: i32, y: i32| -> [u8; 4] {
+        let row = y / 24;
+        let col = (x + row % 2 * 5) / 12;
+        let seed = row * 73 + col;
+        let u = (x + row % 2 * 5) % 12;
+        let t = y % 24;
+        if x < 20 || x > 492 {
+            return if t < 4 {
+                [50, 55, 68, 255]
+            } else {
+                [126, 135, 142, 255]
+            };
+        }
+        if t < 4 || u < 2 || noise(seed) < 0.12 {
+            return [10, 16, 31, 255];
+        }
+        if t > 15 && u > 3 && u < 10 {
+            return if t > 21 { NAVY } else { [145, 87, 49, 255] };
+        }
+        if t > 15 {
+            return NAVY;
+        }
+        [
+            [191, 18, 4, 255],
+            [4, 35, 134, 255],
+            WHITE,
+            [9, 18, 33, 255],
+            GOLD,
+            [9, 62, 81, 255],
+        ][(noise(seed + 981) * 5.99) as usize]
+    };
+    // Fixed canopy occlusion, independent of moving shadow-map bounds.
+    // Front rows face open sky, rear rows sit deep under roof.
     let crowd = surface(
         512,
         tex(512, |x, y| {
-            let row = y / 24;
-            let col = (x + row % 2 * 5) / 12;
-            let seed = row * 73 + col;
-            let u = (x + row % 2 * 5) % 12;
-            let t = y % 24;
-            if x < 20 || x > 492 {
-                return if t < 4 {
-                    [50, 55, 68, 255]
-                } else {
-                    [126, 135, 142, 255]
-                };
+            let mut color = spectator(x, y);
+            let open = (1. - y as f32 / 511.).powi(2);
+            for (channel, shade) in color[..3].iter_mut().zip([0.48, 0.54, 0.63]) {
+                *channel = (*channel as f32 * (shade + 0.32 * open)) as u8;
             }
-            if t < 4 || u < 2 || noise(seed) < 0.12 {
-                return [10, 16, 31, 255];
-            }
-            if t > 15 && u > 3 && u < 10 {
-                return if t > 21 { NAVY } else { [145, 87, 49, 255] };
-            }
-            if t > 15 {
-                return NAVY;
-            }
-            [
-                [191, 18, 4, 255],
-                [4, 35, 134, 255],
-                WHITE,
-                [9, 18, 33, 255],
-                GOLD,
-                [9, 62, 81, 255],
-            ][(noise(seed + 981) * 5.99) as usize]
+            color
         }),
         0.,
     );
@@ -302,7 +309,7 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
     let curb = surface(
         128,
         tex(128, |x, y| {
-            if y < 6 || y > 122 {
+            if y > 122 {
                 NAVY
             } else if x < 64 {
                 WHITE
@@ -329,6 +336,20 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
         }),
         0.,
     );
+    let seats = w.material_mut(crowd);
+    seats.shading = Shading::Unlit;
+    seats.receives_shadow = false;
+    // Roof beams and fascia keep directional lighting, but never self-shadow
+    // from the approaching near-field map. Roof still casts onto track.
+    let canopy = w.material(Material3D {
+        shading: Shading::MetallicRoughness,
+        roughness: 0.74,
+        receives_shadow: false,
+        scenery: true,
+        reflected: true,
+        ..Default::default()
+    });
+    w.material_mut(banner).receives_shadow = false;
     for (start, end) in GRANDSTANDS {
         strip(w, crowd, start, end, (-8.4, 0.6), (-18., 6.7), 12.);
         strip(w, fence, start, end, (-6.85, 0.71), (-6.85, 3.1), 3.);
@@ -337,10 +358,18 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
             let p = point(d as f32, -6.85, 1.73);
             colored(w, None, cube, mat, tr(p, v(0.058, 2.92, 0.058)), 0x354556);
 
+            if altitude(d as f32 + 2.) > 0. {
+                // Terrace footings follow sloping approaches, outside bridge spans.
+                let s = d as f32 + 2.;
+                let depth = altitude(s) + 7.;
+                colored(w, None, cube, canopy, Mat4::from_scale_rotation_translation(
+                    v(10., depth, 4.5), Quat::from_rotation_y(heading(s)),
+                    point(s, -13.25, 0.56 - depth * 0.5)), 0x656974);
+            }
             let roof = |x, y, size| {
                 Mat4::from_scale_rotation_translation(
                     size,
-                    Quat::from_rotation_y(heading(d as f32 + 2.)),
+                    road_rotation(d as f32 + 2., heading(d as f32 + 2.)),
                     point(d as f32 + 2., x, y),
                 )
             };
@@ -348,7 +377,7 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
                 w,
                 None,
                 cube,
-                mat,
+                canopy,
                 roof(-13.25, 8.66, v(10.45, 0.17, 5.25)),
                 0xdde4f1,
             );
@@ -356,7 +385,7 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
                 w,
                 None,
                 cube,
-                mat,
+                canopy,
                 roof(-13.25, 8.41, v(10.45, 0.28, 0.15)),
                 0x506073,
             );
@@ -364,14 +393,61 @@ pub(super) fn grandstand(w: &mut World3D, cube: MeshId, mat: MaterialId) -> Mate
                 w,
                 None,
                 cube,
-                mat,
+                canopy,
                 roof(-17.75, 4.24, v(0.22, 8.85, 0.22)),
                 0x7a8894,
             );
         }
     }
+    let coping = w.material(Material3D {
+        roughness: 0.86, scenery: true, reflected: true, double_sided: true,
+        ..Default::default()
+    });
     for k in [-1., 1.] {
-        strip(w, curb, 0, LAP as i32, (k * 6., 0.01), (k * 6.58, 0.07), 3.);
+        // Match asphalt edge vertex-for-vertex. Return both faces below
+        // road base so low cameras and reflected views cannot see daylight.
+        let mut vertices = vec![];
+        let mut normals = vec![];
+        let mut uv = vec![];
+        let mut indices = vec![];
+        let mut stone = vec![];
+        for i in 0..=LAP as u32 {
+            let s = i as f32;
+            let rotation = road_rotation(s, heading(s));
+            for (x, y, t, normal) in [
+                (6., -0.10, 0.10, -Vec3::X * k),
+                (6., 0., 0.10, -Vec3::X * k),
+                (6., 0., 0.10, v(-k * 0.04, 0.58, 0.).normalize()),
+                (6.58, 0.04, 0.93, v(-k * 0.04, 0.58, 0.).normalize()),
+                (6.58, 0.04, 0.93, Vec3::X * k),
+                (6.58, -0.10, 1., Vec3::X * k),
+            ] {
+                vertices.push(point(s, k * x, y).to_array());
+                normals.push((rotation * normal).to_array());
+                uv.push([s / 3., t]);
+            }
+            if i < LAP as u32 {
+                let indices = if crossing::span(s) { &mut stone } else { &mut indices };
+                for n in [6*i,6*i+2,6*i+4] {
+                    if k > 0. {
+                        indices.extend([n,n+1,n+6,n+6,n+1,n+7]);
+                    } else {
+                        indices.extend([n,n+6,n+1,n+6,n+7,n+1]);
+                    }
+                }
+            }
+        }
+        let first = stone.iter().copied().min().unwrap();
+        let last = stone.iter().copied().max().unwrap();
+        let range = first as usize..=last as usize;
+        for i in &mut stone { *i -= first; }
+        let coping_mesh = w.mesh(Mesh3D::from_indexed(vertices[range.clone()].to_vec(),
+            normals[range.clone()].to_vec(),uv[range].to_vec(),stone).unwrap());
+        let lip = colored(w,None,coping_mesh,coping,Mat4::IDENTITY,0x9c9487);
+        w.node(lip).casts_shadow = false;
+        let mesh = w.mesh(Mesh3D::from_indexed(vertices,normals,uv,indices).unwrap());
+        let id = w.add(None, mesh, curb, Mat4::IDENTITY);
+        w.node(id).casts_shadow = false;
     }
     curb
 }
@@ -424,67 +500,7 @@ pub(super) fn braking_zones(w: &mut World3D) {
         });
         let id = w.add(None, mesh, mat, Mat4::IDENTITY);
         w.node(id).casts_shadow = false;
-        w.node(id).max_distance = 135.;
     }
-}
-
-// Start bridge faces approaching drivers. Positive local Z points back along track.
-pub(super) fn gantry(w: &mut World3D, cube: MeshId, quad: MeshId, frame: MaterialId) {
-    let mut face = Material3D {
-        shading: Shading::Unlit,
-        scenery: true,
-        double_sided: true,
-        fragment: Some(BRAND),
-        ..Default::default()
-    };
-    face.textures.insert(
-        "baseMap".into(),
-        w.texture(Texture::decode(include_bytes!("gantry.jpg"), false).unwrap()),
-    );
-    let face = w.material(face);
-    let root = w.group(
-        None,
-        Mat4::from_rotation_translation(
-            Quat::from_rotation_y(heading(START_LINE)),
-            point(START_LINE, 0., 0.),
-        ),
-    );
-    let mut part = |mesh, mat, pos, size, color| {
-        let id = colored(w, Some(root), mesh, mat, tr(pos, size), color);
-        w.node(id).fade_start = 155.;
-        w.node(id).max_distance = 265.;
-        id
-    };
-    for k in [-1., 1.] {
-        for z in [-0.34, 0.34] {
-            part(
-                cube,
-                frame,
-                v(k * 6.64, 3.19, z),
-                v(0.24, 6.38, 0.22),
-                0x415164,
-            );
-        }
-        part(
-            cube,
-            frame,
-            v(k * 6.64, 0.87, 0.),
-            v(0.66, 1.74, 1.18),
-            0x232f44,
-        );
-        for y in [1.84, 3.06, 4.28] {
-            part(
-                cube,
-                frame,
-                v(k * 6.64, y, 0.),
-                v(0.29, 0.13, 0.96),
-                0xec1c27,
-            );
-        }
-    }
-    part(cube, frame, v(0., 5.68, 0.), v(13.94, 1.88, 0.96), 0x273549);
-    let sign = part(quad, face, v(0., 5.68, 0.50), v(13.78, -1.72, 1.), 0xffffff);
-    w.node(sign).casts_shadow = false;
 }
 
 // Brand artwork is encoded in sRGB. Existing procedural livery maps use linear RGB.
@@ -494,6 +510,26 @@ pub(super) const BRAND: &str = concat!(
     "\n",
     include_str!("../../src/world/standard.frag")
 );
+
+// Unit pipe along Z. End rings sit inside posts. Smooth radial normals
+// carry continuous steel highlights between stations.
+pub(super) fn guard_pipe() -> Mesh3D {
+    let mut pos = vec![];
+    let mut normals = vec![];
+    let mut indices = vec![];
+    const N: u32 = 16;
+    for i in 0..N {
+        let (y,x) = (std::f32::consts::TAU * i as f32 / N as f32).sin_cos();
+        for z in [-0.5, 0.5] {
+            pos.push([x*0.5,y*0.5,z]);
+            normals.push([x,y,0.]);
+        }
+        let a = 2*i;
+        let b = 2*((i+1)%N);
+        indices.extend([a,b,a+1,a+1,b,b+1]);
+    }
+    Mesh3D::from_indexed(pos,normals,vec![[0.,0.];2*N as usize],indices).unwrap()
+}
 
 // One rail post shared by both sides. Rounded vertical edges and a rolled
 // upper rim provide changing reflection angles as the camera passes.

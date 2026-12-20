@@ -1,0 +1,39 @@
+// Integral of exponential height density over a straight segment. Use lower
+// endpoint for a bounded exponent and avoid cancellation near horizontal.
+float worldAirDepth(float y0, float y1, float span) {
+    float falloff = airMedium.z;
+    float delta = abs(y1 - y0) * falloff;
+    float average = delta < 0.001 ? 1.0 - 0.5 * delta : (1.0 - exp(-delta)) / max(delta, 0.001);
+    float density = airMedium.x * exp(clamp((airMedium.y - min(y0, y1)) * falloff, -40.0, 8.0));
+    return min(40.0, density * span * average);
+}
+
+float3 worldAtmosphere(float3 rgb, float3 origin, float3 point, float3 towardSun) {
+    if (airControl.x <= 0.0 || airControl.y <= 0.0 || airMedium.x <= 0.0) return rgb;
+    float3 delta = point - origin;
+    float distanceToPoint = length(delta);
+    float span = distanceToPoint - airControl.z;
+    if (span <= 0.00001) return rgb;
+    float3 ray = delta / distanceToPoint;
+    float3 begin = origin + ray * airControl.z;
+    float scatter = 1.0 - exp(-worldAirDepth(begin.y, point.y, span));
+    float forwardLight = pow(clamp(dot(ray, towardSun), 0.0, 1.0), airTint.w);
+    float3 result = mix(rgb, airTint.xyz + airSun.xyz * forwardLight, scatter);
+
+    float march = min(distanceToPoint, airMedium.w) - airControl.z;
+    if (airControl.w > 0.0 && march > 0.0 && forwardLight > 0.0001) {
+        float stepSize = march / airControl.w;
+        float previous = 1.0;
+        float sunlit = 0.0;
+        for (int i = 0; i < 12; ++i) {
+            if (float(i) >= airControl.w) break;
+            float endDistance = (float(i) + 1.0) * stepSize;
+            float tr = exp(-worldAirDepth(begin.y, begin.y + ray.y * endDistance, endDistance));
+            float3 midpoint = begin + ray * (endDistance - 0.5 * stepSize);
+            sunlit += max(0.0, previous - tr) * worldAirVisibility(midpoint);
+            previous = tr;
+        }
+        result += airSun.xyz * (forwardLight * airSun.w * sunlit);
+    }
+    return mix(rgb, result, airControl.y);
+}

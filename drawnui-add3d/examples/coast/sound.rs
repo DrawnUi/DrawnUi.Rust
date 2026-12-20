@@ -25,6 +25,7 @@ pub(super) struct Sound {
     ignition: Arc<AtomicBool>,
     impact: Arc<AtomicU32>,
     friction: Arc<AtomicU32>,
+    valve: Arc<AtomicU32>,
 }
 
 impl Sound {
@@ -45,6 +46,8 @@ impl Sound {
         let trigger = ignition.clone();
         let impact = Arc::new(AtomicU32::new(0));
         let friction = Arc::new(AtomicU32::new(0));
+        let valve = Arc::new(AtomicU32::new(0));
+        let release = valve.clone();
         let hit = impact.clone();
         let sliding = friction.clone();
         let mut motor = Motor::new(audio.sample_rate());
@@ -62,9 +65,16 @@ impl Sound {
                 motor.wall = event & 1 != 0;
                 motor.force = ((event >> 1) as f32 / 1800.).min(1.).sqrt();
             }
+            let strength = release.swap(0, Relaxed);
+            if strength > 0 {
+                motor.valve_gain = strength as f32 / 65535.;
+                motor.valve_burst = (motor.valve_burst + 1) % BACKFIRES.len();
+                motor.valve_age = 0.;
+            }
             let friction = sliding.load(Relaxed);
-            motor.slip = (friction & 65535) as f32 / 65535.;
-            motor.skid = (friction >> 16) as f32 / 65535.;
+            motor.slip = (friction & 4095) as f32 / 4095.;
+            motor.skid = ((friction >> 12) & 4095) as f32 / 4095.;
+            motor.surface_target = (friction >> 24) as i8 as f32 / 127.;
             rivals(out);
             let word = input.load(Relaxed);
             for block in out.chunks_mut(2 * mono.len()) {
@@ -100,11 +110,13 @@ impl Sound {
             ignition,
             impact,
             friction,
+            valve,
         }
     }
 
     pub fn contact(&self, contacts: &drive::Contacts, silent: bool) {
         if silent {
+            self.valve.store(0, Relaxed);
             self.impact.store(0, Relaxed);
             self.friction.store(0, Relaxed);
         } else {
@@ -113,8 +125,14 @@ impl Sound {
                 self.impact.fetch_max(event, Relaxed);
             }
             let level = |x: f32| (x.clamp(0., 1.) * 65535.).round() as u32;
+            // Latch pressure-release edges across video frames until mixer consumes them.
+            if contacts.abs_pulse > 0. {
+                self.valve.fetch_max(level(contacts.abs_pulse), Relaxed);
+            }
+            // Keep surface and slip coherent in one 32-bit callback snapshot.
+            let surface = (contacts.tire_surface * 127.).round() as i8 as u32;
             self.friction.store(
-                level(contacts.scrape) | (level(contacts.skid) << 16),
+                (level(contacts.scrape) >> 4) | ((level(contacts.skid) >> 4) << 12) | (surface << 24),
                 Relaxed,
             );
         }
@@ -160,6 +178,12 @@ struct Motor {
     skid: f32,
     squeal: f32,
     tire_cursor: f64,
+    surface_target: f32,
+    surface: f32,
+    tread: f32,
+    valve_age: f32,
+    valve_gain: f32,
+    valve_burst: usize,
     rev: f32,
     gear: usize,
     cut: f32,
@@ -192,6 +216,12 @@ impl Motor {
             skid: 0.,
             squeal: 0.,
             tire_cursor: 0.,
+            surface_target: 0.,
+            surface: 0.,
+            tread: 0.,
+            valve_age: f32::INFINITY,
+            valve_gain: 0.,
+            valve_burst: BACKFIRES.len() - 1,
             rev: 0.,
             gear: 0,
             cut: 0.,
@@ -217,6 +247,7 @@ impl Motor {
         if gain == 0. {
             self.pop_age = f64::INFINITY;
             self.hit_age = f64::INFINITY;
+            self.valve_age = f32::INFINITY;
             self.scrape = 0.;
             self.squeal = 0.;
             self.skid = 0.;
@@ -228,6 +259,7 @@ impl Motor {
         let (gear, rev) = engine_revs(speed * 3.6);
         if self.rev == 0. || self.gain == 0. {
             self.rev = rev;
+            self.surface = self.surface_target;
             self.cut = 0.;
             self.engagement = 0.;
         } else if gear != self.gear {
@@ -309,13 +341,40 @@ impl Motor {
             // Keep friction continuous across physics steps. Contact speed changes
             // abrasion rate. Only ignition and collision edges restart one-shots.
             let step = 22050. * f64::from(dt);
+            self.surface += (self.surface_target - self.surface) * (45. * dt);
             let response = if self.skid > self.squeal { 74. } else { 8. };
             self.squeal += (self.skid - self.squeal) * (response * dt);
             if self.squeal > 0.0001 {
-                dry += 0.86 * self.squeal * recorded(TIRES, self.tire_cursor);
+                // Leave room for pump chatter while brake pressure cycles.
+                let valve = (1. - self.valve_age * 7.).max(0.);
+                // Water displaces rubber squeal with a broad swish. Packed
+                // snow has slower grainy friction, with no dry tire recording.
+                let water = self.surface.max(0.);
+                let snow = (-self.surface).max(0.);
+                let rubber = recorded(TIRES, self.tire_cursor) * (1. - self.surface.abs());
+                self.tread += (noise - self.tread) * ((95. + 3. * speed) * dt);
+                let wash = (self.hiss - self.rumble) * (0.56 + 0.005 * speed);
+                let grains = (self.rumble - self.tread + 0.10 * self.hiss)
+                    * (0.62 + 12. * self.tread.abs()).min(2.3);
+                let contact = rubber + water * wash + snow * grains;
+                dry += (0.86 - 0.48 * valve) * self.squeal * contact;
                 let pitch = 0.78 + 0.0035 * speed + 0.09 * self.squeal;
                 self.tire_cursor =
                     (self.tire_cursor + step * f64::from(pitch)) % (TIRES.len() / 2) as f64;
+            }
+            if self.valve_age < 0.078 {
+                // Short, muffled pressure burst. Stretch only the initial transient
+                // of each recording, without the exhaust tail or ignition trigger.
+                let t = self.valve_age;
+                let clip = BACKFIRES[self.valve_burst];
+                let rate = [0.52, 0.48, 0.55][self.valve_burst];
+                let cursor = 22050. * (0.004 + f64::from(t) * rate);
+                let attack = (t * 350.).min(1.);
+                let decay = ((0.078 - t) * 26.).min(1.);
+                let pressure = recorded(clip, cursor);
+                let body = 0.72 * pressure + 0.28 * recorded(clip, cursor + 5.);
+                dry += self.valve_gain * attack * decay * (1.35 * body + 0.22 * self.rumble);
+                self.valve_age += dt;
             }
             if self.scrape > 0.0001 {
                 dry += self.scrape * recorded(SCRAPE, self.grinding);
@@ -353,6 +412,54 @@ mod tests {
     }
 
     #[test]
+    fn abs_release_is_latched_once_and_cleared_by_mute() {
+        let mut d = drive::Drive::default();
+        let pump = Sound::new(Audio::null(48000, 2));
+        let control = Sound::new(Audio::null(48000, 2));
+        for sound in [&pump, &control] {
+            sound.update(38., 0., 800., false, false);
+            sound.audio.render(4800);
+        }
+        d.contacts.abs_pulse = 0.9;
+        pump.contact(&d.contacts, false);
+        d.contacts.abs_pulse = 0.;
+        pump.contact(&d.contacts, false);
+        let delta = |frames| {
+            let mut mixed = pump.audio.render(frames);
+            for (sample, base) in mixed.iter_mut().zip(control.audio.render(frames)) {
+                *sample -= base;
+            }
+            rms(&mixed)
+        };
+        assert!(delta(4800) > 0.01);
+        assert_eq!(delta(4800), 0.);
+        d.contacts.abs_pulse = 1.;
+        pump.contact(&d.contacts, false);
+        pump.contact(&d.contacts, true);
+        assert_eq!(delta(4800), 0.);
+    }
+
+    #[test]
+    fn abs_pulse_cuts_through_hard_braking() {
+        let mut contacts = drive::Contacts::default();
+        contacts.skid = 0.84;
+        let pump = Sound::new(Audio::null(48000, 2));
+        let control = Sound::new(Audio::null(48000, 2));
+        for sound in [&pump, &control] {
+            sound.update(38., 0., 800., false, false);
+            sound.contact(&contacts, false);
+            sound.audio.render(12000);
+        }
+        contacts.abs_pulse = 0.75;
+        pump.contact(&contacts, false);
+        let mixed = pump.audio.render(1440);
+        let base = control.audio.render(1440);
+        let delta: Vec<_> = mixed.iter().zip(&base).map(|(a, b)| a - b).collect();
+        assert!(rms(&mixed) > 0.);
+        assert!(rms(&delta) > 0.04);
+    }
+
+    #[test]
     fn impacts_with_traffic_keep_stereo_headroom() {
         use glam::Vec3;
         let sound = Sound::new(Audio::null(48000, 2));
@@ -386,6 +493,52 @@ mod tests {
             motor.fill(word, block);
         }
         assert_eq!(full, split);
+    }
+
+    #[test]
+    fn skid_mix_changes_with_surface() {
+        let render = |surface, skid| {
+            let sound = Sound::new(Audio::null(48000, 2));
+            let mut contact = drive::Contacts::default();
+            contact.skid = skid;
+            contact.tire_surface = surface;
+            sound.contact(&contact, false);
+            sound.update(38., 0., 800., false, false);
+            sound.audio.render(12000)
+        };
+        let base = render(0., 0.);
+        assert_eq!(base, render(-1., 0.));
+        let dry = render(0., 1.);
+        let wet = render(0.6, 1.);
+        let rain = render(1., 1.);
+        let snow = render(-1., 1.);
+        for (a, b) in [(&dry, &wet), (&wet, &rain), (&rain, &snow), (&snow, &base)] {
+            let diff: Vec<_> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+            assert!(rms(&diff) > 0.025);
+        }
+    }
+
+    #[test]
+    fn abs_bursts_rotate_and_decay_at_device_rates() {
+        for rate in [22050, 44100, 48000] {
+            let sound = Sound::new(Audio::null(rate, 2));
+            let control = Sound::new(Audio::null(rate, 2));
+            let mut contacts = drive::Contacts::default();
+            contacts.abs_pulse = 1.;
+            for s in [&sound, &control] {
+                s.update(38., 0., 800., false, false);
+                s.audio.render(4096);
+            }
+            for _ in 0..3 {
+                sound.contact(&contacts, false);
+                let frames = rate as usize / 10;
+                let pump = sound.audio.render(frames);
+                let base = control.audio.render(frames);
+                let diff: Vec<_> = pump.iter().zip(base).map(|(a, b)| a - b).collect();
+                assert!(rms(&diff) > 0.04);
+                assert_eq!(rms(&diff[frames * 17 / 10..]), 0.);
+            }
+        }
     }
 
     #[test]

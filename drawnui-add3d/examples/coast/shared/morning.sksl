@@ -1,0 +1,30 @@
+// Coast sky texture uses display RGB. Convert once for aerial perspective.
+// Keep cloud detail from procedural sky and warm only sun-facing directions.
+float3 coastMorningSky(float3 sky, float3 ray, float3 lightDir) {
+    float radius = length(ray-lightDir);
+    float scatter = exp(-radius*radius*5.0);
+    float halo = exp(-radius*15.0);
+    float horizon = 1.0-smoothstep(0.0,0.42,ray.y);
+    float3 linearSky = pow(max(sky,float3(0.0)),float3(2.2));
+    float3 blue = linearSky*float3(0.66,0.73,0.80) + float3(0.042,0.035,0.008);
+    float3 tint = mix(float3(0.66,0.76,0.86),float3(1.0,0.73,0.44),scatter);
+    float3 color = mix(blue,tint,0.36*horizon);
+    color += float3(0.39,0.18,0.04)*scatter + float3(0.61,0.42,0.22)*halo;
+    return mix(color,float3(1.5,1.36,1.12),1.0-smoothstep(0.010,0.015,radius));
+}
+
+// Low-angle light scatters into warm cloud edges below a violet upper sky.
+float3 coastSunsetSky(float3 sky,float3 ray,float3 lightDir) {
+    float radius=length(ray-lightDir);
+    float h=max(0.,ray.y);
+    float forwardGlow=exp(-radius*radius*2.6);
+    float horizon=exp(-h*5.7);
+    float cloud=smoothstep(.28,.95,sky.r)*(1.-smoothstep(.65,.96,horizon));
+    float3 upper=mix(float3(.033,.05,.17),float3(.29,.13,.24),exp(-h*3.));
+    float3 band=mix(float3(.76,.28,.22),float3(1.34,.49,.13),forwardGlow);
+    float3 base=mix(upper,band,horizon);
+    float3 cloudLight=mix(float3(.35,.17,.25),float3(1.24,.54,.25),forwardGlow);
+    base=mix(base,cloudLight,.76*cloud);
+    base+=float3(.71,.28,.055)*exp(-radius*6.)+float3(.94,.57,.18)*exp(-radius*28.);
+    return mix(base,float3(2.2,1.47,.76),1.-smoothstep(.012,.017,radius));
+}
