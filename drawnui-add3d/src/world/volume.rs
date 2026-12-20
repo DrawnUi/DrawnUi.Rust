@@ -1,5 +1,5 @@
 use super::Vec3;
-/// Camera-volume fog for World3D GL/WebGL2. Independent of analytical Atmosphere.
+/// Camera-volume fog for World3D GL/WebGL2 and Android Vulkan. Independent of analytical Atmosphere.
 /// All distances in world units, colors in linear RGB. Wind moves through scene per second.
 #[derive(Clone, Copy, Debug)]
 pub struct VolumetricFog3D {
@@ -98,7 +98,7 @@ fn volume_bounds() {
 }
 
 impl super::World3D {
-    pub(super) fn volume_settings(&self) -> Option<VolumetricFog3D> {
+    pub(crate) fn volume_settings(&self) -> Option<VolumetricFog3D> {
         if self.camera.ortho_height.is_some() {
             return None;
         }

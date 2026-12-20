@@ -152,7 +152,7 @@ world.screen_reflections = Some(ScreenReflections::default());
 world.material_mut(road).screen_reflection = 0.72;
 ```
 
-GL and WebGL2 resolve opaque color and depth before transparency. Perspective cameras can trace visible geometry on selected surfaces using mesh normals. Use standard vertex stage, opaque depth testing and writing, no cutouts, billboards or polygon offset. Offscreen objects, occluded surfaces and transparent layers are absent. Misses keep original shading. Steps default to 24, distance to 25 world units and thickness to 0.35. Reduce steps to trade hit accuracy for speed. Check `Stats::ssr_batches` for extra draws. Setting `world.screen_reflections = None` releases scene copy on next draw. Vulkan keeps original lighting.
+GL and WebGL2 resolve opaque color and depth before transparency. Perspective cameras can trace visible geometry on selected surfaces using mesh normals. Use standard vertex stage, opaque depth testing and writing, no cutouts, billboards or polygon offset. Offscreen objects, occluded surfaces and transparent layers are absent. Misses keep original shading. Steps default to 24, distance to 25 world units and thickness to 0.35. Reduce steps to trade hit accuracy for speed. Check `Stats::ssr_batches` for extra draws. Setting `world.screen_reflections = None` releases scene copy on next draw. Android Vulkan uses replayed D16 depth. See platform notes below.
 
 ## Procedural decals
 
@@ -181,7 +181,7 @@ Directional shadows use texel-snapped orthographic projection, depth bias, norma
 
 Set `COAST_TEST=1` to exercise full, reduced and restored targets, print frame statistics and exit after 252 updates. Set `WORLD_GL_CHECK=1` for GL error checks. Optional `COAST_CAPTURE` takes JPEG file path. Capture adds separate coast-ui.jpg and, during automated run, coast-wide.jpg. Use writable output directory. Timing excludes diagnostic captures. Stats report CPU submission time, visible and culled meshes, draws, main triangles and dynamic upload bytes. GPU execution time is not measured.
 
-Run `cargo test --release -p drawnui-add3d` for unit and integration tests. Native example requires workspace sample font. Windows backend uses glow with DrawnUI's GL function loader. WebGL2 uses Emscripten GL entry points with same texture handoff. Vulkan and Metal world backends remain unimplemented.
+Run `cargo test --release -p drawnui-add3d` for unit and integration tests. Native example requires workspace sample font. Windows backend uses glow with DrawnUI's GL function loader. WebGL2 uses Emscripten GL entry points with same texture handoff. Android Vulkan is available on add3d-alpha. Metal integration is separate.
 
 
 
@@ -195,7 +195,7 @@ Under original noon lighting, terrain and foliage haze rises from 0% at 75 m to 
 
 ## Dynamic reflection probes (Rust World3D, development branch)
 
-Use one local cubemap to reflect moving opaque objects, including objects outside main camera view. Available on World3D GL and WebGL2. Vulkan retains existing environment lighting. No CPU readback. In Coast use B to toggle probes and J to toggle screen reflections independently.
+Use one local cubemap to reflect moving opaque objects, including objects outside main camera view. Available on World3D GL, WebGL2 and Android Vulkan. No CPU readback. In Coast use B to toggle probes and J to toggle screen reflections independently.
 
 ```rust
 use drawnui_add3d::world::{MaterialId, NodeId, ReflectionProbe, Vec3, World3D};
@@ -311,7 +311,7 @@ Runs after decals, alpha test and normal mapping, before lighting. Inputs are wo
 
 GL/WebGL2 only. Enable perspective SSR, set receiver material screen_reflection above 0 and planar_receiver = true. Create PlanarReflection::new(world_y, divisor) with finite height and divisor 1..=4, call include(root) for each opaque subtree and world.set_planar_reflection(Some(plane)). Change selection via world.planar_reflection_mut(), clear() and include(). Disable with None. Independent of mirror_y and material.reflected. Keep camera above horizontal plane.
 
-Divisor 2 uses quarter pixel count for capture. Stats.planar_batches includes mirrored geometry and depth-tested exclusion redraw into copied alpha. Selected opaque meshes need depth writes and tests, no billboards, no receiver feedback. Exclusion uses standard vertex positions, so custom deformation and cutouts may leave edge errors. Unselected objects do not occlude capture. Unit 4 in SSR pass supplies mirror. Wetness, Fresnel, normal distortion and roughness affect composition. Screen rays skip mirror hits, reject selected silhouettes elsewhere and retain original shading on misses. Vulkan keeps existing fallback.
+Divisor 2 uses quarter pixel count for capture. Stats.planar_batches includes mirrored geometry and depth-tested exclusion redraw into copied alpha. Selected opaque meshes need depth writes and tests, no billboards, no receiver feedback. Exclusion uses standard vertex positions, so custom deformation and cutouts may leave edge errors. Unselected objects do not occlude capture. Unit 4 in SSR pass supplies mirror. Wetness, Fresnel, normal distortion and roughness affect composition. Screen rays skip mirror hits, reject selected silhouettes elsewhere and retain original shading on misses. Android Vulkan uses separate capture and exclusion targets.
 
 ## Local lighting and visible glow (Rust World3D, web-seo development)
 
@@ -343,7 +343,7 @@ fn install_lamp(world: &mut World3D) -> NodeId {
 
 ## World3D post-processing and particles
 
-Local GL / WebGL2 implementation. Rebuild matching net-world archive with BuildWorld.ps1 before publishing Blazor. Separate from SkiaModel3D / SkiaScene3D PostChain3D and Particles3D. No Metal or Vulkan post-processing support claimed.
+Local GL / WebGL2 and Android Vulkan implementation. Rebuild matching net-world archive with BuildWorld.ps1 before publishing Blazor. Separate from SkiaModel3D / SkiaScene3D PostChain3D and Particles3D. Metal post-processing unverified here.
 
 - Rust World3D.post_processing = Some(PostProcessing3D { bloom: 0.23, saturation: 1.1, ..Default::default() }). C# World3DGl.SetPostProcessing(new PostProcessing3D(Bloom: .23f, Saturation: 1.1f)). None / null or neutral values bypass processing. Threshold uses peak display channel in 0..1. Quarter-width and quarter-height bright pass, full-size composite after motion and before HUD. Display-referred RGBA8, no recovery of clipped HDR highlights. Exposure in stops, contrast and saturation neutral at 1, RGB balance neutral at white.
 - BlurPixels (Rust blur_pixels) enables depth of field up to 16 render pixels. FocusDistance and FocusRange are eye-space world units. Depth comes from opaque geometry, reused from SSR when enabled. Translucent layers do not supply separate depth. 12-tap depth-aware gather is approximate. Avoid enabling by default on constrained GPUs. No CPU frame readback.
@@ -355,7 +355,7 @@ Local GL / WebGL2 implementation. Rebuild matching net-world archive with BuildW
 
 World3D GL / WebGL2. Rust set_object_motion(root, true) selects opaque rigid subtree. Nearest marked ancestor supplies motion, so animated wheel rotation stays in existing material. C# World3DGl.SetObjectMotion(index, true) selects mesh instance by transform index. Rust shutter and C# SetShutter(seconds) set exposure, capped at elapsed frame duration. Zero disables blur. Call reset_motion_history() / ResetMotionHistory() on camera cuts, scene swaps and teleports. Set SkiaWorld3D.SimulationTime for paused or fixed-step scenes. Keep steady motion across frames. Invalid dt (<= 0.1 ms or >= 100 ms), large jumps, new roots and target resize suppress history.
 
-Previous view-projection times previous root times inverse current root reprojects visible points. Depth-equal redraw on selected standard-vertex surfaces uses bounded 7 taps with depth rejection, before transparent overlays. No extra blur on custom vertices, transparent, offset or billboard materials. Uses SSR source where present, otherwise resolves opaque color and depth when needed. Does not extend silhouettes beyond current coverage. Unmarked scenery and heat haze retain existing motion pass. Mark moving objects separately from scenery. Inspect draw cost on target hardware. Regenerate offline shader packs for changed standard shaders. No Vulkan or Metal object blur support claimed.
+Previous view-projection times previous root times inverse current root reprojects visible points. Depth-equal redraw on selected standard-vertex surfaces uses bounded 7 taps with depth rejection, before transparent overlays. No extra blur on custom vertices, transparent, offset or billboard materials. Uses SSR source where present, otherwise resolves opaque color and depth when needed. Does not extend silhouettes beyond current coverage. Unmarked scenery and heat haze retain existing motion pass. Mark moving objects separately from scenery. Inspect draw cost on target hardware. Regenerate offline shader packs for changed standard shaders. Android Vulkan compares against replayed depth. Metal object blur unverified here.
 
 ## Volumetric fog in World3D
 
@@ -382,7 +382,7 @@ world.SetVolumetricFog(new VolumetricFog3D(
 - Set None / null to disable. Independent of Atmosphere / SetLighting analytical haze. Reduce baseline density to avoid double extinction. No automatic fade for interiors. Animate strength from 1 to 0 or clip start and distance. Distance is absolute cap from eye. No tail beyond cap. Steps clamp to 4–32. Divisor 2 halves each dimension. Larger divisors cost less detail.
 - Density falls exponentially above base height. Moving 3D noise samples world position + offset − wind × world time. Scale is cell size in world units. Variation 0 gives uniform horizontal density. Supply offset only for floating origins or scrolling scenery. Bind simulation time (C# SkiaWorld3D.SimulationTime) so pause stops drift.
 - Color and SunColor use linear RGB. Set LightScatter to 0 to skip local lights. Up to 12 registered World3D points contribute approximate in-scattering over visible ray chords. Glow sprites alone do not illuminate air. No volumetric shadow map or multiple scattering.
-- Reduced RGBA8 volume integrates to nearest opaque depth using SSR depth if available. Composite with depth-aware upsampling after motion and before final grade. Applies to custom materials and translucent layers using underlying opaque depth, leaves HUD untouched. Thin edges can lose detail. Disable for orthographic cameras. Vulkan and Metal volume path unavailable. Keep analytical fallback there.
+- Reduced RGBA8 volume integrates to nearest opaque depth using SSR depth if available. Composite with depth-aware upsampling after motion and before final grade. Applies to custom materials and translucent layers using underlying opaque depth, leaves HUD untouched. Thin edges can lose detail. Disable for orthographic cameras. Android Vulkan uses shared volume shaders. Keep analytical fallback on unverified hosts.
 
 ## World3D rain
 
@@ -392,21 +392,17 @@ Rust World3D.add_rain(center, Rain3D::default()) returns Result<NodeId, _>. C# W
 
 ## Preparing World3D shaders behind a splash screen (unreleased)
 
-Use on GL/WebGL2. Configure nodes, custom materials, LODs, lights, shadows, probes and optional effects before requesting preparation. Keep scene mounted, sized and drawing underneath splash. For Rust, call `world.warm_up_shaders()` before mounting SkiaWorld3D. During preparation, animation receives zero delta. Read `world.shader_warmup()` for `Option<Result<ShaderWarmup, String>>` with ready, total, complete and parallel flags. Handle failures explicitly. `cancel_shader_warmup()` abandons remaining work on next paint. Manual requests on already mounted fixed scenes require scheduling redraws.
+Use on GL/WebGL2 or Android Vulkan. Configure nodes, custom materials, LODs, lights, shadows, probes and optional effects before requesting preparation. Keep scene mounted, sized and drawing underneath splash. For Rust, call `world.warm_up_shaders()` before mounting SkiaWorld3D. During preparation, animation receives zero delta. Read `world.shader_warmup()` for `Option<Result<ShaderWarmup, String>>` with ready, total, complete and parallel flags. Handle failures explicitly. `cancel_shader_warmup()` abandons remaining work on next paint. Manual requests on already mounted fixed scenes require scheduling redraws.
 
 In C#, request `Task<WorldShaderWarmup> task = view.WarmUpAsync(progress, token);` on UI thread before first paint. Keep UI thread free while awaiting it. Concurrent callers share first request. Read Ready, Total, Parallel and Complete. For custom GL hosts call World3DGl.PollShaderWarmup(screenReflections) once per paint until Complete, then Render. CancelShaderWarmup releases pending links on owning context. Rebuild matching native or Wasm archive for new ABI. Existing model and scene PrepareShaders API has separate caches.
 
-Check first actual composed frame before dismissing splash. Shader progress covers World3D programs only. Textures, buffers, driver work on first draw, Skia compositing and later material or effect changes can still cost time. Parallel extension permits deferred status checks, with up to 4 successful finalizations per paint. Without it each paint can block on 1 link. Keep completed programs in same renderer and context. No Vulkan or Metal warm-up through this API. See ChristmasBlazor for C# integration.
+Check first actual composed frame before dismissing splash. Shader progress covers World3D programs only. Textures, buffers, driver work on first draw, Skia compositing and later material or effect changes can still cost time. Parallel extension permits deferred status checks, with up to 4 successful finalizations per paint. Without it each paint can block on 1 link. Keep completed programs in same renderer and context. For Vulkan see Android section below. See ChristmasBlazor for C# integration.
 
 ## World3D Windows host coverage (development, 2026-12-20)
 
-Use SkiaWorld3D in an accelerated canvas. Set HorizontalOptions and VerticalOptions to LayoutOptions.Fill or give explicit dimensions. Assign Build, Frame and Camera. Call WarmUpAsync while mounted and painting. WPF and MAUI Windows use host ANGLE ES 3 via dui_world_create_angle_v1. OpenTK Windows uses desktop WGL via dui_world_create_v1. Never create another GL context. Both require matching net-world bridge. Pack with -p:Add3DWorldWinX64=<absolute path to drawnui_add3d.dll> for Windows x64. Ordinary builds do not bundle it automatically. Blazor and standalone Wasm need matching Emscripten archive linked in app. No .NET World3D binding for Android Vulkan, iOS, Catalyst or Mac desktop in this revision. Existing model and scene controls have separate backend support.
+Use SkiaWorld3D in an accelerated canvas. Set HorizontalOptions and VerticalOptions to LayoutOptions.Fill or give explicit dimensions. Assign Build, Frame and Camera. Call WarmUpAsync while mounted and painting. WPF and MAUI Windows use host ANGLE ES 3 via dui_world_create_angle_v1. OpenTK Windows uses desktop WGL via dui_world_create_v1. Never create another GL context. Both require matching net-world bridge. Pack with -p:Add3DWorldWinX64=<absolute path to drawnui_add3d.dll> for Windows x64. Ordinary builds do not bundle it automatically. Blazor and standalone Wasm need matching Emscripten archive linked in app. Android MAUI Vulkan requires separate arm64 bridge below. Apple hosts are being integrated separately. Existing model and scene controls have separate backend support.
 
 WPF .NET 10 accelerated control passed frame, warm-up, resize and GPU readback smoke on Windows x64. MAUI Windows compiled only. On MAUI Windows, Frame is World3D callback and hides VisualElement.Frame. Confirm native runtime loading before claiming package support.
-
-### Android Vulkan distance fades · local add3d-alpha
-
-World3D prepares constant-alpha pipelines for opaque nodes with finite distance fades, including distant LOD materials, during first main pass. Set fade ranges and register LOD geometry before first draw. Transparent and additive materials use tint alpha instead. First submission saves Vulkan pipeline cache for later launches when app cache is writable. Startup can take longer. Changes to materials, samples or render passes can still compile during motion. This is synchronous Rust backend behavior. GL shader warm-up API and .NET Android World3D availability are unchanged.
 
 ## Apple Metal
 
@@ -415,3 +411,29 @@ World3D uses the Model/Scene Metal context on the Skia device and command queue.
 Both native Rust and the .NET bridge expand the shared World3D shader sources before translation through Naga. The renderer supports shadow maps, the global mirror, MSAA, camera motion blur, and heat haze. Screen-space reflections, selective planar receivers, dynamic probe capture, per-object velocity, volumetric fog, and the GL finish chain remain outside this path.
 
 With the `net-world` feature, create a host on the render thread with `dui_world_create_metal_v1`. Pass the device and queue that back the canvas. The host retains both. The pointer returned by `dui_world_frame_metal_v1` is a borrowed RGBA8 Metal texture with bottom-left origin. Submit Skia work before rendering again or disposing the host. The scene mutation, statistics, and disposal functions are shared with the GL bridge.
+
+### Android Vulkan distance fades · local add3d-alpha
+
+World3D prepares constant-alpha pipelines for opaque nodes with finite distance fades, including distant LOD materials, during first main pass. Set fade ranges and register LOD geometry before first draw. Transparent and additive materials use tint alpha instead. First submission saves Vulkan pipeline cache for later launches when app cache is writable. Startup can take longer. Changes to materials, samples or render passes can still compile during motion. Without explicit warm-up, creation remains synchronous.
+
+### Android Vulkan warm-up and MAUI · local add3d-alpha
+
+Use same Rust warm_up_shaders() or C# WarmUpAsync() before first draw. Vulkan walks current visible batches and selected passes, deduplicates pipeline states and creates them on 1 worker. Parallel means concurrent with render thread. It does not mean parallel Vulkan pipeline creation across multiple workers. Initial device setup, resource uploads and pass enumeration run on render thread. Keep drawing under splash and keep camera and effects stable. Cancellation and disposal can wait for current pipeline call. Future state, MSAA, LOD or pass changes may require additional work.
+
+Build from Rust root with Android NDK, cargo-ndk, aarch64-linux-android and matching Skia archive. Run ./dev/net-world-android.ps1 and pass printed -p:Add3DWorldAndroidArm64=... to dotnet build of MAUI app. Script supplies standalone entry stub needed by android-activity. Never set drawnui_maui_bridge for Rust apps. This is arm64 only and requires Android API 26+. No bundled binary.
+
+Enable UseVulkan and accelerated Canvas. SkiaWorld3D borrows device, queue and family from SkiaVulkanTextureView. World3DGl wraps resolved RGBA8 directly as SKImage. Raw hosts should poll PollShaderWarmup(width,height,camera,transforms,seconds,msaa,screenReflections) with actual frame parameters on owning thread. Dispose before owner teardown. Resize can wait for queue idle. Existing GL and Vulkan effects coverage differs. SetLighting now scales depth and normal bias with shadow texel size in net-world bridge. Keep span tight around receivers to limit edge displacement.
+
+**Vulkan capability limits on add3d-alpha.** A compiled World3DGl method does not guarantee Vulkan pass execution. Android now schedules shadow, mirror, main, camera motion, heat haze, object blur, dynamic probes, SSR and selective planar passes. GL and WebGL2 use separate pass scheduling. Verify each effect with fixed camera and output comparisons.
+
+Android Vulkan development update. World3D.post_processing and volumetric_fog use same finish and volume shader sources and uniforms as GL. C# World3DGl.SetPostProcessing and SetVolumetricFog use existing bindings. Verified grading, bloom, focus blur, fog, combination with MSAA on/off and reset in MAUI .NET 10 on BV8800. Bloom uses quarter-size target. Fog and focus blur replay visible depth writers into single-sampled D16. Replay covers standard alpha cutoff but custom fragment discard and polygon offsets can differ. Avoid enabling extra passes without measuring frame time.
+
+On Android Vulkan development builds set ScreenReflections on SkiaWorld3D and reflection on World3DGl.Add. Use SetReceiver(index,true) plus SetPlane for selective planar reflections. For local cubemap call SetSurface(index,reflection:1), SetReceiver(index,false,probe:1), and SetProbe with explicit subject indices. Use SetObjectMotion and SetShutter for opaque standard-vertex objects. ResetMotionHistory on cuts. Camera-depth replay and scratch targets cost bandwidth. D16 precision and custom fragment discard can differ from GL. Probe copies and mipmaps only scheduled faces. Replacing or moving probe abruptly invalidates others. Verified BV8800 MAUI .NET 10, development bridge only.
+
+World3DGl.SetDistantLod(index, template, near, far) exposes Rust Node::set_distant_lod on add3d-alpha. Register both with Add, hide dedicated template using SetVisible(template,false) and keep its transform slot. Supply same local origin. Target uses template base mesh and material at camera distance >= far, keeps that choice until distance < near, and keeps its own transform. ClearDistantLod(index) restores base geometry. Use matching net-world bridge with dui_world_lod_v1 and dui_world_visible_v1. Rebuild native or Wasm bridge before calling. Metal uses the same LOD and visibility exports.
+
+World3D Wasm package opt-in on add3d-alpha. Build matching Rust bridge with IslesBlazor/BuildWorld.ps1. Pack DrawnUi.Blazor.Add3d or DrawnUi.Web.Add3d with -p:Add3DWorldWasm=<absolute path to prepared drawnui_add3d.a>. In net10.0 browser executable referencing that package, set `<Add3DEnableWorld>true</Add3DEnableWorld>` and install wasm-tools. Package imports native archive and WebGL2 flags through buildTransitive. Do not also supply NativeFileReference for same archive. Model/Scene users do not need to opt in. Source projects and packages built without archive still require manual linking. Local Alpha only.
+
+Windows packaging on add3d-alpha. Supply -p:Add3DWorldWinX64 and -p:Add3DWorldWinArm64 with absolute paths to matching net-world DLLs for corresponding NuGet runtime folders. ARM64 cross-build and 30 World3D exports verified. WPF and OpenTK package contents checked for both architectures. Runtime verified on Windows x64 only. Blazor and standalone Wasm package-only Isles ran in Chrome with Add3DEnableWorld. Standalone game host should call StartLoop after first draw.
+
+Add3D Alpha branch only. C# World3DGl.PollShaderWarmup(width, height, camera, transforms, seconds, msaa, screenReflections) works on Android Vulkan, Windows GL and browser WebGL2. Supply 1 matrix per copy. Vulkan uses frame visibility. GL prepares scene programs without filtering by camera, pose or MSAA. Prefer SkiaWorld3D.WarmUpAsync before first paint. Metal prepares scene variants synchronously, using the requested MSAA setting and including distant geometry.

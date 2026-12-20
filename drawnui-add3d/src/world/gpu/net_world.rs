@@ -1,14 +1,19 @@
-//! Apple Metal, Windows OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
+//! Apple Metal, Android Vulkan, Windows OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
 //! Managed data is copied. Metal retains its device and queue. The host borrows the
 //! resolved RGBA8 texture until the next render or disposal.
 use super::*;
-use std::{
-    ffi::c_void,
-    sync::atomic::{AtomicU64, Ordering},
-};
+#[cfg(target_vendor="apple")]
+use std::ffi::c_void;
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
+use std::ffi::{CString, c_char, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(not(target_vendor = "apple"))]
-use std::ffi::{CString, c_char};
+// android-activity references this Rust entry even in a library. Only provide it
+// when building the standalone MAUI bridge. Rust GameActivity apps own theirs.
+#[cfg(all(target_os = "android", drawnui_maui_bridge))]
+#[unsafe(no_mangle)]
+fn android_main(_: drawnui::AndroidApp) {}
+
 #[cfg(windows)]
 #[link(name = "opengl32")]
 unsafe extern "system" {
@@ -23,10 +28,12 @@ unsafe extern "system" {
 
 struct Host {
     w: World3D,
-    #[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
     r: Renderer,
     #[cfg(target_vendor = "apple")]
     r: crate::render::metal::world::MetalHost,
+    #[cfg(target_os="android")]
+    r: crate::render::vulkan::world::External,
     nodes: Vec<NodeId>,
     glows: Vec<NodeId>,
     particles: Vec<NodeId>,
@@ -82,7 +89,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
     .unwrap_or(0)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_create_v1() -> u64 {
     create(false)
@@ -123,7 +130,23 @@ unsafe fn angle_context() -> Option<(Context,usize,unsafe extern "system" fn()->
     }
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, device:u64, queue:u64, queue_family:u32, anisotropy:u32) -> u64 {
+    if [instance, physical_device, device, queue].contains(&0) { return 0; }
+    std::panic::catch_unwind(|| {
+        let Some(r) = crate::render::vulkan::world::External::new(drawnui::VulkanHandles {
+            instance, physical_device, device, queue, queue_family, sampler_anisotropy: anisotropy != 0,
+            hardware_buffers: false, sampler_ycbcr_conversion: false,
+        }) else { return 0 };
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![] }));
+        id
+    }).unwrap_or(0)
+}
+
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
 fn create(_angle:bool) -> u64 {
     std::panic::catch_unwind(|| {
         #[cfg(windows)]
@@ -187,13 +210,26 @@ fn create(_angle:bool) -> u64 {
     .unwrap_or(0)
 }
 
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_cancel_vulkan_v1(id: u64) -> u32 {
+    access(id, |h| {
+        h.w.cancel_shader_warmup();
+        h.r.cancel_warmup();
+        1
+    })
+}
+
 // SAFETY: out points to 3 writable u32 values. Return 0 error, 1 pending, 2 ready.
+#[cfg(not(target_os="android"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])->u32{
     access(id,|h|{
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
+        #[cfg(target_vendor="apple")]
+        { h.w.msaa = flags & 4 == 0; }
         match h.r.poll_queue(&h.w){
             Ok(s)=>{
                 unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
@@ -220,6 +256,7 @@ pub extern "C" fn dui_world_free_v1(id: u64) -> u32 {
 }
 
 /// Context already lost. Never delete old GPU names on a replacement context.
+#[cfg(not(target_os="android"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_abandon_v1(id: u64) -> u32 {
     HOSTS.with_borrow_mut(|all| {
@@ -323,26 +360,52 @@ pub unsafe extern "C" fn dui_world_frame_metal_v1(
     texture
 }
 
-#[cfg(not(target_vendor = "apple"))]
+// Template contributes only base mesh and material, never transform, visibility or nested LOD.
 #[unsafe(no_mangle)]
+pub extern "C" fn dui_world_lod_v1(id: u64, index: u32, template: i32, near: f32, far: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        if template == -1 {
+            h.w.node(node).clear_distant_lod();
+            return 1;
+        }
+        if template < 0 || template as u32 == index || !(near > 0. && near <= far && (far * far).is_finite()) {
+            return 0;
+        }
+        let Some(&other) = h.nodes.get(template as usize) else { return 0 };
+        let Some((mesh, material)) = h.w.node(other).geometry else { return 0 };
+        h.w.node(node).set_distant_lod(near, far, mesh, material);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_visible_v1(id: u64, index: u32, enabled: u32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        h.w.node(node).visible = enabled != 0;
+        1
+    })
+}
+
+// Caller pins matrices and camera args until return. Vulkan also supplies writable
+// storage for four u64 values (image, memory, allocation bytes and usage flags).
+#[cfg(not(target_vendor = "apple"))]
+#[cfg_attr(not(target_os="android"), unsafe(no_mangle))]
+#[cfg_attr(target_os="android", unsafe(export_name = "dui_world_frame_vulkan_v1"))]
 pub unsafe extern "C" fn dui_world_frame_v1(
-    id: u64,
-    width: i32,
-    height: i32,
-    transforms: *const [f32; 16],
-    count: u32,
-    args: *const [f32; 12],
+    id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
+    #[cfg(target_os="android")] mode:u32,
+    #[cfg(target_os="android")] out:*mut [u64;4],
 ) -> u32 {
-    unsafe { frame(id, width, height, transforms, count, args) }
+    unsafe { frame(id, width, height, transforms, count, args,
+        #[cfg(target_os="android")] mode, #[cfg(target_os="android")] out) }
 }
 
 unsafe fn frame(
-    id: u64,
-    width: i32,
-    height: i32,
-    transforms: *const [f32; 16],
-    count: u32,
-    args: *const [f32; 12],
+    id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
+    #[cfg(target_os="android")] mode:u32,
+    #[cfg(target_os="android")] out:*mut [u64;4],
     #[cfg(target_vendor = "apple")] texture: &mut *const c_void,
 ) -> u32 {
     access(id, |h| {
@@ -391,6 +454,29 @@ unsafe fn frame(
             height,
             ..Default::default()
         };
+        #[cfg(target_os="android")]
+        {
+            if out.is_null() || mode > 1 { return 0; }
+            if mode == 1 {
+                h.w.warm_up_shaders();
+            } else {
+                h.w.cancel_shader_warmup();
+            }
+            let result = h.r.render(&h.w, size, &mut stats);
+            h.w.stats.set(stats);
+            match result {
+                Err(e) => { eprintln!("World3D Vulkan: {e}"); h.r.failed=true; 0 },
+                Ok(_) if mode == 1 => {
+                    let Some(Ok(status)) = h.w.shader_warmup() else {return 0};
+                    unsafe { *out = [status.ready as u64,status.total as u64,status.parallel as u64,0]; }
+                    if status.complete {2} else {1}
+                }
+                Ok(Some(image)) => {unsafe { *out = image; } 2}
+                Ok(None) => 0,
+            }
+        }
+        #[cfg(not(target_os="android"))]
+        {
         #[cfg(target_vendor = "apple")]
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);
         #[cfg(not(target_vendor = "apple"))]
@@ -415,6 +501,7 @@ unsafe fn frame(
                 eprintln!("World3D frame: {e}");
                 0
             }
+        }
         }
     })
 }
@@ -451,8 +538,11 @@ pub unsafe extern "C" fn dui_world_light_v1(
             resolution: size as i32,
             span: a[15],
             center: v(16),
-            bias: 0.00035,
-            normal_bias: 0.002,
+            // 3x3 PCF taps include adjacent texels. Fixed world units on
+            // coarse maps leave sloping receivers comparing against themselves.
+            // Orthographic depth spans twice the shadow width.
+            bias: 0.00035_f32.max(0.65 / size as f32),
+            normal_bias: 0.002_f32.max(1.5 * a[15] / size as f32),
         });
         h.w.atmosphere = (a[19] > 0.).then(|| Atmosphere {
             density: a[19],

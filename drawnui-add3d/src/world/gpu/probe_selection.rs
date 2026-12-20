@@ -12,18 +12,18 @@ enum Rule {
 }
 
 #[derive(Default)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     identity: Option<Rc<()>>,
     rules: Vec<Rule>,
     inherited: Vec<Rule>,
-    pub(super) objects: Vec<(Draw, Vec3, f32)>,
+    pub(crate) objects: Vec<(Draw, Vec3, f32)>,
 }
 
 impl Selection {
     pub(super) fn initialized(&self) -> bool {
         self.identity.is_some()
     }
-    pub(super) fn gather(
+    pub(crate) fn gather(
         &mut self,
         w: &World3D,
         p: &ReflectionProbe,

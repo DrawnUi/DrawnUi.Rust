@@ -2,18 +2,18 @@
 use super::{Camera3D, Material3D, NodeId, Vec3, World3D};
 use std::{collections::BTreeSet, rc::Rc};
 
-/// GPU cubemap on GL/WebGL2. Vulkan keeps existing environment lighting.
+/// GPU cubemap on GL/WebGL2 and Android Vulkan.
 /// Include roots explicitly. All other nodes are absent, including occluders.
 /// Move center in place. Replacing probe invalidates all faces.
 #[derive(Clone, Debug)]
 pub struct ReflectionProbe {
     pub center: Vec3,
-    pub(super) radius: f32,
-    pub(super) size: i32,
-    pub(super) budget: u8,
+    pub(crate) radius: f32,
+    pub(crate) size: i32,
+    pub(crate) budget: u8,
     pub(super) roots: BTreeSet<NodeId>,
     pub(super) excluded: BTreeSet<NodeId>,
-    pub(super) identity: Rc<()>,
+    pub(crate) identity: Rc<()>,
 }
 
 impl ReflectionProbe {
@@ -59,7 +59,7 @@ impl ReflectionProbe {
     pub fn invalidate(&mut self) {
         self.identity = Rc::new(());
     }
-    pub(super) fn camera(&self, face: u8) -> Camera3D {
+    pub(crate) fn camera(&self, face: u8) -> Camera3D {
         // OpenGL cubemap order +X,-X,+Y,-Y,+Z,-Z. Render directly into each face.
         let (dir, up) = [
             (Vec3::X, Vec3::NEG_Y),

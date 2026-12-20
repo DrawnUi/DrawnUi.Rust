@@ -1,12 +1,12 @@
 use super::{NodeId, World3D};
 
-/// Select opaque subtrees to reflect at constant world Y on GL/WebGL2.
+/// Select opaque subtrees to reflect at constant world Y on GL/WebGL2 and Android Vulkan.
 /// Independent of mirror_y. Requires screen reflections and a planar_receiver.
 #[derive(Clone, Debug)]
 pub struct PlanarReflection {
-    pub(super) y: f32,
-    pub(super) divisor: i32,
-    pub(super) roots: Vec<NodeId>,
+    pub(crate) y: f32,
+    pub(crate) divisor: i32,
+    pub(crate) roots: Vec<NodeId>,
 }
 impl PlanarReflection {
     /// Divisor 2 captures at half width and height.

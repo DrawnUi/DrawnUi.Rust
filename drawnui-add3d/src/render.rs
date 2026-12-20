@@ -2673,7 +2673,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         #[cfg(target_os = "emscripten")]
         {
             unsafe extern "C" {
-                fn emscripten_webgl_get_current_context() -> isize;
+                fn emscripten_webgl_get_current_context() -> usize;
             }
             // SAFETY: asks which context is current; changes nothing.
             if unsafe { emscripten_webgl_get_current_context() } == 0 {
@@ -5095,6 +5095,30 @@ mod sample_tests {
 mod vk_tests {
     use super::super::shaders::{Slot, Slots};
     use super::vk_glsl::{DRAW, FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
+
+    #[test]
+    fn world_finish_and_fog_translate_with_depth_samplers() {
+        use crate::world::gpu::{finish, volume_pass, world_fragment};
+        for ((vs, fs), names) in [
+            (finish::FINISH, &["imageColor", "imageDepth", "imageBloom", "volumeMap"][..]),
+            (volume_pass::RAY, &["sceneDepth", "noiseField"][..]),
+            (crate::world::gpu::ssr::DEPTH_MASK, &["opaqueDepth"][..]),
+            (crate::world::gpu::ssr::KEY, &["sceneDepth","sceneColor"][..]),
+            (crate::world::gpu::object_motion::KEY, &["opaqueDepth","sourceImage"][..]),
+        ] {
+            let code = translate(&world_fragment(vs), &world_fragment(fs)).unwrap();
+            for name in names {
+                assert!(code.textures.iter().any(|t| t.name == *name && !t.shadow), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn world_probe_variant_translates_for_vulkan() {
+        let frag = crate::world::gpu::fragment_variant(include_str!("world/standard.frag"), true);
+        let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
+        assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
+    }
 
     fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {
         let mut s = Slots::default();

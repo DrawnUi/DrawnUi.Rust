@@ -596,7 +596,7 @@ pub struct HeatHaze {
     pub flow_speed: f32,
 }
 
-/// Snapshot of GL program availability. Does not include Skia composition or texture uploads.
+/// Snapshot of GL programs or Vulkan pipeline variants. Does not include Skia composition or texture uploads.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ShaderWarmup {
     pub ready: usize,
@@ -605,7 +605,7 @@ pub struct ShaderWarmup {
     pub complete: bool,
 }
 impl World3D {
-    /// Call after scene setup and before mounting. Paint drives preparation on active GL context.
+    /// Call after scene setup and before mounting. Paint drives preparation on active GL context or Vulkan device.
     pub fn warm_up_shaders(&mut self) {
         if !self.warming_shaders(){*self.warmup.get_mut()=Some(Ok(ShaderWarmup::default()));}
     }
@@ -654,7 +654,7 @@ pub struct World3D {
     lighting: lights::Lighting,
     local_environment: Option<LocalEnvironment>,
     pub screen_reflections: Option<ScreenReflections>,
-    reflection_probe: Option<ReflectionProbe>,
+    pub(crate) reflection_probe: Option<ReflectionProbe>,
     planar_reflection: Option<PlanarReflection>,
     pub(crate) capture: RefCell<Option<std::path::PathBuf>>,
     #[cfg(target_os="android")]
@@ -841,7 +841,7 @@ impl World3D {
     }
 }
 
-fn planes(m: Mat4) -> [Vec4; 6] {
+pub(crate) fn planes(m: Mat4) -> [Vec4; 6] {
     let w = m.row(3);
     [
         w + m.row(0),
@@ -853,7 +853,7 @@ fn planes(m: Mat4) -> [Vec4; 6] {
     ]
     .map(|p| p / p.truncate().length())
 }
-fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
+pub(crate) fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
     p.iter().all(|v| v.dot(center.extend(1.)) >= -r)
 }
 
@@ -971,7 +971,7 @@ impl Control for SkiaWorld3D {
     }
 }
 impl World3D {
-    /// GL/WebGL2: inherit rigid velocity from this root for opaque, standard-vertex descendants.
+    /// GL/WebGL2 and Android Vulkan: inherit rigid velocity from this root for opaque, standard-vertex descendants.
     /// Closest marked ancestor wins. Removing a root restores ancestor inheritance.
     pub fn set_object_motion(&mut self,root:NodeId,enabled:bool){
         let changed=if enabled {self.motion_roots.insert(root)} else {self.motion_roots.remove(&root)};

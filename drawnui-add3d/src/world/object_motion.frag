@@ -8,7 +8,10 @@ out vec4 frag;
 vec3 motionColor(vec2 q){return texture(sourceImage,q).rgb;}
 float motionDepth(vec2 q){return 1.-texture(opaqueDepth,q).r;}
 //!include world/object_motion.sksl
+uniform int matchDepth;
+//!include world/receiver_depth.sksl
 void main(){
+    if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(opaqueDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
     vec4 pos=prior*vec4(P,1.);
     if(pos.w<=.01)discard;
     vec2 coord=gl_FragCoord.xy*pixel;

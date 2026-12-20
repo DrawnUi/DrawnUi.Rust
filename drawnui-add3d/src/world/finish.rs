@@ -1,11 +1,13 @@
 use super::*;
-pub(super) static FINISH: Key = (include_str!("motion.vert"), include_str!("finish.frag"));
+pub(crate) static FINISH: Key = (include_str!("motion.vert"), include_str!("finish.frag"));
+#[cfg(not(target_vendor = "apple"))]
 #[derive(Default)]
 pub(super) struct Finish {
     pub(super) fog: Option<volume_pass::FogTarget>,
     full: Option<Post>,
     low: Option<Post>,
 }
+#[cfg(not(target_vendor = "apple"))]
 impl Finish {
     pub(super) unsafe fn free(self, g: &Context) {
         unsafe {
@@ -20,6 +22,7 @@ impl Finish {
         }
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 pub(super) unsafe fn surface(g: &Context, x: i32, y: i32) -> Result<Post, String> {
     unsafe {
         let texture = texture(g, x, y, gl::RGBA8, false, None)?;
@@ -43,6 +46,7 @@ pub(super) unsafe fn surface(g: &Context, x: i32, y: i32) -> Result<Post, String
         Ok(Post { texture, fbo, vao })
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 impl Resources {
     pub(super) unsafe fn finish_scene(
         &mut self,
@@ -101,42 +105,7 @@ impl Resources {
             g.disable(gl::CULL_FACE);
             g.disable(gl::BLEND);
             g.use_program(Some(p.0));
-            let cam = &w.camera;
-            uniform(
-                g,
-                p,
-                "pixel",
-                &Uniform::Vec2([1. / x as f32, 1. / y as f32]),
-            );
-            uniform(
-                g,
-                p,
-                "focus",
-                &Uniform::Vec2([fx.focus_distance, fx.focus_range]),
-            );
-            uniform(
-                g,
-                p,
-                "clip",
-                &Uniform::Vec3(Vec3::new(
-                    cam.near,
-                    cam.far,
-                    if cam.ortho_height.is_some() { 1. } else { 0. },
-                )),
-            );
-            uniform(
-                g,
-                p,
-                "grade",
-                &Uniform::Vec3(Vec3::new(fx.exposure, fx.contrast, fx.saturation)),
-            );
-            uniform(g, p, "balance", &Uniform::Vec3(fx.balance));
-            uniform(
-                g,
-                p,
-                "lens",
-                &Uniform::Vec3(Vec3::new(fx.bloom, fx.threshold, fx.blur_pixels)),
-            );
+            uniforms(w, x, y, fx, |k, v| uniform(g, p, k, &v));
             let (fog_map, dimensions) = t.fog.as_ref().map_or((input.0, [0., 0.]), |v| {
                 (v.surface.texture, [v.dims.0 as f32, v.dims.1 as f32])
             });
@@ -172,4 +141,33 @@ impl Resources {
             Ok((full.texture, full.fbo))
         }
     }
+}
+
+pub(crate) fn uniforms(
+    w: &World3D,
+    x: i32,
+    y: i32,
+    fx: PostProcessing3D,
+    mut set: impl FnMut(&'static str, Uniform),
+) {
+    let cam = &w.camera;
+    set("pixel", Uniform::Vec2([1. / x as f32, 1. / y as f32]));
+    set("focus", Uniform::Vec2([fx.focus_distance, fx.focus_range]));
+    set(
+        "clip",
+        Uniform::Vec3(Vec3::new(
+            cam.near,
+            cam.far,
+            if cam.ortho_height.is_some() { 1. } else { 0. },
+        )),
+    );
+    set(
+        "grade",
+        Uniform::Vec3(Vec3::new(fx.exposure, fx.contrast, fx.saturation)),
+    );
+    set("balance", Uniform::Vec3(fx.balance));
+    set(
+        "lens",
+        Uniform::Vec3(Vec3::new(fx.bloom, fx.threshold, fx.blur_pixels)),
+    );
 }

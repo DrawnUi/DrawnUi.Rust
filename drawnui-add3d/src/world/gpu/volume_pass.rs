@@ -1,14 +1,15 @@
 use super::*;
-pub(super) static RAY: Key = (
+pub(crate) static RAY: Key = (
     include_str!("../motion.vert"),
     include_str!("../volume.frag"),
 );
+#[cfg(not(target_vendor = "apple"))]
 pub(super) struct FogTarget {
     pub surface: Post,
     pub dims: (i32, i32),
     noise: gl::Texture,
 }
-fn noise_bytes() -> Vec<u8> {
+pub(crate) fn noise_bytes() -> Vec<u8> {
     let mut pixels = vec![0u8; 128 * 128 * 4];
     let mut state = 203u32;
     for p in pixels.chunks_exact_mut(4) {
@@ -23,6 +24,7 @@ fn noise_bytes() -> Vec<u8> {
     }
     pixels
 }
+#[cfg(not(target_vendor = "apple"))]
 impl FogTarget {
     pub(super) unsafe fn free(self, g: &Context) {
         unsafe {
@@ -33,6 +35,7 @@ impl FogTarget {
         }
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 pub(super) unsafe fn draw(
     g: &Context,
     programs: &mut HashMap<ProgramId, Program>,
@@ -77,44 +80,7 @@ pub(super) unsafe fn draw(
             g.bind_texture(gl::TEXTURE_2D, Some(tex));
             uniform(g, p, name, &Uniform::Int(unit as i32));
         }
-        uniform(g, p, "invVP", &Uniform::Matrix(vp.inverse()));
-        uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
-        uniform(
-            g,
-            p,
-            "lightDir",
-            &Uniform::Vec3(w.sun_direction.normalize_or_zero()),
-        );
-        uniform(g, p, "mistColor", &Uniform::Vec3(f.color));
-        uniform(g, p, "sunTint", &Uniform::Vec3(f.sun_color));
-        uniform(
-            g,
-            p,
-            "medium",
-            &Uniform::Vec4(Vec4::new(
-                f.density,
-                f.base_height,
-                f.height_falloff,
-                f.variation,
-            )),
-        );
-        uniform(
-            g,
-            p,
-            "flow",
-            &Uniform::Vec4((f.offset - f.wind * w.time).extend(1. / f.scale)),
-        );
-        uniform(
-            g,
-            p,
-            "rayLimits",
-            &Uniform::Vec4(Vec4::new(f.start, f.distance, f.steps as f32, f.strength)),
-        );
-        uniform(g, p, "scatterGain", &Uniform::Float(f.light_scatter));
-        uniform(g, p, "lightCount", &Uniform::Int(w.lighting.count as i32));
-        if f.light_scatter > 0. {
-            w.lighting.uniforms(|k, v| uniform(g, p, k, &v));
-        }
+        uniforms(w, vp, f, |k, v| uniform(g, p, k, &v));
         g.draw_arrays(gl::TRIANGLES, 0, 3);
         s.batches += 1;
         Ok(())
@@ -131,5 +97,43 @@ fn noise_tiles_and_slices() {
                 b[4 * (128 * ((y + 17) % 128) + (x + 37) % 128)]
             );
         }
+    }
+}
+
+pub(crate) fn uniforms(
+    w: &World3D,
+    vp: Mat4,
+    f: VolumetricFog3D,
+    mut set: impl FnMut(&'static str, Uniform),
+) {
+    set("invVP", Uniform::Matrix(vp.inverse()));
+    set("eye", Uniform::Vec3(w.camera.eye));
+    set(
+        "lightDir",
+        Uniform::Vec3(w.sun_direction.normalize_or_zero()),
+    );
+    set("mistColor", Uniform::Vec3(f.color));
+    set("sunTint", Uniform::Vec3(f.sun_color));
+    set(
+        "medium",
+        Uniform::Vec4(Vec4::new(
+            f.density,
+            f.base_height,
+            f.height_falloff,
+            f.variation,
+        )),
+    );
+    set(
+        "flow",
+        Uniform::Vec4((f.offset - f.wind * w.time).extend(1. / f.scale)),
+    );
+    set(
+        "rayLimits",
+        Uniform::Vec4(Vec4::new(f.start, f.distance, f.steps as f32, f.strength)),
+    );
+    set("scatterGain", Uniform::Float(f.light_scatter));
+    set("lightCount", Uniform::Int(w.lighting.count as i32));
+    if f.light_scatter > 0. {
+        w.lighting.uniforms(|k, v| set(k, v));
     }
 }

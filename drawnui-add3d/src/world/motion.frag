@@ -22,6 +22,7 @@ vec2 refractJet(vec2 p,vec4 jet,vec2 axis,out float mask){
         mask*jet.w*min(jet.z*.135,.003);
 }
 void main(){
+    if(params.w>0.){outputColor=texture(sourceImage,uv);if(params.w>1.)outputColor.a=0.;return;}
     vec2 at=uv;
     vec2 size=vec2(textureSize(sourceImage,0));
     vec2 scale=vec2(size.x/size.y,1.);
