@@ -23,13 +23,14 @@ impl Selection {
     pub(super) fn initialized(&self) -> bool {
         self.identity.is_some()
     }
-    pub(crate) fn gather(
+    pub(super) fn gather(
         &mut self,
         w: &World3D,
         p: &ReflectionProbe,
         view: Mat4,
         light: Option<Mat4>,
         stats: &mut Stats,
+        extra: Option<ExtraView<'_>>,
     ) -> (Vec<Draw>, Vec<Draw>) {
         let count = w.nodes.len();
         if self.rules.len() != count
@@ -54,7 +55,7 @@ impl Selection {
             self.inherited.resize(count, Rule::Inherit);
         }
         self.objects.clear();
-        let main = collect_with(w, view, light, stats, None, |i, n, matrix, visible| {
+        let main = collect_with(w, view, light, stats, extra, |i, n, matrix, visible| {
             let parent = n.parent.map_or(Rule::Inherit, |id| self.inherited[id.0]);
             let rule = match (parent, self.rules[i]) {
                 (Rule::Exclude, _) | (_, Rule::Exclude) => Rule::Exclude,
@@ -126,7 +127,7 @@ mod tests {
         let vp = w.camera.view_projection(1.);
         let refresh = |cache: &mut Selection, w: &World3D, p: &ReflectionProbe| {
             let mut stats = Stats::default();
-            let main = cache.gather(w, p, vp, None, &mut stats);
+            let main = cache.gather(w, p, vp, None, &mut stats, None);
             assert_eq!(
                 main.0.len(),
                 collect(w, vp, None, &mut Stats::default()).0.len()

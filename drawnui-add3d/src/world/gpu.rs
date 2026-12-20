@@ -802,17 +802,42 @@ pub(crate) fn collect(
     collect_with(world, view, light, stats, None, |_, _, _, _| true)
 }
 
+// Main view, directional shadows and horizontal mirror share world transforms and LOD.
+// Keep mirror visibility independent, including geometry outside main frustum.
+pub(crate) fn collect_scene(
+    w: &World3D, vp: Mat4, light: Option<Mat4>, stats: &mut Stats,
+    probe: Option<(&mut Selection, &ReflectionProbe)>,
+) -> (Vec<Draw>, Vec<Draw>, Vec<Draw>) {
+    let mut reflected = Vec::new();
+    let extra = w.mirror_y.filter(|h| w.camera.eye.y > *h)
+        .map(|h| ExtraView::Mirror(mirror_projection(vp, h), &mut reflected));
+    let (main, shadow) = match probe {
+        Some((selection, p)) => selection.gather(w, p, vp, light, stats, extra),
+        None => collect_with(w, vp, light, stats, extra, |_, _, _, _| true),
+    };
+    sort_view(w, &mut reflected);
+    (main, shadow, reflected)
+}
+
+enum ExtraView<'a> {
+    Mirror(Mat4, &'a mut Vec<Draw>),
+    Mask(Mat4, &'a mut Vec<Draw>),
+}
+
 fn collect_with(
     world: &World3D,
     view: Mat4,
     light: Option<Mat4>,
     stats: &mut Stats,
-    extra_view: Option<(Mat4, &mut Vec<Draw>)>,
+    extra_view: Option<ExtraView<'_>>,
     mut observe: impl FnMut(usize, &Node, Mat4, bool) -> bool,
 ) -> (Vec<Draw>, Vec<Draw>) {
     let eye = world.camera.eye;
     let main_planes = planes(view);
-    let mut extra = extra_view.map(|(vp, draws)| (planes(vp), draws));
+    let mut extra = extra_view.map(|view| match view {
+        ExtraView::Mirror(vp, draws) => (planes(vp), draws, true),
+        ExtraView::Mask(vp, draws) => (planes(vp), draws, false),
+    });
     let shadow_planes = light.map(planes);
     let mut transforms: Vec<(Mat4, bool)> = Vec::with_capacity(world.nodes.len());
     let mut main = Vec::new();
@@ -863,9 +888,11 @@ fn collect_with(
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
         let in_range = !n.cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
-        if let Some((v, mask)) = &mut extra {
-            if in_range && (!n.cull || inside(v, center, radius)) {
-                mask.push(draw(opacity));
+        if let Some((v, list, mirror)) = &mut extra {
+            let m = &world.materials[mat.0];
+            if in_range && (!*mirror || (m.reflected && m.blend == Blend::Opaque))
+                && (!n.cull || inside(v, center, radius)) {
+                list.push(draw(opacity));
             }
         }
         if in_range && (!n.cull || inside(&main_planes, center, radius)) {
@@ -882,6 +909,12 @@ fn collect_with(
             shadow.push(draw(255))
         }
     }
+    sort_view(world, &mut main);
+    shadow.sort_unstable_by_key(|d| (d.mat, d.mesh));
+    (main, shadow)
+}
+
+fn sort_view(world: &World3D, main: &mut [Draw]) {
     main.sort_by(|a, b| {
         let key = |d: &Draw| {
             let m = &world.materials[d.mat.0];
@@ -904,8 +937,6 @@ fn collect_with(
             }
         })
     });
-    shadow.sort_unstable_by_key(|d| (d.mat, d.mesh));
-    (main, shadow)
 }
 pub(crate) struct Batch<'a> {
     pub mesh: MeshId,
@@ -1390,17 +1421,18 @@ impl Renderer {
             r.upload(g, w, s)?;
             let vp = w.camera.view_projection(aspect);
             let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-            let (draws, casters) = match &w.reflection_probe {
+            let probe = match &w.reflection_probe {
                 Some(p) if !p.roots.is_empty() && p.center.is_finite() => {
-                    r.selection.gather(w, p, vp, light, s)
+                    Some((&mut r.selection, p))
                 }
                 _ => {
                     if r.selection.initialized() {
                         r.selection = Selection::default();
                     }
-                    collect(w, vp, light, s)
+                    None
                 }
             };
+            let (draws, casters, objects) = collect_scene(w, vp, light, s, probe);
             let (x, y) = (size.width, size.height);
             let samples = if w.msaa { self.samples } else { 1 };
             if r.target.as_ref().is_none_or(|t| t.size != (x, y, samples)) {
@@ -1467,11 +1499,6 @@ impl Renderer {
                     g.bind_texture(gl::TEXTURE_2D, None);
                 }
                 let reflected = mirror_projection(vp, h);
-                let (mut objects, _) = collect(w, reflected, None, &mut Stats::default());
-                objects.retain(|o| {
-                    let m = &w.materials[o.mat.0];
-                    m.reflected && m.blend == Blend::Opaque
-                });
                 let t = r.mirror.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.fbo));
                 g.viewport(0, 0, dims.0, dims.1);
@@ -1988,6 +2015,35 @@ mod tests {
         let mesh = w.mesh(Mesh3D::cuboid(1., 1., 1.));
         let mat = w.material(Material3D::default());
         (w, mesh, mat)
+    }
+    #[test]
+    fn fused_mirror_matches_independent_sorted_view() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).reflected = true;
+        let hidden = w.material(Material3D { reflected: false, ..Default::default() });
+        let glass = w.material(Material3D { reflected: true, blend: Blend::Alpha, ..Default::default() });
+        w.camera.eye = Vec3::new(0., 3., 5.);
+        w.camera.target = Vec3::ZERO;
+        w.mirror_y = Some(-1.);
+        let vp = w.camera.view_projection(1.6);
+        let parent = w.group(None, Mat4::from_translation(Vec3::NEG_Z * 5.));
+        for i in 0..96 {
+            let m = [mat, hidden, glass, mat][i % 4];
+            let id = w.add(Some(parent), mesh, m, Mat4::from_translation(
+                Vec3::new((i % 9) as f32 - 4., (i / 9) as f32 - 2., 0.)));
+            if i % 3 == 0 { w.node(id).fade_start = 4.; w.node(id).max_distance = 16.; }
+        }
+        let (main, shadow, mirror) = collect_scene(&w, vp, Some(vp), &mut Stats::default(), None);
+        let (a, b) = collect(&w, vp, Some(vp), &mut Stats::default());
+        let (mut expected, _) = collect(&w, mirror_projection(vp, -1.), None, &mut Stats::default());
+        expected.retain(|d| d.mat == mat);
+        assert!(!expected.is_empty());
+        let keys = |v: &[Draw]| v.iter().map(|d| (d.node.0, d.mat.0, d.mesh.0, d.opacity, d.instance)).collect::<Vec<_>>();
+        assert_eq!(keys(&main), keys(&a));
+        assert_eq!(keys(&shadow), keys(&b));
+        assert_eq!(keys(&mirror), keys(&expected));
+        w.mirror_y = Some(w.camera.eye.y);
+        assert!(collect_scene(&w, vp, None, &mut Stats::default(), None).2.is_empty());
     }
     #[test]
     fn foliage_lod_tracks_parent_and_camera_in_both_passes() {

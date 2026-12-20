@@ -816,11 +816,8 @@ impl Resources {
         };
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let (draws, casters) = if let Some(p) = &w.reflection_probe {
-            self.selection.gather(w, p, vp, light, s)
-        } else {
-            gpu::collect(w, vp, light, s)
-        };
+        let probe = w.reflection_probe.as_ref().map(|p| (&mut self.selection, p));
+        let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
         let mirror = w.mirror_y.filter(|h| w.camera.eye.y > *h);
         let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
             && w.camera.ortho_height.is_none();
@@ -1307,7 +1304,7 @@ impl Resources {
                     .collect();
                 emit(gpu::MOTION, &values, None, 0, 255, &[])?;
             } else {
-                let mut objects;
+                let objects;
                 let (list, matrix) = if camera_depth {
                     (&draws, vp)
                 } else if depth {
@@ -1328,12 +1325,7 @@ impl Resources {
                     (&p.2, p.1)
                 } else if reflected {
                     let matrix = gpu::mirror_projection(vp, mirror.unwrap());
-                    objects = gpu::collect(w, matrix, None, &mut Stats::default()).0;
-                    objects.retain(|o| {
-                        let m = &w.materials[o.mat.0];
-                        m.reflected && m.blend == Blend::Opaque
-                    });
-                    (&objects, matrix)
+                    (&sea, matrix)
                 } else {
                     (&draws, vp)
                 };

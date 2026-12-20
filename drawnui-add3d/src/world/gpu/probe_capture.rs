@@ -235,6 +235,7 @@ mod tests {
             w.camera.view_projection(1.),
             None,
             &mut Stats::default(),
+            None,
         );
         selection.objects
     }

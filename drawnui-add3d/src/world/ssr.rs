@@ -143,7 +143,7 @@ pub(crate) fn subjects(
         reflected,
         None,
         &mut Stats::default(),
-        Some((vp, &mut mask)),
+        Some(ExtraView::Mask(vp, &mut mask)),
         |i, n, _, _| {
             if n.parent.is_some_and(|p| selected[p.0]) {
                 selected[i] = true;
