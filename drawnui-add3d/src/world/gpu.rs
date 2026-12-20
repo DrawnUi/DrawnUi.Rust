@@ -915,7 +915,7 @@ pub(crate) struct Batch<'a> {
     pub instances: &'a [Instance],
     pub values: &'a [(&'a str, Uniform)],
 }
-#[cfg(any(test, target_vendor = "apple"))]
+#[cfg(test)]
 pub(crate) fn batches(
     w: &World3D,
     draws: &[Draw],
