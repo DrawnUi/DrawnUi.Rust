@@ -66,5 +66,6 @@ drawnui-audio = { path = "../drawnui-audio", default-features = false, features 
 [features]
 ktx2 = ["dep:basisu"]
 net-world = []
+metal-bench = ["net-world", "objc2-metal/objc2-core-foundation"]
 coast-sksl = []
 coast-tuned = ["coast-sksl"]

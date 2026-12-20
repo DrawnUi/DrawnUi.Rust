@@ -12,6 +12,9 @@ use drawnui::skia;
 use glam::Vec4;
 use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};
 
+#[cfg(feature = "metal-bench")]
+mod bench;
+
 type Result<T> = std::result::Result<T, String>;
 type Encoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
@@ -1139,6 +1142,8 @@ impl Renderer {
             cap.center = p.center;
         }
         let output = if finish { &self.post[&Finish] } else { output };
+        #[cfg(feature = "metal-bench")]
+        bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
         if let Some(path) = w.capture.take() {
             // Only explicit diagnostics wait for a GPU readback.
             let stride = output.width() * 4;
