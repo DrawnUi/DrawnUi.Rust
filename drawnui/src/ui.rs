@@ -4510,6 +4510,11 @@ impl<S: 'static> App for Ui<S> {
         Ui::accessibility_scroll(self, id, x, y)
     }
 
+    fn network_restored(&mut self) {
+        crate::images::reload_failed(&mut self.tree);
+        self.tree.needs_frame = true;
+    }
+
     fn visibility(&mut self, visible: bool) {
         let tree = &mut self.tree;
         tree.app_visibility_listeners.retain(|id| tree.nodes.get(id.index as usize).is_some_and(|n| n.as_ref().is_some_and(|n| n.id == *id)));

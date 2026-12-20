@@ -125,6 +125,8 @@ type Done = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
 /// The image manager of a tree: `Tree::images`.
 pub struct Images {
     entries: HashMap<String, Entry>,
+    /// Controls whose load failed: loaded again when the network is back (`reload_failed`).
+    failed: Vec<ControlId>,
     /// Sources waiting for a free slot. The first `normal` ones are wanted by controls, in the
     /// order they asked; preloads follow (upstream LoadPriority Normal and Low).
     queue: VecDeque<String>,
@@ -160,6 +162,7 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            failed: Vec::new(),
             queue: VecDeque::new(),
             normal: 0,
             flying: HashMap::new(),
@@ -716,6 +719,7 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     });
     let mut again: Vec<(ControlId, Want)> = Vec::new();
     let mut events = Vec::new();
+    let mut failed: Vec<ControlId> = Vec::new();
     for (control, want) in loading.waiting {
         if tree.find::<SkiaGif>(control).is_some_and(|gif| gif.resolved == source) {
             events.extend(SkiaGif::arrived(tree, control, &source, played.clone()));
@@ -745,6 +749,7 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             }
             None if first => {
                 (it.loading, it.error) = (false, true);
+                failed.push(control);
                 if it.on_error.is_some() {
                     events.push((control, source.clone(), false));
                 }
@@ -758,6 +763,8 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     }
     let images = &mut tree.images;
     images.events.append(&mut events);
+    images.failed.append(&mut failed);
+
     // Preloads waiting for this source: over when nothing else of theirs loads (a failure too,
     // as React's PreloadImages ignores failures).
     for (sources, _) in &mut images.preloads {
@@ -925,5 +932,20 @@ impl Cx<'_> {
     /// the frame that hands the loads to the host.
     pub fn images(&mut self) -> &mut Images {
         &mut self.tree.images
+    }
+}
+
+/// The network is back (DrawnUi.Net `SkiaImageManager.CanReload`, the browser's `online` event):
+/// every image whose load failed asks for its source again.
+pub(crate) fn reload_failed(tree: &mut Tree) {
+    for control in std::mem::take(&mut tree.images.failed) {
+        let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { continue };
+        let it = me.control_mut();
+        if it.error && it.resolved == it.p.source {
+            // `resolve` asks again for a source it has not resolved yet.
+            it.resolved.clear();
+            drop(me);
+            tree.invalidate(control, Dirty::MEASURE);
+        }
     }
 }

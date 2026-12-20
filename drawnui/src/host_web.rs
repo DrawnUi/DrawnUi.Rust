@@ -350,6 +350,12 @@ pub extern "C" fn dui_location(s: *mut WebState, hash: *const u8, hash_len: usiz
     state(s).app.location(hash, (popped >= 0).then_some(popped as u32));
 }
 
+/// The network is back (DOM `online`): images whose load failed load again.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_online(s: *mut WebState) {
+    state(s).app.network_restored();
+}
+
 /// The page was hidden (`visible` 0: a background tab) or shown again (DOM `visibilitychange`).
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_visibility(s: *mut WebState, visible: i32) {

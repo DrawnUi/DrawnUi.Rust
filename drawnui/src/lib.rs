@@ -534,6 +534,8 @@ pub trait App {
     /// The page or window became hidden (`false`: a background tab, a minimized or covered
     /// window) or visible again (browser `visibilitychange`, winit `Occluded`).
     fn visibility(&mut self, _visible: bool) {}
+    /// The network is back (browser `online` event): images whose load failed load again.
+    fn network_restored(&mut self) {}
     /// The safe area of the screen in points (browser `env(safe-area-inset-*)`), at start and
     /// when it changes. The desktop never calls it.
     fn safe_insets(&mut self, _insets: Thickness) {}

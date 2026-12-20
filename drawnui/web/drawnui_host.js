@@ -1359,6 +1359,13 @@ ${drawnUiDecodeImage}
         requestFrame();
       });
     }
+    // Images whose load failed load again when the network is back (DrawnUi.Net CanReload).
+    if (module._dui_online) {
+      window.addEventListener("online", () => {
+        module._dui_online(app);
+        requestFrame();
+      });
+    }
     // Fiddle::hold_ready: the page that sends "ready" asks this first and, while it is true,
     // waits for the "drawnui-ready-released" event.
     const isHoldingReady = () => !!(module._dui_fiddle_holding && module._dui_fiddle_holding());

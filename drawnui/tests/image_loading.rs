@@ -541,3 +541,19 @@ fn a_waiting_preload_a_control_asks_for_takes_the_next_free_slot() {
     }
     assert_eq!(order, ["8.png", "7.png"], "the controls' sources go before the preloads queued earlier");
 }
+
+#[test]
+fn failed_images_load_again_when_the_network_is_back() {
+    let mut host = gallery(&["1.png", "2.png"], plain);
+    // Both loads fail (the network is down).
+    assert_eq!(deliver(&mut host, |_| None), ["1.png", "2.png"]);
+    host.settle();
+    assert!(image(&host, 0).has_error() && image(&host, 1).has_error());
+    // The browser's `online` event (DrawnUi.Net CanReload): both ask again and show.
+    host.ui.network_restored();
+    host.settle();
+    deliver_all(&mut host, numbered);
+    host.settle();
+    assert!(!image(&host, 0).has_error() && !image(&host, 1).has_error());
+    assert_eq!((shows(&mut host, 0), shows(&mut host, 1)), (color(1), color(2)));
+}
