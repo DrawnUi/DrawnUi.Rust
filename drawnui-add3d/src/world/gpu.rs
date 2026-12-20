@@ -1,4 +1,4 @@
-//! Shared visibility, batches and motion uniforms feed both Android Vulkan and GL.
+//! Shared visibility, batches and motion uniforms feed Metal, Android Vulkan and GL.
 //! GL calls run on DrawnUI paint thread while host context is current.
 //! All handles are local to that context. Skia borrows resolved color until frame submission.
 use super::*;
@@ -13,9 +13,10 @@ use drawnui::{
 };
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
+#[cfg(any(not(target_vendor = "apple"), feature="net-world", test))]
 use std::collections::HashMap;
 
-#[cfg(all(feature="net-world",any(windows,target_os="emscripten")))]
+#[cfg(all(feature="net-world",any(windows,target_os="emscripten",target_vendor="apple")))]
 mod net_world;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod probe_capture;
@@ -927,7 +928,7 @@ pub(crate) fn batches(
 }
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_vendor = "apple", test))]
 pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
     let mut seen = vec![false; w.materials.len()];
     let mut ids = Vec::new();
@@ -944,6 +945,16 @@ pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
     }
     ids
 }
+/// Include distant LODs but never pair a non-caster's custom vertex shader
+/// with the shadow fragment shader during pipeline preparation.
+pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, bool)> {
+    w.nodes.iter().flat_map(move |node| {
+        node.geometry.into_iter()
+            .chain(node.distant.as_ref().map(|lod| lod.geometry))
+            .map(move |(_, id)| (&w.materials[id.0], w.shadow.is_some() && node.casts_shadow))
+    })
+}
+
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
     (m.vertex.unwrap_or(VS), if depth { DEPTH } else { m.fragment.unwrap_or(fs) })
@@ -1608,16 +1619,19 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            if self.warming_shaders() { *self.warmup.borrow_mut()=Some(Err("GL warm-up unavailable on Metal".into())); }
             let result = crate::render::metal::world::draw(self, gpu, size, width / height, &mut stats);
             stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;
             self.stats.set(stats);
             result
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        {
+        self.render_gl(gpu, size, width / height, stats, start)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn render_gl(&self, gpu: &mut Gpu, size: ISize, aspect: f32, mut stats: Stats, start: std::time::Instant) -> Option<skia::Image> {
         let mut slot = self.renderer.borrow_mut();
         let epoch = gpu.epoch();
         let handle = current();
@@ -1685,7 +1699,7 @@ impl World3D {
                 }
             });
             if !renderer.advance_warmup(self) { return None; }
-            let result = renderer.frame(self, size, width / height, &mut stats);
+            let result = renderer.frame(self, size, aspect, &mut stats);
             let g = &renderer.ctx;
             reset_after_frame(g);
             if renderer.check {
@@ -1713,7 +1727,6 @@ impl World3D {
                 SurfaceOrigin::BottomLeft,
                 ColorType::RGBA8888,
             )
-        }
         }
     }
 }

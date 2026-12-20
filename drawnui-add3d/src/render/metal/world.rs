@@ -56,6 +56,16 @@ enum Mode {
     Shadow,
     Post,
 }
+impl From<Blend> for Mode {
+    fn from(value: Blend) -> Self {
+        match value {
+            Blend::Opaque => Self::Opaque,
+            Blend::Alpha => Self::Alpha,
+            Blend::Additive => Self::Additive,
+        }
+    }
+}
+
 struct Shader {
     code: TranslatedMsl,
     vs: Function,
@@ -64,7 +74,8 @@ struct Shader {
 }
 impl Shader {
     fn new(d: &Device, key: Key) -> Result<Self> {
-        let code = vk_glsl::translate_msl(key.0, &gpu::world_fragment(key.1))?;
+        let code =
+            vk_glsl::translate_msl(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1))?;
         let compile = |source: &str, entry: &str| {
             let lib = d
                 .newLibraryWithSource_options_error(&NSString::from_str(source), None)
@@ -166,6 +177,7 @@ pub(crate) struct Renderer {
     shadow: Option<Texture>,
     targets: [Option<Target>; 2],
     post: Option<Texture>,
+    motion_epoch: u64,
     previous: Option<(Mat4, Vec3, f32)>,
     clamp: Sampler,
     compare: Sampler,
@@ -202,6 +214,7 @@ impl Renderer {
             shadow: None,
             targets: [None, None],
             post: None,
+            motion_epoch: 0,
             previous: None,
             clamp,
             compare,
@@ -232,11 +245,33 @@ impl Renderer {
             if i == self.maps.len() || t.dirty.get().is_some() {
                 let tex = alloc(upload_rgba(
                     d,
-                    &c.queue,
+                    t.coverage.is_none().then_some(&*c.queue),
                     &t.rgba,
                     t.w as usize,
                     t.h as usize,
                 ))?;
+                // Cutouts use the same alpha-preserving mip chain as Vulkan.
+                // No GPU mip generation is scheduled for these textures.
+                t.coverage_levels(|level, width, height, rgba| {
+                    let region = MTLRegion {
+                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                        size: MTLSize {
+                            width: width as usize,
+                            height: height as usize,
+                            depth: 1,
+                        },
+                    };
+                    // SAFETY: the shared mip builder supplies a full RGBA8 level.
+                    unsafe {
+                        tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                            region,
+                            level as usize,
+                            NonNull::new(rgba.as_ptr() as *mut c_void).unwrap(),
+                            width as usize * 4,
+                        );
+                    }
+                    s.uploads += rgba.len();
+                });
                 if i == self.maps.len() {
                     self.maps.push(tex)
                 } else {
@@ -306,7 +341,15 @@ impl Renderer {
                 true,
             ))?);
         }
-        alloc(c.target(&mut self.targets[0], size, if w.msaa { c.program.max.min(4) as usize } else { 1 }))?;
+        alloc(c.target(
+            &mut self.targets[0],
+            size,
+            if w.msaa {
+                (c.program.max as usize).clamp(1, 4)
+            } else {
+                1
+            },
+        ))?;
         if w.mirror_y.is_some_and(|y| w.camera.eye.y > y) {
             alloc(c.target(
                 &mut self.targets[1],
@@ -327,6 +370,10 @@ impl Renderer {
         s: &mut Stats,
     ) -> Result<Texture> {
         self.prepare(c, w, size, s)?;
+        if self.motion_epoch != w.motion_epoch {
+            self.motion_epoch = w.motion_epoch;
+            self.previous = None;
+        }
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
         let (objects, casters) = gpu::collect(w, vp, light, s);
@@ -407,6 +454,7 @@ impl Renderer {
             } else {
                 MTLWinding::Clockwise
             });
+            let mut last_binding = None;
             let mut encode = |key: Key,
                               values: &[(&str, Uniform)],
                               batch: Option<&gpu::Batch>,
@@ -420,11 +468,7 @@ impl Renderer {
                 } else if batch.unwrap().opacity < 255 {
                     Mode::Fade
                 } else {
-                    match m.unwrap().blend {
-                        Blend::Opaque => Mode::Opaque,
-                        Blend::Alpha => Mode::Alpha,
-                        Blend::Additive => Mode::Additive,
-                    }
+                    Mode::from(m.unwrap().blend)
                 };
                 let shader = match self.shaders.entry(key.into()) {
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -433,34 +477,39 @@ impl Renderer {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 };
                 enc.setRenderPipelineState(shader.pipeline(c.device(), mode, samples)?);
-                shader.uniforms(c.device(), &enc, values)?;
-                for t in &shader.code.textures {
-                    let (tex, sampler) = match t.name.as_str() {
-                        "environmentMap" => (&self.cube.as_ref().unwrap().1, &self.clamp),
-                        "shadowMap" if !is_shadow => (shadow, &self.compare),
-                        "planarMap" if !reflected => {
-                            (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
+                // Mesh and distance fade changes leave per-material uniforms intact.
+                let binding = (ProgramId::from(key), batch.map(|b| b.mat.0));
+                if last_binding != Some(binding) {
+                    last_binding = Some(binding);
+                    shader.uniforms(c.device(), &enc, values)?;
+                    for t in &shader.code.textures {
+                        let (tex, sampler) = match t.name.as_str() {
+                            "environmentMap" => (&self.cube.as_ref().unwrap().1, &self.clamp),
+                            "shadowMap" if !is_shadow => (shadow, &self.compare),
+                            "planarMap" if !reflected => {
+                                (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
+                            }
+                            "sourceImage" if fullscreen => (&scene.color, &self.clamp),
+                            name => match m.and_then(|mat| mat.textures.get(name)) {
+                                Some(id) => (
+                                    &self.maps[id.0],
+                                    if w.textures[id.0].repeat {
+                                        &c.sampler
+                                    } else {
+                                        &self.clamp
+                                    },
+                                ),
+                                None => (&c.blank, &self.clamp),
+                            },
+                        };
+                        let slot = (t.binding / 2) as usize;
+                        // SAFETY: slots are the reflected texture/sampler pairs of this pipeline.
+                        unsafe {
+                            enc.setVertexTexture_atIndex(Some(tex), slot);
+                            enc.setFragmentTexture_atIndex(Some(tex), slot);
+                            enc.setVertexSamplerState_atIndex(Some(sampler), slot);
+                            enc.setFragmentSamplerState_atIndex(Some(sampler), slot);
                         }
-                        "sourceImage" if fullscreen => (&scene.color, &self.clamp),
-                        name => match m.and_then(|mat| mat.textures.get(name)) {
-                            Some(id) => (
-                                &self.maps[id.0],
-                                if w.textures[id.0].repeat {
-                                    &c.sampler
-                                } else {
-                                    &self.clamp
-                                },
-                            ),
-                            None => (&c.blank, &self.clamp),
-                        },
-                    };
-                    let slot = (t.binding / 2) as usize;
-                    // SAFETY: slots are the reflected texture/sampler pairs of this pipeline.
-                    unsafe {
-                        enc.setVertexTexture_atIndex(Some(tex), slot);
-                        enc.setFragmentTexture_atIndex(Some(tex), slot);
-                        enc.setVertexSamplerState_atIndex(Some(sampler), slot);
-                        enc.setFragmentSamplerState_atIndex(Some(sampler), slot);
                     }
                 }
                 let Some(b) = batch else {
@@ -613,8 +662,16 @@ pub(crate) fn draw(
                     .ok()?,
             );
         }
-        let color = slot
-            .as_mut()?
+        let renderer = slot.as_mut()?;
+        if w.warming_shaders() {
+            let result = renderer.warm(c, w);
+            let failed = result.is_err();
+            *w.warmup.borrow_mut() = Some(result);
+            if failed {
+                return None;
+            }
+        }
+        let color = renderer
             .frame(c, w, size, aspect, s)
             .map_err(|e| eprintln!("World3D Metal: {e}"))
             .ok()?;
@@ -657,5 +714,106 @@ mod tests {
             .unwrap()
             .pipeline(&device, Mode::Post, 1)
             .unwrap();
+    }
+}
+
+/// Managed canvases retain their own Skia context. Use exactly their device
+/// and queue so the resolve and Skia reads are ordered without a CPU fence.
+#[cfg(feature = "net-world")]
+pub(crate) struct MetalHost {
+    context: Context,
+    renderer: Renderer,
+    output: Option<Texture>,
+    pub(crate) failed: bool,
+}
+
+#[cfg(feature = "net-world")]
+impl MetalHost {
+    pub(crate) unsafe fn new(device: *const c_void, queue: *const c_void) -> Option<Self> {
+        if device.is_null() || queue.is_null() {
+            return None;
+        }
+        let context = unsafe { Context::from_handles(device, queue, 0) }?;
+        if Retained::as_ptr(&context.queue.device()).cast::<c_void>() != device {
+            return None;
+        }
+        let renderer = Renderer::new(&context).ok()?;
+        Some(Self {
+            context,
+            renderer,
+            output: None,
+            failed: false,
+        })
+    }
+
+    // Host lookup is thread-local and the retained queue needs no GL-style activation.
+    pub(crate) fn is_current(&self) -> bool {
+        true
+    }
+    pub(crate) fn cancel_queue(&mut self) {}
+    pub(crate) fn poll_queue(&mut self, w: &World3D) -> Result<crate::world::ShaderWarmup> {
+        self.renderer.warm(&self.context, w)
+    }
+    pub(crate) fn frame(
+        &mut self,
+        w: &World3D,
+        size: ISize,
+        aspect: f32,
+        stats: &mut Stats,
+    ) -> Result<*const c_void> {
+        let tex = self.renderer.frame(&self.context, w, size, aspect, stats)?;
+        let ptr = Retained::as_ptr(&tex).cast::<c_void>();
+        self.output = Some(tex);
+        Ok(ptr)
+    }
+}
+impl Renderer {
+    fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
+        let mut programs = std::collections::HashSet::new();
+        let samples = if w.msaa {
+            (c.program.max as usize).clamp(1, 4)
+        } else {
+            1
+        };
+        let mut build = |key: Key, mode: Mode, samples: usize| -> Result<()> {
+            let id = ProgramId::from(key);
+            programs.insert(id);
+            let shader = match self.shaders.entry(id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Shader::new(c.device(), key)?)
+                }
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            };
+            shader.pipeline(c.device(), mode, samples)?;
+            Ok(())
+        };
+        for (mat, casts_shadow) in gpu::material_uses(w) {
+            let key = gpu::material_key(w, mat, false);
+            build(key, mat.blend.into(), samples)?;
+            if w.mirror_y.is_some() && samples > 1 {
+                build(key, mat.blend.into(), 1)?;
+            }
+            if casts_shadow {
+                build(gpu::material_key(w, mat, true), Mode::Shadow, 1)?;
+            }
+        }
+        // Match Vulkan: only opaque materials used by distance-faded LODs need this state.
+        for id in gpu::fade_materials(w) {
+            let key = gpu::material_key(w, &w.materials[id.0], false);
+            build(key, Mode::Fade, samples)?;
+            if w.mirror_y.is_some() && samples > 1 {
+                build(key, Mode::Fade, 1)?;
+            }
+        }
+        if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
+            build(gpu::MOTION, Mode::Post, 1)?;
+        }
+        let total = programs.len();
+        Ok(crate::world::ShaderWarmup {
+            ready: total,
+            total,
+            complete: true,
+            parallel: false,
+        })
     }
 }

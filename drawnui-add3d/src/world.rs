@@ -615,7 +615,7 @@ impl World3D {
     pub fn cancel_shader_warmup(&mut self){ self.warmup.take(); }
 }
 pub struct World3D {
-    warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
+    pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
@@ -632,7 +632,7 @@ pub struct World3D {
     /// Seconds of camera exposure for fully opaque perspective worlds. Zero disables motion blur.
     pub shutter: f32,
     motion_roots: std::collections::BTreeSet<NodeId>,
-    motion_epoch: u64,
+    pub(crate) motion_epoch: u64,
     pub post_processing: Option<PostProcessing3D>,
     /// Two optional plumes share motion pass in opaque perspective scenes.
     pub heat_haze: [Option<HeatHaze>; 2],
