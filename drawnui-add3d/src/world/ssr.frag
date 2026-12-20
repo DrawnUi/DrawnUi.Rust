@@ -25,7 +25,10 @@ float gap(vec3 point){
     float z = textureLod(sceneDepth,point.xy,0.).r;
     return worldEyeDepth(point.z,trace.x,trace.y)-worldEyeDepth(z,trace.x,trace.y);
 }
+uniform int matchDepth;
+//!include world/receiver_depth.sksl
 void main(){
+    if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
     frag=vec4(0.);
     float mask=wetParams.x>0.?texture(wearMap,UV*wearRepeat).a*wetParams.x:1.;
 

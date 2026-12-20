@@ -1,7 +1,7 @@
 //! Resolve once, redraw only marked opaque surfaces with matching depth.
 use super::*;
 
-pub(super) static KEY: Key = (
+pub(crate) static KEY: Key = (
     VS,
     concat!(
         "#version 330 core\n",
@@ -11,7 +11,7 @@ pub(super) static KEY: Key = (
     ),
 );
 
-fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
+pub(crate) fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
     let strength = m.screen_normal_strength;
     if !strength.is_finite() || strength <= 0. {
         return None;
@@ -24,7 +24,7 @@ fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
     Some((id, Vec3::new(x, y, strength.min(2.))))
 }
 
-fn receiver(m: &Material3D) -> bool {
+pub(crate) fn receiver(m: &Material3D) -> bool {
     m.screen_reflection > 0.
         && m.screen_reflection.is_finite()
         && m.vertex.is_none()
@@ -36,7 +36,7 @@ fn receiver(m: &Material3D) -> bool {
         && m.alpha_cutoff == 0.
 }
 
-pub(super) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
+pub(crate) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
     let mut opts = w.screen_reflections?;
     if w.camera.ortho_height.is_some()
         || !opts.distance.is_finite()
@@ -100,7 +100,29 @@ pub(super) static MASK: Key = (
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
 );
 
-fn subjects(
+pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Option<&'a PlanarReflection>{
+    w.planar_reflection.as_ref().filter(|p| {
+                enabled
+                    && !p.roots.is_empty()
+                    && w.camera.eye.y > p.y
+                    && draws.iter().any(|d| {
+                        let m = &w.materials[d.mat.0];
+                        d.opacity == 255 && m.planar_receiver && receiver(m)
+                    })
+            })
+}
+
+#[cfg(any(test,target_os="android"))]
+pub(crate) static DEPTH_MASK: Key = (VS, "#version 330 core
+uniform sampler2D opaqueDepth;
+out vec4 frag;
+//!include world/receiver_depth.sksl
+void main(){
+    if(!sameReceiver(gl_FragCoord.z,texelFetch(opaqueDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
+    frag=vec4(1.);
+}");
+
+pub(crate) fn subjects(
     w: &World3D,
     plane: &PlanarReflection,
     vp: Mat4,
@@ -154,15 +176,7 @@ impl Resources {
         s: &mut Stats,
     ) -> Result<Option<Vec<Draw>>, String> {
         unsafe {
-            let Some(plane) = w.planar_reflection.as_ref().filter(|p| {
-                enabled
-                    && !p.roots.is_empty()
-                    && w.camera.eye.y > p.y
-                    && draws.iter().any(|d| {
-                        let m = &w.materials[d.mat.0];
-                        d.opacity == 255 && m.planar_receiver && receiver(m)
-                    })
-            }) else {
+            let Some(plane) = selected_plane(w,draws,enabled) else {
                 if let Some(t) = self.planar.take() {
                     t.free(g);
                 }

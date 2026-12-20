@@ -295,6 +295,34 @@ pub unsafe extern "C" fn dui_world_mesh_v1(
     })
 }
 
+// Template contributes only base mesh and material, never transform, visibility or nested LOD.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_lod_v1(id: u64, index: u32, template: i32, near: f32, far: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        if template == -1 {
+            h.w.node(node).clear_distant_lod();
+            return 1;
+        }
+        if template < 0 || template as u32 == index || !(near > 0. && near <= far && (far * far).is_finite()) {
+            return 0;
+        }
+        let Some(&other) = h.nodes.get(template as usize) else { return 0 };
+        let Some((mesh, material)) = h.w.node(other).geometry else { return 0 };
+        h.w.node(node).set_distant_lod(near, far, mesh, material);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_visible_v1(id: u64, index: u32, enabled: u32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        h.w.node(node).visible = enabled != 0;
+        1
+    })
+}
+
 // Caller pins matrices and camera args until return. Vulkan also supplies writable
 // storage for four u64 values (image, memory, allocation bytes and usage flags).
 #[cfg_attr(not(target_os="android"), unsafe(no_mangle))]

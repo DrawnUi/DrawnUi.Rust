@@ -1,5 +1,5 @@
 use super::*;
-/// Optional display-space finish for World3D GL/WebGL2. Distances in world units.
+/// Optional display-space finish for World3D GL/WebGL2 and Android Vulkan. Distances in world units.
 /// Bloom threshold is normalized display brightness. Exposure in stops, blur in render pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct PostProcessing3D {
@@ -29,7 +29,7 @@ impl Default for PostProcessing3D {
     }
 }
 impl PostProcessing3D {
-    pub(super) fn active(self) -> Option<Self> {
+    pub(crate) fn active(self) -> Option<Self> {
         let Self {
             balance,
             bloom,

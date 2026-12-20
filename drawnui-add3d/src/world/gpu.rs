@@ -12,15 +12,15 @@ use std::collections::HashMap;
 #[cfg(all(feature="net-world",any(windows,target_os="emscripten",target_os="android")))]
 mod net_world;
 mod probe_capture;
-mod probe_selection;
-mod object_motion;
-mod volume_pass;
+pub(crate) mod probe_selection;
+pub(crate) mod object_motion;
+pub(crate) mod volume_pass;
 mod warmup;
 use probe_selection::Selection;
 use probe_capture::Capture;
 #[path = "ssr.rs"]
-mod ssr;
-#[path="finish.rs"] mod finish;
+pub(crate) mod ssr;
+#[path="finish.rs"] pub(crate) mod finish;
 
 static VS: &str = include_str!("standard.vert");
 static FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
@@ -47,6 +47,9 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
     if out.contains("//!include world/particles.sksl") {
         let body=include_str!("particles.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/particles.sksl",&body).into();
+    }
+    if out.contains("//!include world/receiver_depth.sksl") {
+        out=out.replace("//!include world/receiver_depth.sksl",include_str!("receiver_depth.sksl")).into();
     }
     if out.contains("//!include world/object_motion.sksl") {
         let body=include_str!("object_motion.sksl").replace("float3","vec3").replace("float2","vec2");
@@ -363,14 +366,18 @@ unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Progra
         finish_program(g,p)
     }
 }
+pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<'_,str> {
+    let fragment = world_fragment(source);
+    if receive {
+        fragment.replace("//!world_dynamic_probe", include_str!("probe.glsl"))
+            .replace("//!include world/probe.sksl", include_str!("probe.sksl")).into()
+    } else { fragment }
+}
+
 unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,String>{
     unsafe {
         let p = g.create_program()?;
-        let mut fragment = world_fragment(key.1);
-        if receive {
-            fragment = fragment.replace("//!world_dynamic_probe", include_str!("probe.glsl"))
-                .replace("//!include world/probe.sksl", include_str!("probe.sksl")).into();
-        }
+        let fragment = fragment_variant(key.1,receive);
         let vertex=world_fragment(key.0);
         for (stage, src) in [(gl::VERTEX_SHADER, vertex.as_ref()), (gl::FRAGMENT_SHADER, fragment.as_ref())] {
             let s = g.create_shader(stage).inspect_err(|_|g.delete_program(p))?;
@@ -721,11 +728,11 @@ impl Resources {
 #[derive(Clone, Copy)]
 pub(crate) struct Draw {
     node: NodeId,
-    mesh: MeshId,
+    pub(crate) mesh: MeshId,
     pub(crate) mat: MaterialId,
-    instance: Instance,
+    pub(crate) instance: Instance,
     distance: f32,
-    opacity: u8,
+    pub(crate) opacity: u8,
 }
 // Reflect world about Y=h, then make water plane near clip plane.
 // X/Y stay unchanged for projective lookup in main pass.
@@ -870,6 +877,7 @@ pub(crate) struct Batch<'a> {
     pub instances: &'a [Instance],
     pub values: &'a [(&'a str, Uniform)],
 }
+#[cfg(test)]
 pub(crate) fn batches(
     w: &World3D,
     draws: &[Draw],
@@ -905,7 +913,7 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
     (m.vertex.unwrap_or(VS), if depth { DEPTH } else { m.fragment.unwrap_or(fs) })
 }
-fn batches_at(
+pub(crate) fn batches_at(
     w: &World3D,
     draws: &[Draw],
     vp: Mat4,

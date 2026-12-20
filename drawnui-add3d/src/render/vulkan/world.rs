@@ -1,10 +1,13 @@
 //! World batches on Add3D's existing Vulkan context, render targets, submission slots and Skia imports.
+#[path = "probe.rs"]
+mod probe;
 use super::*;
 use crate::render::vk_glsl::{self, Translated};
 use crate::world::{
     Blend, Stats, Uniform, World3D,
     gpu::{self, Key, ProgramId},
 };
+use glam::Vec4;
 use vk::{
     AccessFlags as A, DescriptorType as D, PipelineStageFlags as S, ShaderStageFlags as Stage,
 };
@@ -23,6 +26,7 @@ struct State {
     ms: vk::SampleCountFlags,
     depth: bool,
     mirror: bool,
+    receive: bool,
     post: bool,
     cull: bool,
     test: bool,
@@ -49,7 +53,7 @@ impl State {
     }
 }
 
-type Programs = HashMap<ProgramId, Program>;
+type Programs = HashMap<(ProgramId, bool), Program>;
 type Request = (Key, State);
 
 struct Warm {
@@ -60,8 +64,16 @@ struct Warm {
 }
 
 impl Warm {
-    fn start(c: &Context, w: &World3D, programs: &mut Programs, requests: Vec<Request>) -> Result<Self> {
-        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    fn start(
+        c: &Context,
+        w: &World3D,
+        programs: &mut Programs,
+        requests: Vec<Request>,
+    ) -> Result<Self> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
         // Shader modules, layouts and pipelines belong to this device. Only move
         // cache ownership after spawn succeeds. Queue submission stays on render thread.
         let device = c.prep.dev.device.clone();
@@ -72,37 +84,55 @@ impl Warm {
         let (progress, cancelled) = (ready.clone(), stop.clone());
         let total = requests.len();
         let (tx, rx) = std::sync::mpsc::channel::<Programs>();
-        let job = std::thread::Builder::new().name("world-vk".into()).spawn(move || {
-            let mut programs = rx.recv().unwrap_or_default();
-            let result = requests.into_iter().try_for_each(|(source, state)| {
-                if cancelled.load(Ordering::Relaxed) { return Err("warm-up cancelled".into()); }
-                pipeline(&mut programs, &device, cache, pack, source, state)?;
-                progress.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            });
-            (programs, result)
-        }).map_err(|e| e.to_string())?;
-        tx.send(std::mem::take(programs)).map_err(|_| "Vulkan worker stopped".to_string())?;
-        Ok(Self { total, ready, stop, job })
+        let job = std::thread::Builder::new()
+            .name("world-vk".into())
+            .spawn(move || {
+                let mut programs = rx.recv().unwrap_or_default();
+                let result = requests.into_iter().try_for_each(|(source, state)| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err("warm-up cancelled".into());
+                    }
+                    pipeline(&mut programs, &device, cache, pack, source, state)?;
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                });
+                (programs, result)
+            })
+            .map_err(|e| e.to_string())?;
+        tx.send(std::mem::take(programs))
+            .map_err(|_| "Vulkan worker stopped".to_string())?;
+        Ok(Self {
+            total,
+            ready,
+            stop,
+            job,
+        })
     }
 
     fn report(&self, w: &World3D) {
         *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
             ready: self.ready.load(std::sync::atomic::Ordering::Relaxed),
-            total: self.total, parallel: true, complete: false,
+            total: self.total,
+            parallel: true,
+            complete: false,
         }));
     }
 
     fn finish(self, programs: &mut Programs, cancel: bool) -> Result<()> {
-        if cancel { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
-        let (built, status) = self.job.join().map_err(|_| "Vulkan worker panicked".to_string())?;
+        if cancel {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (built, status) = self
+            .job
+            .join()
+            .map_err(|_| "Vulkan worker panicked".to_string())?;
         *programs = built;
         if cancel { Ok(()) } else { status }
     }
 }
 
 fn pipeline<'a>(
-    programs: &'a mut HashMap<ProgramId, Program>,
+    programs: &'a mut Programs,
     device: &ash::Device,
     cache: vk::PipelineCache,
     pack: &[u8],
@@ -110,9 +140,9 @@ fn pipeline<'a>(
     state: State,
 ) -> Result<(&'a Program, vk::Pipeline)> {
     use std::collections::hash_map::Entry;
-    let program = match programs.entry(ProgramId::from(source)) {
+    let program = match programs.entry((ProgramId::from(source), state.receive)) {
         Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => e.insert(Program::new(device, source, pack)?),
+        Entry::Vacant(e) => e.insert(Program::new(device, source, pack, state.receive)?),
     };
     let pipe = program.pipeline(device, cache, state)?;
     Ok((program, pipe))
@@ -126,8 +156,12 @@ struct Program {
     pipelines: HashMap<State, vk::Pipeline>,
 }
 impl Program {
-    fn new(d: &ash::Device, key: Key, pack: &[u8]) -> Result<Self> {
-        let code = vk_glsl::translate_with_pack(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1), pack)?;
+    fn new(d: &ash::Device, key: Key, pack: &[u8], receive: bool) -> Result<Self> {
+        let code = vk_glsl::translate_with_pack(
+            &gpu::world_fragment(key.0),
+            &gpu::fragment_variant(key.1, receive),
+            pack,
+        )?;
         let mut layouts = [vk::DescriptorSetLayout::null(); 2];
         let mut modules = [vk::ShaderModule::null(); 2];
         let mut layout = vk::PipelineLayout::null();
@@ -192,7 +226,12 @@ impl Program {
             pipelines: HashMap::new(),
         })
     }
-    fn pipeline(&mut self, device: &ash::Device, cache: vk::PipelineCache, state: State) -> Result<vk::Pipeline> {
+    fn pipeline(
+        &mut self,
+        device: &ash::Device,
+        cache: vk::PipelineCache,
+        state: State,
+    ) -> Result<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&state) {
             return Ok(*p);
         }
@@ -252,8 +291,8 @@ impl Program {
                 vk::FrontFace::CLOCKWISE
             })
             .depth_bias_enable(state.bias);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(state.ms);
+        let samples =
+            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(state.ms);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(state.test)
             .depth_write_enable(state.write)
@@ -266,6 +305,7 @@ impl Program {
                 B::ONE,
                 B::ONE_MINUS_SRC_ALPHA,
             ),
+            4 => (B::SRC_ALPHA, B::ONE_MINUS_SRC_ALPHA, B::ZERO, B::ONE),
             3 => (
                 B::CONSTANT_ALPHA,
                 B::ONE_MINUS_CONSTANT_ALPHA,
@@ -275,8 +315,12 @@ impl Program {
             _ => (B::ONE, B::ONE, B::ONE, B::ONE),
         };
         let attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(state.blend != 0)
+            .color_write_mask(if state.blend == 5 {
+                vk::ColorComponentFlags::A
+            } else {
+                vk::ColorComponentFlags::RGBA
+            })
+            .blend_enable(state.blend != 0 && state.blend != 5)
             .src_color_blend_factor(src)
             .dst_color_blend_factor(dst)
             .src_alpha_blend_factor(sa)
@@ -305,16 +349,14 @@ impl Program {
             .dynamic_state(&ds)
             .layout(self.layout)
             .render_pass(state.pass);
-        let p = unsafe {
-            device.create_graphics_pipelines(cache, &[info], None)
-        }
-        .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
+        let p = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
+            .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
         self.pipelines.insert(state, p);
         Ok(p)
     }
 }
 struct Shadow {
-    size: i32,
+    size: ISize,
     img: Img,
     fb: vk::Framebuffer,
 }
@@ -366,18 +408,25 @@ pub(super) struct Resources {
     textures: Vec<Img>,
     cube: Option<(u64, Img)>,
     shadow: Option<Shadow>,
+    scene_depth: Option<Shadow>,
+    noise: Option<Img>,
     pass: vk::RenderPass,
     samplers: Vec<vk::Sampler>,
     queries: HashMap<usize, (vk::QueryPool, usize)>,
     pools: HashMap<usize, (usize, vk::DescriptorPool)>,
-    targets: [Option<Target>; 3],
+    targets: [Option<Target>; 10],
+    probe: Option<probe::Probe>,
+    selection: gpu::probe_selection::Selection,
+    objects: gpu::object_motion::History,
     previous: Option<(Mat4, Vec3, f32)>,
     failed: bool,
 }
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
         // Join before destroying render passes, shader layouts or device cache.
-        if let Some(job) = self.warm.take() { let _ = job.finish(&mut self.programs, true); }
+        if let Some(job) = self.warm.take() {
+            let _ = job.finish(&mut self.programs, true);
+        }
         let d = &c.prep.dev.device;
         unsafe {
             for (q, _) in self.queries.values() {
@@ -401,7 +450,10 @@ impl Resources {
             for s in self.samplers {
                 d.destroy_sampler(s, None)
             }
-            if let Some(s) = self.shadow {
+            if let Some(n) = self.noise {
+                c.free_image(&n);
+            }
+            for s in [self.shadow, self.scene_depth].into_iter().flatten() {
                 d.destroy_framebuffer(s.fb, None);
                 c.free_image(&s.img)
             }
@@ -413,6 +465,9 @@ impl Resources {
         }
         for img in self.textures {
             c.free_image(&img)
+        }
+        if let Some(p) = self.probe {
+            c.free_image(&p.image);
         }
         if let Some((_, img)) = self.cube {
             c.free_image(&img)
@@ -426,11 +481,17 @@ impl Resources {
         serial: u64,
         mirror: bool,
         post: bool,
+        finish: bool,
+        bloom: bool,
+        fog: Option<ISize>,
+        need_depth: bool,
+        overlay: bool,
+        selected: Option<ISize>,
     ) -> Result<()> {
         let d = &c.prep.dev.device;
         if self.pass == vk::RenderPass::null() {
             self.pass = shadow_pass(d)?;
-            for i in 0..3 {
+            for i in 0..4 {
                 let mode = if i == 1 {
                     vk::SamplerAddressMode::REPEAT
                 } else {
@@ -446,22 +507,45 @@ impl Resources {
                     .max_lod(32.)
                     .compare_enable(i == 2)
                     .compare_op(vk::CompareOp::LESS_OR_EQUAL);
+                let info = if i == 3 {
+                    info.mag_filter(vk::Filter::NEAREST)
+                        .min_filter(vk::Filter::NEAREST)
+                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                        .max_lod(0.)
+                } else {
+                    info
+                };
                 self.samplers
                     .push(check(unsafe { d.create_sampler(&info, None) })?);
             }
         }
         let n = w.shadow.map_or(1, |s| s.resolution);
-        if self.shadow.as_ref().is_none_or(|s| s.size != n) {
-            if let Some(old) = self.shadow.take() {
+        if fog.is_some() && self.noise.is_none() {
+            self.noise = Some(ok(c.upload_rgba(
+                &gpu::volume_pass::noise_bytes(),
+                128,
+                128,
+                1,
+            ))?);
+        }
+        for (slot, dim) in [
+            (&mut self.shadow, Some(ISize::new(n, n))),
+            (&mut self.scene_depth, need_depth.then_some(size)),
+        ] {
+            if slot.as_ref().map(|s| s.size) == dim {
+                continue;
+            }
+            if let Some(old) = slot.take() {
                 unsafe {
                     check(d.queue_wait_idle(c.prep.queue))?;
                     d.destroy_framebuffer(old.fb, None)
                 }
                 c.free_image(&old.img)
             }
+            let Some(dim) = dim else { continue };
             let img = ok(c.image(
                 vk::Format::D16_UNORM,
-                ISize::new(n, n),
+                dim,
                 1,
                 ONE,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
@@ -472,25 +556,58 @@ impl Resources {
                     &vk::FramebufferCreateInfo::default()
                         .render_pass(self.pass)
                         .attachments(&[img.view])
-                        .width(n as u32)
-                        .height(n as u32)
+                        .width(dim.width as u32)
+                        .height(dim.height as u32)
                         .layers(1),
                     None,
                 )
             })?;
-            self.shadow = Some(Shadow { size: n, img, fb });
+            *slot = Some(Shadow { size: dim, img, fb });
         }
-        for (i, enabled) in [true, mirror, post].into_iter().enumerate() {
+        probe::Probe::prepare(&mut self.probe, c, w.reflection_probe.as_ref())?;
+        for (i, enabled) in [
+            true,
+            mirror,
+            post,
+            fog.is_some(),
+            bloom,
+            finish,
+            overlay,
+            selected.is_some(),
+            selected.is_some(),
+            self.probe.is_some(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if !enabled {
                 self.targets[i] = None;
                 continue;
             }
-            let dim = if i == 1 {
+            let dim = if i == PROBE_FACE {
+                let n = self.probe.as_ref().unwrap().size;
+                ISize::new(n, n)
+            } else if i == SELECTED {
+                selected.unwrap()
+            } else if i == FOG {
+                fog.unwrap()
+            } else if i == BLOOM {
+                ISize::new((size.width + 3) / 4, (size.height + 3) / 4)
+            } else if i == 1 {
                 ISize::new((size.width / 3).max(1), (size.height / 3).max(1))
             } else {
                 size
             };
-            ok(c.target(&mut self.targets[i], dim, (if w.msaa && i == 0 {4} else {1}, true), serial, false, false, false, false))?;
+            ok(c.target(
+                &mut self.targets[i],
+                dim,
+                (if w.msaa && i == 0 { 4 } else { 1 }, true),
+                serial,
+                false,
+                false,
+                false,
+                false,
+            ))?;
             self.targets[i].as_mut().unwrap().serial = serial;
         }
         for (i, m) in w.meshes.iter().enumerate() {
@@ -569,7 +686,7 @@ impl Resources {
     }
 }
 struct MaterialBindings {
-    key: ProgramId,
+    key: (ProgramId, bool),
     blocks: [u64; 4],
     textures: Vec<(vk::ImageView, vk::Sampler)>,
 }
@@ -582,7 +699,23 @@ struct Draw {
     alpha: f32,
     bias: (f32, f32),
 }
+// Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
+const MAIN: usize = 0;
+const MIRROR: usize = 1;
+const MOTION_PASS: usize = 2;
+const FOG: usize = 3;
+const BLOOM: usize = 4;
+const FINISH: usize = 5;
+const OVERLAY: usize = 6;
+const SELECTED: usize = 7;
+const MASK: usize = 8;
+const PROBE_FACE: usize = 9;
+const CAMERA_DEPTH: usize = 10;
+const SUN_DEPTH: usize = 11;
+const FIRST_FACE: usize = SUN_DEPTH + 1;
+
 struct Pass {
+    face: Option<u8>,
     fb: vk::Framebuffer,
     size: ISize,
     state: State,
@@ -643,25 +776,103 @@ impl Resources {
             job.finish(&mut self.programs, cancelled)?;
             if !cancelled {
                 *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
-                    ready: total, total, parallel: true, complete: true,
+                    ready: total,
+                    total,
+                    parallel: true,
+                    complete: true,
                 }));
-                if prepare_only { return Ok(None); }
+                if prepare_only {
+                    return Ok(None);
+                }
             }
         }
-        let mut pending = w.warming_shaders().then(|| (std::collections::HashSet::new(), Vec::new()));
+        let mut pending = w
+            .warming_shaders()
+            .then(|| (std::collections::HashSet::new(), Vec::new()));
         let mut request = |source: Key, state: State| {
             if let Some((seen, list)) = &mut pending {
-                if seen.insert((ProgramId::from(source), state)) { list.push((source, state)); }
+                if seen.insert((ProgramId::from(source), state)) {
+                    list.push((source, state));
+                }
                 true
-            } else { false }
+            } else {
+                false
+            }
         };
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let (draws, casters) = gpu::collect(w, vp, light, s);
+        let (draws, casters) = if let Some(p) = &w.reflection_probe {
+            self.selection.gather(w, p, vp, light, s)
+        } else {
+            gpu::collect(w, vp, light, s)
+        };
         let mirror = w.mirror_y.filter(|h| w.camera.eye.y > *h);
         let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
             && w.camera.ortho_height.is_none();
-        self.prepare(c, w, size, serial, mirror.is_some(), post)?;
+        let fog = w.volume_settings();
+        let fog_size = fog.map(|f| {
+            let d = f.divisor as i32;
+            ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
+        });
+        let fx = w
+            .post_processing
+            .and_then(crate::world::PostProcessing3D::active);
+        let finish = fx.is_some() || fog.is_some();
+        let fx = fx.unwrap_or_default();
+        let ssr = gpu::ssr::active(w, &draws);
+        let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
+            let matrix = gpu::mirror_projection(vp, plane.y);
+            let (objects, mask) = gpu::ssr::subjects(w, plane, vp, matrix);
+            let dims = ISize::new(
+                (size.width / plane.divisor).max(1),
+                (size.height / plane.divisor).max(1),
+            );
+            (!objects.is_empty() || !mask.is_empty())
+                .then_some((plane.y, matrix, objects, mask, dims))
+        });
+        let moving = gpu::object_motion::History::requested(w);
+        if !w.warming_shaders() {
+            self.objects
+                .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
+        }
+        // Keep buffers across idle frames to avoid reallocating at every motion threshold.
+        let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
+        let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        let input = if overlay { OVERLAY } else { MAIN };
+        let output = if post { MOTION_PASS } else { input };
+        self.prepare(
+            c,
+            w,
+            size,
+            serial,
+            mirror.is_some(),
+            post,
+            finish,
+            fx.bloom > 0.,
+            fog_size,
+            depth_needed || moving,
+            overlay || moving,
+            selected.as_ref().map(|p| p.4),
+        )?;
+        let mut fresh = false;
+        let mut first = 0;
+        let capture = if let (Some(p), Some(cap)) = (&w.reflection_probe, &mut self.probe) {
+            if self.selection.objects.is_empty() {
+                cap.valid = false;
+                None
+            } else {
+                fresh = !cap.valid
+                    || !Rc::ptr_eq(&cap.identity, &p.identity)
+                    || cap.center.distance_squared(p.center) > (p.radius * 0.5).powi(2);
+                if !fresh {
+                    first = cap.next;
+                }
+                Some(p)
+            }
+        } else {
+            None
+        };
+        let face_count = capture.map_or(0, |p| if w.warming_shaders() { 6 } else { p.budget });
         let mut data = Vec::new();
         let mut dynamic = HashMap::new();
         for (i, (_, _, changed)) in self.meshes.iter().enumerate() {
@@ -677,19 +888,46 @@ impl Resources {
                 .map(|t| t.images[0].view)
                 .unwrap_or(c.blank.view)
         };
-        for id in [3, 1, 0, 2] {
-            let depth = id == 3;
-            let reflected = id == 1;
-            let fullscreen = id == 2;
+        // Replay depth writers at 1x because Android
+        // Vulkan 1.1 does not guarantee multisampled depth resolve.
+        for id in std::iter::once(SUN_DEPTH)
+            .chain(FIRST_FACE..FIRST_FACE + face_count as usize)
+            .chain([
+                MIRROR,
+                SELECTED,
+                MAIN,
+                CAMERA_DEPTH,
+                MASK,
+                OVERLAY,
+                MOTION_PASS,
+                FOG,
+                BLOOM,
+                FINISH,
+            ])
+        {
+            let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
+            let camera = face.map(|f| capture.unwrap().camera(f));
+            if (id == CAMERA_DEPTH && !depth_needed) || (id == OVERLAY && !overlay) {
+                continue;
+            }
+            let camera_depth = id == CAMERA_DEPTH;
+            let depth = id == CAMERA_DEPTH || id == SUN_DEPTH;
+            let reflected = id == MIRROR || id == SELECTED;
+            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK);
             let (fb, dim, ms, pass) = if depth {
-                (
-                    shadow.fb,
-                    ISize::new(shadow.size, shadow.size),
-                    ONE,
-                    self.pass,
-                )
+                let target = if camera_depth {
+                    let Some(target) = self.scene_depth.as_ref() else {
+                        continue;
+                    };
+                    target
+                } else {
+                    shadow
+                };
+                (target.fb, target.size, ONE, self.pass)
             } else {
-                let Some(t) = &self.targets[id] else { continue };
+                let Some(t) = &self.targets[if face.is_some() { PROBE_FACE } else { id }] else {
+                    continue;
+                };
 
                 (
                     t.framebuffer,
@@ -703,6 +941,7 @@ impl Resources {
                 ms,
                 depth,
                 mirror: reflected,
+                receive: false,
                 post: fullscreen,
                 cull: false,
                 test: false,
@@ -711,12 +950,13 @@ impl Resources {
                 blend: 0,
             };
             let mut pass = Pass {
+                face,
                 fb,
                 size: dim,
                 state,
                 bindings: vec![],
                 draws: vec![],
-                clear: if id == 0 {
+                clear: if id == MAIN {
                     w.clear.extend(1.).to_array()
                 } else {
                     [0.; 4]
@@ -724,13 +964,20 @@ impl Resources {
             };
             // First use of Vulkan constant-alpha pipelines can block for hundreds
             // of milliseconds. Prepare only variants requested by distance fades.
-            if id == 0 && self.previous.is_none() {
+            if id == MAIN && self.previous.is_none() {
                 for mat in gpu::fade_materials(w) {
                     let m = &w.materials[mat.0];
                     let source = gpu::material_key(w, m, false);
                     let variant = state.material(m, true);
                     if !request(source, variant) {
-                        pipeline(&mut self.programs, &c.prep.dev.device, c.prep.dev.cache, w.vulkan_pack, source, variant)?;
+                        pipeline(
+                            &mut self.programs,
+                            &c.prep.dev.device,
+                            c.prep.dev.cache,
+                            w.vulkan_pack,
+                            source,
+                            variant,
+                        )?;
                     }
                 }
             }
@@ -746,19 +993,96 @@ impl Resources {
              -> Result<()> {
                 let m = mat.map(|i| &w.materials[i]);
                 let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
-                let state = m.map_or(state, |m| state.material(m, opacity < 255));
-                if request(key, state) { return Ok(()); }
-                let (program, pipe) = pipeline(&mut self.programs, &c.prep.dev.device, c.prep.dev.cache, w.vulkan_pack, key, state)?;
-                let key = ProgramId::from(key);
-                let bindings = *by_material.entry(mat).or_insert_with(|| {
+                let mut state = m.map_or(state, |m| state.material(m, opacity < 255));
+                if id == MASK && m.is_some() {
+                    state.post = false;
+                    state.test = false;
+                    state.write = false;
+                    state.blend = 5;
+                }
+                if id == OVERLAY && m.is_some() {
+                    state.post = false;
+                    state.test = false;
+                    state.write = false;
+                    state.blend = if ProgramId::from(key) == gpu::ssr::KEY.into() {
+                        4
+                    } else {
+                        0
+                    };
+                }
+                state.receive = id == MAIN
+                    && capture.is_some()
+                    && m.is_some_and(|mat| {
+                        mat.probe_strength > 0.
+                            && mat.shading == crate::world::Shading::MetallicRoughness
+                    });
+                if request(key, state) {
+                    return Ok(());
+                }
+                let (program, pipe) = pipeline(
+                    &mut self.programs,
+                    &c.prep.dev.device,
+                    c.prep.dev.cache,
+                    w.vulkan_pack,
+                    key,
+                    state,
+                )?;
+                let key = (ProgramId::from(key), state.receive);
+                // Each moving root has its own prior matrix, even with shared material.
+                let unique = if id == OVERLAY || id == MASK {
+                    pass.draws.len()
+                } else {
+                    0
+                };
+                let bindings = *by_material.entry((mat, unique)).or_insert_with(|| {
+                    let mut extra;
+                    let values = if state.receive {
+                        let p = capture.unwrap();
+                        extra = values.to_vec();
+                        extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
+                        extra.push((
+                            "probeParams",
+                            Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
+                        ));
+                        &extra[..]
+                    } else if let Some(cam) = camera {
+                        extra = values.to_vec();
+                        extra.push(("eye", Uniform::Vec3(cam.eye)));
+                        extra.push((
+                            "cameraRight",
+                            Uniform::Vec3((cam.target - cam.eye).cross(cam.up).normalize()),
+                        ));
+                        extra.push(("cameraUp", Uniform::Vec3(cam.up)));
+                        extra.push(("hasPlanar", Uniform::Int(0)));
+                        extra.push(("scenery", Uniform::Int(0)));
+                        &extra[..]
+                    } else {
+                        values
+                    };
                     let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
                     let mut textures = Vec::new();
                     for t in &program.code.textures {
                         let (image, sampler) = match t.name.as_str() {
+                            "dynamicCube" => (self.probe.as_ref().unwrap().image.view, 0),
                             "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
                             "shadowMap" => (shadow.img.view, 2),
-                            "planarMap" if !reflected => (view(1), 0),
-                            "sourceImage" if fullscreen => (view(0), 0),
+                            "planarMap" if !reflected => (view(MIRROR), 0),
+                            "sourceImage" if id == MOTION_PASS => (view(input), 0),
+                            "sourceImage" if id == OVERLAY || id == MASK => (view(MAIN), 0),
+                            "sceneColor" if id == OVERLAY => {
+                                (view(if selected.is_some() { MASK } else { MAIN }), 0)
+                            }
+                            "selectedMirror" if id == OVERLAY => (view(SELECTED), 0),
+                            "sceneDepth" | "imageDepth" | "opaqueDepth" if fullscreen => (
+                                self.scene_depth
+                                    .as_ref()
+                                    .map_or(c.blank.view, |s| s.img.view),
+                                3,
+                            ),
+                            "noiseField" if fullscreen => (self.noise.as_ref().unwrap().view, 1),
+                            "imageColor" if fullscreen => (view(output), 0),
+                            "imageBloom" if id == FINISH => (view(BLOOM), 0),
+                            "volumeMap" if fullscreen => (view(FOG), 0),
                             name => match m.and_then(|m| m.textures.get(name)) {
                                 Some(id) => {
                                     (self.textures[id.0].view, w.textures[id.0].repeat as usize)
@@ -769,7 +1093,11 @@ impl Resources {
                         textures.push((image, self.samplers[sampler]));
                     }
                     let index = pass.bindings.len();
-                    pass.bindings.push(MaterialBindings { key, blocks, textures });
+                    pass.bindings.push(MaterialBindings {
+                        key,
+                        blocks,
+                        textures,
+                    });
                     index
                 });
                 let offset = push(&mut data, bytes(instances), 16);
@@ -784,7 +1112,163 @@ impl Resources {
                 });
                 Ok(())
             };
-            if fullscreen {
+            if id == MASK {
+                // Mark selected foreground pixels in scratch alpha only.
+                emit(
+                    gpu::MOTION,
+                    &[("params", Uniform::Vec4(Vec4::W * 2.))],
+                    None,
+                    0,
+                    255,
+                    &[],
+                )?;
+                let mut instances = Vec::new();
+                for group in selected
+                    .as_ref()
+                    .unwrap()
+                    .3
+                    .chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat)
+                {
+                    instances.clear();
+                    instances.extend(group.iter().map(|d| d.instance));
+                    emit(
+                        gpu::ssr::DEPTH_MASK,
+                        &[("vp", Uniform::Matrix(vp))],
+                        Some(group[0].mat.0),
+                        group[0].mesh.0,
+                        255,
+                        &instances,
+                    )?;
+                    s.planar_batches += 1;
+                }
+                s.batches += 1;
+            } else if id == OVERLAY {
+                // Copy resolved main color including motion depth in alpha. All
+                // receiver draws sample the original, never this attachment.
+                emit(
+                    gpu::MOTION,
+                    &[("params", Uniform::Vec4(Vec4::W))],
+                    None,
+                    0,
+                    255,
+                    &[],
+                )?;
+                s.batches += 1;
+                if let Some(opts) = ssr {
+                    let mut instances = Vec::new();
+                    for group in draws.chunk_by(|a, b| a.mat == b.mat && a.mesh == b.mesh) {
+                        let first = &group[0];
+                        let m = &w.materials[first.mat.0];
+                        if !gpu::ssr::receiver(m) {
+                            continue;
+                        }
+                        instances.clear();
+                        instances.extend(
+                            group
+                                .iter()
+                                .filter(|d| d.opacity == 255)
+                                .map(|d| d.instance),
+                        );
+                        if instances.is_empty() {
+                            continue;
+                        }
+                        let bump = gpu::ssr::surface_normal(m).map_or(Vec3::ZERO, |(_, v)| v);
+                        let wet = if m.textures.contains_key("wearMap") {
+                            m.wetness
+                        } else {
+                            Vec4::ZERO
+                        };
+                        let args = [
+                            ("vp", Uniform::Matrix(vp)),
+                            ("eye", Uniform::Vec3(w.camera.eye)),
+                            ("matchDepth", Uniform::Int(1)),
+                            ("instanceUV", Uniform::Int(m.instance_uv as i32)),
+                            (
+                                "useSelected",
+                                Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
+                            ),
+                            ("steps", Uniform::Int(opts.steps as i32)),
+                            (
+                                "trace",
+                                Uniform::Vec4(Vec4::new(
+                                    w.camera.near,
+                                    w.camera.far,
+                                    opts.distance,
+                                    opts.thickness,
+                                )),
+                            ),
+                            ("strength", Uniform::Float(m.screen_reflection.min(1.))),
+                            ("roughness", Uniform::Float(m.roughness.clamp(0., 1.))),
+                            ("bumpParams", Uniform::Vec3(bump)),
+                            ("wetParams", Uniform::Vec4(wet)),
+                            (
+                                "wearRepeat",
+                                m.uniforms
+                                    .get("wearRepeat")
+                                    .cloned()
+                                    .unwrap_or(Uniform::Vec2([0.; 2])),
+                            ),
+                        ];
+                        emit(
+                            gpu::ssr::KEY,
+                            &args,
+                            Some(first.mat.0),
+                            first.mesh.0,
+                            255,
+                            &instances,
+                        )?;
+                        s.ssr_batches += 1;
+                    }
+                }
+                if moving && w.warming_shaders() {
+                    // Motion cannot be inferred from a single pose. Queue both cull modes.
+                    for (i, m) in w.materials.iter().enumerate() {
+                        if m.vertex.is_none()
+                            && m.blend == Blend::Opaque
+                            && m.polygon_offset.is_none()
+                        {
+                            emit(gpu::object_motion::KEY, &[], Some(i), 0, 255, &[])?;
+                        }
+                    }
+                } else {
+                    for (draw, prior, exposure) in self.objects.projected() {
+                        let args = [
+                            ("vp", Uniform::Matrix(vp)),
+                            ("prior", Uniform::Matrix(prior)),
+                            ("matchDepth", Uniform::Int(1)),
+                            ("exposure", Uniform::Float(exposure)),
+                            (
+                                "pixel",
+                                Uniform::Vec2([1. / size.width as f32, 1. / size.height as f32]),
+                            ),
+                        ];
+                        emit(
+                            gpu::object_motion::KEY,
+                            &args,
+                            Some(draw.mat.0),
+                            draw.mesh.0,
+                            255,
+                            &[draw.instance],
+                        )?;
+                        s.batches += 1;
+                    }
+                }
+            } else if id == FOG {
+                let mut args = vec![];
+                gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
+                emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                s.batches += 1;
+            } else if id == BLOOM || id == FINISH {
+                let mut args = vec![];
+                gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
+                args.push(("stage", Uniform::Int((id == BLOOM) as i32)));
+                args.push((
+                    "volumeSize",
+                    Uniform::Vec2(fog_size.map_or([0., 0.], |d| [d.width as f32, d.height as f32])),
+                ));
+                emit(gpu::finish::FINISH, &args, None, 0, 255, &[])?;
+                s.batches += 1;
+            } else if fullscreen {
                 let mut values = vec![];
                 gpu::motion(w, self.previous, vp, aspect, |name, v| {
                     values.push((name.to_owned(), v.clone()))
@@ -796,8 +1280,24 @@ impl Resources {
                 emit(gpu::MOTION, &values, None, 0, 255, &[])?;
             } else {
                 let mut objects;
-                let (list, matrix) = if depth {
+                let (list, matrix) = if camera_depth {
+                    (&draws, vp)
+                } else if depth {
                     (&casters, light.unwrap_or_default())
+                } else if let Some(cam) = camera {
+                    let matrix = cam.view_projection(1.);
+                    let frustum = crate::world::planes(matrix);
+                    objects = self
+                        .selection
+                        .objects
+                        .iter()
+                        .filter(|(_, center, r)| crate::world::inside(&frustum, *center, *r))
+                        .map(|(d, _, _)| *d)
+                        .collect::<Vec<_>>();
+                    (&objects, matrix)
+                } else if id == SELECTED {
+                    let p = selected.as_ref().unwrap();
+                    (&p.2, p.1)
                 } else if reflected {
                     let matrix = gpu::mirror_projection(vp, mirror.unwrap());
                     objects = gpu::collect(w, matrix, None, &mut Stats::default()).0;
@@ -809,15 +1309,29 @@ impl Resources {
                 } else {
                     (&draws, vp)
                 };
-                gpu::batches(
+                let mut extra = Stats::default();
+                gpu::batches_at(
                     w,
                     list,
                     matrix,
                     light.unwrap_or_default(),
                     depth,
-                    reflected,
-                    s,
+                    if id == SELECTED {
+                        selected.as_ref().map(|p| p.0)
+                    } else if reflected {
+                        mirror
+                    } else {
+                        None
+                    },
+                    if camera_depth || id == SELECTED || face.is_some() {
+                        &mut extra
+                    } else {
+                        s
+                    },
                     |b, _| {
+                        if camera_depth && (!w.materials[b.mat.0].depth_write || b.opacity < 255) {
+                            return Ok(());
+                        }
                         emit(
                             b.key,
                             b.values,
@@ -828,6 +1342,16 @@ impl Resources {
                         )
                     },
                 )?;
+            }
+            if face.is_some() {
+                s.probe_faces += 1;
+                s.probe_batches += pass.draws.len();
+            }
+            if id == SELECTED {
+                s.planar_batches += pass.draws.len();
+            }
+            if camera_depth {
+                s.batches += pass.draws.len();
             }
             passes.push(pass)
         }
@@ -862,7 +1386,7 @@ impl Resources {
                         d.create_query_pool(
                             &vk::QueryPoolCreateInfo::default()
                                 .query_type(vk::QueryType::TIMESTAMP)
-                                .query_count(5),
+                                .query_count(18),
                             None,
                         )
                         .unwrap_or_default(),
@@ -870,7 +1394,7 @@ impl Resources {
                     )
                 });
                 if *q != vk::QueryPool::null() {
-                    let mut t = [0u64; 5];
+                    let mut t = [0u64; 18];
                     if *n > 1
                         && d.get_query_pool_results(
                             *q,
@@ -888,7 +1412,7 @@ impl Resources {
                         eprintln!("Add3DTimes {times:.2?}");
                     }
                     *n = passes.len() + 1;
-                    d.cmd_reset_query_pool(cmd, *q, 0, 5);
+                    d.cmd_reset_query_pool(cmd, *q, 0, 18);
                     d.cmd_write_timestamp(cmd, S::TOP_OF_PIPE, *q, 0);
                     Some(*q)
                 } else {
@@ -1023,7 +1547,7 @@ impl Resources {
                         d.cmd_set_blend_constants(cmd, &[0., 0., 0., draw.alpha]);
                         alpha = Some(draw.alpha);
                     }
-                    if pass.state.post {
+                    if draw.count == 0 {
                         d.cmd_draw(cmd, 3, 1, 0, 0)
                     } else {
                         let (v, i, _) = &self.meshes[draw.mesh];
@@ -1039,6 +1563,15 @@ impl Resources {
                     }
                 }
                 d.cmd_end_render_pass(cmd);
+                if let Some(f) = pass.face {
+                    self.probe.as_ref().unwrap().store(
+                        d,
+                        cmd,
+                        self.targets[PROBE_FACE].as_ref().unwrap().color,
+                        f,
+                        fresh && f == first,
+                    );
+                }
                 if let Some(q) = query {
                     d.cmd_write_timestamp(cmd, S::BOTTOM_OF_PIPE, q, number as u32 + 1)
                 }
@@ -1061,11 +1594,20 @@ impl Resources {
                 s.reflection_batches
             );
         }
+        if let Some(p) = capture {
+            let cap = self.probe.as_mut().unwrap();
+            cap.valid = true;
+            cap.next = (first + face_count) % 6;
+            cap.center = p.center;
+            cap.identity = p.identity.clone();
+        }
         self.previous = Some((vp, w.camera.eye, w.time));
-        Ok(Some(self.targets[if post { 2 } else { 0 }]
-            .as_ref()
-            .unwrap()
-            .color))
+        Ok(Some(
+            self.targets[if finish { FINISH } else { output }]
+                .as_ref()
+                .unwrap()
+                .color,
+        ))
     }
 }
 pub(crate) fn draw(
@@ -1125,7 +1667,6 @@ pub(crate) fn draw(
     import(gpu, image, family, size)
 }
 
-
 /// External Skia owner. Borrow device and queue for host lifetime. No swapchain or
 /// second Skia context. Only accessed from originating canvas render thread.
 #[cfg(feature = "net-world")]
@@ -1140,35 +1681,70 @@ pub(crate) struct External {
 impl External {
     pub(crate) fn new(handles: drawnui::VulkanHandles) -> Option<Self> {
         let c = Box::new(Context::from_handles(handles, 1)?);
-        Some(Self { c, world: Resources::default(), serial: 0, failed: false })
+        Some(Self {
+            c,
+            world: Resources::default(),
+            serial: 0,
+            failed: false,
+        })
     }
     pub(crate) fn cancel_warmup(&mut self) {
         if let Some(job) = self.world.warm.take() {
             let _ = job.finish(&mut self.world.programs, true);
         }
     }
-    pub(crate) fn is_current(&self) -> bool { true } // TLS owner, no current GL context
-    pub(crate) fn render(&mut self, w: &World3D, size: ISize, stats: &mut Stats) -> Result<Option<[u64; 4]>> {
+    pub(crate) fn is_current(&self) -> bool {
+        true
+    } // TLS owner, no current GL context
+    pub(crate) fn render(
+        &mut self,
+        w: &World3D,
+        size: ISize,
+        stats: &mut Stats,
+    ) -> Result<Option<[u64; 4]>> {
         self.serial += 1;
         let c = &mut self.c;
-        let image = self.world.frame(c, w, size, size.width as f32 / size.height as f32, stats, self.serial, w.warming_shaders())?;
+        let image = self.world.frame(
+            c,
+            w,
+            size,
+            size.width as f32 / size.height as f32,
+            stats,
+            self.serial,
+            w.warming_shaders(),
+        )?;
         // No frame-completion serial across this ABI. Wait only for replaced
         // targets (resize / sample count / post changes), never on steady frames.
         if !c.retired.borrow().is_empty() {
             check(unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue) })?;
             c.free_retired(u64::MAX);
         }
-        let Some(image) = image else { return Ok(None); };
-        let img = &self.world.targets.iter().flatten().find(|t| t.color == image)
-            .ok_or("missing Vulkan resolve target")?.images[0];
+        let Some(image) = image else {
+            return Ok(None);
+        };
+        let img = &self
+            .world
+            .targets
+            .iter()
+            .flatten()
+            .find(|t| t.color == image)
+            .ok_or("missing Vulkan resolve target")?
+            .images[0];
         let allocation = unsafe { c.prep.dev.device.get_image_memory_requirements(image) };
-        Ok(Some([image.as_raw(), img.memory.as_raw(), allocation.size, COLOR_USAGE.as_raw() as u64]))
+        Ok(Some([
+            image.as_raw(),
+            img.memory.as_raw(),
+            allocation.size,
+            COLOR_USAGE.as_raw() as u64,
+        ]))
     }
 }
 #[cfg(feature = "net-world")]
 impl Drop for External {
     fn drop(&mut self) {
-        unsafe { let _ = self.c.prep.dev.device.queue_wait_idle(self.c.prep.queue); }
+        unsafe {
+            let _ = self.c.prep.dev.device.queue_wait_idle(self.c.prep.queue);
+        }
         std::mem::take(&mut self.world).free(&self.c);
     }
 }

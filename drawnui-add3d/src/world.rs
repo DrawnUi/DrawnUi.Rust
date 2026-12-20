@@ -654,7 +654,7 @@ pub struct World3D {
     lighting: lights::Lighting,
     local_environment: Option<LocalEnvironment>,
     pub screen_reflections: Option<ScreenReflections>,
-    reflection_probe: Option<ReflectionProbe>,
+    pub(crate) reflection_probe: Option<ReflectionProbe>,
     planar_reflection: Option<PlanarReflection>,
     capture: RefCell<Option<std::path::PathBuf>>,
     #[cfg(target_os="android")]
@@ -841,7 +841,7 @@ impl World3D {
     }
 }
 
-fn planes(m: Mat4) -> [Vec4; 6] {
+pub(crate) fn planes(m: Mat4) -> [Vec4; 6] {
     let w = m.row(3);
     [
         w + m.row(0),
@@ -853,7 +853,7 @@ fn planes(m: Mat4) -> [Vec4; 6] {
     ]
     .map(|p| p / p.truncate().length())
 }
-fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
+pub(crate) fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
     p.iter().all(|v| v.dot(center.extend(1.)) >= -r)
 }
 
@@ -971,7 +971,7 @@ impl Control for SkiaWorld3D {
     }
 }
 impl World3D {
-    /// GL/WebGL2: inherit rigid velocity from this root for opaque, standard-vertex descendants.
+    /// GL/WebGL2 and Android Vulkan: inherit rigid velocity from this root for opaque, standard-vertex descendants.
     /// Closest marked ancestor wins. Removing a root restores ancestor inheritance.
     pub fn set_object_motion(&mut self,root:NodeId,enabled:bool){
         let changed=if enabled {self.motion_roots.insert(root)} else {self.motion_roots.remove(&root)};

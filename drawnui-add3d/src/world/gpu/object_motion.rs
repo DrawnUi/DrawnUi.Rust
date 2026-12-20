@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) static KEY: Key = (VS, include_str!("../object_motion.frag"));
+pub(crate) static KEY: Key = (VS, include_str!("../object_motion.frag"));
 #[derive(Default)]
-pub(super) struct History {
+pub(crate) struct History {
     epoch: u64,
     roots: HashMap<NodeId, Mat4>,
     reprojection: HashMap<NodeId, Mat4>,
@@ -46,7 +46,7 @@ fn moving(w: &World3D, d: &Draw, vp: Mat4, old: Mat4, size: Vec3, scale: f32) ->
 }
 
 impl History {
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         w: &World3D,
         draws: &[Draw],
@@ -122,7 +122,15 @@ impl History {
             }
         }
     }
-    pub(super) fn enabled(&self) -> bool {
+    #[cfg(target_os = "android")]
+    pub(crate) fn requested(w: &World3D) -> bool {
+        !w.motion_roots.is_empty() && w.shutter > 0. && w.camera.ortho_height.is_none()
+    }
+    #[cfg(target_os = "android")]
+    pub(crate) fn projected(&self) -> impl Iterator<Item = (&Draw, Mat4, f32)> {
+        self.active.iter().map(|(id, draw)| (draw, self.reprojection[id], self.exposure))
+    }
+    pub(crate) fn enabled(&self) -> bool {
         !self.active.is_empty()
     }
 }
