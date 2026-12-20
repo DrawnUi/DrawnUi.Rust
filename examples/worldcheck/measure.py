@@ -22,16 +22,21 @@ def timestamps(layer):
             and p[1].isdigit() and 0 < int(p[1]) < 2**62}
 
 
-def measure(name, seconds):
+def measure(name, seconds, pace=False):
     package, activity = HOSTS[name]
     if not any("mResumedActivity" in s and "launcher" in s.lower()
                for s in shell("dumpsys activity activities").splitlines()):
         raise RuntimeError("Start on launcher with test packages stopped")
     if shell("pidof " + package + " || true"):
         raise RuntimeError("Stop " + package + " before measuring")
-    shell(f"am start -W -n {package}/{activity} --ez combined true")
+    clock = " --ez pace true" if pace and name == "maui" else ""
+    shell(f"am start -W -n {package}/{activity} --ez combined true{clock}")
     try:
         time.sleep(5)
+        if clock:
+            pid = shell("pidof " + package)
+            if not pid.isdigit():
+                raise RuntimeError("Missing unique app process for " + package)
         layers = [s for s in shell("dumpsys SurfaceFlinger --list").splitlines()
                   if package in s and "'" not in s]
         layer = max(layers, key=lambda s: max(timestamps(s), default=0))
@@ -57,6 +62,12 @@ def measure(name, seconds):
         print(f"{name} {len(ms)} intervals {1000/statistics.mean(ms):.2f} FPS "
               f"median {statistics.median(ms):.2f} ms p95 {ms[len(ms)*95//100]:.2f} ms "
               f"PSS {pss} KiB, layer {layer}", flush=True)
+        if clock:
+            log = shell(f"logcat -d --pid={pid} -s WorldSmoke:I")
+            report = next((line for line in log.splitlines() if "callback intervals=" in line), None)
+            if report is None:
+                raise RuntimeError("No callback report. Check pace host version or increase --seconds.")
+            print(report, flush=True)
     finally:
         shell("am force-stop " + package)
         time.sleep(1)
@@ -66,6 +77,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hosts", choices=HOSTS, nargs="+")
     parser.add_argument("--seconds", type=int, default=12)
+    parser.add_argument("--pace", action="store_true", help="Collect MAUI callback statistics too (allow 450 frames)")
     args = parser.parse_args()
     for host in args.hosts:
-        measure(host, args.seconds)
+        measure(host, args.seconds, args.pace)
