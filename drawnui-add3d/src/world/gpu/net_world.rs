@@ -228,6 +228,9 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
     access(id,|h|{
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
+        // Bit 2 opts out so existing callers keep default multisampling.
+        #[cfg(target_vendor="apple")]
+        { h.w.msaa = flags & 4 == 0; }
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         match h.r.poll_queue(&h.w){
             Ok(s)=>{
