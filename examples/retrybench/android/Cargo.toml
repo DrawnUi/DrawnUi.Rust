@@ -1,0 +1,17 @@
+[package]
+name = "retrybench-android"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+# The retry bench as the native library of an Android activity;
+# `dev\android.ps1 -Example retrybench -Abi arm64-v8a` builds, installs and starts it.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+drawnui = { path = "../../../drawnui" }
+retrybench = { path = ".." }
+
+[features]
+old = ["retrybench/old"]

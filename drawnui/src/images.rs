@@ -431,10 +431,13 @@ impl Images {
         }
     }
 
-    /// The holds of scrolls that are gone (removed mid-fling) are released; failed and retrying
-    /// images that are gone are forgotten.
+    /// The holds of scrolls that are gone (removed mid-fling) are released.
     pub(crate) fn release_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
         self.holds.retain(|s| alive(*s));
+    }
+
+    /// Failed and retrying images that are gone are forgotten.
+    fn forget_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
         self.failed.retain(|c| alive(*c));
         self.retries.retain(|_, r| {
             r.controls.retain(|c| alive(*c));
@@ -1027,6 +1030,10 @@ pub(crate) fn reload_failed(tree: &mut Tree) {
 /// At the start of a frame: retry timers that are due ask for their source again, once for all the
 /// controls still showing it with an error. Controls that went or moved on are left out.
 pub(crate) fn run_retries(tree: &mut Tree) {
+    if !tree.images.failed.is_empty() || !tree.images.retries.is_empty() {
+        let (images, nodes) = (&mut tree.images, &tree.nodes);
+        images.forget_gone(|id| nodes.get(id.index as usize).and_then(|n| n.as_ref()).is_some_and(|n| n.id == id));
+    }
     let now = tree.images.now_ms;
     let due: Vec<String> = tree.images.retries.iter().filter(|(_, r)| r.due_ms.is_some_and(|t| t <= now)).map(|(s, _)| s.clone()).collect();
     for source in due {

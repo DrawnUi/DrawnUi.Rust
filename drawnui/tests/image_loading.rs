@@ -684,3 +684,84 @@ fn a_control_that_fails_again_is_listed_once() {
     assert_eq!(deliver(&mut host, |_| None), ["down.png"]);
     assert_eq!(host.ui.tree.images.failed_and_retrying(), (1, 1));
 }
+
+/// A small deterministic random source (xorshift), so a failing run can be replayed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[test]
+fn random_rebinds_while_loads_fail_and_recover_never_show_a_wrong_picture() {
+    for seed in 1..=20u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let first: Vec<String> = (0..12).map(|i| format!("{}.png", i % 6 + 1)).collect();
+        let refs: Vec<&str> = first.iter().map(String::as_str).collect();
+        let mut host = gallery(&refs, |image| image.retry_loading(-1));
+        let mut flying: Vec<drawnui::ImageRequest> = Vec::new();
+        let mut current: Vec<usize> = (0..12).map(|i| i % 6 + 1).collect();
+        for _ in 0..400 {
+            // The network goes down and up again.
+            let down = rng.next(3) == 0;
+            flying.extend(host.ui.tree.images.take_requests());
+            // Random latency: a random part of the loads in flight is answered now.
+            let mut keep = Vec::new();
+            for request in flying.drain(..) {
+                if rng.next(3) == 0 {
+                    let answer = if down { None } else { decode(&request, numbered) };
+                    host.ui.image(request.id, answer);
+                } else {
+                    keep.push(request);
+                }
+            }
+            flying = keep;
+            // Random rebinds of recycled cells, often back to a source that is retrying.
+            if rng.next(2) == 0 {
+                let cell = rng.next(12) as usize;
+                let n = rng.next(6) as usize + 1;
+                current[cell] = n;
+                set_source(&mut host, cell, &format!("{n}.png"));
+            }
+            host.frame_after(rng.next(600) as f64);
+        }
+        // Every cell shows its current source's picture or nothing, never another one.
+        for (i, n) in current.iter().enumerate() {
+            let shown = shows(&mut host, i);
+            assert!(shown == color(*n) || shown == Color::BLACK, "seed {seed} cell {i}: shows {shown:?}, source {n}.png");
+            if let Some(source) = image(&host, i).p.source.strip_suffix(".png") {
+                assert_eq!(source, n.to_string());
+            }
+        }
+        // The network is back for good: answer everything, wait out the retries; all show.
+        for request in flying.drain(..) {
+            host.ui.image(request.id, decode(&request, numbered));
+        }
+        for _ in 0..60 {
+            deliver(&mut host, numbered);
+            host.frame_after(500.0);
+        }
+        for (i, n) in current.iter().enumerate() {
+            assert_eq!(shows(&mut host, i), color(*n), "seed {seed} cell {i} after recovery");
+        }
+    }
+}
+
+#[test]
+fn a_removed_image_asks_for_nothing_after() {
+    let mut host = gallery(&["down.png", "1.png"], |image| image.retry_loading(-1));
+    assert_eq!(deliver(&mut host, |s| if s == "down.png" { None } else { numbered(s) }), ["down.png", "1.png"]);
+    host.frame_after(100.0);
+    let gone = host.ui.state.images[0];
+    host.ui.tree.remove(gone);
+    host.frame();
+    for _ in 0..200 {
+        host.frame_after(1000.0);
+        assert!(host.ui.tree.images.take_requests().is_empty(), "a request after the control was removed");
+    }
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
+}
