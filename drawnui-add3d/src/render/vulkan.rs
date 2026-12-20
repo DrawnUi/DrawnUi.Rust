@@ -993,11 +993,7 @@ impl Context {
         // With bloom the scene has its own half-float frame; the image only takes the last pass.
         if bloom {
             let post = self.post_frames(size, samples, motion, ao, shafts)?;
-            let output = self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, COLOR_USAGE, vk::ImageAspectFlags::COLOR)?;
-            let framebuffer = self.frame(self.prep.dev.post_passes[1], &[output.view], size)?;
-            let color = output.image;
-            let images = vec![output];
-            *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post: Some(post), shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None });
+            *slot = Some(self.color_target(size, samples, serial, Some(post))?);
             return Some(());
         }
         let depth_usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
@@ -1019,6 +1015,18 @@ impl Context {
         let color = images[0].image;
         *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post: None, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None });
         Some(())
+    }
+
+    /// Single resolved color attachment. Callers must cover every pixel before reading.
+    fn color_target(&self, size: ISize, samples: vk::SampleCountFlags, serial: u64, post: Option<Post>) -> Option<Target> {
+        let output = self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, COLOR_USAGE, vk::ImageAspectFlags::COLOR)?;
+        let Some(framebuffer) = self.frame(self.prep.dev.post_passes[1], &[output.view], size) else {
+            self.free_image(&output);
+            return None;
+        };
+        let color = output.image;
+        let images = vec![output];
+        Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None })
     }
 
     /// A frame of `pass` over `views`.

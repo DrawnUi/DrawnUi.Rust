@@ -598,6 +598,16 @@ impl Resources {
             } else {
                 size
             };
+            // These passes begin with a full-screen write and never test depth.
+            // Use same RGBA8 render pass for allocation and pipeline selection.
+            if color_only(c, i) {
+                let slot = &mut self.targets[i];
+                if !slot.as_ref().is_some_and(|t| t.epoch == c.epoch && t.size == dim) {
+                    *slot = Some(ok(c.color_target(dim, ONE, serial, None))?);
+                }
+                slot.as_mut().unwrap().serial = serial;
+                continue;
+            }
             ok(c.target(
                 &mut self.targets[i],
                 dim,
@@ -700,6 +710,11 @@ struct Draw {
     bias: (f32, f32),
 }
 // Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
+fn color_only(c: &Context, id: usize) -> bool {
+    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK)
+        && c.prep.dev.post_passes[1] != vk::RenderPass::null()
+}
+
 const MAIN: usize = 0;
 const MIRROR: usize = 1;
 const MOTION_PASS: usize = 2;
@@ -839,7 +854,13 @@ impl Resources {
         let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
         let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
         let input = if overlay { OVERLAY } else { MAIN };
-        let output = if post { MOTION_PASS } else { input };
+        // Object motion already lives in the overlay. When reprojection is identity,
+        // finish reads RGB and supplies opaque alpha itself. Keep the target allocated
+        // and warm its pipeline for the first moving frame. Never bypass heat refraction.
+        let stationary = self.previous.is_some_and(|(last, _, _)| last == vp);
+        let skip_reprojection = post && finish && stationary && !w.warming_shaders()
+            && w.heat_haze.iter().all(Option::is_none);
+        let output = if post && !skip_reprojection { MOTION_PASS } else { input };
         self.prepare(
             c,
             w,
@@ -907,7 +928,10 @@ impl Resources {
         {
             let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
             let camera = face.map(|f| capture.unwrap().camera(f));
-            if (id == CAMERA_DEPTH && !depth_needed) || (id == OVERLAY && !overlay) {
+            if (id == CAMERA_DEPTH && !depth_needed)
+                || (id == OVERLAY && !overlay)
+                || (id == MOTION_PASS && skip_reprojection)
+            {
                 continue;
             }
             let camera_depth = id == CAMERA_DEPTH;
@@ -933,7 +957,11 @@ impl Resources {
                     t.framebuffer,
                     t.size,
                     t.samples,
-                    c.prep.dev.passes[pass_index(t.samples)],
+                    if color_only(c, id) {
+                        c.prep.dev.post_passes[1]
+                    } else {
+                        c.prep.dev.passes[pass_index(t.samples)]
+                    },
                 )
             };
             let state = State {
