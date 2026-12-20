@@ -57,6 +57,15 @@ def measure(name, seconds, pace=False):
         if len(seq) < 3:
             raise RuntimeError("Insufficient presentations")
         ms = sorted((b - a) / 1e6 for a, b in zip(seq, seq[1:]))
+        if seconds >= 60:
+            for offset in range(0, seconds - 29, 30):
+                begin = start + offset * 10**9
+                window = [t for t in seq if begin <= t < begin + 30 * 10**9]
+                if len(window) < 2:
+                    raise RuntimeError("Insufficient presentations in sustained run")
+                intervals = sorted((b - a) / 1e6 for a, b in zip(window, window[1:]))
+                print(f"{name} {offset}-{offset+30}s {1000/statistics.mean(intervals):.2f} FPS "
+                      f"p95 {intervals[len(intervals)*95//100]:.2f} ms", flush=True)
         memory = re.search(r"TOTAL PSS:\s+(\d+)", shell("dumpsys meminfo " + package))
         pss = memory.group(1) if memory else "unavailable"
         print(f"{name} {len(ms)} intervals {1000/statistics.mean(ms):.2f} FPS "
