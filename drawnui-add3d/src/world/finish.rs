@@ -9,6 +9,18 @@ pub(super) struct Finish {
 }
 #[cfg(not(target_vendor = "apple"))]
 impl Finish {
+    pub(super) unsafe fn prepare(&mut self, g: &Context, x: i32, y: i32, bloom: bool) -> Result<(), String> {
+        unsafe {
+            if self.full.is_none() {
+                self.full = Some(surface(g, x, y)?);
+            }
+            if bloom && self.low.is_none() {
+                self.low = Some(surface(g, (x + 3) / 4, (y + 3) / 4)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn free(self, g: &Context) {
         unsafe {
             if let Some(fog) = self.fog {
@@ -94,13 +106,7 @@ impl Resources {
                 std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, FINISH)?),
             };
             let t = &mut target.finish;
-            if t.full.is_none() {
-                t.full = Some(surface(g, x, y)?);
-            }
             let small = ((x + 3) / 4, (y + 3) / 4);
-            if fx.bloom > 0. && t.low.is_none() {
-                t.low = Some(surface(g, small.0, small.1)?);
-            }
             g.disable(gl::DEPTH_TEST);
             g.disable(gl::CULL_FACE);
             g.disable(gl::BLEND);

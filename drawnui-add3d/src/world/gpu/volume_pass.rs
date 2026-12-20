@@ -36,21 +36,8 @@ impl FogTarget {
     }
 }
 #[cfg(not(target_vendor = "apple"))]
-pub(super) unsafe fn draw(
-    g: &Context,
-    programs: &mut HashMap<ProgramId, Program>,
-    target: &mut Target,
-    w: &World3D,
-    depth: gl::Texture,
-    vp: Mat4,
-    f: VolumetricFog3D,
-    s: &mut Stats,
-) -> Result<(), String> {
+pub(super) unsafe fn prepare(g: &Context, target: &mut Target, f: VolumetricFog3D) -> Result<(), String> {
     unsafe {
-        let p = match programs.entry(RAY.into()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, RAY)?),
-        };
         let d = f.divisor as i32;
         let dims = ((target.size.0 + d - 1) / d, (target.size.1 + d - 1) / d);
         g.active_texture(gl::TEXTURE0);
@@ -67,9 +54,29 @@ pub(super) unsafe fn draw(
                 noise,
             });
         }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub(super) unsafe fn draw(
+    g: &Context,
+    programs: &mut HashMap<ProgramId, Program>,
+    target: &mut Target,
+    w: &World3D,
+    depth: gl::Texture,
+    vp: Mat4,
+    f: VolumetricFog3D,
+    s: &mut Stats,
+) -> Result<(), String> {
+    unsafe {
+        let p = match programs.entry(RAY.into()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, RAY)?),
+        };
         let t = target.finish.fog.as_ref().unwrap();
         g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.surface.fbo));
-        g.viewport(0, 0, dims.0, dims.1);
+        g.viewport(0, 0, t.dims.0, t.dims.1);
         g.disable(gl::DEPTH_TEST);
         g.disable(gl::BLEND);
         g.disable(gl::CULL_FACE);

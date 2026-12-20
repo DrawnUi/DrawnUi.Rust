@@ -167,18 +167,23 @@ pub(crate) fn subjects(
 }
 
 #[cfg(not(target_vendor = "apple"))]
+pub(super) struct PlanarPass {
+    objects: Vec<Draw>,
+    mask: Vec<Draw>,
+    reflected: Mat4,
+    height: f32,
+}
+#[cfg(not(target_vendor = "apple"))]
 impl Resources {
-    pub(super) unsafe fn capture_planar(
+    pub(super) unsafe fn prepare_planar(
         &mut self,
         g: &Context,
         w: &World3D,
         draws: &[Draw],
         vp: Mat4,
-        light: Mat4,
         (x, y): (i32, i32),
         enabled: bool,
-        s: &mut Stats,
-    ) -> Result<Option<Vec<Draw>>, String> {
+    ) -> Result<Option<PlanarPass>, String> {
         unsafe {
             let Some(plane) = selected_plane(w,draws,enabled) else {
                 if let Some(t) = self.planar.take() {
@@ -199,14 +204,25 @@ impl Resources {
                 self.planar = Some(Target::new(g, dims)?);
                 g.bind_texture(gl::TEXTURE_2D, None);
             }
-            g.bind_framebuffer(gl::FRAMEBUFFER, Some(self.planar.as_ref().unwrap().fbo));
+            Ok(Some(PlanarPass { objects, mask, reflected, height: plane.y }))
+        }
+    }
+
+    pub(super) unsafe fn capture_planar(
+        &mut self, g: &Context, w: &World3D, pass: Option<PlanarPass>, light: Mat4, s: &mut Stats,
+    ) -> Result<Option<Vec<Draw>>, String> {
+        let Some(PlanarPass { objects, mask, reflected, height }) = pass else { return Ok(None) };
+        unsafe {
+            let target = self.planar.as_ref().unwrap();
+            let dims = target.size;
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(target.fbo));
             g.viewport(0, 0, dims.0, dims.1);
             g.depth_mask(true);
             g.clear_color(0., 0., 0., 0.);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             g.front_face(gl::CW);
             let before = s.reflection_batches;
-            let result = self.pass(g, w, &objects, reflected, light, false, Some(plane.y), s);
+            let result = self.pass(g, w, &objects, reflected, light, false, Some(height), s);
             g.front_face(gl::CCW);
             s.planar_batches += s.reflection_batches - before;
             s.reflection_batches = before;

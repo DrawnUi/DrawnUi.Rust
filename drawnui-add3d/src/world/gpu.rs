@@ -586,8 +586,10 @@ impl Target {
                 Some(color),
                 0,
             );
-            complete(g)?;
             let ms = if s > 1 {
+                // Separate resolve FBO only for multisampling. Single-sample
+                // targets are checked once below with depth attached.
+                complete(g)?;
                 let fb = g.create_framebuffer()?;
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
                 let rb = g.create_renderbuffer()?;
@@ -792,6 +794,7 @@ pub(crate) fn mirror_projection(vp: Mat4, h: f32) -> Mat4 {
     }
     m
 }
+#[cfg(test)]
 pub(crate) fn collect(
     world: &World3D,
     view: Mat4,
@@ -1459,6 +1462,39 @@ impl Renderer {
             // Attachment creation uses unit 0. WebGL validates even inactive material samplers.
             g.active_texture(gl::TEXTURE0);
             g.bind_texture(gl::TEXTURE_2D, None);
+            // Allocate before issuing shadow, reflection or main draws. On WebGL,
+            // framebuffer validation can otherwise wait for all earlier passes.
+            let ssr_settings = ssr::active(w, &draws);
+            r.objects.update(w,&draws,vp,&mut r.previous,(x,y));
+            let needs_motion = camera_pass(w, r.previous, vp);
+            let target = r.target.as_mut().unwrap();
+            if needs_motion && target.post.is_none() {
+                target.post = Some(finish::surface(g, x, y)?);
+            }
+            let fx = w.post_processing.and_then(PostProcessing3D::active);
+            let volume = w.volume_settings();
+            if let Some(fog) = volume {
+                volume_pass::prepare(g, target, fog)?;
+            }
+            if fx.is_some() || volume.is_some() {
+                target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
+            }
+            if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled()
+                || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
+                target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
+            }
+            let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
+            if w.mirror_y.is_some_and(|h| w.camera.eye.y > h) {
+                let dims = ((x / 3).max(1), (y / 3).max(1), 1);
+                if r.mirror.as_ref().is_none_or(|t| t.size != dims) {
+                    if let Some(old) = r.mirror.take() {
+                        old.free(g)
+                    }
+                    r.mirror = Some(Target::new(g, dims)?);
+                    g.bind_texture(gl::TEXTURE_2D, None);
+                }
+            }
+            g.bind_texture(gl::TEXTURE_2D, None);
             if let (Some(t), Some(light_vp)) = (&r.shadow, light) {
                 g.active_texture(gl::TEXTURE7);
                 g.bind_texture(gl::TEXTURE_2D, None);
@@ -1485,18 +1521,10 @@ impl Renderer {
             }
             g.active_texture(gl::TEXTURE8);
             g.bind_texture(gl::TEXTURE_2D, None);
-            let ssr_settings = ssr::active(w, &draws);
-            let subjects = r.capture_planar(g,w, &draws, vp, light.unwrap_or_default(), (x,y), ssr_settings.is_some(), s)?;
+            let subjects = r.capture_planar(g, w, planar, light.unwrap_or_default(), s)?;
             g.active_texture(gl::TEXTURE8);
             if let Some(h) = w.mirror_y.filter(|h| w.camera.eye.y > *h) {
                 let dims = ((x / 3).max(1), (y / 3).max(1), 1);
-                if r.mirror.as_ref().is_none_or(|t| t.size != dims) {
-                    if let Some(old) = r.mirror.take() {
-                        old.free(g)
-                    }
-                    r.mirror = Some(Target::new(g, dims)?);
-                    g.bind_texture(gl::TEXTURE_2D, None);
-                }
                 let reflected = mirror_projection(vp, h);
                 let t = r.mirror.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.fbo));
@@ -1530,7 +1558,6 @@ impl Renderer {
             g.depth_mask(true);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             // Resolve opaque geometry before drawing translucent overlays.
-            r.objects.update(w,&draws,vp,&mut r.previous,(x,y));
             let split = if ssr_settings.is_some() || r.objects.enabled() {
                 let end = draws.partition_point(|d| d.opacity == 255 && w.materials[d.mat.0].blend == Blend::Opaque);
                 r.pass(g, w, &draws[..end], vp, light.unwrap_or_default(), false, None, s)?;
@@ -1554,7 +1581,7 @@ impl Renderer {
             // Reproject opaque scenery only. Store reciprocal eye depth in spare
             // alpha during main pass. Post restores one before handing image to Skia.
             let original = (target.color, target.fbo);
-            let (output, read) = if camera_pass(w, r.previous, vp) {
+            let (output, read) = if needs_motion {
                 let key = MOTION;
                 let p = match r.programs.entry(key.into()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -1562,24 +1589,6 @@ impl Renderer {
                 };
                 let target = r.target.as_mut().unwrap();
                 g.active_texture(gl::TEXTURE0);
-                if target.post.is_none() {
-                    let fbo = g.create_framebuffer()?;
-                    let texture = texture(g, x, y, gl::RGBA8, false, None)?;
-                    g.bind_framebuffer(gl::FRAMEBUFFER, Some(fbo));
-                    g.framebuffer_texture_2d(
-                        gl::FRAMEBUFFER,
-                        gl::COLOR_ATTACHMENT0,
-                        gl::TEXTURE_2D,
-                        Some(texture),
-                        0,
-                    );
-                    complete(g)?;
-                    target.post = Some(Post {
-                        fbo,
-                        texture,
-                        vao: g.create_vertex_array()?,
-                    });
-                }
                 let post = target.post.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(post.fbo));
                 g.disable(gl::DEPTH_TEST);

@@ -439,3 +439,9 @@ World3D Wasm package opt-in on add3d-alpha. Build matching Rust bridge with Isle
 Windows packaging on add3d-alpha. Supply -p:Add3DWorldWinX64 and -p:Add3DWorldWinArm64 with absolute paths to matching net-world DLLs for corresponding NuGet runtime folders. ARM64 cross-build and 30 World3D exports verified. WPF and OpenTK package contents checked for both architectures. Runtime verified on Windows x64 only. Blazor and standalone Wasm package-only Isles ran in Chrome with Add3DEnableWorld. Standalone game host should call StartLoop after first draw.
 
 Add3D Alpha branch only. C# World3DGl.PollShaderWarmup(width, height, camera, transforms, seconds, msaa, screenReflections) works on Apple Metal, Android Vulkan, Windows GL and browser WebGL2. Supply 1 matrix per copy. Vulkan uses frame visibility. GL prepares scene programs without filtering by camera, pose or MSAA. Prefer SkiaWorld3D.WarmUpAsync before first paint. Metal prepares scene variants synchronously, using the requested MSAA setting and including distant geometry.
+
+### Horizontal mirror traversal
+
+Set `World3D::mirror_y` below camera to enable horizontal reflection. Main view, shadow casters and reflected view share node traversal, world transforms and camera LOD. Mirror tests its own frustum and sorts only reflected opaque materials. An object outside main view can still appear in mirror. Separate selective planar reflection for SSR retains its own subtree selection. Reducing traversal cost does not reduce reflected draw calls.
+
+GL and WebGL2 prepare frame-sized resources before shadow and scene draws. This keeps framebuffer validation from draining earlier passes in same frame during adaptive resize. Single-sample framebuffers are checked after depth attachment. MSAA still checks both resolve and multisample framebuffers. Profile resize callbacks separately from steady-state GPU time. No change to render scale, shader taps, sample count or effect quality.
