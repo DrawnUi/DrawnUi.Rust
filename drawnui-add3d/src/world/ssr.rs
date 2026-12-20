@@ -53,11 +53,13 @@ pub(crate) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
     Some(opts)
 }
 
+#[cfg(not(target_vendor = "apple"))]
 pub(super) struct SceneCopy {
     pub(super) fb: gl::Framebuffer,
     pub(super) color: gl::Texture,
     pub(super) depth: gl::Texture,
 }
+#[cfg(not(target_vendor = "apple"))]
 impl SceneCopy {
     pub(super) unsafe fn new(g: &Context, x: i32, y: i32) -> Result<Self, String> {
         unsafe {
@@ -95,6 +97,7 @@ impl SceneCopy {
     }
 }
 // Only copied alpha is scratch. Original alpha carries motion depth.
+#[cfg(not(target_vendor = "apple"))]
 pub(super) static MASK: Key = (
     VS,
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
@@ -112,7 +115,7 @@ pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Opti
             })
 }
 
-#[cfg(any(test,target_os="android"))]
+#[cfg(any(test,target_os="android",target_vendor="apple"))]
 pub(crate) static DEPTH_MASK: Key = (VS, "#version 330 core
 uniform sampler2D opaqueDepth;
 out vec4 frag;
@@ -163,6 +166,7 @@ pub(crate) fn subjects(
     (objects, mask)
 }
 
+#[cfg(not(target_vendor = "apple"))]
 impl Resources {
     pub(super) unsafe fn capture_planar(
         &mut self,

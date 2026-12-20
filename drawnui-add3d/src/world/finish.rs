@@ -1,11 +1,13 @@
 use super::*;
 pub(crate) static FINISH: Key = (include_str!("motion.vert"), include_str!("finish.frag"));
+#[cfg(not(target_vendor = "apple"))]
 #[derive(Default)]
 pub(super) struct Finish {
     pub(super) fog: Option<volume_pass::FogTarget>,
     full: Option<Post>,
     low: Option<Post>,
 }
+#[cfg(not(target_vendor = "apple"))]
 impl Finish {
     pub(super) unsafe fn free(self, g: &Context) {
         unsafe {
@@ -20,6 +22,7 @@ impl Finish {
         }
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 pub(super) unsafe fn surface(g: &Context, x: i32, y: i32) -> Result<Post, String> {
     unsafe {
         let texture = texture(g, x, y, gl::RGBA8, false, None)?;
@@ -43,6 +46,7 @@ pub(super) unsafe fn surface(g: &Context, x: i32, y: i32) -> Result<Post, String
         Ok(Post { texture, fbo, vao })
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 impl Resources {
     pub(super) unsafe fn finish_scene(
         &mut self,

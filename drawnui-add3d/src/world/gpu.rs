@@ -13,29 +13,23 @@ use drawnui::{
 };
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
-#[cfg(any(not(target_vendor = "apple"), feature="net-world", test))]
 use std::collections::HashMap;
 
-#[cfg(all(feature="net-world",any(windows,target_os="emscripten",target_os="android",target_vendor="apple")))]
+#[cfg(all(feature="net-world",any(windows,target_vendor="apple",target_os="emscripten",target_os="android")))]
 mod net_world;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod probe_capture;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod probe_selection;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod object_motion;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod volume_pass;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(target_vendor = "apple"))]
 mod warmup;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use probe_selection::Selection;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use probe_capture::Capture;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[path="finish.rs"] pub(crate) mod finish;
 
 static VS: &str = include_str!("standard.vert");

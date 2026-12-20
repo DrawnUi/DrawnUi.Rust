@@ -9,6 +9,7 @@ use crate::world::{
     gpu::{self, Key, ProgramId},
 };
 use drawnui::skia;
+use glam::Vec4;
 use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};
 
 type Result<T> = std::result::Result<T, String>;
@@ -55,6 +56,10 @@ enum Mode {
     Fade,
     Shadow,
     Post,
+    Mask,
+    Ssr,
+    Object,
+    CameraDepth,
 }
 impl From<Blend> for Mode {
     fn from(value: Blend) -> Self {
@@ -73,9 +78,11 @@ struct Shader {
     pipes: HashMap<(Mode, usize), Pipeline>,
 }
 impl Shader {
-    fn new(d: &Device, key: Key) -> Result<Self> {
-        let code =
-            vk_glsl::translate_msl(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1))?;
+    fn new(d: &Device, key: Key, receive: bool) -> Result<Self> {
+        let code = vk_glsl::translate_msl(
+            &gpu::world_fragment(key.0),
+            &gpu::fragment_variant(key.1, receive),
+        )?;
         let compile = |source: &str, entry: &str| {
             let lib = d
                 .newLibraryWithSource_options_error(&NSString::from_str(source), None)
@@ -101,12 +108,21 @@ impl Shader {
         desc.setRasterSampleCount(samples);
         if mode != Mode::Post {
             desc.setVertexDescriptor(Some(&layout()));
+        }
+        if !matches!(mode, Mode::Post | Mode::Mask | Mode::Ssr | Mode::Object) {
             desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
         }
         if mode != Mode::Shadow {
             // SAFETY: every color pass has attachment zero.
             let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            color.setPixelFormat(if mode == Mode::CameraDepth {
+                MTLPixelFormat::R32Float
+            } else {
+                MTLPixelFormat::RGBA8Unorm
+            });
+            if mode == Mode::Mask {
+                color.setWriteMask(objc2_metal::MTLColorWriteMask::Alpha);
+            }
             use MTLBlendFactor as F;
             let factors = match mode {
                 Mode::Alpha => Some((
@@ -116,6 +132,7 @@ impl Shader {
                     F::OneMinusSourceAlpha,
                 )),
                 Mode::Additive => Some((F::One, F::One, F::One, F::One)),
+                Mode::Ssr => Some((F::SourceAlpha, F::OneMinusSourceAlpha, F::Zero, F::One)),
                 Mode::Fade => Some((F::BlendAlpha, F::OneMinusBlendAlpha, F::Zero, F::One)),
                 _ => None,
             };
@@ -168,15 +185,56 @@ impl Shader {
     }
 }
 
+// GL and Vulkan use sampler2D for camera depth. Keep that shader contract with
+// a single-channel color attachment and the shared alpha-cutout fragment.
+fn depth_key(key: Key) -> Key {
+    static FRAGMENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    (key.0, FRAGMENT.get_or_init(|| {
+        let mut shader=include_str!("../../world/shadow.frag").replace("void main(", "void cutout(");
+        shader.push_str("\nout float cameraDepth;\nvoid main(){cutout(); cameraDepth=gl_FragCoord.z;}\n");
+        shader
+    }).as_str())
+}
+
+struct Probe {
+    cube: Texture,
+    depth: Texture,
+    identity: Rc<()>,
+    center: Vec3,
+    next: u8,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Pass {
+    Shadow,
+    Face(u8),
+    Mirror,
+    Selected,
+    Main,
+    CameraDepth,
+    Mask,
+    Overlay,
+    Motion,
+    Fog,
+    Bloom,
+    Finish,
+}
+
 pub(crate) struct Renderer {
     epoch: u32,
-    shaders: HashMap<ProgramId, Shader>,
+    shaders: HashMap<(ProgramId, bool), Shader>,
     meshes: Vec<(Buffer, Buffer)>,
     maps: Vec<Texture>,
     cube: Option<(u64, Texture)>,
     shadow: Option<Texture>,
     targets: [Option<Target>; 2],
-    post: Option<Texture>,
+    post: HashMap<Pass, Texture>,
+    selected: Option<Target>,
+    camera_depth: Option<Texture>,
+    noise: Option<Texture>,
+    nearest: Sampler,
+    selection: gpu::probe_selection::Selection,
+    probe: Option<Probe>,
+    objects: gpu::object_motion::History,
     motion_epoch: u64,
     previous: Option<(Mat4, Vec3, f32)>,
     clamp: Sampler,
@@ -213,7 +271,14 @@ impl Renderer {
             cube: None,
             shadow: None,
             targets: [None, None],
-            post: None,
+            post: HashMap::new(),
+            selected: None,
+            camera_depth: None,
+            noise: None,
+            nearest: alloc(d.newSamplerStateWithDescriptor(&MTLSamplerDescriptor::new()))?,
+            selection: Default::default(),
+            probe: None,
+            objects: Default::default(),
             motion_epoch: 0,
             previous: None,
             clamp,
@@ -376,36 +441,193 @@ impl Renderer {
         }
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let (objects, casters) = gpu::collect(w, vp, light, s);
+        let (draws, casters) = if let Some(p) = &w.reflection_probe {
+            self.selection.gather(w, p, vp, light, s)
+        } else {
+            gpu::collect(w, vp, light, s)
+        };
+        let plane = w.mirror_y.filter(|h| w.camera.eye.y > *h);
         let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
             && w.camera.ortho_height.is_none();
-        if post
-            && self.post.as_ref().is_none_or(|t| {
-                t.width() != size.width as usize || t.height() != size.height as usize
-            })
-        {
-            self.post = Some(alloc(render_texture(
-                c.device(),
-                MTLPixelFormat::RGBA8Unorm,
-                size,
-                1,
-                true,
+        let fog = w.volume_settings();
+        let fog_size = fog.map(|f| {
+            let d = f.divisor as i32;
+            ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
+        });
+        let fx = w
+            .post_processing
+            .and_then(crate::world::PostProcessing3D::active);
+        let finish = fx.is_some() || fog.is_some();
+        let fx = fx.unwrap_or_default();
+        let ssr = gpu::ssr::active(w, &draws);
+        let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
+            let matrix = gpu::mirror_projection(vp, plane.y);
+            let (objects, mask) = gpu::ssr::subjects(w, plane, vp, matrix);
+            let dims = ISize::new(
+                (size.width / plane.divisor).max(1),
+                (size.height / plane.divisor).max(1),
+            );
+            (!objects.is_empty() || !mask.is_empty())
+                .then_some((plane.y, matrix, objects, mask, dims))
+        });
+
+        self.objects
+            .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
+        let overlay = ssr.is_some() || self.objects.enabled();
+        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        let d = c.device();
+        if let Some(p) = &selected {
+            alloc(c.target(&mut self.selected, p.4, 1))?;
+        } else {
+            self.selected = None;
+        }
+        if fog.is_some() && self.noise.is_none() {
+            self.noise = Some(alloc(upload_rgba(
+                d,
+                None,
+                &gpu::volume_pass::noise_bytes(),
+                128,
+                128,
             ))?);
-        } else if !post {
-            self.post = None;
+        }
+        let mut target = |pass, dim: ISize, format| -> Result<()> {
+            if self.post.get(&pass).is_none_or(|t| {
+                t.width() != dim.width as usize || t.height() != dim.height as usize
+            }) {
+                self.post
+                    .insert(pass, alloc(render_texture(d, format, dim, 1, true))?);
+            }
+            Ok(())
+        };
+        use self::Pass::*;
+        if need_depth {
+            target(CameraDepth, size, MTLPixelFormat::R32Float)?;
+            if self.camera_depth.as_ref().is_none_or(|t| {
+                t.width() != size.width as usize || t.height() != size.height as usize
+            }) {
+                self.camera_depth = Some(alloc(render_texture(
+                    d,
+                    MTLPixelFormat::Depth32Float,
+                    size,
+                    1,
+                    false,
+                ))?);
+            }
+        }
+        let mut passes = vec![Shadow];
+        let cmd = alloc(c.queue.commandBuffer())?;
+        let capture = w
+            .reflection_probe
+            .as_ref()
+            .filter(|_| !self.selection.objects.is_empty());
+        if let Some(p) = capture {
+            let n = p.size as usize;
+            if self.probe.as_ref().is_none_or(|cap| {
+                cap.cube.width() != n
+                    || !Rc::ptr_eq(&cap.identity, &p.identity)
+                    || cap.center.distance_squared(p.center) > (p.radius * 0.5).powi(2)
+            }) {
+                let desc = unsafe {
+                    MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(
+                        MTLPixelFormat::RGBA8Unorm,
+                        n,
+                        true,
+                    )
+                };
+                desc.setStorageMode(MTLStorageMode::Private);
+                desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+                let cube = alloc(d.newTextureWithDescriptor(&desc))?;
+                // Uncaptured faces must be transparent until their budget comes due.
+                for i in p.budget..6 {
+                    let desc = MTLRenderPassDescriptor::renderPassDescriptor();
+                    let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+                    color.setTexture(Some(&cube));
+                    color.setSlice(i as usize);
+                    color.setLoadAction(MTLLoadAction::Clear);
+                    color.setClearColor(MTLClearColor {
+                        red: 0.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha: 0.,
+                    });
+                    color.setStoreAction(MTLStoreAction::Store);
+                    alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?.endEncoding();
+                }
+                self.probe = Some(Probe {
+                    cube,
+                    depth: alloc(render_texture(
+                        d,
+                        MTLPixelFormat::Depth32Float,
+                        ISize::new(p.size, p.size),
+                        1,
+                        false,
+                    ))?,
+                    identity: p.identity.clone(),
+                    center: p.center,
+                    next: 0,
+                });
+            }
+            let first = self.probe.as_ref().unwrap().next;
+            passes.extend((0..p.budget).map(|i| Face((first + i) % 6)));
+        } else {
+            self.probe = None;
+        }
+        if plane.is_some() {
+            passes.push(Mirror);
+        }
+        if selected.is_some() {
+            passes.push(Selected);
+        }
+        passes.push(Main);
+        if need_depth {
+            passes.push(CameraDepth);
+        }
+        let mut add = |id, dim| -> Result<()> {
+            target(id, dim, MTLPixelFormat::RGBA8Unorm)?;
+            passes.push(id);
+            Ok(())
+        };
+        if selected.is_some() {
+            add(Mask, size)?;
+        }
+        if overlay {
+            add(Overlay, size)?;
+        }
+        if post {
+            add(Motion, size)?;
+        }
+        if let Some(dim) = fog_size {
+            add(Fog, dim)?;
+        }
+        if fx.bloom > 0. {
+            add(
+                Bloom,
+                ISize::new((size.width + 3) / 4, (size.height + 3) / 4),
+            )?;
+        }
+        if finish {
+            add(Finish, size)?;
         }
         let scene = self.targets[0].as_ref().unwrap();
         let mirror = self.targets[1].as_ref();
         let shadow = self.shadow.as_ref().unwrap();
-        let cmd = alloc(c.queue.commandBuffer())?;
-        for pass in [Pass::Shadow, Pass::Mirror, Pass::Main, Pass::Post] {
-            let is_shadow = pass == Pass::Shadow;
-            let reflected = pass == Pass::Mirror;
-            let fullscreen = pass == Pass::Post;
-            if (is_shadow && light.is_none())
-                || (reflected && mirror.is_none())
-                || (fullscreen && !post)
-            {
+        let input = if overlay {
+            &self.post[&Overlay]
+        } else {
+            &scene.color
+        };
+        let output = if post { &self.post[&Motion] } else { input };
+        for pass in passes {
+            let camera = if let Face(i) = pass {
+                Some(capture.unwrap().camera(i))
+            } else {
+                None
+            };
+            let camera_depth = pass == CameraDepth;
+            let is_shadow = pass == Shadow || camera_depth;
+            let reflected = matches!(pass, Mirror | Selected);
+            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask);
+            if pass == Shadow && light.is_none() {
                 continue;
             }
             let desc = MTLRenderPassDescriptor::renderPassDescriptor();
@@ -414,13 +636,13 @@ impl Renderer {
             if !fullscreen {
                 depth.setLoadAction(MTLLoadAction::Clear);
                 depth.setClearDepth(1.);
-                depth.setStoreAction(if is_shadow {
+                depth.setStoreAction(if pass == Shadow {
                     MTLStoreAction::Store
                 } else {
                     MTLStoreAction::DontCare
                 });
             }
-            if is_shadow {
+            if pass == Shadow {
                 depth.setTexture(Some(shadow));
             } else {
                 let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
@@ -432,10 +654,34 @@ impl Renderer {
                 });
                 color.setLoadAction(MTLLoadAction::Clear);
                 color.setStoreAction(MTLStoreAction::Store);
-                if fullscreen {
-                    color.setTexture(self.post.as_deref());
+                if fullscreen || camera_depth {
+                    color.setTexture(Some(&self.post[&pass]));
+                    if camera_depth {
+                        depth.setTexture(self.camera_depth.as_deref());
+                        color.setClearColor(MTLClearColor {
+                            red: 1.,
+                            green: 1.,
+                            blue: 1.,
+                            alpha: 1.,
+                        });
+                    }
+                } else if let Face(i) = pass {
+                    let cap = self.probe.as_ref().unwrap();
+                    color.setTexture(Some(&cap.cube));
+                    color.setSlice(i as usize);
+                    color.setClearColor(MTLClearColor {
+                        red: 0.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha: 0.,
+                    });
+                    depth.setTexture(Some(&cap.depth));
                 } else {
-                    let t = if reflected { mirror.unwrap() } else { scene };
+                    let t = match pass {
+                        Selected => self.selected.as_ref().unwrap(),
+                        Mirror => mirror.unwrap(),
+                        _ => scene,
+                    };
                     if let Some((ms, dep)) = &t.msaa {
                         samples = ms.sampleCount();
                         color.setTexture(Some(ms));
@@ -455,13 +701,31 @@ impl Renderer {
                 MTLWinding::Clockwise
             });
             let mut last_binding = None;
+            let mut count = 0;
             let mut encode = |key: Key,
                               values: &[(&str, Uniform)],
                               batch: Option<&gpu::Batch>,
                               stats: &mut Stats|
              -> Result<()> {
                 let m = batch.map(|b| &w.materials[b.mat.0]);
-                let mode = if fullscreen {
+                let key = if camera_depth { depth_key(key) } else { key };
+                let receive = pass == Main
+                    && capture.is_some()
+                    && m.is_some_and(|m| {
+                        m.probe_strength > 0.
+                            && m.shading == crate::world::Shading::MetallicRoughness
+                    });
+                let mode = if camera_depth {
+                    Mode::CameraDepth
+                } else if pass == Mask && m.is_some() {
+                    Mode::Mask
+                } else if pass == Overlay && m.is_some() {
+                    if ProgramId::from(key) == gpu::ssr::KEY.into() {
+                        Mode::Ssr
+                    } else {
+                        Mode::Object
+                    }
+                } else if fullscreen {
                     Mode::Post
                 } else if is_shadow {
                     Mode::Shadow
@@ -470,17 +734,41 @@ impl Renderer {
                 } else {
                     Mode::from(m.unwrap().blend)
                 };
-                let shader = match self.shaders.entry(key.into()) {
+                let shader = match self.shaders.entry((key.into(), receive)) {
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Shader::new(c.device(), key)?)
+                        e.insert(Shader::new(c.device(), key, receive)?)
                     }
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 };
                 enc.setRenderPipelineState(shader.pipeline(c.device(), mode, samples)?);
                 // Mesh and distance fade changes leave per-material uniforms intact.
                 let binding = (ProgramId::from(key), batch.map(|b| b.mat.0));
-                if last_binding != Some(binding) {
+                if fullscreen || last_binding != Some(binding) {
                     last_binding = Some(binding);
+                    let mut extra;
+                    let values = if receive {
+                        let p = capture.unwrap();
+                        extra = values.to_vec();
+                        extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
+                        extra.push((
+                            "probeParams",
+                            Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
+                        ));
+                        &extra[..]
+                    } else if let Some(cam) = camera {
+                        extra = values.to_vec();
+                        extra.push(("eye", Uniform::Vec3(cam.eye)));
+                        extra.push((
+                            "cameraRight",
+                            Uniform::Vec3((cam.target - cam.eye).cross(cam.up).normalize()),
+                        ));
+                        extra.push(("cameraUp", Uniform::Vec3(cam.up)));
+                        extra.push(("hasPlanar", Uniform::Int(0)));
+                        extra.push(("scenery", Uniform::Int(0)));
+                        &extra[..]
+                    } else {
+                        values
+                    };
                     shader.uniforms(c.device(), &enc, values)?;
                     for t in &shader.code.textures {
                         let (tex, sampler) = match t.name.as_str() {
@@ -489,7 +777,35 @@ impl Renderer {
                             "planarMap" if !reflected => {
                                 (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
                             }
+                            "dynamicCube" => (&self.probe.as_ref().unwrap().cube, &self.clamp),
+                            "sourceImage" if pass == Motion => (input, &self.clamp),
                             "sourceImage" if fullscreen => (&scene.color, &self.clamp),
+                            "sceneColor" if pass == Overlay => (
+                                if selected.is_some() {
+                                    &self.post[&Mask]
+                                } else {
+                                    &scene.color
+                                },
+                                &self.clamp,
+                            ),
+                            "selectedMirror" if pass == Overlay => (
+                                self.selected.as_ref().map_or(&c.blank, |t| &t.color),
+                                &self.clamp,
+                            ),
+                            "sceneDepth" | "opaqueDepth" | "imageDepth" if fullscreen => (
+                                self.post.get(&CameraDepth).unwrap_or(&c.blank),
+                                &self.nearest,
+                            ),
+                            "noiseField" if pass == Fog => {
+                                (self.noise.as_ref().unwrap(), &c.sampler)
+                            }
+                            "imageColor" if fullscreen => (output, &self.clamp),
+                            "volumeMap" if fog.is_some() && matches!(pass, Bloom | Finish) => {
+                                (&self.post[&Fog], &self.clamp)
+                            }
+                            "imageBloom" if pass == Finish && fx.bloom > 0. => {
+                                (&self.post[&Bloom], &self.clamp)
+                            }
                             name => match m.and_then(|mat| mat.textures.get(name)) {
                                 Some(id) => (
                                     &self.maps[id.0],
@@ -526,13 +842,16 @@ impl Renderer {
                 }
                 let write = is_shadow || (b.opacity == 255 && mat.depth_write);
                 let test = is_shadow || mat.depth_test;
-                enc.setDepthStencilState(Some(&self.depth[2 * test as usize + write as usize]));
+                if !fullscreen {
+                    enc.setDepthStencilState(Some(&self.depth[2 * test as usize + write as usize]));
+                }
+                count += 1;
                 enc.setCullMode(if mat.double_sided {
                     MTLCullMode::None
                 } else {
                     MTLCullMode::Back
                 });
-                let (slope, bias) = if is_shadow {
+                let (slope, bias) = if is_shadow || fullscreen {
                     (0., 0.)
                 } else {
                     mat.polygon_offset.unwrap_or_default()
@@ -554,46 +873,272 @@ impl Renderer {
                 }
                 Ok(())
             };
-            let result = if fullscreen {
-                let mut uniforms = Vec::new();
-                gpu::motion(w, self.previous, vp, aspect, |k, v| {
-                    uniforms.push((k.to_owned(), v.clone()))
-                });
-                let refs: Vec<_> = uniforms
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                encode(gpu::MOTION, &refs, None, s)
-            } else {
-                let mut reflected_objects;
-                let (draws, matrix) = if is_shadow {
-                    (&casters, light.unwrap())
-                } else if reflected {
-                    let m = gpu::mirror_projection(vp, w.mirror_y.unwrap());
-                    reflected_objects = gpu::collect(w, m, None, &mut Stats::default()).0;
-                    reflected_objects.retain(|o| {
-                        let m = &w.materials[o.mat.0];
-                        m.reflected && m.blend == Blend::Opaque
+            let result = (|| -> Result<()> {
+                let mut stats = Stats::default();
+                let mut emit = |key: Key,
+                                values: &[(&str, Uniform)],
+                                mat: Option<usize>,
+                                mesh: usize,
+                                opacity: u8,
+                                instances: &[[f32; 24]]| {
+                    let batch = mat.map(|i| gpu::Batch {
+                        key,
+                        values,
+                        mesh: crate::world::MeshId(mesh),
+                        mat: crate::world::MaterialId(i),
+                        opacity,
+                        instances,
                     });
-                    (&reflected_objects, m)
-                } else {
-                    (&objects, vp)
+                    encode(key, values, batch.as_ref(), &mut stats)
                 };
-                gpu::batches(
-                    w,
-                    draws,
-                    matrix,
-                    light.unwrap_or_default(),
-                    is_shadow,
-                    reflected,
-                    s,
-                    |b, s| encode(b.key, b.values, Some(&b), s),
-                )
-            };
+                if pass == Mask {
+                    // Mark selected foreground pixels in scratch alpha only.
+                    emit(
+                        gpu::MOTION,
+                        &[("params", Uniform::Vec4(Vec4::W * 2.))],
+                        None,
+                        0,
+                        255,
+                        &[],
+                    )?;
+                    let mut instances = Vec::new();
+                    for group in selected
+                        .as_ref()
+                        .unwrap()
+                        .3
+                        .chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat)
+                    {
+                        instances.clear();
+                        instances.extend(group.iter().map(|d| d.instance));
+                        emit(
+                            gpu::ssr::DEPTH_MASK,
+                            &[("vp", Uniform::Matrix(vp))],
+                            Some(group[0].mat.0),
+                            group[0].mesh.0,
+                            255,
+                            &instances,
+                        )?;
+                        s.planar_batches += 1;
+                    }
+                    s.batches += 1;
+                } else if pass == Overlay {
+                    // Copy resolved main color including motion depth in alpha. All
+                    // receiver draws sample the original, never this attachment.
+                    emit(
+                        gpu::MOTION,
+                        &[("params", Uniform::Vec4(Vec4::W))],
+                        None,
+                        0,
+                        255,
+                        &[],
+                    )?;
+                    s.batches += 1;
+                    if let Some(opts) = ssr {
+                        let mut instances = Vec::new();
+                        for group in draws.chunk_by(|a, b| a.mat == b.mat && a.mesh == b.mesh) {
+                            let first = &group[0];
+                            let m = &w.materials[first.mat.0];
+                            if !gpu::ssr::receiver(m) {
+                                continue;
+                            }
+                            instances.clear();
+                            instances.extend(
+                                group
+                                    .iter()
+                                    .filter(|d| d.opacity == 255)
+                                    .map(|d| d.instance),
+                            );
+                            if instances.is_empty() {
+                                continue;
+                            }
+                            let bump = gpu::ssr::surface_normal(m).map_or(Vec3::ZERO, |(_, v)| v);
+                            let wet = if m.textures.contains_key("wearMap") {
+                                m.wetness
+                            } else {
+                                Vec4::ZERO
+                            };
+                            let args = [
+                                ("vp", Uniform::Matrix(vp)),
+                                ("eye", Uniform::Vec3(w.camera.eye)),
+                                ("matchDepth", Uniform::Int(1)),
+                                ("instanceUV", Uniform::Int(m.instance_uv as i32)),
+                                (
+                                    "useSelected",
+                                    Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
+                                ),
+                                ("steps", Uniform::Int(opts.steps as i32)),
+                                (
+                                    "trace",
+                                    Uniform::Vec4(Vec4::new(
+                                        w.camera.near,
+                                        w.camera.far,
+                                        opts.distance,
+                                        opts.thickness,
+                                    )),
+                                ),
+                                ("strength", Uniform::Float(m.screen_reflection.min(1.))),
+                                ("roughness", Uniform::Float(m.roughness.clamp(0., 1.))),
+                                ("bumpParams", Uniform::Vec3(bump)),
+                                ("wetParams", Uniform::Vec4(wet)),
+                                (
+                                    "wearRepeat",
+                                    m.uniforms
+                                        .get("wearRepeat")
+                                        .cloned()
+                                        .unwrap_or(Uniform::Vec2([0.; 2])),
+                                ),
+                            ];
+                            emit(
+                                gpu::ssr::KEY,
+                                &args,
+                                Some(first.mat.0),
+                                first.mesh.0,
+                                255,
+                                &instances,
+                            )?;
+                            s.ssr_batches += 1;
+                        }
+                    }
+                    for (draw, prior, exposure) in self.objects.projected() {
+                        let args = [
+                            ("vp", Uniform::Matrix(vp)),
+                            ("prior", Uniform::Matrix(prior)),
+                            ("matchDepth", Uniform::Int(1)),
+                            ("exposure", Uniform::Float(exposure)),
+                            (
+                                "pixel",
+                                Uniform::Vec2([1. / size.width as f32, 1. / size.height as f32]),
+                            ),
+                        ];
+                        emit(
+                            gpu::object_motion::KEY,
+                            &args,
+                            Some(draw.mat.0),
+                            draw.mesh.0,
+                            255,
+                            &[draw.instance],
+                        )?;
+                        s.batches += 1;
+                    }
+                } else if pass == Fog {
+                    let mut args = vec![];
+                    gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
+                    emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                    s.batches += 1;
+                } else if pass == Bloom || pass == Finish {
+                    let mut args = vec![];
+                    gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
+                    args.push(("stage", Uniform::Int((pass == Bloom) as i32)));
+                    args.push((
+                        "volumeSize",
+                        Uniform::Vec2(
+                            fog_size.map_or([0., 0.], |d| [d.width as f32, d.height as f32]),
+                        ),
+                    ));
+                    emit(gpu::finish::FINISH, &args, None, 0, 255, &[])?;
+                    s.batches += 1;
+                } else if fullscreen {
+                    let mut values = vec![];
+                    gpu::motion(w, self.previous, vp, aspect, |name, v| {
+                        values.push((name.to_owned(), v.clone()))
+                    });
+                    let values: Vec<_> = values
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.clone()))
+                        .collect();
+                    emit(gpu::MOTION, &values, None, 0, 255, &[])?;
+                } else {
+                    let mut objects;
+                    let (list, matrix) = if camera_depth {
+                        (&draws, vp)
+                    } else if is_shadow {
+                        (&casters, light.unwrap_or_default())
+                    } else if let Some(cam) = camera {
+                        let matrix = cam.view_projection(1.);
+                        let frustum = crate::world::planes(matrix);
+                        objects = self
+                            .selection
+                            .objects
+                            .iter()
+                            .filter(|(_, center, r)| crate::world::inside(&frustum, *center, *r))
+                            .map(|(d, _, _)| *d)
+                            .collect::<Vec<_>>();
+                        (&objects, matrix)
+                    } else if pass == Selected {
+                        let p = selected.as_ref().unwrap();
+                        (&p.2, p.1)
+                    } else if reflected {
+                        let matrix = gpu::mirror_projection(vp, plane.unwrap());
+                        objects = gpu::collect(w, matrix, None, &mut Stats::default()).0;
+                        objects.retain(|o| {
+                            let m = &w.materials[o.mat.0];
+                            m.reflected && m.blend == Blend::Opaque
+                        });
+                        (&objects, matrix)
+                    } else {
+                        (&draws, vp)
+                    };
+
+                    let mut extra = Stats::default();
+                    let special = camera_depth || pass == Selected || camera.is_some();
+                    gpu::batches_at(
+                        w,
+                        list,
+                        matrix,
+                        light.unwrap_or_default(),
+                        is_shadow,
+                        match pass {
+                            Selected => selected.as_ref().map(|p| p.0),
+                            Mirror => plane,
+                            _ => None,
+                        },
+                        if special { &mut extra } else { s },
+                        |b, _| {
+                            if camera_depth
+                                && (!w.materials[b.mat.0].depth_write || b.opacity < 255)
+                            {
+                                return Ok(());
+                            }
+                            emit(
+                                b.key,
+                                b.values,
+                                Some(b.mat.0),
+                                b.mesh.0,
+                                b.opacity,
+                                b.instances,
+                            )
+                        },
+                    )?;
+                }
+                s.uploads += stats.uploads;
+                Ok(())
+            })();
             enc.endEncoding();
             result?;
+            if camera.is_some() {
+                s.probe_faces += 1;
+                s.probe_batches += count;
+            }
+            if pass == Selected {
+                s.planar_batches += count;
+            }
+            if camera_depth {
+                s.batches += count;
+            }
+            if let Face(i) = pass {
+                let cap = self.probe.as_ref().unwrap();
+                if (i + 1) % 6 == (cap.next + capture.unwrap().budget) % 6 {
+                    let blit = alloc(cmd.blitCommandEncoder())?;
+                    blit.generateMipmapsForTexture(&cap.cube);
+                    blit.endEncoding();
+                }
+            }
         }
-        let output = self.post.as_ref().unwrap_or(&scene.color);
+        if let (Some(cap), Some(p)) = (&mut self.probe, capture) {
+            cap.next = (cap.next + p.budget) % 6;
+            cap.center = p.center;
+        }
+        let output = if finish { &self.post[&Finish] } else { output };
         if let Some(path) = w.capture.take() {
             // Only explicit diagnostics wait for a GPU readback.
             let stride = output.width() * 4;
@@ -638,14 +1183,6 @@ impl Renderer {
         Ok(output.clone())
     }
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Pass {
-    Shadow,
-    Mirror,
-    Main,
-    Post,
-}
-
 pub(crate) fn draw(
     w: &World3D,
     gpu: &mut Gpu,
@@ -690,6 +1227,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combined_effects_use_warmed_pipelines() {
+        use crate::world::{
+            Camera3D, Material3D, PlanarReflection, PostProcessing3D, ReflectionProbe, Shading,
+        };
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe {
+            Context::from_handles(
+                Retained::as_ptr(&device).cast(),
+                Retained::as_ptr(&queue).cast(),
+                0,
+            )
+        }
+        .unwrap();
+        let mut renderer = Renderer::new(&c).unwrap();
+        let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        world.camera.eye = Vec3::new(0., 2., 5.);
+        world.camera.target = Vec3::ZERO;
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mut mat = Material3D::default();
+        mat.shading = Shading::MetallicRoughness;
+        mat.set_probe_strength(1.);
+        mat.screen_reflection = 0.5;
+        mat.planar_receiver = true;
+        let material = world.material(mat);
+        let actor = world.material(Material3D::default());
+        let subject = world.add(None, mesh, actor, Mat4::IDENTITY);
+        world.add(
+            None,
+            mesh,
+            material,
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(8., 0.1, 8.),
+                glam::Quat::IDENTITY,
+                Vec3::NEG_Y,
+            ),
+        );
+        world.set_object_motion(subject, true);
+        world.shutter = 0.016;
+        let mut plane = PlanarReflection::new(-1., 2).unwrap();
+        plane.include(subject);
+        world.set_planar_reflection(Some(plane));
+        world.screen_reflections = Some(Default::default());
+        let mut probe = ReflectionProbe::new(Vec3::X * 2., 10., 32, 2).unwrap();
+        probe.include(subject);
+        world.set_reflection_probe(Some(probe));
+        world.volumetric_fog = Some(Default::default());
+        world.post_processing = Some(PostProcessing3D {
+            bloom: 0.4,
+            blur_pixels: 1.,
+            ..Default::default()
+        });
+        world.msaa = true;
+        assert!(renderer.warm(&c, &world).unwrap().complete);
+        let pipelines = |r: &Renderer| r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
+        let warmed = pipelines(&renderer);
+        for i in 0..3 {
+            world.time = i as f32 / 60.;
+            world.node(subject).local = Mat4::from_translation(Vec3::X * (i as f32 * 0.3));
+            let mut stats = Stats::default();
+            renderer
+                .frame(&c, &world, ISize::new(160, 120), 4. / 3., &mut stats)
+                .unwrap();
+            assert_eq!(stats.probe_faces, 2);
+            assert!(stats.planar_batches > 0 && stats.ssr_batches > 0);
+            assert_eq!(pipelines(&renderer), warmed);
+        }
+        let fence = queue.commandBuffer().unwrap();
+        fence.commit();
+        fence.waitUntilCompleted();
+        assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
+    }
+
+    #[test]
     fn world_pipelines_compile_on_metal() {
         let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             eprintln!("Skipping pipeline test on host without Metal");
@@ -702,15 +1316,29 @@ mod tests {
             include_str!("../../world/standard.frag")
         );
         let depth = include_str!("../../world/shadow.frag");
-        let mut main = Shader::new(&device, (vertex, fragment)).unwrap();
+        let mut main = Shader::new(&device, (vertex, fragment), false).unwrap();
         for mode in [Mode::Opaque, Mode::Alpha, Mode::Additive, Mode::Fade] {
             main.pipeline(&device, mode, 1).unwrap();
         }
-        Shader::new(&device, (vertex, depth))
+        Shader::new(&device, (vertex, depth), false)
             .unwrap()
             .pipeline(&device, Mode::Shadow, 1)
             .unwrap();
-        Shader::new(&device, gpu::MOTION)
+        for (key, mode, receive) in [
+            (gpu::ssr::KEY, Mode::Ssr, false),
+            (gpu::ssr::DEPTH_MASK, Mode::Mask, false),
+            (gpu::object_motion::KEY, Mode::Object, false),
+            (gpu::volume_pass::RAY, Mode::Post, false),
+            (gpu::finish::FINISH, Mode::Post, false),
+            (depth_key((vertex, depth)), Mode::CameraDepth, false),
+            ((vertex, fragment), Mode::Opaque, true),
+        ] {
+            Shader::new(&device, key, receive)
+                .unwrap()
+                .pipeline(&device, mode, 1)
+                .unwrap();
+        }
+        Shader::new(&device, gpu::MOTION, false)
             .unwrap()
             .pipeline(&device, Mode::Post, 1)
             .unwrap();
@@ -775,38 +1403,74 @@ impl Renderer {
         } else {
             1
         };
-        let mut build = |key: Key, mode: Mode, samples: usize| -> Result<()> {
-            let id = ProgramId::from(key);
+        let mut build = |key: Key, mode: Mode, samples: usize, receive: bool| -> Result<()> {
+            let id = (ProgramId::from(key), receive);
             programs.insert(id);
             let shader = match self.shaders.entry(id) {
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(Shader::new(c.device(), key)?)
+                    e.insert(Shader::new(c.device(), key, receive)?)
                 }
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             };
             shader.pipeline(c.device(), mode, samples)?;
             Ok(())
         };
+        let ssr = w.screen_reflections.is_some();
+        let moving = gpu::object_motion::History::requested(w);
+        let fog = w.volume_settings().is_some();
+        let fx = w
+            .post_processing
+            .and_then(crate::world::PostProcessing3D::active);
+        let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.);
+        let secondary = w.mirror_y.is_some() || ssr || w.reflection_probe.is_some();
+        let receives = |m: &crate::world::Material3D| {
+            w.reflection_probe.is_some()
+                && m.probe_strength > 0.
+                && m.shading == crate::world::Shading::MetallicRoughness
+        };
         for (mat, casts_shadow) in gpu::material_uses(w) {
             let key = gpu::material_key(w, mat, false);
-            build(key, mat.blend.into(), samples)?;
-            if w.mirror_y.is_some() && samples > 1 {
-                build(key, mat.blend.into(), 1)?;
+            build(key, mat.blend.into(), samples, false)?;
+            if receives(mat) {
+                build(key, mat.blend.into(), samples, true)?;
             }
+            if secondary && samples > 1 {
+                build(key, mat.blend.into(), 1, false)?;
+            }
+            let shadow = gpu::material_key(w, mat, true);
             if casts_shadow {
-                build(gpu::material_key(w, mat, true), Mode::Shadow, 1)?;
+                build(shadow, Mode::Shadow, 1, false)?;
+            }
+            if depth && mat.depth_write {
+                build(depth_key(shadow), Mode::CameraDepth, 1, false)?;
             }
         }
-        // Match Vulkan: only opaque materials used by distance-faded LODs need this state.
         for id in gpu::fade_materials(w) {
-            let key = gpu::material_key(w, &w.materials[id.0], false);
-            build(key, Mode::Fade, samples)?;
-            if w.mirror_y.is_some() && samples > 1 {
-                build(key, Mode::Fade, 1)?;
+            let mat = &w.materials[id.0];
+            let key = gpu::material_key(w, mat, false);
+            build(key, Mode::Fade, samples, false)?;
+            if receives(mat) {
+                build(key, Mode::Fade, samples, true)?;
+            }
+            if secondary && samples > 1 {
+                build(key, Mode::Fade, 1, false)?;
             }
         }
-        if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
-            build(gpu::MOTION, Mode::Post, 1)?;
+        if ssr {
+            build(gpu::ssr::KEY, Mode::Ssr, 1, false)?;
+            build(gpu::ssr::DEPTH_MASK, Mode::Mask, 1, false)?;
+        }
+        if moving {
+            build(gpu::object_motion::KEY, Mode::Object, 1, false)?;
+        }
+        if fog {
+            build(gpu::volume_pass::RAY, Mode::Post, 1, false)?;
+        }
+        if fx.is_some() || fog {
+            build(gpu::finish::FINISH, Mode::Post, 1, false)?;
+        }
+        if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
+            build(gpu::MOTION, Mode::Post, 1, false)?;
         }
         let total = programs.len();
         Ok(crate::world::ShaderWarmup {

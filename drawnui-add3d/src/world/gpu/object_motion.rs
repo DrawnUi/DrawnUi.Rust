@@ -122,11 +122,11 @@ impl History {
             }
         }
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android",target_vendor="apple"))]
     pub(crate) fn requested(w: &World3D) -> bool {
         !w.motion_roots.is_empty() && w.shutter > 0. && w.camera.ortho_height.is_none()
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android",target_vendor="apple"))]
     pub(crate) fn projected(&self) -> impl Iterator<Item = (&Draw, Mat4, f32)> {
         self.active.iter().map(|(id, draw)| (draw, self.reprojection[id], self.exposure))
     }
@@ -135,6 +135,7 @@ impl History {
     }
 }
 
+#[cfg(not(target_vendor = "apple"))]
 impl Resources {
     pub(super) unsafe fn blur_objects(
         &mut self,

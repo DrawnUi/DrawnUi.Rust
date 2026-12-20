@@ -1,8 +1,11 @@
-//! Apple Metal, Windows OpenGL, Android Vulkan and Blazor WebGL2 ABI. Caller owns current context and render thread.
-//! No pointer survives a call. Host borrows resolved RGBA8 until next render/dispose.
+//! Apple Metal, Android Vulkan, Windows OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
+//! Managed data is copied. Metal retains its device and queue. The host borrows the
+//! resolved RGBA8 texture until the next render or disposal.
 use super::*;
-#[cfg(not(target_os = "android"))]
-use std::ffi::{c_void};
+#[cfg(target_vendor="apple")]
+use std::ffi::c_void;
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
+use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // android-activity references this Rust entry even in a library. Only provide it
@@ -11,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[unsafe(no_mangle)]
 fn android_main(_: drawnui::AndroidApp) {}
 
-#[cfg(not(any(target_vendor="apple",target_os="android")))]
-use std::ffi::{CString, c_char};
 #[cfg(windows)]
 #[link(name = "opengl32")]
 unsafe extern "system" {
@@ -27,12 +28,12 @@ unsafe extern "system" {
 
 struct Host {
     w: World3D,
-    #[cfg(not(any(target_os="android",target_vendor="apple")))]
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
     r: Renderer,
-    #[cfg(target_os="android")]
-    r: crate::render::vulkan::world::External,
     #[cfg(target_vendor = "apple")]
     r: crate::render::metal::world::MetalHost,
+    #[cfg(target_os="android")]
+    r: crate::render::vulkan::world::External,
     nodes: Vec<NodeId>,
     glows: Vec<NodeId>,
     particles: Vec<NodeId>,
@@ -88,8 +89,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
     .unwrap_or(0)
 }
 
-#[cfg(not(target_vendor = "apple"))]
-#[cfg(not(target_os="android"))]
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_create_v1() -> u64 {
     create(false)
@@ -146,8 +146,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
     }).unwrap_or(0)
 }
 
-#[cfg(not(target_os="android"))]
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor="apple",target_os="android")))]
 fn create(_angle:bool) -> u64 {
     std::panic::catch_unwind(|| {
         #[cfg(windows)]
@@ -228,10 +227,9 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
     access(id,|h|{
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
-        // Bit 2 opts out so existing callers keep default multisampling.
+        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         #[cfg(target_vendor="apple")]
         { h.w.msaa = flags & 4 == 0; }
-        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         match h.r.poll_queue(&h.w){
             Ok(s)=>{
                 unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
@@ -392,7 +390,7 @@ pub extern "C" fn dui_world_visible_v1(id: u64, index: u32, enabled: u32) -> u32
 
 // Caller pins matrices and camera args until return. Vulkan also supplies writable
 // storage for four u64 values (image, memory, allocation bytes and usage flags).
-#[cfg(not(target_vendor="apple"))]
+#[cfg(not(target_vendor = "apple"))]
 #[cfg_attr(not(target_os="android"), unsafe(no_mangle))]
 #[cfg_attr(target_os="android", unsafe(export_name = "dui_world_frame_vulkan_v1"))]
 pub unsafe extern "C" fn dui_world_frame_v1(
@@ -400,19 +398,12 @@ pub unsafe extern "C" fn dui_world_frame_v1(
     #[cfg(target_os="android")] mode:u32,
     #[cfg(target_os="android")] out:*mut [u64;4],
 ) -> u32 {
-    #[cfg(target_os="android")]
-    unsafe { frame(id, width, height, transforms, count, args, mode, out) }
-    #[cfg(not(target_os="android"))]
-    unsafe { frame(id, width, height, transforms, count, args) }
+    unsafe { frame(id, width, height, transforms, count, args,
+        #[cfg(target_os="android")] mode, #[cfg(target_os="android")] out) }
 }
 
 unsafe fn frame(
-    id: u64,
-    width: i32,
-    height: i32,
-    transforms: *const [f32; 16],
-    count: u32,
-    args: *const [f32; 12],
+    id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
     #[cfg(target_os="android")] mode:u32,
     #[cfg(target_os="android")] out:*mut [u64;4],
     #[cfg(target_vendor = "apple")] texture: &mut *const c_void,

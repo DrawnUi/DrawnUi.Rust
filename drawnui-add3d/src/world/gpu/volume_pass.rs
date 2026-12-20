@@ -3,6 +3,7 @@ pub(crate) static RAY: Key = (
     include_str!("../motion.vert"),
     include_str!("../volume.frag"),
 );
+#[cfg(not(target_vendor = "apple"))]
 pub(super) struct FogTarget {
     pub surface: Post,
     pub dims: (i32, i32),
@@ -23,6 +24,7 @@ pub(crate) fn noise_bytes() -> Vec<u8> {
     }
     pixels
 }
+#[cfg(not(target_vendor = "apple"))]
 impl FogTarget {
     pub(super) unsafe fn free(self, g: &Context) {
         unsafe {
@@ -33,6 +35,7 @@ impl FogTarget {
         }
     }
 }
+#[cfg(not(target_vendor = "apple"))]
 pub(super) unsafe fn draw(
     g: &Context,
     programs: &mut HashMap<ProgramId, Program>,
