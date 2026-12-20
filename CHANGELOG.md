@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- `SkiaImage::retry_loading(n)`: tries again after a failed load, waiting 1 s, 4 s, 15 s, then
+  15 s between tries. Default 1; 0 = no retry, -1 = until the source changes. Controls showing the
+  same source share one timer, and a new source ends the retries of the old one at once.
+
 ## 1.8.12 (crates.io, 2026-12-20)
 
 ### Changed

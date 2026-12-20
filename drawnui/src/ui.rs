@@ -1028,7 +1028,7 @@ impl<S: 'static> Ui<S> {
         // React OnFrameEnd: a frame inside the interval brings one more frame when it has passed.
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
-        [animators::next_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+        [animators::next_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due(), self.tree.images.next_retry()]
             .into_iter()
             .flatten()
             .filter(|t| *t > self.tree.time_ms)
@@ -1040,7 +1040,7 @@ impl<S: 'static> Ui<S> {
     pub(crate) fn busy_wake_at(&self) -> Option<f64> {
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
-        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due(), self.tree.images.next_retry()]
             .into_iter()
             .flatten()
             .filter(|t| *t > self.tree.time_ms)
@@ -2706,6 +2706,7 @@ impl<S: 'static> Ui<S> {
         }
         // Pictures that arrived go to their controls under the frame's upload budget; what they
         // mark is laid out and drawn in this frame.
+        images::run_retries(&mut self.tree);
         images::hand_over(&mut self.tree, scale);
         layout::commit(&mut self.tree);
         if self.hover_popup.is_some_and(|id| !self.tree.popups.iter().any(|p| p.id == id)) {

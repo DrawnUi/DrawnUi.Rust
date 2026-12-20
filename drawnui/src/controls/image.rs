@@ -108,6 +108,10 @@ props!(@table ImageProps, ImageBuild, ImageSet {
     /// The load starts when the control is placed for drawing, not when it is first measured:
     /// cells a list only measures load nothing.
     load_source_on_first_draw / set_load_source_on_first_draw: bool = false, NONE;
+    /// Tries after a failed load, waiting 1 s, 4 s, 15 s, then 15 s between them: 0 = none,
+    /// -1 = until the source changes. Controls showing the same source share one timer. Images
+    /// also load again when the browser is back online, whatever this says.
+    retry_loading / set_retry_loading: i32 = 1, NONE;
     rescaling_quality / set_rescaling_quality: FilterQuality = FilterQuality::High, DRAW;
     zoom_x / set_zoom_x: f32 = 1.0, DRAW;
     zoom_y / set_zoom_y: f32 = 1.0, DRAW;
@@ -469,6 +473,7 @@ impl SkiaImage {
         }
         let images = &mut cx.tree.images;
         images.release(&self.resolved, cx.id);
+        images.cancel_retry(&self.resolved, cx.id);
         self.resolved.clone_from(&self.p.source);
         (self.image, self.error) = (Option::None, false);
         if !self.resolved.is_empty()

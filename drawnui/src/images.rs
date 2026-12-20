@@ -122,11 +122,28 @@ const UPLOAD_BYTES_PER_MS: f32 = 400.0 * 1024.0;
 /// `handler(app state, cx)` of a preload that is over.
 type Done = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
 
+/// A source's retry timer after a failed load, shared by every control waiting for it.
+#[derive(Default)]
+struct Retry {
+    /// Tries made so far.
+    done: u32,
+    /// When the next try starts; `None` while it is out.
+    due_ms: Option<f64>,
+    controls: Vec<ControlId>,
+}
+
+/// The wait before try `done + 1`: 1 s, 4 s, 15 s, then 15 s.
+fn retry_delay_ms(done: u32) -> f64 {
+    [1000.0, 4000.0][..].get(done as usize).copied().unwrap_or(15000.0)
+}
+
 /// The image manager of a tree: `Tree::images`.
 pub struct Images {
     entries: HashMap<String, Entry>,
     /// Controls whose load failed: loaded again when the network is back (`reload_failed`).
     failed: Vec<ControlId>,
+    /// One timer per source whose load failed (`SkiaImage::retry_loading`), shared by its controls.
+    retries: HashMap<String, Retry>,
     /// Sources waiting for a free slot. The first `normal` ones are wanted by controls, in the
     /// order they asked; preloads follow (upstream LoadPriority Normal and Low).
     queue: VecDeque<String>,
@@ -163,6 +180,7 @@ impl Default for Images {
         Self {
             entries: HashMap::new(),
             failed: Vec::new(),
+            retries: HashMap::new(),
             queue: VecDeque::new(),
             normal: 0,
             flying: HashMap::new(),
@@ -558,6 +576,21 @@ impl Images {
     /// The control shows something else now (DrawnUI CancelLoading): a load nobody waits for
     /// leaves the queue, unless it is a preload. One the host has already is dropped there
     /// (`take_cancels`): its slot is free at once for the next source, and a late answer is ignored.
+    /// The control moved on from `source` (or went): its share of the source's retry ends; the
+    /// timer goes with its last control.
+    pub(crate) fn cancel_retry(&mut self, source: &str, control: ControlId) {
+        let Some(r) = self.retries.get_mut(source) else { return };
+        r.controls.retain(|c| *c != control);
+        if r.controls.is_empty() {
+            self.retries.remove(source);
+        }
+    }
+
+    /// When the next retry timer is due.
+    pub(crate) fn next_retry(&self) -> Option<f64> {
+        self.retries.values().filter_map(|r| r.due_ms).min_by(f64::total_cmp)
+    }
+
     pub(crate) fn release(&mut self, source: &str, control: ControlId) {
         let Some(entry) = self.entries.get_mut(source) else { return };
         let Some(loading) = &mut entry.loading else { return };
@@ -720,6 +753,7 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     let mut again: Vec<(ControlId, Want)> = Vec::new();
     let mut events = Vec::new();
     let mut failed: Vec<ControlId> = Vec::new();
+    let mut retry: Vec<(ControlId, i32)> = Vec::new();
     for (control, want) in loading.waiting {
         if tree.find::<SkiaGif>(control).is_some_and(|gif| gif.resolved == source) {
             events.extend(SkiaGif::arrived(tree, control, &source, played.clone()));
@@ -750,6 +784,7 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             None if first => {
                 (it.loading, it.error) = (false, true);
                 failed.push(control);
+                retry.push((control, it.p.retry_loading));
                 if it.on_error.is_some() {
                     events.push((control, source.clone(), false));
                 }
@@ -764,6 +799,22 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     let images = &mut tree.images;
     images.events.append(&mut events);
     images.failed.append(&mut failed);
+    match &decoded {
+        Some(_) => {
+            images.retries.remove(&source);
+        }
+        None => {
+            let now = images.now_ms;
+            let r = images.retries.entry(source.clone()).or_default();
+            let done = r.done;
+            r.controls.extend(retry.into_iter().filter(|(_, n)| *n < 0 || done < *n as u32).map(|(c, _)| c));
+            if r.controls.is_empty() {
+                images.retries.remove(&source);
+            } else if r.due_ms.is_none() {
+                r.due_ms = Some(now + retry_delay_ms(done));
+            }
+        }
+    }
 
     // Preloads waiting for this source: over when nothing else of theirs loads (a failure too,
     // as React's PreloadImages ignores failures).
@@ -946,6 +997,33 @@ pub(crate) fn reload_failed(tree: &mut Tree) {
             it.resolved.clear();
             drop(me);
             tree.invalidate(control, Dirty::MEASURE);
+        }
+    }
+}
+
+/// At the start of a frame: retry timers that are due ask for their source again, once for all the
+/// controls still showing it with an error. Controls that went or moved on are left out.
+pub(crate) fn run_retries(tree: &mut Tree) {
+    let now = tree.images.now_ms;
+    let due: Vec<String> = tree.images.retries.iter().filter(|(_, r)| r.due_ms.is_some_and(|t| t <= now)).map(|(s, _)| s.clone()).collect();
+    for source in due {
+        let Some(r) = tree.images.retries.get_mut(&source) else { continue };
+        r.due_ms = None;
+        r.done += 1;
+        let mut asked = false;
+        for control in std::mem::take(&mut r.controls) {
+            let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { continue };
+            let it = me.control_mut();
+            if it.error && it.resolved == source && it.p.source == source {
+                // `resolve` asks again for a source it has not resolved yet.
+                it.resolved.clear();
+                drop(me);
+                tree.invalidate(control, Dirty::MEASURE);
+                asked = true;
+            }
+        }
+        if !asked {
+            tree.images.retries.remove(&source);
         }
     }
 }
