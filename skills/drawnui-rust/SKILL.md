@@ -152,6 +152,12 @@ crate's folder) and your assets over http (fonts and images are fetched as bytes
 </script>
 ```
 
+**Resize flicker.** Test shrinking both axes with desktop scrollbars enabled. If scrollbars
+flash or ResizeObserver reports a loop, check whether `.drawnui-a11y-overlay` still spans
+the previous canvas size before the next resize callback. Check which host script shipped
+with the page. For older hosts, `overflow: clip` on a dedicated, non-scrolling canvas
+wrapper can prevent feedback. Keep document scrolling and accessibility nodes intact.
+
 **Version stamps on publish.** Browsers may keep `.js` files cached for hours while the page and
 the wasm are fetched fresh: new wasm with old glue / host JavaScript breaks. Give each code file an
 address that changes with its content: in the emscripten glue replace `"<app>.wasm"` (its one
@@ -610,6 +616,14 @@ negative margin on the far side: `.width_request(2000).margin((0.0, 0.0, -1000.0
 continuous strip that slides and starts over is seamless; two copies side by side meet in a visible
 line wherever their edges overlap.
 
+## One-line titles in a fixed width
+
+`SkiaLabel::auto_size(AutoSizeType::FitHorizontal)` with `max_lines(1)` and
+`line_break_mode(LineBreakMode::NoWrap)`: the font shrinks until the text fits the label's width,
+never above `font_size`, character spacing included; a shorter text gets the full size back. Use it
+for tile and button titles. Without it, a line wider than the label shows its beginning and is cut
+on the right, whatever the text alignment.
+
 ## Masonry (Pinterest-style columns)
 
 `SkiaMasonry::new()` (a `SkiaLayout` with `LayoutType::Masonry`, `split(2)`, filling the width):
@@ -810,7 +824,8 @@ frame passes without a call.
 - `SkiaImage::retry_loading(n)` (default 1): after a failed load the image tries again, waiting 1 s, 4 s,
   15 s, then 15 s between tries. 0 = no retry, -1 = until the source changes. Every control showing the
   same source shares one timer and one request. A new source (a recycled cell) ends the old one's
-  retries at once, so a late picture never lands on new data.
+  retries at once, so a late picture never lands on new data. A control waiting for its retry shows the picture as soon
+  as another control loads the same source.
 - In the browser, failed images also load again when the page is back online (the `online` event),
   whatever `retry_loading` says.
 - `has_error()` is true while the image shows nothing because of a failure; `on_error` runs once per
@@ -1447,6 +1462,21 @@ ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, no
 - Linux builds need the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
 - Tests: `Audio::null(rate, speakers)` has no device; `render(frames)` mixes everything on the spot
   and returns the samples, `recorded()` all of them.
+
+### Spatial audio for Rust games (unreleased)
+
+Check that selected `drawnui-audio` source declares feature `spatial` before enabling it.
+For moving mono sounds use `audio.spatial_generator([right, up, forward], reference_distance, fill)`.
+Fill mono samples at `audio.sample_rate()` without locking or allocating. Keep returned
+`SpatialGenerator` alive and update `set_position([x, y, z])` and `set_volume(gain)` from game loop.
+Project source minus listener onto listener's unit right, up and forward vectors. Use consistent
+units. Gain halves for each distance doubling beyond reference distance. Direction changes
+crossfade over 10 ms. Use headphones to judge elevation. For custom mixers allocate 1
+`Spatializer::new(rate, reference_distance)` per source before callback, set position per
+block and call `process(mono)` for each frame. Keep Doppler and occlusion in game logic.
+Credit Bill Gardner and Keith Martin, MIT Media Laboratory, 1994, for
+[KEMAR responses](https://sound.media.mit.edu/resources/KEMAR.html). See `drawnui-audio/README.md`
+and Coast gulls in `drawnui-add3d/examples/coast/traffic_sound.rs`.
 
 ## Add-on controls (controls in another crate)
 

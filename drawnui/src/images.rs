@@ -814,6 +814,7 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     if decoded.is_none() && !events.iter().any(|(_, _, ok)| !ok) {
         eprintln!("drawnui: image {source} did not load");
     }
+    let mut take_now = None;
     let images = &mut tree.images;
     images.events.append(&mut events);
     for control in failed {
@@ -823,7 +824,10 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     }
     match &decoded {
         Some(_) => {
-            images.retries.remove(&source);
+            // Controls waiting for their retry take the picture now (C# 77e09f4ea).
+            if let Some(r) = images.retries.remove(&source) {
+                take_now = Some((r.controls, source.clone()));
+            }
         }
         None => {
             let now = images.now_ms;
@@ -863,6 +867,11 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     // the handlers.
     if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() || !images.handover.is_empty() {
         tree.needs_frame = true;
+    }
+    if let Some((controls, loaded)) = take_now {
+        for control in controls {
+            ask_again(tree, control, &loaded);
+        }
     }
 }
 
@@ -1029,6 +1038,20 @@ pub(crate) fn reload_failed(tree: &mut Tree) {
 
 /// At the start of a frame: retry timers that are due ask for their source again, once for all the
 /// controls still showing it with an error. Controls that went or moved on are left out.
+/// A control still showing a failed `source` resolves it again (`resolve` asks again for a source
+/// it has not resolved yet). Whether it did.
+fn ask_again(tree: &mut Tree, control: ControlId, source: &str) -> bool {
+    let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { return false };
+    let it = me.control_mut();
+    if !(it.error && it.resolved == source && it.p.source == source) {
+        return false;
+    }
+    it.resolved.clear();
+    drop(me);
+    tree.invalidate(control, Dirty::MEASURE);
+    true
+}
+
 pub(crate) fn run_retries(tree: &mut Tree) {
     if !tree.images.failed.is_empty() || !tree.images.retries.is_empty() {
         let (images, nodes) = (&mut tree.images, &tree.nodes);
@@ -1042,15 +1065,7 @@ pub(crate) fn run_retries(tree: &mut Tree) {
         r.done += 1;
         let mut asked = false;
         for control in std::mem::take(&mut r.controls) {
-            let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { continue };
-            let it = me.control_mut();
-            if it.error && it.resolved == source && it.p.source == source {
-                // `resolve` asks again for a source it has not resolved yet.
-                it.resolved.clear();
-                drop(me);
-                tree.invalidate(control, Dirty::MEASURE);
-                asked = true;
-            }
+            asked |= ask_again(tree, control, &source);
         }
         if !asked {
             tree.images.retries.remove(&source);

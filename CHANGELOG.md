@@ -4,6 +4,25 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.14 (crates.io, 2026-12-20)
+
+### Added
+
+- `SkiaLabel::auto_size(AutoSizeType::FitHorizontal)`: one-line text shrinks its font to fit the
+  width, never above `font_size`, character spacing included, as in DrawnUI for .NET.
+
+### Changed
+
+- A one-line label whose text is wider than the label shows the beginning of the text, as in
+  DrawnUI for .NET.
+- An image waiting for its retry shows the picture as soon as another control loads the same
+  source.
+
+### Internal
+
+- Failed images of removed controls are forgotten in the shared draw path; retry tests and the
+  `retrybench` example (frame time of recycled image cells, Android).
+
 ## 1.8.13 (crates.io, 2026-12-20)
 
 ### Added

@@ -765,3 +765,26 @@ fn a_removed_image_asks_for_nothing_after() {
     }
     assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
 }
+
+/// A control waiting for its retry takes the picture as soon as another control loads the same
+/// source, without waiting for its own timer.
+#[test]
+fn a_retrying_control_takes_the_picture_another_control_loaded() {
+    let mut host = gallery(&["down.png", "1.png"], |image| image.retry_loading(-1));
+    assert_eq!(deliver(&mut host, |s| if s == "down.png" { None } else { numbered(s) }), ["down.png", "1.png"]);
+    host.frame_after(100.0);
+    // A recycled cell shows the same source while A's retry waits (due at 1 s).
+    set_source(&mut host, 1, "down.png");
+    host.frame();
+    assert_eq!(deliver(&mut host, numbered_down), ["down.png"]);
+    host.frame_after(16.0);
+    host.frame_after(16.0);
+    assert_eq!(shows(&mut host, 1), color(7));
+    assert_eq!(shows(&mut host, 0), color(7), "the retrying control still waits for its timer");
+    // Nothing more is asked for, and nothing is left listed.
+    for _ in 0..30 {
+        host.frame_after(500.0);
+        assert!(host.ui.tree.images.take_requests().is_empty());
+    }
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
+}
