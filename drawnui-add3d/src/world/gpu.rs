@@ -24,7 +24,6 @@ pub(crate) mod object_motion;
 pub(crate) mod volume_pass;
 #[cfg(not(target_vendor = "apple"))]
 mod warmup;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use probe_selection::Selection;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use probe_capture::Capture;
