@@ -12,6 +12,9 @@ use drawnui::skia;
 use glam::Vec4;
 use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};
 
+#[cfg(feature = "metal-bench")]
+mod bench;
+
 type Result<T> = std::result::Result<T, String>;
 type Encoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
@@ -447,8 +450,6 @@ impl Renderer {
             gpu::collect(w, vp, light, s)
         };
         let plane = w.mirror_y.filter(|h| w.camera.eye.y > *h);
-        let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
-            && w.camera.ortho_height.is_none();
         let fog = w.volume_settings();
         let fog_size = fog.map(|f| {
             let d = f.divisor as i32;
@@ -458,6 +459,13 @@ impl Renderer {
             .post_processing
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
+        // Motion also replaces packed depth in alpha with 1. Only skip the
+        // stationary-camera copy when Finish consumes RGB and writes opaque alpha.
+        // Object blur runs independently in Overlay, even with a fixed camera.
+        let camera_moved = self.previous.is_some_and(|(last, _, _)| last != vp);
+        let post = w.camera.ortho_height.is_none()
+            && (w.heat_haze.iter().any(Option::is_some)
+                || (w.shutter > 0. && (camera_moved || !finish)));
         let fx = fx.unwrap_or_default();
         let ssr = gpu::ssr::active(w, &draws);
         let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
@@ -863,12 +871,19 @@ impl Renderer {
                 let (vb, ib) = &self.meshes[b.mesh.0];
                 let data = bytes(b.instances);
                 stats.uploads += data.len();
-                let instances = alloc(buffer(c.device(), data))?;
                 // SAFETY: the vertex layout matches Vertex and the six instance
                 // vectors. Geometry::set_draw_range bounds the uint32 index span.
                 unsafe {
                     enc.setVertexBuffer_offset_atIndex(Some(vb), 0, 0);
-                    enc.setVertexBuffer_offset_atIndex(Some(&instances), 0, 1);
+                    // Metal copies up to 4 KiB of inline vertex data immediately.
+                    // Avoid creating a separate MTLBuffer for each small draw.
+                    if data.len() <= 4096 {
+                        let ptr = NonNull::new(data.as_ptr() as *mut c_void).unwrap();
+                        enc.setVertexBytes_length_atIndex(ptr, data.len(), 1);
+                    } else {
+                        let instances = alloc(buffer(c.device(), data))?;
+                        enc.setVertexBuffer_offset_atIndex(Some(&instances), 0, 1);
+                    }
                     enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle,range.len(),MTLIndexType::UInt32,ib,range.start*4,b.instances.len());
                 }
                 Ok(())
@@ -1139,6 +1154,8 @@ impl Renderer {
             cap.center = p.center;
         }
         let output = if finish { &self.post[&Finish] } else { output };
+        #[cfg(feature = "metal-bench")]
+        bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
         if let Some(path) = w.capture.take() {
             // Only explicit diagnostics wait for a GPU readback.
             let stride = output.width() * 4;
@@ -1287,12 +1304,16 @@ mod tests {
         let pipelines = |r: &Renderer| r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
         let warmed = pipelines(&renderer);
         for i in 0..3 {
+            if i == 2 {
+                world.camera.eye.x += 0.1;
+            }
             world.time = i as f32 / 60.;
             world.node(subject).local = Mat4::from_translation(Vec3::X * (i as f32 * 0.3));
             let mut stats = Stats::default();
             renderer
                 .frame(&c, &world, ISize::new(160, 120), 4. / 3., &mut stats)
                 .unwrap();
+            assert_eq!(renderer.post.contains_key(&Pass::Motion), i == 2);
             assert_eq!(stats.probe_faces, 2);
             assert!(stats.planar_batches > 0 && stats.ssr_batches > 0);
             assert_eq!(pipelines(&renderer), warmed);
