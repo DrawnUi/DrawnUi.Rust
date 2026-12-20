@@ -35,7 +35,7 @@ pub(crate) fn log_line(line: &str) {
 }
 
 mod env;
-#[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
+#[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
 pub mod world;
 mod layer;
 mod lod;
@@ -68,7 +68,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
-    #[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
     pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D};
     pub use crate::{PostChain3D, PostPass3D};
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};

@@ -1,4 +1,4 @@
-//! World coordinates and retained GPU resources for Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
+//! World coordinates and retained GPU resources for Apple Metal, Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
 pub(crate) mod gpu;
 /// Perspective screen-space reflections on GL and WebGL2. Other backends retain
@@ -632,7 +632,7 @@ pub struct World3D {
     /// Seconds of camera exposure for fully opaque perspective worlds. Zero disables motion blur.
     pub shutter: f32,
     motion_roots: std::collections::BTreeSet<NodeId>,
-    motion_epoch: u64,
+    pub(crate) motion_epoch: u64,
     pub post_processing: Option<PostProcessing3D>,
     /// Two optional plumes share motion pass in opaque perspective scenes.
     pub heat_haze: [Option<HeatHaze>; 2],
@@ -656,12 +656,12 @@ pub struct World3D {
     pub screen_reflections: Option<ScreenReflections>,
     pub(crate) reflection_probe: Option<ReflectionProbe>,
     planar_reflection: Option<PlanarReflection>,
-    capture: RefCell<Option<std::path::PathBuf>>,
+    pub(crate) capture: RefCell<Option<std::path::PathBuf>>,
     #[cfg(target_os="android")]
     pub(crate) lifetime: std::rc::Rc<()>,
     #[cfg(target_os = "android")]
     pub(crate) vulkan_pack: &'static [u8],
-    renderer: RefCell<Option<gpu::Renderer>>,
+    pub(crate) renderer: RefCell<Option<gpu::Renderer>>,
 }
 impl World3D {
     /// Supply precompiled Vulkan stages before first draw. Missing stages use Naga.

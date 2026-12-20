@@ -1312,6 +1312,7 @@ struct Model {
 /// The Metal objects of one context: the device, the queue, the program, the states and the models
 /// uploaded to it.
 struct Context {
+    world_images: Vec<(u64, Texture)>,
     epoch: u32,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     program: Program,
@@ -1451,6 +1452,9 @@ fn cpu_storage() -> MTLStorageMode {
 /// One RGBA image as a mipmapped texture; the mipmaps are made on `queue` before any later work.
 fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, w, h): &(Vec<u8>, u32, u32)) -> Option<Texture> {
     let (w, h) = ((*w).max(1) as usize, (*h).max(1) as usize);
+    upload_rgba(device, Some(queue), rgba, w, h)
+}
+fn upload_rgba(device: &Device, queue: Option<&ProtocolObject<dyn MTLCommandQueue>>, rgba: &[u8], w: usize, h: usize) -> Option<Texture> {
     if rgba.len() < w * h * 4 {
         return None;
     }
@@ -1465,6 +1469,7 @@ fn texture(device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>, (rgba, 
     // A 1 x 1 image has one level, and asking for mipmaps of a single-level texture is an error
     // Metal only reports with the validation layer on.
     if t.mipmapLevelCount() > 1
+        && let Some(queue) = queue
         && let Some(commands) = queue.commandBuffer()
         && let Some(blit) = commands.blitCommandEncoder()
     {
@@ -1500,6 +1505,11 @@ fn render_texture_in(device: &Device, format: MTLPixelFormat, size: ISize, sampl
 impl Context {
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let (device, queue) = gpu.metal_handles()?;
+        // SAFETY: Skia owns the handles for the lifetime of this call.
+        unsafe { Self::from_handles(device, queue, epoch) }
+    }
+
+    unsafe fn from_handles(device: *const c_void, queue: *const c_void, epoch: u32) -> Option<Self> {
         // SAFETY: the handles are the live `id<MTLDevice>` and `id<MTLCommandQueue>` Skia draws with;
         // retaining keeps them for this context.
         let device: Retained<Device> = unsafe { Retained::retain(device as *mut Device) }?;
@@ -1550,6 +1560,7 @@ impl Context {
         e.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let env_sampler = device.newSamplerStateWithDescriptor(&e)?;
         Some(Self {
+            world_images: Vec::new(),
             epoch,
             queue,
             program,
@@ -2411,15 +2422,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
     if size.width <= 0 || size.height <= 0 {
         return None;
     }
-    let epoch = gpu.epoch();
-    CONTEXT.with_borrow_mut(|slot| {
-        if slot.as_ref().is_some_and(|c| c.epoch != epoch) {
-            *slot = None;
-        }
-        if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
-        }
-        let context = slot.as_mut()?;
+    with_context(gpu, |context, gpu| {
         context.poll_building();
         for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
             context.image(image);
@@ -3260,4 +3263,21 @@ impl Context {
         self.envs.insert(data.id, (levels, rough));
         Some(())
     }
+}
+
+pub(crate) mod world;
+
+fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> Option<T>) -> Option<T> {
+    let epoch = gpu.epoch();
+    CONTEXT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|c| c.epoch != epoch) {
+            *slot = Context::new(gpu, epoch);
+        }
+        let context = slot.as_mut()?;
+        if !context.world_images.is_empty() {
+            let completed = gpu.completed_serial();
+            context.world_images.retain(|(serial, _)| *serial > completed);
+        }
+        draw(context, gpu)
+    })
 }

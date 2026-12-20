@@ -17,24 +17,17 @@ fn variants(w: &World3D) -> Vec<Variant> {
             all.push((k, probe))
         }
     };
-    for node in &w.nodes {
-        for (_, id) in node
-            .geometry
-            .into_iter()
-            .chain(node.distant.as_ref().map(|lod| lod.geometry))
+    for (m, casts_shadow) in material_uses(w) {
+        let key = material_key(w, m, false);
+        add(key, false);
+        if w.reflection_probe.is_some()
+            && m.probe_strength > 0.
+            && m.shading == Shading::MetallicRoughness
         {
-            let m = &w.materials[id.0];
-            let key = material_key(w, m, false);
-            add(key, false);
-            if w.reflection_probe.is_some()
-                && m.probe_strength > 0.
-                && m.shading == Shading::MetallicRoughness
-            {
-                add(key, true)
-            }
-            if w.shadow.is_some() && node.casts_shadow {
-                add(material_key(w, m, true), false)
-            }
+            add(key, true)
+        }
+        if casts_shadow {
+            add(material_key(w, m, true), false)
         }
     }
     if w.screen_reflections.is_some() {

@@ -1,6 +1,6 @@
-# World3D for Windows and web
+# World3D
 
-Use `SkiaWorld3D` for perspective scenes on Windows OpenGL 3.3 and WebGL2 via Emscripten. Existing `SkiaScene3D` still places animated models in 2D layout coordinates. Existing `SkiaModel3D` handles standalone glTF models. World3D consumes procedural or indexed meshes directly. It does not import glTF hierarchies or skeletal poses.
+Use `SkiaWorld3D` for perspective scenes on Apple Metal, Windows OpenGL 3.3, Android Vulkan or GLES, and WebGL2 via Emscripten. Existing `SkiaScene3D` still places animated models in 2D layout coordinates. Existing `SkiaModel3D` handles standalone glTF models. World3D consumes procedural or indexed meshes directly. It does not import glTF hierarchies or skeletal poses.
 
 From DrawnUi.Rust repository root, run `cargo run --release -p drawnui-add3d --example coast`. Coast embeds fonts and shaders.
 
@@ -429,3 +429,13 @@ World3D Wasm package opt-in on add3d-alpha. Build matching Rust bridge with Isle
 Windows packaging on add3d-alpha. Supply -p:Add3DWorldWinX64 and -p:Add3DWorldWinArm64 with absolute paths to matching net-world DLLs for corresponding NuGet runtime folders. ARM64 cross-build and 30 World3D exports verified. WPF and OpenTK package contents checked for both architectures. Runtime verified on Windows x64 only. Blazor and standalone Wasm package-only Isles ran in Chrome with Add3DEnableWorld. Standalone game host should call StartLoop after first draw.
 
 Add3D Alpha branch only. C# World3DGl.PollShaderWarmup(width, height, camera, transforms, seconds, msaa, screenReflections) works on Android Vulkan, Windows GL and browser WebGL2. Supply 1 matrix per copy. Vulkan uses frame visibility. GL prepares scene programs without filtering by camera, pose or MSAA. Prefer SkiaWorld3D.WarmUpAsync before first paint. Apple integration pending.
+
+World3D prepares constant-alpha pipelines for opaque nodes with finite distance fades, including distant LOD materials, during first main pass. Set fade ranges and register LOD geometry before first draw. Transparent and additive materials use tint alpha instead. First submission saves Vulkan pipeline cache for later launches when app cache is writable. Startup can take longer. Changes to materials, samples or render passes can still compile during motion. This is synchronous Rust backend behavior. GL shader warm-up API and .NET Android World3D availability are unchanged.
+
+## Apple Metal
+
+World3D uses the Model/Scene Metal context on the Skia device and command queue. Each world owns its mesh buffers, material textures, shader programs, pipelines, and render targets. A GPU epoch change invalidates the world cache. Command buffers retain submitted resources, and the context keeps resolved images alive through Skia frame completion. Only diagnostic JPEG capture waits for GPU readback.
+
+Both native Rust and the .NET bridge expand the shared World3D shader sources before translation through Naga. The renderer supports shadow maps, the global mirror, MSAA, camera motion blur, and heat haze. Screen-space reflections, selective planar receivers, dynamic probe capture, per-object velocity, volumetric fog, and the GL finish chain remain outside this path.
+
+With the `net-world` feature, create a host on the render thread with `dui_world_create_metal_v1`. Pass the device and queue that back the canvas. The host retains both. The pointer returned by `dui_world_frame_metal_v1` is a borrowed RGBA8 Metal texture with bottom-left origin. Submit Skia work before rendering again or disposing the host. The scene mutation, statistics, and disposal functions are shared with the GL bridge.

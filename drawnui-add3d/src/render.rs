@@ -997,7 +997,8 @@ pub(super) fn blocks(size: ISize, side: i32) -> ISize {
     ISize::new((size.width + side - 1) / side, (size.height + side - 1) / side)
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
+#[allow(dead_code)]
 mod vk_glsl;
 
 /// Android draws with whichever API the host made its context with: Vulkan, or GL ES.
@@ -1041,7 +1042,6 @@ use metal::{draw as backend_draw, start_program as backend_start};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) use metal::Target;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 /// The bit of `Slots`' shadow count that asks for the mirror floor pass's program (GL). The other
 /// programs leave the mirror's code out: its `discard`, even never reached, turns off the early
 /// depth test on many GPUs, and every hidden pixel of a crowd is then shaded in full.
@@ -1051,6 +1051,7 @@ pub(super) const MIRROR_VARIANT: u8 = 0x80;
 /// input for each vertex, even a disabled one, so a draw of one object paid for them per vertex.
 pub(super) const NOINST_VARIANT: u8 = 0x40;
 
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod gl {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -4783,7 +4784,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-mod metal;
+pub(crate) mod metal;
 
 #[cfg(test)]
 mod shafts_tests {
