@@ -64,7 +64,7 @@ struct Shader {
 }
 impl Shader {
     fn new(d: &Device, key: Key) -> Result<Self> {
-        let code = vk_glsl::translate_msl(key.0, key.1)?;
+        let code = vk_glsl::translate_msl(key.0, &gpu::world_fragment(key.1))?;
         let compile = |source: &str, entry: &str| {
             let lib = d
                 .newLibraryWithSource_options_error(&NSString::from_str(source), None)
@@ -306,12 +306,12 @@ impl Renderer {
                 true,
             ))?);
         }
-        alloc(c.target(&mut self.targets[0], size, w.msaa))?;
+        alloc(c.target(&mut self.targets[0], size, if w.msaa { c.program.max.min(4) as usize } else { 1 }))?;
         if w.mirror_y.is_some_and(|y| w.camera.eye.y > y) {
             alloc(c.target(
                 &mut self.targets[1],
                 ISize::new((size.width / 3).max(1), (size.height / 3).max(1)),
-                false,
+                1,
             ))?;
         } else {
             self.targets[1] = None;

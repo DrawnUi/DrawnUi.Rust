@@ -19,7 +19,7 @@ try {
     if ($LASTEXITCODE) { throw "Coast build failed" }
     $out = New-Item -ItemType Directory -Force $Destination
     $dir = "target/wasm32-unknown-emscripten/release/examples"
-    Copy-Item "$dir/coast.js","$dir/coast.wasm","drawnui/web/drawnui_host.js","$PSScriptRoot/index.html" $out.FullName
+    Copy-Item "$dir/coast.js","$dir/coast.wasm","drawnui/web/drawnui_host.js","$PSScriptRoot/index.html","$PSScriptRoot/banner-0d0024c19ebf.jpg" $out.FullName
     Write-Host "Serve $($out.FullName) over HTTP"
 } finally {
     if ($saved) { Restore-WebEnv $saved }

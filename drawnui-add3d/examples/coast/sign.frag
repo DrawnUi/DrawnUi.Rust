@@ -1,4 +1,3 @@
-#version 330 core
 in vec2 UV;
 in vec4 D;
 uniform bool scenery;
@@ -21,5 +20,5 @@ void main(){
        +line(p,vec2(.34,.59),vec2(.67,.56),.033)+line(p,vec2(.79,.18),vec2(.79,.84),.035);
  }
  if(max(abs(p.x-.5),abs(p.y-.5))>.46)ink=1.;
- outputColor=vec4(mix(col,vec3(.97),clamp(ink,0.,1.)),scenery?1.-min(.99,gl_FragCoord.w*3.):1.);
+ outputColor=vec4(tunnelAir(mix(col,vec3(.97),clamp(ink,0.,1.))),scenery?1.-min(.99,gl_FragCoord.w*3.):1.);
 }

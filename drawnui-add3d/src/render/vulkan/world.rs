@@ -20,7 +20,7 @@ const READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
 struct State {
     pass: vk::RenderPass,
-    ms: bool,
+    ms: vk::SampleCountFlags,
     depth: bool,
     mirror: bool,
     post: bool,
@@ -30,6 +30,41 @@ struct State {
     bias: bool,
     blend: u8,
 }
+impl State {
+    fn material(mut self, m: &crate::world::Material3D, fading: bool) -> Self {
+        self.cull = !m.double_sided;
+        self.test = self.depth || m.depth_test;
+        self.write = self.depth || (!fading && m.depth_write);
+        self.bias = !self.depth && m.polygon_offset.is_some();
+        self.blend = if fading {
+            3
+        } else if self.depth || m.blend == Blend::Opaque {
+            0
+        } else if m.blend == Blend::Alpha {
+            1
+        } else {
+            2
+        };
+        self
+    }
+}
+
+fn pipeline<'a>(
+    programs: &'a mut HashMap<ProgramId, Program>,
+    c: &Context,
+    w: &World3D,
+    source: Key,
+    state: State,
+) -> Result<(&'a Program, vk::Pipeline)> {
+    use std::collections::hash_map::Entry;
+    let program = match programs.entry(ProgramId::from(source)) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(Program::new(&c.prep.dev.device, source, w.vulkan_pack)?),
+    };
+    let pipe = program.pipeline(c, state)?;
+    Ok((program, pipe))
+}
+
 struct Program {
     code: Translated,
     layouts: [vk::DescriptorSetLayout; 2],
@@ -39,7 +74,7 @@ struct Program {
 }
 impl Program {
     fn new(d: &ash::Device, key: Key, pack: &[u8]) -> Result<Self> {
-        let code = vk_glsl::translate_with_pack(key.0, key.1, pack)?;
+        let code = vk_glsl::translate_with_pack(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1), pack)?;
         let mut layouts = [vk::DescriptorSetLayout::null(); 2];
         let mut modules = [vk::ShaderModule::null(); 2];
         let mut layout = vk::PipelineLayout::null();
@@ -165,7 +200,7 @@ impl Program {
             })
             .depth_bias_enable(state.bias);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(if state.ms { c.prep.samples } else { ONE });
+            .rasterization_samples(state.ms);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(state.test)
             .depth_write_enable(state.write)
@@ -218,9 +253,9 @@ impl Program {
             .layout(self.layout)
             .render_pass(state.pass);
         let p = unsafe {
-            c.prep
+            c.prep.dev
                 .device
-                .create_graphics_pipelines(c.prep.cache, &[info], None)
+                .create_graphics_pipelines(c.prep.dev.cache, &[info], None)
         }
         .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
         self.pipelines.insert(state, p);
@@ -289,7 +324,7 @@ pub(super) struct Resources {
 }
 impl Resources {
     pub(super) fn free(self, c: &Context) {
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         unsafe {
             for (q, _) in self.queries.values() {
                 d.destroy_query_pool(*q, None)
@@ -338,7 +373,7 @@ impl Resources {
         mirror: bool,
         post: bool,
     ) -> Result<()> {
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         if self.pass == vk::RenderPass::null() {
             self.pass = shadow_pass(d)?;
             for i in 0..3 {
@@ -401,7 +436,7 @@ impl Resources {
             } else {
                 size
             };
-            ok(c.target(&mut self.targets[i], dim, w.msaa && i == 0, serial))?;
+            ok(c.target(&mut self.targets[i], dim, (if w.msaa && i == 0 {4} else {1}, true), serial, false, false, false, false))?;
             self.targets[i].as_mut().unwrap().serial = serial;
         }
         for (i, m) in w.meshes.iter().enumerate() {
@@ -419,7 +454,14 @@ impl Resources {
         for (i, t) in w.textures.iter().enumerate() {
             let dirty = t.dirty.take();
             if i == self.textures.len() || dirty.is_some() {
-                let img = ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?;
+                let img = if t.coverage.is_some() {
+                    let mut pixels = Vec::with_capacity(t.rgba.len() * 2);
+                    pixels.extend_from_slice(&t.rgba);
+                    t.coverage_levels(|_, _, _, level| pixels.extend_from_slice(level));
+                    ok(c.upload_levels(&pixels, t.w as u32, t.h as u32, 1, true))?
+                } else {
+                    ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?
+                };
                 if i == self.textures.len() {
                     self.textures.push(img)
                 } else {
@@ -554,8 +596,8 @@ impl Resources {
         let view = |i: usize| {
             self.targets[i]
                 .as_ref()
-                .map(|t| t.parts.as_ref().unwrap().color.view)
-                .unwrap_or(c.blank.img.view)
+                .map(|t| t.images[0].view)
+                .unwrap_or(c.blank.view)
         };
         for id in [3, 1, 0, 2] {
             let depth = id == 3;
@@ -565,17 +607,17 @@ impl Resources {
                 (
                     shadow.fb,
                     ISize::new(shadow.size, shadow.size),
-                    false,
+                    ONE,
                     self.pass,
                 )
             } else {
                 let Some(t) = &self.targets[id] else { continue };
-                let p = t.parts.as_ref().unwrap();
+
                 (
-                    p.framebuffer,
+                    t.framebuffer,
                     t.size,
-                    p.msaa.is_some(),
-                    c.prep.passes[p.msaa.is_some() as usize],
+                    t.samples,
+                    c.prep.dev.passes[pass_index(t.samples)],
                 )
             };
             let state = State {
@@ -602,6 +644,15 @@ impl Resources {
                     [0.; 4]
                 },
             };
+            // First use of Vulkan constant-alpha pipelines can block for hundreds
+            // of milliseconds. Prepare only variants requested by distance fades.
+            if id == 0 && self.previous.is_none() {
+                for mat in gpu::fade_materials(w) {
+                    let m = &w.materials[mat.0];
+                    let source = gpu::material_key(w, m, false);
+                    pipeline(&mut self.programs, c, w, source, state.material(m, true))?;
+                }
+            }
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
@@ -612,34 +663,11 @@ impl Resources {
                             opacity: u8,
                             instances: &[[f32; 24]]|
              -> Result<()> {
-                let mut state = state;
                 let m = mat.map(|i| &w.materials[i]);
-                let mut bias = None;
-                if let Some(m) = m {
-                    state.cull = !m.double_sided;
-                    state.test = depth || m.depth_test;
-                    state.write = depth || (opacity == 255 && m.depth_write);
-                    bias = m.polygon_offset.filter(|_| !depth);
-                    state.bias = bias.is_some();
-                    state.blend = if opacity < 255 {
-                        3
-                    } else if depth || m.blend == Blend::Opaque {
-                        0
-                    } else if m.blend == Blend::Alpha {
-                        1
-                    } else {
-                        2
-                    };
-                }
-                let source = key;
-                let key = ProgramId::from(source);
-                let program = match self.programs.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Program::new(&c.prep.device, source, w.vulkan_pack)?)
-                    }
-                };
-                let pipe = program.pipeline(c, state)?;
+                let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
+                let state = m.map_or(state, |m| state.material(m, opacity < 255));
+                let (program, pipe) = pipeline(&mut self.programs, c, w, key, state)?;
+                let key = ProgramId::from(key);
                 let bindings = *by_material.entry(mat).or_insert_with(|| {
                     let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
                     let mut textures = Vec::new();
@@ -653,7 +681,7 @@ impl Resources {
                                 Some(id) => {
                                     (self.textures[id.0].view, w.textures[id.0].repeat as usize)
                                 }
-                                None => (c.blank.img.view, 0),
+                                None => (c.blank.view, 0),
                             },
                         };
                         textures.push((image, self.samplers[sampler]));
@@ -723,7 +751,7 @@ impl Resources {
         }
         s.uploads += data.len();
         let index = ok(c.slot((data.len() as u64).max(65536)))?;
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         let pool = self.pool(d, index, passes.iter().map(|p| p.bindings.len()).sum())?;
         let slot = &mut c.slots[index];
         let cmd = slot.commands;
@@ -936,6 +964,7 @@ impl Resources {
             slot.busy = true;
         }
         if self.previous.is_none() {
+            save_pipelines(&c.prep.dev);
             eprintln!(
                 "Add3D Vulkan World3D: submitted {} programs, {} main, {} shadow, {} reflection batches",
                 self.programs.len(),
@@ -948,11 +977,7 @@ impl Resources {
         Ok(self.targets[if post { 2 } else { 0 }]
             .as_ref()
             .unwrap()
-            .parts
-            .as_ref()
-            .unwrap()
-            .color
-            .image)
+            .color)
     }
 }
 pub(crate) fn draw(
@@ -979,7 +1004,7 @@ pub(crate) fn draw(
             if key.ptr_eq(&id) {
                 r = old
             } else if key.strong_count() == 0 {
-                unsafe { c.prep.device.queue_wait_idle(c.prep.queue).ok()? };
+                unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue).ok()? };
                 old.free(c)
             } else {
                 c.worlds.push((key, old))

@@ -366,7 +366,12 @@ struct Walker {
     x: f32,
     y: f32,
     speed: f32,
+    /// Seconds into a hop after a tap (`HOP` long), 0 = on the ground.
+    hop: f32,
 }
+
+/// A tapped mob's hop: how long and how high, points.
+const HOP: (f32, f32) = (0.5, 34.0);
 
 /// Which field of the sign-up form has the keyboard.
 #[derive(Clone, Copy, PartialEq)]
@@ -440,6 +445,12 @@ struct App {
     pin_names: [Handle<SkiaShape>; 6],
     open_pin: Option<usize>,
     spin_paused: bool,
+    /// The sofa casting shadows on itself and the floor.
+    shadows: bool,
+    /// The sofa standing on a polished floor that mirrors it.
+    mirror: bool,
+    /// The sun rising behind the Earth, its light streaming past the rim (light shafts).
+    sunrise: bool,
     /// The city picked in the list (its button lit).
     city: Option<usize>,
     /// Turning the globe to a city: from (yaw, pitch), to, seconds into it.
@@ -485,6 +496,10 @@ struct App {
     mobs: usize,
     /// The mobs drawn like an illustration (`DRAWN_MOBS`) instead of shaded.
     mobs_drawn: bool,
+    /// The weather over the mobs: 0 clear, 1 snow, 2 rain.
+    mobs_weather: usize,
+    /// Ambient occlusion on the mobs' field.
+    mobs_ao: bool,
     random: Random,
 }
 
@@ -557,6 +572,20 @@ fn left_column<T: Control>(b: Build<T>, width: f32, height: f32) -> Build<T> {
         me.set_horizontal_options(if wide { LayoutOptions::Start } else { LayoutOptions::Fill });
         me.set_height_request(if wide { height } else { (card_inner(app.width) * height / width).round() });
     })
+}
+
+/// A labelled switch over a flag of the app (the switch says the label; the text is decoration),
+/// the sofa dressed again when it turns.
+fn toggle(label: &'static str, hint: &'static str, flag: fn(&mut App) -> &mut bool) -> Build<SkiaLayout> {
+    SkiaLayout::row().spacing(10).children((
+        SkiaLabel::new(label).font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+        Switch3D::new(false, label).vertical_options(LayoutOptions::Center).accessibility_hint(hint).on_tapped(move |me, app: &mut App, cx| {
+            let on = flag(app);
+            *on = !*on;
+            me.set_on(*on);
+            apply_swatch(app, cx);
+        }),
+    ))
 }
 
 /// A choice among others (a radio): the accent when chosen (`chosen` reads the app state), quiet
@@ -683,6 +712,8 @@ fn dress(viewer: &mut Mut<'_, SkiaModel3D>, app: &App) {
     viewer.set_material_image("upholstery", app.fabrics.get(app.swatch).cloned());
     viewer.set_material_color("upholstery", Some(Color::WHITE));
     viewer.set_material_roughness("upholstery", Some(SWATCHES[app.swatch].2));
+    viewer.set_shadows(app.shadows);
+    viewer.set_mirror_floor(app.mirror.then(MirrorFloor::default));
 }
 
 fn apply_swatch(app: &App, cx: &mut Cx) {
@@ -704,7 +735,6 @@ fn viewer(source: Source, handle: &mut Handle<SkiaModel3D>) -> Build<SkiaModel3D
         .min_zoom(0.55)
         .max_zoom(1.8)
         .reset_on_double_tap(true)
-        .antialias(true)
         .fill()
         .assign(handle)
         .on_view_changed(|me, app: &mut App, cx| {
@@ -859,6 +889,9 @@ fn product_viewer(app: &mut App) -> Build<SkiaShape> {
             choice("From a link", None, |app| app.source == Source::Url).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Url)),
             choice("Broken link", None, |app| app.source == Source::Broken).on_tapped(|_me, app: &mut App, cx| set_source(app, cx, Source::Broken)),
         )),
+        // Shadows and a polished floor under the sofa: off from the start.
+        toggle("Shadows", "The sofa casts shadows on itself and the floor", |app| &mut app.shadows),
+        toggle("Mirror floor", "The sofa stands on a polished floor", |app| &mut app.mirror),
         Button3D::new("Reset view", QUIET, Some(140.0)).accessibility_hint("Turns the sofa back to the front").on_tapped(|_me, app: &mut App, cx| {
             if let Some(mut viewer) = cx.get_mut(app.viewer) {
                 viewer.reset_view();
@@ -989,7 +1022,6 @@ fn card_flip(app: &mut App) -> Build<SkiaShape> {
                 .accessibility_role(Aria::IMG).accessibility_label("Drawn Rewards Gold card, 3D view")
                 .view_angles(0.0, 0.0)
                 .tilt_to_pointer(14.0)
-                .antialias(true)
                 .fill()
                 .assign(&mut app.card)
                 .on_tapped_3d(|_me, app: &mut App, _cx, _hit| flip(app)), cover(app, FONTS, STAGE, 14.0, false))),
@@ -1132,6 +1164,25 @@ fn place_pins(app: &App, cx: &mut Cx, model: Option<&SkiaModel3D>) {
     place(cx, on_screen, &app.pins, &app.pin_names, app.open_pin, PIN_ANCHOR, CALLOUT.0, CALLOUT_RISE);
 }
 
+/// The light shafts of the globe's sunrise.
+const SUNRISE: LightShafts = LightShafts { strength: 0.6, length: 0.8, sun_size: 0.06 };
+
+/// The sunrise's lights for a view (yaw, pitch in degrees): the sun stays just behind the Earth's
+/// upper right rim as the globe turns, a dim sky lights the side facing the viewer.
+fn sunrise_lights(yaw: f32, pitch: f32) -> [Light; 2] {
+    let (yaw, pitch) = (yaw.to_radians(), pitch.to_radians());
+    // The lights' space: x right, y toward the model's front, z up. The camera is at `eye`.
+    let eye = glam::Vec3::new(yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin());
+    let right = glam::Vec3::new(yaw.cos(), -yaw.sin(), 0.0);
+    let up = (-eye).cross(right);
+    let sun = (-eye + right * 0.19 + up * 0.16).normalize();
+    [
+        Light::Sky { top: Color::from_rgb(70, 80, 110), bottom: Color::from_rgb(10, 12, 24) },
+        // The rays travel from the sun toward the viewer.
+        Light::Directional { direction: (-sun).to_array(), color: Color::from_rgb(255, 222, 186), intensity: 2.6 },
+    ]
+}
+
 fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
     let stage = sunk(left_column(SkiaShape::new(), VIEW.0, VIEW.1).corner_radius(14).background_color(Color::from_rgb(8, 10, 22)).is_clipped_to_bounds(true)).children((
         SkiaModel3D::from_model(&globe())
@@ -1146,11 +1197,16 @@ fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
             .min_zoom(0.6)
             .max_zoom(2.2)
             .reset_on_double_tap(true)
-            .antialias(true)
             .material_image("earth", Texture3D::decode(EARTH).expect("the Earth picture"))
             .fill()
             .assign(&mut app.globe)
-            .on_view_changed(|me, app: &mut App, cx| place_pins(app, cx, Some(me.control_mut()))),
+            .on_view_changed(|me, app: &mut App, cx| {
+                if app.sunrise {
+                    let (yaw, pitch, _) = me.control_mut().view();
+                    me.set_lights(&sunrise_lights(yaw, pitch));
+                }
+                place_pins(app, cx, Some(me.control_mut()))
+            }),
         // The pins, then their labels over every pin.
         SkiaLayout::new().fill().children((
             (0..CITIES.len())
@@ -1192,6 +1248,20 @@ fn globe_with_pins(app: &mut App) -> Build<SkiaShape> {
                         me.set_on(!app.spin_paused);
                         if let Some(mut globe) = cx.get_mut(app.globe) {
                             globe.set_auto_rotate(if app.spin_paused { 0.0 } else { 10.0 });
+                        }
+                    }),
+                )),
+                // The sun rising behind the Earth: off from the start.
+                SkiaLayout::row().spacing(10).children((
+                    SkiaLabel::new("Sunrise").font_size(14).font_family(TITLE).text_color(INK).vertical_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
+                    Switch3D::new(false, "Sunrise").vertical_options(LayoutOptions::Center).accessibility_hint("The sun rises behind the Earth").on_tapped(|me, app: &mut App, cx| {
+                        app.sunrise = !app.sunrise;
+                        me.set_on(app.sunrise);
+                        if let Some(mut globe) = cx.get_mut(app.globe) {
+                            let (yaw, pitch, _) = globe.control_mut().view();
+                            let lights = sunrise_lights(yaw, pitch);
+                            globe.set_lights(if app.sunrise { &lights[..] } else { &[] });
+                            globe.set_light_shafts(app.sunrise.then_some(SUNRISE));
                         }
                     }),
                 )),
@@ -1476,7 +1546,7 @@ fn game_loop(game: &mut Mut<'_, DrawnGame>, app: &mut App, cx: &mut Cx, delta: f
         app.walkers.clear();
         for i in 0..app.mobs {
             let d = &mut app.random;
-            let w = Walker { x: d.next() * FIELD.0, y: GROUND.0 + 10.0 + d.next() * (GROUND.1 - GROUND.0 - 10.0), speed: (if d.next() < 0.5 { -1.0 } else { 1.0 }) * (30.0 + d.next() * 50.0) };
+            let w = Walker { x: d.next() * FIELD.0, y: GROUND.0 + 10.0 + d.next() * (GROUND.1 - GROUND.0 - 10.0), speed: (if d.next() < 0.5 { -1.0 } else { 1.0 }) * (30.0 + d.next() * 50.0), hop: 0.0 };
             let name = format!("m{i}");
             // The model is still loading: placed in a later frame.
             if !field.add(&name, "slime", w.x, w.y, 46.0) {
@@ -1515,7 +1585,10 @@ fn game_loop(game: &mut Mut<'_, DrawnGame>, app: &mut App, cx: &mut Cx, delta: f
                 } else if w.x > FIELD.0 + 40.0 {
                     w.x -= FIELD.0 + 80.0;
                 }
-                field.set_position(&format!("m{i}"), w.x, w.y);
+                // A tapped one hops: up and back down in an arc while its jump plays.
+                let lift = if w.hop > 0.0 { (std::f32::consts::PI * w.hop / HOP.0).sin() * HOP.1 } else { 0.0 };
+                w.hop = if w.hop > 0.0 && w.hop + delta < HOP.0 { w.hop + delta } else { 0.0 };
+                field.set_position(&format!("m{i}"), w.x, w.y - lift);
             }
         }
     }
@@ -2135,8 +2208,6 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                 shaded(&product_box(), 28.0, 18.0)
                     .accessibility_role(Aria::IMG).accessibility_label("Product box, 3D view")
                     .auto_rotate(40.0)
-                    // Smooth edges (multisampling): the box's straight edges show steps without it.
-                    .antialias(true)
                     .assign(&mut app.product)
                     .on_tapped_3d(|_me, app: &mut App, cx, _hit| next_label(app, cx)),
                 cover(app, FONTS, STAGE, 12.0, false),
@@ -2168,7 +2239,7 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
     ));
     let mobs = panel(
         "3D mobs on a 2D field",
-        "Many 3D monsters from one model, moved like sprites and drawn by one layer in one pass. Tap one to hit it.",
+        "Many 3D monsters from one model, moved like sprites and drawn by one layer in one pass. Tap one to make it jump.",
         (
             // The whole field scaled down to the card when the card is narrower than it.
             SkiaShape::new()
@@ -2185,10 +2256,15 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                     .accessibility_role(Aria::IMG).accessibility_label("3D mobs on a 2D field, 3D view")
                     .model_url("slime", MOB)
                     .tilt(30.0)
+                    // Shadows on the ground: map shadows on desktop, round blob shadows on phones.
+                    .shadows(true)
                     .fill()
                     .assign(&mut app.field)
-                    .on_tapped_3d(|me, _app: &mut App, _cx, hit| {
-                        me.play_once(&hit.object, "CharacterArmature|HitRecieve");
+                    .on_tapped_3d(|me, app: &mut App, _cx, hit| {
+                        me.play_once(&hit.object, "CharacterArmature|Jump");
+                        if let Some(w) = hit.object.strip_prefix('m').and_then(|i| i.parse::<usize>().ok()).and_then(|i| app.walkers.get_mut(i)).filter(|w| w.hop == 0.0) {
+                            w.hop = f32::EPSILON;
+                        }
                     }),
                 cover(app, MOB, STAGE, 0.0, false),
             )),)),
@@ -2210,6 +2286,43 @@ fn gallery(app: &mut App) -> Build<DrawnGame> {
                         }
                     }),
                 )),
+                // The weather over the field: one radio group of its own.
+                SkiaLayout::wrap().spacing(8).horizontal_options(LayoutOptions::Start).accessibility_role(Aria::RADIO_GROUP).accessibility_label("Over the field").children(
+                    ["Clear", "Snow", "Rain", "Confetti", "Campfire"].into_iter().enumerate().map(|(i, caption)| {
+                        choice(caption, Some(90.0), move |app| app.mobs_weather == i).on_tapped(move |_me, app: &mut App, cx| {
+                            app.mobs_weather = i;
+                            if let Some(mut field) = cx.get_mut(app.field) {
+                                field.set_particles(match i {
+                                    1 => Some(Particles3D::snow(1500).wind(-12.0, 0.0)),
+                                    2 => Some(Particles3D::rain(2500).wind(-60.0, 0.0)),
+                                    3 => Some(Particles3D::confetti(700).wind(-8.0, 0.0)),
+                                    // on the middle of the ground band, the mobs walking through it
+                                    4 => Some(
+                                        Particles3D::fire(700)
+                                            .area([478.0, 0.0, 218.0], [522.0, 300.0, 242.0])
+                                            .wind(-24.0, 0.0)
+                                            // its smoke rising over it
+                                            .and(Particles3D::smoke(120).area([470.0, 240.0, 212.0], [530.0, 560.0, 248.0]).wind(-30.0, 0.0)),
+                                    ),
+                                    _ => None,
+                                });
+                            }
+                        })
+                    }).collect::<Vec<_>>(),
+                ),
+                // Ambient occlusion on or off: a toggle button, filled while on (same in DrawnUI for .NET).
+                Button3D::new("Ambient occlusion", QUIET, None)
+                    .accessibility_role(Aria::BUTTON)
+                    .observe(|me, app: &App| {
+                        me.set_fill(if app.mobs_ao { ACCENT } else { QUIET });
+                        me.set_accessibility_is_pressed(Some(app.mobs_ao));
+                    })
+                    .on_tapped(|_me, app: &mut App, cx| {
+                        app.mobs_ao = !app.mobs_ao;
+                        if let Some(mut field) = cx.get_mut(app.field) {
+                            field.set_ambient_occlusion(app.mobs_ao.then_some(AmbientOcclusion { radius: 0.02, intensity: 1.2 }));
+                        }
+                    }),
             )),
         ),
     );
@@ -2290,7 +2403,7 @@ fn footer() -> Build<SkiaLayout> {
 pub fn run() {
     // Titles and descriptions can be selected and copied: their selection in the gallery's gold.
     SkiaLabel::set_selection_color(ACCENT.with_a(102));
-    drawnui::run("DrawnUI 3D Demo", || {
+    drawnui::run("DrawnUI 3D Demo (Rust)", || {
         Box::new(
             Ui::new(App::default(), build)
                 .font("Default", "assets/OpenSans-Regular.ttf")
@@ -2372,6 +2485,37 @@ mod tests {
         assert!(nodes.iter().any(|n| n.role == Aria::LIST && n.label == "Products"), "the list is named Products");
         let items: Vec<_> = nodes.iter().filter(|n| n.role == Aria::LIST_ITEM).collect();
         assert!(!items.is_empty() && items.iter().all(|n| n.label.is_empty()), "shop rows: unnamed list items");
+    }
+
+    /// The mobs' Ambient occlusion button: a button, not pressed at start; a tap turns it on and
+    /// says so to a screen reader, a second tap turns it off (same in the .NET gallery).
+    #[test]
+    fn the_ambient_occlusion_button_toggles() {
+        let ui = Ui::new(App::default(), build).default_accessibility_role::<SkiaLabel>(Aria::TEXT).default_accessibility_role::<SkiaButton>(Aria::BUTTON);
+        let mut host = Headless::new(ui, 1280, 16000, 1.0);
+        host.ui.set_accessibility_enabled(true);
+        for _ in 0..6 {
+            host.frame_after(16.0);
+        }
+        fn button(host: &mut Headless<App>) -> drawnui::AccessibilityNode {
+            host.ui.accessibility_nodes().into_iter().find(|n| n.label == "Ambient occlusion").expect("the Ambient occlusion button").clone()
+        }
+        let node = button(&mut host);
+        assert_eq!(node.role, Aria::BUTTON);
+        assert_eq!(node.is_pressed, Some(false));
+        let (x, y) = (node.rect.center_x(), node.rect.center_y());
+        // Down and up by hand: the gallery's animations never settle, as Headless::tap waits for.
+        for on in [true, false] {
+            let t = host.time_ms();
+            host.ui.pointer(drawnui::PointerKind::Down, x, y, t);
+            host.frame_after(16.0);
+            let t = host.time_ms();
+            host.ui.pointer(drawnui::PointerKind::Up, x, y, t);
+            // the screen reader's snapshot follows within a second
+            host.frame_after(1100.0);
+            assert_eq!(host.ui.state.mobs_ao, on);
+            assert_eq!(button(&mut host).is_pressed, Some(on));
+        }
     }
 
     /// The confetti falls whenever some of its tile is on screen, at any window width (the tiles in

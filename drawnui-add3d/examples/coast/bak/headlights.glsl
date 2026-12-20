@@ -1,7 +1,7 @@
 #define LOCAL_HEADLIGHTS
 // Four packed columns per matrix: lamp midpoint in XZ, then forward vector.
 // Beam range ends at first car in path. Nearby pairs remain distinguishable.
-uniform mat4 lamps0,lamps1,lamps2,lamps3,beamRange;
+uniform mat4 lamps0,lamps1,lamps2,lamps3,beamRange,beamHeight,beamSlope;
 uniform float beamCount;
 float beamLight(vec3 p,vec3 n){
     float sum=0.;
@@ -13,6 +13,7 @@ float beamLight(vec3 p,vec3 n){
         float d=dot(delta,lamp.zw);
         float reach=beamRange[i/4][j];
         if(d<.05||d>reach)continue;
+        float height=p.y-beamHeight[i/4][j]-d*beamSlope[i/4][j];
         float x=abs(dot(delta,vec2(-lamp.w,lamp.z)));
         float width=.20+d*.245;
         if(x>.8+width)continue;
@@ -20,7 +21,7 @@ float beamLight(vec3 p,vec3 n){
         vec2 radial=(vec2(x,-x)-center)/width;
         vec2 cones=1.-smoothstep(vec2(.42),vec2(1.),abs(radial));
         float spread=(cones.x+cones.y)*1.65/(1.+.008*d*d);
-        float low=1.-smoothstep(.62+.008*d,1.08+.017*d,p.y);
+        float low=1.-smoothstep(.62+.008*d,1.08+.017*d,height);
         float road=smoothstep(.35,3.4,d);
         float incidence=max(0.,dot(n.xz,-lamp.zw));
         float side=incidence+.19*length(n.xz);

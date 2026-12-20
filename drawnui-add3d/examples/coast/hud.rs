@@ -303,10 +303,100 @@ fn pedal(c: &drawnui::skia::Canvas, gas: bool, down: bool) {
 }
 
 pub struct Instruments(pub drive::Controls);
+impl Instruments {
+    fn photo_finish(&self, cx: &mut drawnui::PaintCx) {
+        let state = &self.0;
+        let age = state.result_age.get() - drive::FINISH_HOLD;
+        if age < 0. { return; }
+        let reveal = (age.min(drive::RESULT_SECONDS - age) / 0.32).clamp(0., 1.);
+        let place = state.place.get();
+        let ms = state.finish_ms.get();
+        let c = cx.canvas;
+        let width = cx.rect.width();
+        let height = cx.rect.height();
+        let wide = width >= height * 1.2;
+        let scale = if wide { (width / 970.).min(height / 510.) }
+                    else { (width / 465.).min(height / 920.) };
+        let (w, h) = (width / scale, height / scale);
+        let white = Color::from_rgb(250, 252, 255);
+        let gold = Color::from_rgb(255, 205, 40);
+        let mut ink = Paint::default();
+        ink.set_anti_alias(true);
+        c.save();
+        c.translate((cx.rect.left, cx.rect.top));
+        c.scale((scale, scale));
+        let stops = [0.98, 0.86, 0.54, 0.].map(|a| Color4f::new(0.01, 0.036, 0.078, a * reveal));
+        let pos = if wide { [0., 0.38, 0.67, 1.] } else { [0., 0.76, 0.88, 1.] };
+        let colors = gradient::Colors::new(&stops, Some(&pos), TileMode::Clamp, None);
+        let g = Gradient::new(colors, Interpolation::default());
+        let end = if wide { Point::new(w * 0.64, h * 0.12) } else { Point::new(0., h * 0.58) };
+        let mut shade = Paint::default();
+        shade.set_shader(gradient::shaders::linear_gradient((Point::new(0., 0.), end), &g, None));
+        c.draw_rect(Rect::from_xywh(0., 0., w, h), &shade);
+        let bar = h * 0.055 * reveal;
+        ink.set_color(Color::BLACK);
+        for y in [0., h - bar] {
+            c.draw_rect(Rect::from_xywh(0., y, w, bar), &ink);
+        }
+        let enter = |delay: f32| {
+            let slide = (1. - ((age - delay) / 0.47).clamp(0., 1.)).powi(4);
+            slide.max((1. - reveal).powi(3))
+        };
+        let label = |text: &str, x: f32, y: f32, size: f32, color: Color| {
+            if let Some(mut font) = cx.fonts.font("", size * scale) {
+                font.set_embolden(true);
+                font.set_skew_x(-0.16);
+                let mut p = Paint::default();
+                p.set_color(color).set_anti_alias(true);
+                c.save();
+                c.translate((x, y));
+                c.scale((1. / scale, 1. / scale));
+                c.draw_str(text, (0., 0.), &font, &p);
+                c.restore();
+            }
+        };
+        c.save();
+        c.translate((w * 0.079, if wide { h * 0.5 - 166. } else { h * 0.10 }));
+        let x = 7. - w * enter(0.12);
+        ink.set_color(gold);
+        for j in 0..3 {
+            for i in 0..6 {
+                if (i+j)%2 == 0 {
+                    c.draw_rect(Rect::from_xywh(x + i as f32 * 7. - j as f32 * 1.4,
+                        j as f32 * 7., 7.1, 7.1), &ink);
+                }
+            }
+        }
+        let title = if place <= 3 { "PODIUM FINISH" } else { "RACE COMPLETE" };
+        label(title, x + 53., 21., 27., white);
+        let suffix = match place { 1 => "ST", 2 => "ND", 3 => "RD", _ => "TH" };
+        let digits = if place < 10 { 1. } else { 2. };
+        let size = if digits == 1. { 8. } else { 6.55 };
+        let x = -w * enter(0.31);
+        number(c, place, (x + 10. * digits * size, 147.), size, gold);
+        label(suffix, x + 20. * digits * size + 8., 147. - 6. * size, 46., white);
+        let x = -w * enter(0.62);
+        ink.set_color(Color::from_argb(96, 240, 246, 255));
+        c.draw_rect(Rect::from_xywh(x, 268., 276., 1.), &ink);
+        label("R A C E   T I M E", x, 297., 14., gold);
+        let time = format!("{:02}:{:02}.{:03}", ms/60000, ms/1000%60, ms%1000);
+        readout(c, &time, (x + 105., 329.), 1.32, white);
+        c.restore();
+        ink.set_color(gold);
+        c.draw_rect(Rect::from_xywh(0., h-bar, w * age / drive::RESULT_SECONDS, 3.), &ink);
+
+        c.restore();
+    }
+}
+
 impl drawnui::Control for Instruments {
     fn paint(&self, cx: &mut drawnui::PaintCx) {
         let c = cx.canvas;
         let state = &self.0;
+        if state.finish_ms.get() != 0 {
+            self.photo_finish(cx);
+            return;
+        }
         if state.pedal_bounds.get().is_some() {
             // Convert points to canvas pixels once, independently of gauge and scene resolution.
             let unit = cx.scale;
@@ -360,8 +450,10 @@ impl drawnui::Control for Instruments {
                 .map(|i| point(i as f32 * LAP / 192., 0., 0.))
                 .collect();
             let low = pts.iter().copied().reduce(Vec3::min).unwrap();
+            let high = pts.iter().copied().reduce(Vec3::max).unwrap();
+            let scale = 180. / (high.x - low.x).max(high.z - low.z);
             pts.into_iter()
-                .map(|q| ((q.x - low.x) * 0.345, (q.z - low.z) * 0.345))
+                .map(|q| ((q.x - low.x) * scale, (q.z - low.z) * scale))
                 .collect()
         });
         c.save();
@@ -371,7 +463,7 @@ impl drawnui::Control for Instruments {
         for (width, border) in [(7., true), (3., false)] {
             p.set_stroke_width(width);
             for i in 0..192 {
-                let d = i as f32 * 8.;
+                let d = i as f32 * LAP / 192.;
                 p.set_color(if border {
                     Color::from_argb(68, 5, 12, 24)
                 } else if (tunnel::ENTRY..tunnel::EXIT).contains(&d) {
@@ -468,6 +560,9 @@ impl drawnui::Control for Instruments {
         let lcd = Color::from_rgb(26, 29, 31);
         readout(c, "D", (-7., 56.), 0.56, lcd);
         number(c, (gear + 1) as u32, (7., 56.), 0.56, lcd);
+        if (state.abs_active.get() && state.braking()) || state.abs_tail.get() {
+            label("ABS", 0., 86., 14., Color::from_rgb(255, 177, 38));
+        }
         glass(c, state.map.get());
         c.restore();
         c.restore();
@@ -492,7 +587,7 @@ impl drawnui::Control for Instruments {
         panel(-175., -96., base);
         panel(-94., 22., Color::from_argb(157, 16, 28, 44));
         panel(24., 175., base);
-        for (name, x) in [("L A P", -135.), ("P O S", -36.), ("L A P   T I M E", 100.)] {
+        for (name, x) in [(if state.racing.get() { "LAP / 3" } else { "L A P" }, -135.), ("P O S", -36.), ("L A P   T I M E", 100.)] {
             if let Some(mut font) = cx.fonts.font("", 10. * scale) {
                 font.set_embolden(true);
                 font.set_skew_x(-0.17);

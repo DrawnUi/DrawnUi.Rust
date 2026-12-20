@@ -213,7 +213,6 @@ pub fn card(app: &mut App) -> Build<SkiaShape> {
                 .view_angles(0.0, 32.0)
                 // Room for a die turned on its corner and hopping.
                 .frame_margin(0.5)
-                .antialias(true)
                 .fill()
                 .accessibility_role(Aria::IMG)
                 .accessibility_label("Two dice")

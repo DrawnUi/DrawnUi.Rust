@@ -1,0 +1,69 @@
+// Object-space cells remain attached to paint and glass through suspension motion.
+float3 coastSeed(float2 cell) {
+    float3 q=fract(float3(cell.x,cell.y,cell.x)*float3(.1031,.1030,.0973));
+    q+=float3(dot(q,q.yzx+float3(33.33)));
+    return fract((q.xxy+q.yzz)*q.zyx);
+}
+float coastPowder(float2 p) {
+    float2 i=floor(p), f=fract(p);
+    f=f*f*(3.-2.*f);
+    return mix(mix(coastSeed(i).x,coastSeed(i+float2(1.,0.)).x,f.x),
+               mix(coastSeed(i+float2(0.,1.)).x,coastSeed(i+float2(1.)).x,f.x),f.y);
+}
+// Intersect a field of small water spheres with actual curved panels.
+// xyz stores local gradient, w coverage. No UV stretching on fenders.
+float4 coastBeads(float3 p,float clock,float wet,float footprint) {
+    float3 cell=floor(p);
+    float3 seed=coastSeed(cell.xz+cell.y*float2(11.,29.));
+    float age=fract(clock*(.105+.135*seed.x)+seed.y);
+    float3 d=fract(p)-.5-(seed-.5)*.43;
+    d.z-=.09*(age*age-.5);
+    float r=.159+.109*seed.z;
+    float width=clamp(footprint*.44,.025,.23);
+    float a=smoothstep(0.,.09,age)*(1.-smoothstep(.74,1.,age))*wet;
+    float drop=(1.-smoothstep(r-width,r+width,length(d)))*a;
+    return float4(d*drop/r,drop);
+}
+// Narrow rivulets on steep panels. Each lane has independent spacing,
+// speed and phase. Advancing sample Y moves water toward lower local Y.
+// Return gradients across and along the trail, then optical coverage.
+float3 coastRunoff(float2 p,float clock,float pixel) {
+    float lane=floor(p.x*23.);
+    float3 seed=coastSeed(float2(lane,17.));
+    float pitch=.19+.24*seed.z;
+    float y=fract((p.y+clock*(.045+.105*seed.x))/pitch+seed.y)-.31;
+    float x=fract(p.x*23.)-.5+.54*(seed.y-.5)
+        +.037*sin(38.*p.y+seed.z*13.);
+    float aa=clamp(pixel*11.5,.014,.15);
+    float r=.053+.036*seed.z;
+    float2 head=float2(x,y*pitch*12.);
+    float drop=1.-smoothstep(r-aa,r+aa,length(head));
+    float tail=smoothstep(.0,.055,y)*(1.-smoothstep(.065,.47,y));
+    float line=tail*(1.-smoothstep(.018-aa,.046+aa,abs(x)));
+    float fade=smoothstep(.14,.48,seed.x)*(1.-smoothstep(.004,.015,pixel));
+    return float3(head*drop/r+float2(x*7.*line,0.),drop+.38*line)*fade;
+}
+
+// Blend overlapping projections at panel corners. Keep lens-shaped drops on
+// upward faces, smaller beads on slopes and very little on sheltered undersides.
+float4 coastWater(float3 local,float3 panel,float up,float clock,float wet,float pixel) {
+    float hold=smoothstep(.12,.91,up);
+    float4 bead=coastBeads(local*21.,clock,wet,pixel*21.)*hold;
+    bead+=.58*coastBeads(local*43.+3.7,clock*.69,wet,pixel*43.)
+        *mix(.14,1.,smoothstep(.02,.79,up));
+    float flow=(1.-smoothstep(.40,.91,up))*smoothstep(-.36,-.04,up);
+    if(flow>.001 && pixel<.015) {
+        float side=smoothstep(.26,.74,abs(panel.x));
+        float3 a=coastRunoff(local.xy,clock,pixel);
+        float3 b=coastRunoff(local.zy,clock,pixel);
+        float4 trail=mix(float4(a.xy,0.,a.z),float4(0.,b.y,b.x,b.z),side);
+        bead+=trail*(.70*flow*wet);
+    }
+    return bead*smoothstep(-.30,.0,up)*(1.-smoothstep(.019,.05,pixel));
+}
+float coastSnowCover(float2 p,float up,float amount,float footprint) {
+    float powder=.58*coastPowder(p*4.7)+.27*coastPowder(p*19.)+.15*coastPowder(p*64.);
+    float edge=.93-amount*(.10+.425*smoothstep(.22,.96,up));
+    float width=.066+min(.14,footprint*2.);
+    return smoothstep(edge-width,edge+width,powder)*smoothstep(.08,.68,up)*smoothstep(0.,.25,amount);
+}

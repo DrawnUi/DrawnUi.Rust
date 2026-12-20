@@ -3,25 +3,61 @@ in vec2 UV;
 in vec4 C,D,A;
 uniform vec4 baseColor,surfaceParams;
 uniform sampler2D decalMap,normalMap,metalRoughMap;
-uniform bool scenery,hasLightField,hasDetail;
+uniform bool opaqueMask,scenery,hasLightField,hasDetail;
 uniform sampler2D detailMap,wearMap;
 uniform bool hasWear;
 uniform vec2 wearRepeat;
+uniform vec4 wetParams;
+//!include world/wetness.sksl
 uniform vec4 detailParams;
 uniform sampler2D lightField;
 uniform vec4 lightBounds;
 uniform bool hasDecal,hasNormal,hasMR;
 uniform vec3 eye,sun,sunColor,skyLight,groundLight,fogColor,emissive;
 uniform vec2 fogRange,uvMotion;
+uniform vec2 clearcoatParams;
+//!include world/clearcoat.sksl
 uniform float gloss,reflection,alphaCutoff,shadowAmbient;
 uniform int shading;
+uniform int worldLightCount;
+uniform mat4 worldPos0,worldPos1,worldPos2;
+uniform mat4 worldRgb0,worldRgb1,worldRgb2;
+//!include world/lights.sksl
 uniform sampler2D baseMap,aoMap,emissiveMap;
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
 uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
+#define WORLD_AIR_SHADOW_INPUTS
+//!include world/atmosphere.glsl
 out vec4 outputColor;
+//!world_dynamic_probe
+bool environmentActive(){
+#ifdef WORLD_ENVIRONMENT
+    return reflection>0.;
+#else
+#ifdef WORLD_DYNAMIC_PROBE
+    return reflection>0.;
+#else
+    return hasCube;
+#endif
+#endif
+}
+vec3 environmentRadiance(vec3 ray,float rough,float outdoor){
+#ifdef WORLD_ENVIRONMENT
+    // Outdoor visibility attenuates sky, never indoor emitters.
+    vec3 sky=hasCube?textureLod(environmentMap,ray,rough*rough*7.).rgb*surfaceParams.w:vec3(0.);
+    return worldEnvironment(P,ray,rough,sky*outdoor);
+#else
+    vec3 sky=hasCube?textureLod(environmentMap,ray,rough*rough*7.).rgb*surfaceParams.w:vec3(0.);
+#ifdef LOCAL_REFLECTION
+    return sky; // Custom hook computes its own sky visibility.
+#else
+    return sky*outdoor;
+#endif
+#endif
+}
 float visibility(vec3 n) {
     if(!hasShadow) return 1.;
     vec3 q=(lightVP*vec4(P+n*shadowSettings.y,1.)).xyz*.5+.5;
@@ -29,7 +65,7 @@ float visibility(vec3 n) {
     float v=0.;
     for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++)
         v+=texture(shadowMap,vec3(q.xy+vec2(x,y)*shadowSettings.z,q.z-shadowSettings.x));
-    return v/9.;
+    return mix(1.,v/9.,worldShadowCoverage(q.x,q.y,q.z));
 }
 // Integrate along texture motion with overlapping filtered footprints.
 // Keep projected shadows, geometry and unrelated material maps sharp.
@@ -64,13 +100,24 @@ void main(){
         float grain=movingSample(detailMap,UV*tile,uvMotion*tile).g;
         diffuse.rgb*=clamp(grain*detailParams.z+detailParams.w,.24,2.4);
     }
-    if(hasWear)diffuse.rgb*=texture(wearMap,UV*wearRepeat).rgb*2.;
+    float wet=0.;
+    if(hasWear){
+        vec4 wear=texture(wearMap,UV*wearRepeat);
+        wet=wear.a*wetParams.x;
+        diffuse.rgb*=wear.rgb*2.*(1.-wet*wetParams.z);
+    }
     if(hasDecal){
         vec4 ink=texture(decalMap,UV);
+#ifdef MATERIAL_DECAL
+        ink=materialDecal(UV,ink);
+#endif
         diffuse.rgb=mix(diffuse.rgb,ink.rgb,ink.a);
     }
     if(diffuse.a<alphaCutoff)discard;
+    // Accepted cutout texels cover opaque surfaces, including their atmospheric radiance.
+    if(opaqueMask)diffuse.a=1.;
     vec3 n=normalize(N)*(gl_FrontFacing?1.:-1.);
+    vec3 coatNormal=n;
     if(hasNormal){
         vec3 dx=dFdx(P),dy=dFdy(P);
         vec2 a=dFdx(UV),b=dFdy(UV);
@@ -78,8 +125,12 @@ void main(){
         vec3 T=u*a.x+v*b.x,B=u*a.y+v*b.y;
         float inv=inversesqrt(max(1e-18,max(dot(T,T),dot(B,B))));
         vec3 bump=movingSample(normalMap,UV*tile,uvMotion*tile).xyz*2.-1.;
+        bump.xy*=1.-wet*wetParams.w;
         n=normalize(n*bump.z+(T*bump.x+B*bump.y)*inv);
     }
+#ifdef MATERIAL_SURFACE
+    materialSurface(P,UV,A,D,diffuse.rgb,n,coatNormal);
+#endif
     vec3 view=normalize(eye-P);
     vec3 rgb=diffuse.rgb;
     vec3 localSpecular=vec3(0.);
@@ -105,6 +156,7 @@ void main(){
             vec2 mr=surfaceParams.xy;
             if(hasMR)mr*=texture(metalRoughMap,UV).bg;
             float metal=clamp(mr.x,0.,1.),rough=clamp(mr.y,.085,1.);
+            rough=worldWetRough(rough,wetParams.y,wet);
             beamDiffuse=1.-metal;
             float nv=max(.001,dot(n,view));
             vec3 h=normalize(sun+view);
@@ -119,18 +171,60 @@ void main(){
             vec3 diffusePart=rgb*(1.-metal);
             rgb=diffusePart*hemi*(hasAO?texture(aoMap,UV).r:1.)+
                 sunColor*lambert*direct*((1.-F)*diffusePart+d*vis*F);
-            if(hasCube){
+            if(worldLightCount>0){
+                for(int j=0;j<4;++j){
+                    if(j>=worldLightCount)break;
+                    rgb+=worldPointTerm(worldPos0[j],worldRgb0[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                }
+                for(int j=0;j<4;++j){
+                    if(j+4>=worldLightCount)break;
+                    rgb+=worldPointTerm(worldPos1[j],worldRgb1[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                }
+                for(int j=0;j<4;++j){
+                    if(j+8>=worldLightCount)break;
+                    rgb+=worldPointTerm(worldPos2[j],worldRgb2[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                }
+            }
+            if(environmentActive()){
                 vec3 fresnel=f0+(max(vec3(1.-rough),f0)-f0)*pow(max(1.-nv,0.),5.);
-                vec3 env=textureLod(environmentMap,reflect(-view,n),rough*rough*7.).rgb*surfaceParams.w;
+                vec3 env=environmentRadiance(reflect(-view,n),rough,field.a);
 #ifdef LOCAL_REFLECTION
                 vec3 emitters=localReflection(P,reflect(-view,n),rough,fresnel,lightBounds,env);
                 env*=fill;
                 coatResponse(diffuse.rgb,env,localSpecular);
                 localSpecular+=emitters*mix(.48,1.,fill);
-#else
-                env*=field.a;
 #endif
-                rgb+=reflection*fresnel*env;
+#ifdef WORLD_DYNAMIC_PROBE
+                env=probeLighting(P,reflect(-view,n),rough,env);
+#endif
+                rgb+=mix(reflection,1.,wet)*fresnel*env;
+            }
+            // Independent smooth dielectric interface over potentially bumped base.
+            if(clearcoatParams.x>0.){
+                float strength=min(1.,clearcoatParams.x);
+                float cr=clamp(clearcoatParams.y,.085,1.);
+                float cv=clamp(dot(coatNormal,view),.001,1.);
+                float cl=max(dot(coatNormal,sun),0.);
+                float cf=worldCoatFresnel(cv);
+                float transmission=1.-strength*cf;
+                rgb*=transmission;
+                localSpecular*=transmission;
+                beamDiffuse*=transmission;
+                vec3 layer=sunColor*direct*worldCoatDirect(cv,cl,dot(coatNormal,h),vh,cr);
+                if(environmentActive()){
+                    vec3 ray=reflect(-view,coatNormal);
+                    vec3 radiance=environmentRadiance(ray,cr,field.a);
+#ifdef LOCAL_REFLECTION
+                    vec3 lamps=localReflection(P,ray,cr,vec3(cf),lightBounds,radiance);
+                    layer+=lamps*mix(.48,1.,fill);
+                    radiance*=fill;
+#endif
+#ifdef WORLD_DYNAMIC_PROBE
+                    radiance=probeLighting(P,ray,cr,radiance);
+#endif
+                    layer+=reflection*cf*radiance;
+                }
+                rgb+=strength*layer;
             }
         }else rgb*=hemi*(hasAO?texture(aoMap,UV).r:1.)+sunColor*lambert*direct;
         if(shading==2 && lambert>0.)
@@ -161,7 +255,8 @@ void main(){
         rgb*=surfaceParams.z;
         rgb=clamp((rgb*(2.51*rgb+.03))/(rgb*(2.43*rgb+.59)+.14),0.,1.);
     }
-    if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
+    if(airControl.x>0.)rgb=worldAtmosphere(rgb,eye,P,sun);
+    else if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
     outputColor=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2))*diffuse.a,diffuse.a);
     if(scenery)outputColor.a=1.-min(.99,gl_FragCoord.w*3.);
 }

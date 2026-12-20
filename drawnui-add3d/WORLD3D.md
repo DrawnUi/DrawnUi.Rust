@@ -2,9 +2,19 @@
 
 Use `SkiaWorld3D` for perspective scenes on Windows OpenGL 3.3 and WebGL2 via Emscripten. Existing `SkiaScene3D` still places animated models in 2D layout coordinates. Existing `SkiaModel3D` handles standalone glTF models. World3D consumes procedural or indexed meshes directly. It does not import glTF hierarchies or skeletal poses.
 
-From DrawnUi.Rust repository root, run `cargo run --release -p drawnui-add3d --example coast`. Coast embeds fonts and shaders. Start in autopilot for visual review, with 15 opponents and one player car on closed 1,536 metre circuit. Terrain, railings and start stripe follow same centerline. Sky and lake share radiance function. Lake reflects sky, clouds and sunlight using animated surface normals. One mirrored pass at one third width and height captures selected scenery above lake plane. Traffic is excluded. Four ripple samples at different angles and scales follow varying currents in world space. Distant detail fades to limit shimmer.
+From DrawnUi.Rust repository root, run `cargo run --release -p drawnui-add3d --example coast`. Coast embeds fonts and shaders.
+
+Open **Garage** or press **G** to inspect Shaka on bridge. Drag horizontally or use arrow keys to rotate. Pick body color and tap each digit to cycle it. Clear removes roof and door numbers. Back, G or Escape restores previous driving view and pause state. Web builds remember color and number. Garage uses separate stationary pose, full resolution and same materials as race. Camera fixtures 35–37 cover front and sides, 38–40 cover guardrails and grades, 41 covers finish checks.
+
+Start in autopilot for visual review, with 19 opponents and 1 player car on closed 2,304 metre circuit. Terrain, railings and start stripe follow same centerline. Sky and sea share radiance function. Sea reflects sky, clouds and sunlight using animated surface normals. One mirrored pass at one third width and height captures selected scenery above sea plane. Traffic is excluded. Four ripple samples at different angles and scales follow varying currents in world space. Distant detail fades to limit shimmer.
+
+Select **Race 3 laps** in Settings or press R to start from grid. First crossing starts lap 1. Race time includes launch from grid after 2 s hold. Finish order uses positions interpolated at player crossing after 3 complete laps. Tap result to race again. Autopilot or tunnel shortcut exits competition. Every Shaka shares 69 m/s speed cap and full-throttle curve. Rivals use 150 m curvature preview and individual braking margins.
 
 ## Terrain and trees
+
+Conifers dominate Coast, with occasional shorter broadleaf trees, scanned boulders, shrubs and ferns. Seeded `Scatter2D` uses track offset and lap station. Rejection keeps vegetation clear of stands and tunnel portals. `Texture::decode_with_alpha` combines leaf and fern color with separate masks. `with_alpha_coverage` preserves cutout coverage at distance. Woodland and pines use fixed geometry and frustum culling. No camera-distance fades or tree swaps. Pine boughs and distant silhouettes also preserve alpha coverage. See [source and processing notes](examples/coast/nature/README.md).
+
+Use `?forest=0` or native `COAST_FOREST=0` to compare against original terrain under identical light. Fixed views `?paintTest=15`, `16` and `17` show roadside detail.
 
 Coast embeds 768 px JPEG diffuse and OpenGL normal maps adapted from Poly Haven [Aerial Grass Rock](https://polyhaven.com/a/aerial_grass_rock) and [Cliff Side](https://polyhaven.com/a/cliff_side) under [CC0](https://polyhaven.com/license). Texture::decode loads them through Skia. Cliff faces use triplanar projection. Terrain blends grass, rock and snow according to slope, elevation and surface detail. Trees within 32 metres of track centerline use instanced trunks and textured branch pairs. More distant hillside trees use crossed cards. This placement rule does not change detail according to camera distance.
 
@@ -23,6 +33,8 @@ Coast embeds 768 px JPEG diffuse and OpenGL normal maps adapted from Poly Haven 
 | F | Toggle fullscreen through DrawnUI host |
 | H | Hide or restore entire HUD |
 
+After tunnel exit, road climbs 24 m toward cable-stayed bridge at 1,848 m and descends to waterfront. Steel arch trusses cross both tower openings. Channel connects harbor to sea with 1 yacht cruising through and 2 moored near grandstands. Sea remains at Y = −4.5 m. Road pitch drives chase camera, car pose and tire tracks. SSR follows slopes. Horizontal planar car capture stays at waterfront and rain rings are suppressed on grades. For web inspection use `?paintTest=26` for approach, 27 for deck, 28 for descent, 29 for climb, 30 for channel overview, 31 for grid and 32 for curb seam.
+
 Minimap follows circuit centerline. Red dot tracks player progress. Gold segment marks 480 m mountain tunnel from 960 to 1,440 m. Gauge displays measured driving speed and estimates automatic gear and revs from speed bands. No drivetrain simulation.
 
 Map strokes and timing panel backgrounds use reduced opacity. Gauge group is composited at 80% opacity. Circular speedometer uses custom vector numerals and simulated glass highlights based on track heading and tunnel lights. Top-center timing strip shows lap, position and current lap time. Tachometer needle tracks player engine tremor separately from displayed speed. Chassis follows engine phase with up to 2.65 mm vertical tremor. Exhaust tips and wing add independent motion. Inverse body transform keeps wheel hubs fixed relative to road. Rear wing vertex shader flexes blade and end plates around fixed supports at x = +/-0.61 m. Airflow contribution scales with speed squared. Vibration phase follows estimated revs and stays continuous during gear changes.
@@ -31,9 +43,9 @@ Tunnel lighting uses emissive strips, analytic falloff on lining and baked RGB l
 
 Terrain, tree silhouettes, stands and traffic use frustum visibility without blanket 265 m cutoff. Node.fade_start opts meshes into smooth distance fading. Rear lamp glows attenuate from 75 to 135 m through instance tint alpha. Flags and poles fade between 112 and 240 m, station fixtures between 85 and 205 m. Intermediate opacity uses back-to-front constant-alpha blending with depth testing, preserving destination motion depth. Extra batches only occur during transitions. Fade uses mesh center distance. Leave shadow range inside fade_start and avoid overlapping translucent geometry where possible.
 
-Coast includes two anchored motor yachts with lofted decks and curved panoramic glazing, reflected hulls, white flags with one horizontal red stripe and white mast lights, plus two flocks of articulated gulls. Look right near start and approaching second grandstand. Road wear varies along entire lap with darkened edges and scattered repairs in wearMap. All 16 cars sample same patch coordinates at four tire positions. Repair input is scaled to 88% of patch height. Damped springs drive chassis height, pitch and roll with substeps of at most 1/240 s. Wheel hubs stay on flat road mesh. Set wearRepeat to scale UV and supply neutral RGB 128 for unworn areas.
+Coast includes 2 anchored motor yachts and 1 moving yacht under bridge with lofted decks and curved panoramic glazing, reflected hulls, white flags with one horizontal red stripe and white mast lights, plus 3 flocks of articulated gulls. Look right near start and approaching second grandstand. Road wear varies along entire lap with darkened edges and scattered repairs in wearMap. All 20 cars sample same patch coordinates at four tire positions. Repair input is scaled to 88% of patch height. Damped springs drive chassis height, pitch and roll with substeps of at most 1/240 s. Wheel hubs follow road grade. Set wearRepeat to scale UV and supply neutral RGB 128 for unworn areas.
 
-Driving keys select rear camera unless Driver is active. Driver hides intersecting exterior canopy. All car paint and painted wings use reduced, less saturated sky and scenery reflections while retaining direct sun, HDR highlights and reflected tunnel lamps. Glass, mirrors, steel posts and chrome use separate response. Driver shows road over hood from 1.23 m eye height, follows vehicle heading and uses 66° vertical field of view. Rear and offset cameras ease toward steering direction by up to 54 cm, with aim moving 25% farther. Wide view stays fixed. Steering integrates yaw in world space. Road projection only tracks progress and lateral distance. Keyboard steering rises smoothly to 50% at 100 ms and 100% at 200 ms, then eases to 78% at 550 ms and holds steady. At 140 km/h peak yaw rate is about 45 degrees per second. Releasing returns steering to neutral within 100 ms. Reversing direction crosses neutral within 60 ms. Side scrapes reduce yaw gradually while preserving forward travel. Contacts use simulation steps no longer than 1/120 second. Arcade handling includes rail limits and simple car contact. Rivals and autopilot look ahead for slower vehicles and reserve passing space across three lanes. Two additional paths near edges allow passing stopped traffic between lanes. Lateral velocity depends on forward speed. Rivals vary cruise speed and brake for turns. Pseudorandom seeds stay fixed for repeatable comparisons. Control speed and line for overtakes. Autopilot starts at 39 m/s, previews curvature in two 30 m intervals and smoothly varies throttle. Traffic avoidance can override cruise. Press R for 119.83 m rolling approach. Timing begins at first crossing under DRAWNUI ADD3D bridge at 101.83 m, three metres beyond front grid box. Grid and map marker share this reference. Doors carry supplied purple DrawnUI wordmark. Checkered start bridge and rear bumpers carry red ADD and yellow 3D. Both car designs share one texture atlas. Slim red tachometer needle uses parallel edges, angle-dependent highlights and contact shade. Gear display uses muted teal LCD with original charcoal lettering. Best time counts complete manual laps only and lasts for current session. Mid-lap takeover starts best-time eligibility at next crossing. Lap clock tracks simulation time. Exponential filtering smooths frame intervals with 50 ms cap, so sustained stalls slow simulation. No physics engine, damage or race end.
+Driving keys select rear camera unless Driver is active. Driver hides intersecting exterior canopy. All car paint and painted wings use reduced, less saturated sky and scenery reflections while retaining direct sun, HDR highlights and reflected tunnel lamps. Glass, mirrors, steel posts and chrome use separate response. Driver shows road over hood from 1.23 m eye height, follows vehicle heading and uses 66° vertical field of view. Rear and offset cameras ease toward steering direction by up to 54 cm, with aim moving 25% farther. Wide view stays fixed. Steering integrates yaw in world space. Road projection only tracks progress and lateral distance. Keyboard steering rises smoothly to 50% at 100 ms and 100% at 200 ms, then eases to 78% at 550 ms and holds steady. At 140 km/h peak yaw rate is about 45 degrees per second. Releasing returns steering to neutral within 100 ms. Reversing direction crosses neutral within 60 ms. Side scrapes reduce yaw gradually while preserving forward travel. Contacts use simulation steps no longer than 1/120 second. Arcade handling includes rail limits and simple car contact. Rivals and autopilot look ahead for slower vehicles and reserve passing space across three lanes. Two additional paths near edges allow passing stopped traffic between lanes. Lateral velocity depends on forward speed. Rivals vary cruise speed and brake for turns. Pseudorandom seeds stay fixed for repeatable comparisons. Control speed and line for overtakes. Autopilot and rivals preview 150 m ahead. Less confident drivers lift earlier at high speed, brake sooner and leave more grip in reserve through bends. Traffic avoidance can override target pace. Press R for standing start 148.63 m before stripe. Lap timing begins at first crossing under DRAWNUI ADD3D gantry at 130.63 m, 3 m beyond front grid box. Grid and map marker share this reference. Doors carry supplied purple DrawnUI wordmark. Checkered start bridge and rear bumpers carry red ADD and yellow 3D. Both car designs share one texture atlas. Slim red tachometer needle uses parallel edges, angle-dependent highlights and contact shade. Gear display uses muted teal LCD with original charcoal lettering. Best time counts complete manual laps only and lasts for current session. Mid-lap takeover starts best-time eligibility at next crossing. Lap clock tracks simulation time. Exponential filtering smooths frame intervals with 50 ms cap, so sustained stalls slow simulation. No physics engine, damage or race end.
 
 ## Road surface
 
@@ -125,7 +137,28 @@ Use `SkiaWorld3D::fixed` for static scenes. Embed either control in normal Drawn
 
 Select `Shading::MetallicRoughness` for GGX highlights, Schlick Fresnel and hemisphere fill. Set `metallic` and `roughness` from 0 to 1. Optional `metalRoughMap` multiplies metallic by blue and roughness by green. `normalMap` uses tangent-space RGB with tangent frame derived from screen-space derivatives. Use nondegenerate UVs. `decalMap` blends straight-alpha ink over tinted paint without changing mesh opacity. To share texture atlases between instances, set `instance_uv` and assign node data as (offset U, offset V, scale U, scale V). Coast uses four numbered variants in one atlas.
 
-Positive `exposure` applies ACES filmic approximation per material before fog. Zero leaves legacy output unchanged. Set `reflectivity` above zero and call `environment_hdr` with six faces of linear floating-point RGB. Upload uses scaled 8-bit channels and one peak multiplier, so large peaks reduce precision in shadows. Rough surfaces sample ordinary cubemap mip levels. Coast generates directional sky, sun and horizon radiance once. This provides view-dependent highlights without rendering scene into probe. No live reflection of nearby vehicles, GGX-prefiltered PMREM, HDR framebuffer or bloom.
+Positive `exposure` applies ACES filmic approximation per material before fog. Zero leaves legacy output unchanged. Set `reflectivity` above zero and call `environment_hdr` with six faces of linear floating-point RGB. Upload uses scaled 8-bit channels and one peak multiplier, so large peaks reduce precision in shadows. Rough surfaces sample ordinary cubemap mip levels. Coast generates directional sky, sun and horizon radiance once. This provides view-dependent highlights without rendering scene into probe. No GGX-prefiltered PMREM, HDR framebuffer or bloom.
+
+## Rain and drying asphalt
+
+Coast stores water depth as normalized coverage in alpha of existing 256 × 4096 wear texture. Noise uses lap coordinates, so puddles follow bends and meet at finish line. Broad hollows and broken edges collect water, tire channels dry faster and tunnel reduces wetness over 42 m. RGB retains surface wear. Material roughness, normal intensity, diffuse color and reflection strength follow same mask. Screen-space hits reflect visible traffic and scenery. Baked environment supplies fallback outside screen.
+
+## Optional real-time reflections
+
+Coast starts on wet asphalt. Use `?ssr=0` or native `COAST_SSR=0` for dry pavement. **J** toggles wet material and road reflections together. Use `?probe=1` or **B** for nearby vehicles on player paint. For repeatable comparisons add `&paintTest=5&quality=desktop`. Keys **1–3** show daylight and tunnel lighting, **4–6** move rival from behind to ahead, **7** loops passing traffic, **8** shows close-up of player paint. **L** compares paint finishes.
+
+```rust
+world.screen_reflections = Some(ScreenReflections::default());
+world.material_mut(road).screen_reflection = 0.72;
+```
+
+GL and WebGL2 resolve opaque color and depth before transparency. Perspective cameras can trace visible geometry on selected surfaces using mesh normals. Use standard vertex stage, opaque depth testing and writing, no cutouts, billboards or polygon offset. Offscreen objects, occluded surfaces and transparent layers are absent. Misses keep original shading. Steps default to 24, distance to 25 world units and thickness to 0.35. Reduce steps to trade hit accuracy for speed. Check `Stats::ssr_batches` for extra draws. Setting `world.screen_reflections = None` releases scene copy on next draw. Vulkan keeps original lighting.
+
+## Procedural decals
+
+For crisp markings at close range, bind `decalMap` on `Material3D`. Compose custom fragment shader by placing `#define MATERIAL_DECAL` and `vec4 materialDecal(vec2 uv, vec4 filtered)` before `standard.frag`. Return straight linear RGB and coverage in alpha. Standard lighting mixes ink into diffuse color before shading. Without bound decal map, hook never runs. Omitting define keeps ordinary texture sampling.
+
+Coast uses `examples/coast/shared/vinyl.sksl` for edge coverage and `examples/coast/shared/vinyl.glsl` for fragment derivatives. Measure `fwidth` before folding UVs, fade to filtered mipmaps when markings shrink, and return `filtered` unchanged for other materials sharing program. Check Coast with `?paintTest=8` for door detail and `?paintTest=5` for chase view. Verified on WebGL2. Rebuild offline shader packs after changing shader source.
 
 ## Shader contract
 
@@ -154,4 +187,223 @@ Run `cargo test --release -p drawnui-add3d` for unit and integration tests. Nati
 
 ## Sun and mirrors
 
-Terrain and foliage haze rises from 0% at 75 m to 39% at 515 m. Solar intensity is set to 85%. Sky disc, daylight halo, direct light, shadow camera, reflected water glints and HDR environment highlight share one sun direction. Environment map is baked during scene creation. Spruce tips sample filtered sky reflections and direct highlights. Distant tree cards approximate crown sheen. Dark green-tinted convex side mirrors sample environment and local tunnel lighting. They do not render another camera or show live traffic.
+Coast defaults to clear sun. Haze starts 24 m from camera with density 0.00082 at sea level. Optional morning preset lowers sun and adds warm haze starting at 9 m with density 0.0036. Both presets share sun direction with baked car environment. Desktop uses up to 6 shadow comparisons per eligible fragment within 64 m. Mobile preset keeps analytic fog and skips shaft sampling. Fog fades inside tunnel. Near exit, fog start advances to portal so outdoor scenery stays hazy through opening.
+
+Use `?atmosphere=0` for previous noon lighting, `1` for morning haze only, `2` for morning with shafts or `3` for clear sun. Native builds read `COAST_ATMOSPHERE` instead. Press **H** to toggle shafts in either atmosphere preset. With `?paintTest=9`, use **[** and **]** to step through grid, harbor and tunnel portals in views 9–14. Fixed cameras use full quality. Compare desktop and mobile presets in normal driving mode.
+
+Under original noon lighting, terrain and foliage haze rises from 0% at 75 m to 39% at 515 m. Solar intensity is set to 85%. Sky disc, daylight halo, direct light, shadow camera, reflected water glints and HDR environment highlight share one sun direction. Environment map is baked during scene creation. Spruce tips sample filtered sky reflections and direct highlights. Distant tree cards approximate crown sheen. Dark green-tinted convex side mirrors sample environment and local tunnel lighting. They do not render another camera or show live traffic.
+
+## Dynamic reflection probes (Rust World3D, development branch)
+
+Use one local cubemap to reflect moving opaque objects, including objects outside main camera view. Available on World3D GL and WebGL2. Vulkan retains existing environment lighting. No CPU readback. In Coast use B to toggle probes and J to toggle screen reflections independently.
+
+```rust
+use drawnui_add3d::world::{MaterialId, NodeId, ReflectionProbe, Vec3, World3D};
+
+fn enable(world: &mut World3D, center: Vec3, paint: MaterialId,
+          receiver: NodeId, subjects: &[NodeId]) -> Result<(), &'static str> {
+    let mut probe = ReflectionProbe::new(center, 12.0, 64, 2)?;
+    for &root in subjects {
+        probe.include(root);
+    }
+    probe.exclude(receiver);
+    world.material_mut(paint).set_probe_strength(0.85);
+    world.set_reflection_probe(Some(probe));
+    Ok(())
+}
+```
+
+Give receiver its own metallic-roughness material with positive reflectivity. Included subtrees supply depth-tested opaque geometry. Exclusions override included ancestors. Include occluders explicitly. Uncovered rays keep existing environment lighting. Standard fragment shader handles both paint and clear coat. GL texture unit 9 is reserved for dynamic cube during receiver pass.
+
+Move capture with `world.reflection_probe_mut().unwrap().center = center;` while enabled. Replacing probe invalidates all faces. Use `probe.invalidate()` after discontinuous scene changes and `world.set_reflection_probe(None)` to release capture resources on next render.
+
+Choose power-of-2 face size from 16 through 512 pixels and budget of 1–6 faces per frame. At 2 faces/frame, full refresh takes 3 frames. Lower budgets can show outdated reflections during fast movement. Empty selections skip GPU capture. Inspect `Stats::probe_faces` and `Stats::probe_batches` alongside frame time at fixed resolution.
+
+One shared viewpoint uses approximate spherical parallax correction. This cannot provide exact reflections for multiple receivers or mirror-accurate glass. Transparent geometry is omitted.
+
+## Height fog and sun shafts (Rust World3D, development branch)
+
+`World3D::atmosphere` defaults to `None`, preserving existing `fog`. Enable height-dependent aerial perspective in linear RGB with no additional render pass.
+
+```rust
+use drawnui_add3d::world::{Atmosphere, Vec3};
+world.atmosphere = Some(Atmosphere {
+    density: 0.002,
+    base_height: 0.0,
+    height_falloff: 0.018,
+    start: 8.0,
+    color: Vec3::new(0.34, 0.46, 0.62),
+    sun_color: Vec3::new(0.6, 0.4, 0.22),
+    sun_power: 12.0,
+    shaft_strength: 0.4,
+    shaft_samples: 4,
+    shaft_distance: 60.0,
+    ..Default::default()
+});
+```
+
+Density is extinction per world unit at base height. Falloff controls how fast density drops with elevation. Zero falloff gives homogeneous air. Start skips near geometry. Higher sun power narrows directional haze. Fade `strength` from 1 to 0 for interiors. At 0, air clears and legacy fog stays suppressed. Set `world.atmosphere = None` to restore previous fog.
+
+Shafts approximate single scattering along view rays, using existing directional shadow map. Budget is 0–12 comparisons per eligible fragment up to shaft distance from eye. Shafts skip when strength, shaft strength or sample count is zero, shadow map is absent, or during dynamic cubemap capture. Haze still works without shadows. Surfaces can opt out of receiving shadows and still show illuminated air. Check shadow coverage, frame times and resolution on target devices before raising budget.
+
+Custom fragment stages can place `//!include world/atmosphere.glsl` on its own line before main. If stage already declares shadowMap, shadowSettings and lightVP, define `WORLD_AIR_SHADOW_INPUTS` before marker. Apply once in linear RGB before output encoding. Use normalized sun direction toward light and finite world position, including for sky.
+
+```glsl
+if (airControl.x > 0.0) rgb = worldAtmosphere(rgb, eye, P, sun);
+// Otherwise retain existing custom fog here.
+```
+
+Built-in standard.frag already applies helper. Keep atmospheric calculations in world/atmosphere.sksl. WebGL2 tested. Offline shader translation alone does not establish device support.
+
+## Seeded scatter and cutout mipmaps
+
+Rust World3D (development branch). Place scenery once during scene setup. Coordinates and spacing use world units on XZ plane. Example excludes central road strip.
+
+```rust
+let field = Scatter2D::new(42, [-100., -50.], [100., 50.], 2.5)?;
+let points = field.generate(2000, |p| p.x.abs() > 6.);
+for p in points {
+    let yaw = p.random(0) * std::f32::consts::TAU;
+    let scale = 0.85 + 0.3 * p.random(1);
+    // Apply yaw and scale to instance at (p.x, terrain_height, p.z).
+}
+```
+
+Attempt count bounds work. Accepted count depends on spacing and terrain filter. Zero spacing disables separation. Candidate index and random channels stay deterministic for fixed seed. Transform channels return values in [0, 1). Each generate call checks spacing within its own batch.
+
+```rust
+let leaves = Texture::decode_with_alpha(color_jpg, mask_jpg, false)
+    .ok_or("Invalid images or mismatched dimensions")?
+    .with_alpha_coverage(0.39);
+```
+
+Mask red channel supplies straight alpha. Match coverage cutoff to shader discard threshold (greater than 0 and at most 1). Use only for alpha-tested surfaces. For existing RGBA textures call with_alpha_coverage directly. GL/WebGL2 and Android Vulkan build lower levels on CPU during upload and regeneration, weighting RGB by alpha and targeting base coverage rounded to whole texels. Smallest levels can lose sparse detail. Prefer static textures. Default textures retain normal mip generation.
+
+## Masked wet surfaces
+
+Rust World3D development. Use MetallicRoughness, bind wearMap with existing RGB wear and straight alpha (0 dry, 1 wet). Set wearRepeat via Uniform::Vec2. Supply raw RGBA or Texture::decode_with_alpha. Keep dry RGB intact even at alpha zero. No extra map in main pass.
+
+```rust
+road.set_wetness(Some((1.0, 0.12, 0.32, 0.85)));
+road.screen_reflection = 0.72;
+```
+
+Values control strength, wet roughness, fractional darkening and detail normal flattening. Each clamps to 0..1. Wet areas reflect configured environment with stronger Fresnel response. Optional ScreenReflections on GL/WebGL2 uses same mask to scale hit strength and blur, skipping rays on dry texels. Receiver redraw samples wearMap on unit 2. None, nonfinite input or zero strength restores legacy shading and unmasked SSR. Set screen_reflection to zero to turn off SSR too. No gameplay or weather simulation included.
+
+### Normal-driven SSR and soft shadow boundaries
+
+Rust World3D development, GL/WebGL2 reflections. Use screen_normal_strength (default 1, clamped to 2, zero disables normal distortion) on opaque receiver with normalMap. SSR reuses detailParams.xy tiling when detailMap is present. Wet mask and flattening reduce distortion in pools. Unit 3 in receiver redraw samples normals. Dry masked pixels skip tracing. Depth hits near silhouettes fade when residual exceeds refined ray interval. Hidden geometry cannot be recovered from screen color.
+
+Standard materials and volumetric shafts use world/shadow_edge.sksl across outer 8% of each shadow volume axis. No extra PCF taps or shadow cascades. Fade restores unshadowed direct light or analytic haze at boundaries. Use baked shade for permanent cover.
+
+### Surface material hook
+
+Rust World3D development. Define `MATERIAL_SURFACE` and supply this adapter before `standard.frag`. Keep reusable shading math in shared SkSL.
+
+```glsl
+void materialSurface(vec3 pos, vec2 uv, vec4 attrib, vec4 instance,
+                     inout vec3 albedo, inout vec3 normal, inout vec3 coat);
+```
+
+Runs after decals, alpha test and normal mapping, before lighting. Inputs are world position, surface UV, vertex attribute A and instance data D. Modify linear RGB and return normalized world-space base and clear-coat normals. Preserve coat when only underlying surface changes. Alpha, depth, shadow-only and SSR receiver passes are unchanged. Omitting define removes call at compile time.
+
+### Selective planar reflections (Rust World3D, web-seo development)
+
+GL/WebGL2 only. Enable perspective SSR, set receiver material screen_reflection above 0 and planar_receiver = true. Create PlanarReflection::new(world_y, divisor) with finite height and divisor 1..=4, call include(root) for each opaque subtree and world.set_planar_reflection(Some(plane)). Change selection via world.planar_reflection_mut(), clear() and include(). Disable with None. Independent of mirror_y and material.reflected. Keep camera above horizontal plane.
+
+Divisor 2 uses quarter pixel count for capture. Stats.planar_batches includes mirrored geometry and depth-tested exclusion redraw into copied alpha. Selected opaque meshes need depth writes and tests, no billboards, no receiver feedback. Exclusion uses standard vertex positions, so custom deformation and cutouts may leave edge errors. Unselected objects do not occlude capture. Unit 4 in SSR pass supplies mirror. Wetness, Fresnel, normal distortion and roughness affect composition. Screen rays skip mirror hits, reject selected silhouettes elsewhere and retain original shading on misses. Vulkan keeps existing fallback.
+
+## Local lighting and visible glow (Rust World3D, web-seo development)
+
+Point lighting and visible lamp halos have independent budgets. Example uses world units, linear RGB, and Y up. Run once to create glow node, then update moving lights or tint as needed.
+
+```rust
+use drawnui_add3d::world::{Glow3D, NodeId, PointLight3D, Vec3, World3D};
+
+fn install_lamp(world: &mut World3D) -> NodeId {
+    let position = Vec3::new(0., 4., -6.);
+    let color = Vec3::new(1., 0.74, 0.38);
+    world.set_point_lights(&[PointLight3D {
+        position, color, intensity: 1.4, radius: 12.,
+    }]);
+    world.add_glow(None, position, Glow3D {
+        color, intensity: 0.7, size: 2., min_pixels: 16.,
+        fade_start: 100., max_distance: 160.,
+        direction: Vec3::ZERO, power: 1.,
+    })
+}
+```
+
+- `set_point_lights` replaces entire list. First 12 valid positive lights in caller order contribute to metallic-roughness shading, including custom compositions of `standard.frag`. Pass `&[]` to clear. Select and fade relevant sources in app. Transform parent-local sources to world space before submitting. Custom shaders that bypass standard lighting need their own integration.
+- Weight is `intensity * max(0, 1 - distance² / radius²)²` times linear light color and direct diffuse/metallic GGX response. No point shadow map, inverse-square photometry, indirect bounce or spot cone. Work grows with active count and shaded fragments. Range rejection skips BRDF outside each sphere. Empty list skips all light loops.
+- `add_glow(Some(parent), local_position, style)` follows parent. Set `world.node(id).tint = color.extend(intensity)` or change `visible`. Keep node data reserved for directional response and pixel floor. Glow uses shared instanced additive quad with depth test, no depth write or shadow casting. No fullscreen bloom pass. Place center just outside opaque emitter.
+- `size` sets full quad width before parent scale. `min_pixels` sets minimum full diameter in internal render pixels, before adaptive upscaling. Optional parent-local outward direction multiplies intensity by positive view cosine raised to `power`. Zero direction or zero power disables angular falloff. Independent smooth range fade starts at `fade_start` and ends at `max_distance`.
+- Shared kernel in `src/world/lights.sksl`. Changing standard shader source requires regenerating offline packs. Model/Scene field-space lights use different axes and color conventions. C# World3DGl (Blazor WebGL2 verified locally) requires matching net-world build. SetPointLights(ReadOnlySpan<PointLight3D>) replaces up to 12 valid world-space lights in priority order. Use PointLight3D(position, linearRgb, intensity, radius) and SetPointLights([]) to clear. Point shading applies only to standard MetallicRoughness, including custom compositions. AddGlow(localPosition, new Glow3D(color), parent) returns independent glow handle. Omit parent for world space. SetGlowTints(first, tints) updates contiguous handles with Vector4(linearRgb, intensity). Zero intensity hides glow. Reuse arrays. See src/Shared/Samples/Isles/NavigationLights.cs. Rebuild bridge before use. Native OpenTK lighting runtime unverified.
+
+
+## World3D post-processing and particles
+
+Local GL / WebGL2 implementation. Rebuild matching net-world archive with BuildWorld.ps1 before publishing Blazor. Separate from SkiaModel3D / SkiaScene3D PostChain3D and Particles3D. No Metal or Vulkan post-processing support claimed.
+
+- Rust World3D.post_processing = Some(PostProcessing3D { bloom: 0.23, saturation: 1.1, ..Default::default() }). C# World3DGl.SetPostProcessing(new PostProcessing3D(Bloom: .23f, Saturation: 1.1f)). None / null or neutral values bypass processing. Threshold uses peak display channel in 0..1. Quarter-width and quarter-height bright pass, full-size composite after motion and before HUD. Display-referred RGBA8, no recovery of clipped HDR highlights. Exposure in stops, contrast and saturation neutral at 1, RGB balance neutral at white.
+- BlurPixels (Rust blur_pixels) enables depth of field up to 16 render pixels. FocusDistance and FocusRange are eye-space world units. Depth comes from opaque geometry, reused from SSR when enabled. Translucent layers do not supply separate depth. 12-tap depth-aware gather is approximate. Avoid enabling by default on constrained GPUs. No CPU frame readback.
+- Rust World3D.add_particles(parent, origin, ParticleSystem3D { ..Default::default() }) returns Result<NodeId, _>. C# World3DGl.AddParticles(origin, settings, parent) returns separate emitter index, outside Transforms. Supply 1..16384 particles, deterministic seed, spawn half-extent, velocity and random half-spread, acceleration, lifetime in seconds, start/end diameter in world units, aspect (height/width), display RGBA and optional additive blending. Local-space GPU trajectories repeat. Each visible emitter uses 1 indexed draw. Depth tested, no depth writes, particle sorting, collision or history. Moving parent moves existing particles too.
+- Use set_particle_state / SetParticleState(handle, position, seconds, opacity) with simulation time. Negative time follows world clock. Zero opacity hides emitter. Create once in Build. SetTint(index, rgba) updates linear instance tint (Rust node.tint). SetEnvironmentLight(intensity, haze, sunHaze) after SetLighting scales reflections and colors active atmosphere (Rust environment_intensity, atmosphere.color and sun_color).
+- See C# src/Shared/Samples/Isles/Conditions.cs for weather, time, bow spray and rain. Exercise paused toggles, portrait resize, MSAA and SSR off/on. Test GPU cost at fixed resolution. No publication or native device validation implied.
+
+## Camera-relative object motion blur
+
+World3D GL / WebGL2. Rust set_object_motion(root, true) selects opaque rigid subtree. Nearest marked ancestor supplies motion, so animated wheel rotation stays in existing material. C# World3DGl.SetObjectMotion(index, true) selects mesh instance by transform index. Rust shutter and C# SetShutter(seconds) set exposure, capped at elapsed frame duration. Zero disables blur. Call reset_motion_history() / ResetMotionHistory() on camera cuts, scene swaps and teleports. Set SkiaWorld3D.SimulationTime for paused or fixed-step scenes. Keep steady motion across frames. Invalid dt (<= 0.1 ms or >= 100 ms), large jumps, new roots and target resize suppress history.
+
+Previous view-projection times previous root times inverse current root reprojects visible points. Depth-equal redraw on selected standard-vertex surfaces uses bounded 7 taps with depth rejection, before transparent overlays. No extra blur on custom vertices, transparent, offset or billboard materials. Uses SSR source where present, otherwise resolves opaque color and depth when needed. Does not extend silhouettes beyond current coverage. Unmarked scenery and heat haze retain existing motion pass. Mark moving objects separately from scenery. Inspect draw cost on target hardware. Regenerate offline shader packs for changed standard shaders. No Vulkan or Metal object blur support claimed.
+
+## Volumetric fog in World3D
+
+GL/WebGL2, perspective camera. Rebuild matching net-world bridge. Defaults off. Rust example
+
+```rust
+world.volumetric_fog = Some(VolumetricFog3D {
+    density: 0.036, base_height: 0.42, height_falloff: 0.39,
+    start: 6., distance: 135., steps: 16, divisor: 2,
+    offset: Vec3::new(0., 0., -distance_travelled),
+    ..Default::default()
+});
+```
+
+C# example
+
+```csharp
+world.SetVolumetricFog(new VolumetricFog3D(
+    Density: .036f, BaseHeight: .42f, HeightFalloff: .39f,
+    Start: 6, Distance: 135, Steps: 16, Divisor: 2,
+    Offset: new Vector3(0, 0, -distanceTravelled)));
+```
+
+- Set None / null to disable. Independent of Atmosphere / SetLighting analytical haze. Reduce baseline density to avoid double extinction. No automatic fade for interiors. Animate strength from 1 to 0 or clip start and distance. Distance is absolute cap from eye. No tail beyond cap. Steps clamp to 4–32. Divisor 2 halves each dimension. Larger divisors cost less detail.
+- Density falls exponentially above base height. Moving 3D noise samples world position + offset − wind × world time. Scale is cell size in world units. Variation 0 gives uniform horizontal density. Supply offset only for floating origins or scrolling scenery. Bind simulation time (C# SkiaWorld3D.SimulationTime) so pause stops drift.
+- Color and SunColor use linear RGB. Set LightScatter to 0 to skip local lights. Up to 12 registered World3D points contribute approximate in-scattering over visible ray chords. Glow sprites alone do not illuminate air. No volumetric shadow map or multiple scattering.
+- Reduced RGBA8 volume integrates to nearest opaque depth using SSR depth if available. Composite with depth-aware upsampling after motion and before final grade. Applies to custom materials and translucent layers using underlying opaque depth, leaves HUD untouched. Thin edges can lose detail. Disable for orthographic cameras. Vulkan and Metal volume path unavailable. Keep analytical fallback there.
+
+## World3D rain
+
+Rust World3D.add_rain(center, Rain3D::default()) returns Result<NodeId, _>. C# World3DGl.AddRain(center, new Rain3D()) returns a rain handle independent of Transforms. Update with set_rain_state / SetRainState(handle, center, seconds, intensity, scroll, speed). Create once. Intensity zero hides emitter. Use simulation time, accumulated scene displacement toward +Z and corresponding speed. Stationary scenes use zeros for scroll and speed.
+
+1 indexed draw per visible field. Wind uses XZ world units/second. Shutter controls streak duration in seconds. HalfWidth and HalfDepth bound footprint. Count includes descending and landing phases, 1–16384. Set RippleRadius to 0 to disable splashes and rings. Shader uses horizontal impact plane at center.Y and ordinary depth testing, without collision detection on arbitrary surfaces. Scope verified in Blazor WebGL2 only. See Isles/Conditions.cs. Rebuild matching net-world archive before testing.
+
+## Preparing World3D shaders behind a splash screen (unreleased)
+
+Use on GL/WebGL2. Configure nodes, custom materials, LODs, lights, shadows, probes and optional effects before requesting preparation. Keep scene mounted, sized and drawing underneath splash. For Rust, call `world.warm_up_shaders()` before mounting SkiaWorld3D. During preparation, animation receives zero delta. Read `world.shader_warmup()` for `Option<Result<ShaderWarmup, String>>` with ready, total, complete and parallel flags. Handle failures explicitly. `cancel_shader_warmup()` abandons remaining work on next paint. Manual requests on already mounted fixed scenes require scheduling redraws.
+
+In C#, request `Task<WorldShaderWarmup> task = view.WarmUpAsync(progress, token);` on UI thread before first paint. Keep UI thread free while awaiting it. Concurrent callers share first request. Read Ready, Total, Parallel and Complete. For custom GL hosts call World3DGl.PollShaderWarmup(screenReflections) once per paint until Complete, then Render. CancelShaderWarmup releases pending links on owning context. Rebuild matching native or Wasm archive for new ABI. Existing model and scene PrepareShaders API has separate caches.
+
+Check first actual composed frame before dismissing splash. Shader progress covers World3D programs only. Textures, buffers, driver work on first draw, Skia compositing and later material or effect changes can still cost time. Parallel extension permits deferred status checks, with up to 4 successful finalizations per paint. Without it each paint can block on 1 link. Keep completed programs in same renderer and context. No Vulkan or Metal warm-up through this API. See ChristmasBlazor for C# integration.
+
+## World3D Windows host coverage (development, 2026-12-20)
+
+Use SkiaWorld3D in an accelerated canvas. Set HorizontalOptions and VerticalOptions to LayoutOptions.Fill or give explicit dimensions. Assign Build, Frame and Camera. Call WarmUpAsync while mounted and painting. WPF and MAUI Windows use host ANGLE ES 3 via dui_world_create_angle_v1. OpenTK Windows uses desktop WGL via dui_world_create_v1. Never create another GL context. Both require matching net-world bridge. Pack with -p:Add3DWorldWinX64=<absolute path to drawnui_add3d.dll> for Windows x64. Ordinary builds do not bundle it automatically. Blazor and standalone Wasm need matching Emscripten archive linked in app. No .NET World3D binding for Android Vulkan, iOS, Catalyst or Mac desktop in this revision. Existing model and scene controls have separate backend support.
+
+WPF .NET 10 accelerated control passed frame, warm-up, resize and GPU readback smoke on Windows x64. MAUI Windows compiled only. On MAUI Windows, Frame is World3D callback and hides VisualElement.Frame. Confirm native runtime loading before claiming package support.
+
+### Android Vulkan distance fades · local add3d-alpha
+
+World3D prepares constant-alpha pipelines for opaque nodes with finite distance fades, including distant LOD materials, during first main pass. Set fade ranges and register LOD geometry before first draw. Transparent and additive materials use tint alpha instead. First submission saves Vulkan pipeline cache for later launches when app cache is writable. Startup can take longer. Changes to materials, samples or render passes can still compile during motion. This is synchronous Rust backend behavior. GL shader warm-up API and .NET Android World3D availability are unchanged.

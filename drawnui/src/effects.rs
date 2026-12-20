@@ -147,11 +147,18 @@ impl Cx<'_> {
     pub fn animate_shaders(&mut self, id: impl Into<ControlId>) -> AnimationId {
         let id = id.into();
         self.action_on_tick(id, move |time_ms, cx| {
-            let origin = *cx.tree.shader_time_origin_ms.get_or_insert(time_ms);
+            let t = cx.shader_time(time_ms);
             if let Some(mut control) = cx.any_mut(id) {
-                control.set_shader_time(((time_ms - origin) / 1000.0) as f32);
+                control.set_shader_time(t);
             }
         })
+    }
+
+    /// The shader time of the app now, seconds: since its first shader frame (one start for every
+    /// shader, 2D effects and add-ons alike, so they run in step). The difference is taken in f64.
+    pub fn shader_time(&mut self, time_ms: f64) -> f32 {
+        let origin = *self.tree.shader_time_origin_ms.get_or_insert(time_ms);
+        ((time_ms - origin) / 1000.0) as f32
     }
 
     /// DrawnUI AnimatedShaderEffect.Play: the `progress` of the control's first shader effect goes

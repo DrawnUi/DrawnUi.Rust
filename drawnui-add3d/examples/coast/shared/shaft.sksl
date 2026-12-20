@@ -2,9 +2,9 @@ float4 coastShaft(float3 P, float4 C, float4 D, float3 eye, float beamCount){
     // March only between entry face and nearest exit plane, never below road.
     float2 side=float2(-D.w,D.z);
     float2 q=P.xz-D.xy;
-    float3 p=float3(dot(q,side),P.y,dot(q,D.zw));
+    float3 p=float3(dot(q,side),P.y-C.y-C.z*dot(q,D.zw),dot(q,D.zw));
     float3 ray=normalize(P-eye);
-    float3 v=float3(dot(ray.xz,side),ray.y,dot(ray.xz,D.zw));
+    float3 v=float3(dot(ray.xz,side),ray.y-C.z*dot(ray.xz,D.zw),dot(ray.xz,D.zw));
     float reach=C.x;
     float extent=.9+.275*reach;
     float3 edge=mix(float3(-extent,0.,0.),float3(extent,1.,reach),step(float3(0.),v));

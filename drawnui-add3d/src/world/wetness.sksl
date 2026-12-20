@@ -1,0 +1,3 @@
+float worldWetRough(float base, float target, float wet) {
+    return mix(base, min(base, max(0.085, target)), wet);
+}

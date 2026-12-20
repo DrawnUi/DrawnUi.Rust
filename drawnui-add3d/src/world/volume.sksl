@@ -1,0 +1,55 @@
+// Packed neighboring slices, interpolated trilinearly with smooth cell transitions.
+float fogNoise(float3 p){
+    float3 cell=floor(p);
+    float3 f=fract(p);
+    f=f*f*(3.0-2.0*f);
+    float2 q=cell.xz+f.xz+cell.y*float2(37.0,17.0);
+    float2 pair=fogLookup((q+0.5)/128.0);
+    return mix(pair.x,pair.y,f.y);
+}
+float fogDensity(float3 p){
+    float3 q=(p+flow.xyz)*flow.w;
+    q.y*=2.5;
+    float cloud=fogNoise(q)*0.72+fogNoise(q*2.73+float3(7.3,13.5,1.7))*0.28;
+    float bank=smoothstep(0.27,0.74,cloud);
+    float height=max(0.0,p.y-medium.y-(cloud-0.5)*medium.w*5.0);
+    return medium.x*exp(-height*medium.z)*mix(1.0,bank*2.0,medium.w);
+}
+// Integrate finite local light support along visible chord. Avoid lights x ray steps.
+float3 fogPoint(float3 origin,float3 dir,float span,float optical,float4 lamp,float3 color){
+    float3 rel=lamp.xyz-origin;
+    float center=dot(rel,dir);
+    float width=1.0/lamp.w-max(0.0,dot(rel,rel)-center*center);
+    if(width<=0.0)return float3(0.0);
+    float halfChord=sqrt(width);
+    float a=max(0.0,center-halfChord),b=min(span,center+halfChord);
+    if(b<=a)return float3(0.0);
+    float t=0.5*(a+b);
+    float edge=width*lamp.w;
+    float attenuation=exp(-optical*t/span);
+    return color*(attenuation*edge*edge*(b-a)*fogDensity(origin+t*dir)*0.53);
+}
+float4 fogIntegral(float3 eyePos,float3 delta){
+    float len=length(delta);
+    float span=min(len,rayLimits.y)-rayLimits.x;
+    if(span<=0.0001)return float4(0.0);
+    float3 dir=delta/len;
+    float3 origin=eyePos+dir*rayLimits.x;
+    float stepSize=span/rayLimits.z;
+    float optical=0.0;
+    for(int i=0;i<32;i++){
+        if(float(i)>=rayLimits.z)break;
+        optical+=fogDensity(origin+dir*((float(i)+0.5)*stepSize))*stepSize;
+        if(optical>6.0)break;
+    }
+    float coverage=1.0-exp(-optical);
+    float forward=pow(max(dot(dir,lightDir),0.0),8.0);
+    float3 radiance=(mistColor+sunTint*forward)*coverage;
+    if(scatterGain>0.0){
+        for(int i=0;i<12;i++){
+            if(i>=lightCount)break;
+            radiance+=scatterGain*fogPoint(origin,dir,span,optical,lampPosition(i),lampColor(i));
+        }
+    }
+    return float4(sqrt(max(radiance*rayLimits.w,float3(0.0))),coverage*rayLimits.w);
+}
