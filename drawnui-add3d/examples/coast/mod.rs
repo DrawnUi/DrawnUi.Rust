@@ -765,7 +765,7 @@ fn animate(
     let mut costs = vec![];
     // Optional fixed route for like-for-like backend measurements on Android.
     let bench = cfg!(target_os = "android") && option_env!("COAST_BENCH") == Some("1");
-    let mut mark = std::time::Instant::now();
+    let mut frame_mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     let step = move |w: &mut World3D, dt: f32| {
@@ -901,8 +901,8 @@ fn animate(
         let dt = if bench {
             let s = w.stats.get();
             let now = std::time::Instant::now();
-            let elapsed = now.duration_since(mark).as_secs_f32() * 1000.;
-            mark = now;
+            let elapsed = now.duration_since(frame_mark).as_secs_f32() * 1000.;
+            frame_mark = now;
             if frame % 30 == 1 {
                 eprintln!("CoastBench {} {s:?}", frame);
             }
@@ -1116,8 +1116,8 @@ fn animate(
         #[cfg(target_os = "android")]
         if option_env!("COAST_TRACE") == Some("1") && frame > 1 && frame < 2400 && !bench {
             let now = std::time::Instant::now();
-            let ms = now.duration_since(mark).as_secs_f32() * 1000.;
-            mark = now;
+            let ms = now.duration_since(frame_mark).as_secs_f32() * 1000.;
+            frame_mark = now;
             let stats = w.stats.get();
             let inside = (tunnel::ENTRY..tunnel::EXIT).contains(&d);
             eprintln!("CoastLive {} {:.3} {} {} {} {} {:.1}", frame, ms, stats.width, stats.height, inside, app.adaptive.get(), d);

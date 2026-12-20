@@ -20,7 +20,7 @@ const READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
 struct State {
     pass: vk::RenderPass,
-    ms: bool,
+    ms: vk::SampleCountFlags,
     depth: bool,
     mirror: bool,
     post: bool,
@@ -165,7 +165,7 @@ impl Program {
             })
             .depth_bias_enable(state.bias);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(if state.ms { c.prep.samples } else { ONE });
+            .rasterization_samples(state.ms);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(state.test)
             .depth_write_enable(state.write)
@@ -218,9 +218,9 @@ impl Program {
             .layout(self.layout)
             .render_pass(state.pass);
         let p = unsafe {
-            c.prep
+            c.prep.dev
                 .device
-                .create_graphics_pipelines(c.prep.cache, &[info], None)
+                .create_graphics_pipelines(c.prep.dev.cache, &[info], None)
         }
         .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
         self.pipelines.insert(state, p);
@@ -289,7 +289,7 @@ pub(super) struct Resources {
 }
 impl Resources {
     pub(super) fn free(self, c: &Context) {
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         unsafe {
             for (q, _) in self.queries.values() {
                 d.destroy_query_pool(*q, None)
@@ -338,7 +338,7 @@ impl Resources {
         mirror: bool,
         post: bool,
     ) -> Result<()> {
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         if self.pass == vk::RenderPass::null() {
             self.pass = shadow_pass(d)?;
             for i in 0..3 {
@@ -401,7 +401,7 @@ impl Resources {
             } else {
                 size
             };
-            ok(c.target(&mut self.targets[i], dim, w.msaa && i == 0, serial))?;
+            ok(c.target(&mut self.targets[i], dim, (if w.msaa && i == 0 {4} else {1}, true), serial, false, false, false, false))?;
             self.targets[i].as_mut().unwrap().serial = serial;
         }
         for (i, m) in w.meshes.iter().enumerate() {
@@ -561,8 +561,8 @@ impl Resources {
         let view = |i: usize| {
             self.targets[i]
                 .as_ref()
-                .map(|t| t.parts.as_ref().unwrap().color.view)
-                .unwrap_or(c.blank.img.view)
+                .map(|t| t.images[0].view)
+                .unwrap_or(c.blank.view)
         };
         for id in [3, 1, 0, 2] {
             let depth = id == 3;
@@ -572,17 +572,17 @@ impl Resources {
                 (
                     shadow.fb,
                     ISize::new(shadow.size, shadow.size),
-                    false,
+                    ONE,
                     self.pass,
                 )
             } else {
                 let Some(t) = &self.targets[id] else { continue };
-                let p = t.parts.as_ref().unwrap();
+
                 (
-                    p.framebuffer,
+                    t.framebuffer,
                     t.size,
-                    p.msaa.is_some(),
-                    c.prep.passes[p.msaa.is_some() as usize],
+                    t.samples,
+                    c.prep.dev.passes[pass_index(t.samples)],
                 )
             };
             let state = State {
@@ -643,7 +643,7 @@ impl Resources {
                 let program = match self.programs.entry(key) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Program::new(&c.prep.device, source, w.vulkan_pack)?)
+                        e.insert(Program::new(&c.prep.dev.device, source, w.vulkan_pack)?)
                     }
                 };
                 let pipe = program.pipeline(c, state)?;
@@ -660,7 +660,7 @@ impl Resources {
                                 Some(id) => {
                                     (self.textures[id.0].view, w.textures[id.0].repeat as usize)
                                 }
-                                None => (c.blank.img.view, 0),
+                                None => (c.blank.view, 0),
                             },
                         };
                         textures.push((image, self.samplers[sampler]));
@@ -730,7 +730,7 @@ impl Resources {
         }
         s.uploads += data.len();
         let index = ok(c.slot((data.len() as u64).max(65536)))?;
-        let d = &c.prep.device;
+        let d = &c.prep.dev.device;
         let pool = self.pool(d, index, passes.iter().map(|p| p.bindings.len()).sum())?;
         let slot = &mut c.slots[index];
         let cmd = slot.commands;
@@ -955,11 +955,7 @@ impl Resources {
         Ok(self.targets[if post { 2 } else { 0 }]
             .as_ref()
             .unwrap()
-            .parts
-            .as_ref()
-            .unwrap()
-            .color
-            .image)
+            .color)
     }
 }
 pub(crate) fn draw(
@@ -986,7 +982,7 @@ pub(crate) fn draw(
             if key.ptr_eq(&id) {
                 r = old
             } else if key.strong_count() == 0 {
-                unsafe { c.prep.device.queue_wait_idle(c.prep.queue).ok()? };
+                unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue).ok()? };
                 old.free(c)
             } else {
                 c.worlds.push((key, old))

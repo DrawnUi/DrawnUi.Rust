@@ -231,6 +231,21 @@ fn a_model_scrolled_out_of_view_stands_still_and_asks_for_no_frames() {
     assert!(model(&host).view().0 != back, "it turns again");
 }
 
+/// Frames until `read` holds: a file from a url is read on a thread of its own, its controls woken
+/// when it is (at most 5 s), then one more frame for the app's events.
+fn frames_until<S: 'static>(host: &mut Headless<S>, read: impl Fn(&Headless<S>) -> bool) {
+    for _ in 0..1000 {
+        if read(host) {
+            // The frame that hands the app its events.
+            host.frame_after(16.0);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        host.frame_after(16.0);
+    }
+    panic!("the file was not read in 5 s");
+}
+
 #[test]
 fn a_model_from_a_url_tells_loading_then_ready_or_failed() {
     let mut host = single(SkiaModel3D::from_url("models/dragon.glb"));
@@ -238,15 +253,14 @@ fn a_model_from_a_url_tells_loading_then_ready_or_failed() {
     assert!(model(&host).screen_position([0.0, 0.0, 0.0]).is_none(), "nothing to place before it is here");
     let asked = host.deliver_assets(|url| (url == "models/dragon.glb").then(|| DRAGON.to_vec()));
     assert_eq!(asked, ["models/dragon.glb"]);
-    host.frame_after(16.0);
-    host.frame_after(16.0);
+    frames_until(&mut host, |h| model(h).load_state() != LoadState3D::Loading);
     assert_eq!(model(&host).load_state(), LoadState3D::Ready);
     assert!(model(&host).animations().len() == 8, "the file's moves are there");
     assert_eq!(host.ui.state.loads, [LoadState3D::Loading, LoadState3D::Ready]);
 
     let mut host = single(SkiaModel3D::from_url("models/missing.glb"));
     host.deliver_assets(|_| None);
-    host.settle();
+    frames_until(&mut host, |h| model(h).load_state() != LoadState3D::Loading);
     assert_eq!(model(&host).load_state(), LoadState3D::Failed);
     assert_eq!(host.ui.state.loads, [LoadState3D::Loading, LoadState3D::Failed]);
 
@@ -254,8 +268,7 @@ fn a_model_from_a_url_tells_loading_then_ready_or_failed() {
     host.ui.tree.get_mut(host.ui.state.model).unwrap().set_source("models/dragon.glb");
     host.frame_after(16.0);
     host.deliver_assets(|_| Some(DRAGON.to_vec()));
-    host.frame_after(16.0);
-    host.frame_after(16.0);
+    frames_until(&mut host, |h| model(h).load_state() != LoadState3D::Loading);
     assert_eq!(model(&host).load_state(), LoadState3D::Ready);
     assert_eq!(host.ui.state.loads.last(), Some(&LoadState3D::Ready));
 }
@@ -441,9 +454,8 @@ fn controls_of_one_url_share_one_fetch_and_one_copy() {
     host.settle();
     let asked = host.deliver_assets(|url| (url == "models/dragon.glb").then(|| DRAGON.to_vec()));
     assert_eq!(asked, ["models/dragon.glb"], "one fetch");
-    host.frame_after(16.0);
-    host.frame_after(16.0);
     let (a, b) = (host.ui.state.a, host.ui.state.b);
+    frames_until(&mut host, |h| [a, b].iter().all(|id| h.ui.tree.find::<SkiaModel3D>(*id).unwrap().load_state() != LoadState3D::Loading));
     assert_eq!(host.ui.tree.find::<SkiaModel3D>(a).unwrap().load_state(), LoadState3D::Ready);
     assert_eq!(host.ui.tree.find::<SkiaModel3D>(b).unwrap().load_state(), LoadState3D::Ready);
     let layer = host.ui.state.layer;
@@ -467,8 +479,7 @@ fn controls_of_one_url_share_one_fetch_and_one_copy() {
 fn a_url_model_keeps_its_start_animation_and_playing() {
     let mut host = single(SkiaModel3D::from_url("models/dragon.glb").animation("CharacterArmature|Death").playing(false).speed(0.5));
     host.deliver_assets(|_| Some(DRAGON.to_vec()));
-    host.frame_after(16.0);
-    host.frame_after(16.0);
+    frames_until(&mut host, |h| model(h).load_state() != LoadState3D::Loading);
     assert_eq!(model(&host).load_state(), LoadState3D::Ready);
     assert_eq!(model(&host).current_animation(), Some("CharacterArmature|Death"));
     // Not playing: it stands still and asks for no frames (it would play the first animation).
@@ -573,4 +584,44 @@ fn a_double_tap_counts_by_when_the_taps_happened() {
         host.frame_after(16.0);
     }
     assert!((model(&host).view().0 - yaw).abs() < 0.5, "two slow taps do not reset: {yaw} -> {}", model(&host).view().0);
+}
+
+#[test]
+fn an_app_camera_replaces_the_framed_view_and_a_follow_catches_up() {
+    // From the right of the ball, looking at its middle: its right side faces the viewer.
+    let camera = Camera3D::new([6.0, 0.0, 0.0], [0.0, 0.0, 0.0], 40.0, 0.1, 100.0);
+    let mut host = single(SkiaModel3D::from_model(&ball()).camera(camera).pinch_zoom(true).reset_on_double_tap(true));
+    let middle = model(&host).screen_position([0.0, 0.0, 0.0]).unwrap();
+    assert!((middle.x - 100.0).abs() < 0.5 && (middle.y - 100.0).abs() < 0.5, "{middle:?}");
+    assert!(!model(&host).screen_position([1.0, 0.0, 0.0]).unwrap().occluded, "the side toward the camera shows");
+    assert!(model(&host).screen_position([-1.0, 0.0, 0.0]).unwrap().occluded, "the far side is hidden");
+    assert_eq!(model(&host).node_position("ball"), Some([0.0, 0.0, 0.0]));
+
+    // A follow glides there in about a second, whatever the frame rate.
+    let target = [3.0, 0.0, 0.0];
+    let (mut a, mut b) = (camera, camera);
+    for _ in 0..60 { a = a.follow(target, [0.0, 2.0, 6.0], 1.0 / 60.0, 5.0); }
+    for _ in 0..30 { b = b.follow(target, [0.0, 2.0, 6.0], 1.0 / 30.0, 5.0); }
+    for k in 0..3 {
+        assert!((a.position[k] - b.position[k]).abs() < 1e-3 && (a.look_at[k] - b.look_at[k]).abs() < 1e-3, "{a:?} {b:?}");
+    }
+    assert!((a.look_at[0] - 3.0).abs() < 0.05, "{a:?}");
+
+    // Drags, the wheel and double taps leave the app's view alone (no orbit(false) needed).
+    let view = model(&host).view();
+    host.pan((60.0, 100.0), (140.0, 140.0), 160.0, 8);
+    drawnui::App::wheel_zoom(&mut host.ui);
+    host.wheel(100.0, 100.0, 2.0);
+    host.tap(100.0, 100.0);
+    host.tap(100.0, 100.0);
+    host.settle();
+    assert_eq!(model(&host).view(), view, "the hidden framed view did not move");
+    let middle = model(&host).screen_position([0.0, 0.0, 0.0]).unwrap();
+    assert!((middle.x - 100.0).abs() < 0.5, "{middle:?}");
+
+    // Back to the framed view: the front of the ball faces the viewer again.
+    let handle = host.ui.state.model;
+    host.ui.tree.get_mut(handle).unwrap().set_camera(None);
+    host.settle();
+    assert!(!model(&host).screen_position([0.0, 0.0, 1.0]).unwrap().occluded);
 }

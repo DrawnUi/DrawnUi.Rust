@@ -9,6 +9,7 @@ use std::rc::{Rc, Weak};
 
 use glam::{Mat4, Quat, Vec3};
 use drawnui::skia::Data;
+use drawnui::{ControlId, Dirty};
 
 /// An animation playing: its index and seconds into it.
 #[derive(Clone, Copy)]
@@ -25,6 +26,23 @@ pub(super) struct MaterialOverride {
     pub(super) hidden: bool,
     pub(super) image: Option<Texture3D>,
     pub(super) roughness: Option<f32>,
+    /// `set_material_clearcoat`: the lacquer's strength and roughness.
+    pub(super) clearcoat: Option<[f32; 2]>,
+    /// `set_material_anisotropy`: strength and the direction's turn in radians.
+    pub(super) anisotropy: Option<[f32; 2]>,
+    /// `set_material_transmission`: amount, index of refraction, thickness.
+    pub(super) transmission: Option<[f32; 3]>,
+    /// SkSL slots of this material, over the control's (`set_material_glow_shader`, ...).
+    pub(super) shaders: super::shaders::Slots,
+    /// Only these slots, never the control's (snow and rain keep their own look).
+    pub(super) own_slots: bool,
+}
+
+impl MaterialOverride {
+    /// The slots this material draws with: its own over the control's, or its own alone.
+    pub(super) fn slots_over(&self, control: &super::shaders::Slots) -> super::shaders::Slots {
+        if self.own_slots { super::shaders::Slots(self.shaders.0.clone(), control.1, control.2, control.3, control.4) } else { control.with(&self.shaders) }
+    }
 }
 
 /// An image to put on a material (`set_material_image`): a PNG / JPEG / WebP file, or any Skia
@@ -32,18 +50,24 @@ pub(super) struct MaterialOverride {
 /// many materials and controls show it. It wraps by the surface's texture coordinates (glTF's, or
 /// those of the shapes made in code) and is multiplied by the material's color.
 #[derive(Clone)]
-pub struct Texture3D(pub(super) Rc<(Vec<u8>, u32, u32)>);
+pub struct Texture3D(pub(super) Rc<(Vec<u8>, u32, u32)>, pub(super) u8);
 
 impl Texture3D {
     /// From encoded bytes (PNG, JPEG, WebP); `None` when they are not an image.
     pub fn decode(encoded: &[u8]) -> Option<Texture3D> {
-        decode_image(encoded).map(|i| Texture3D(Rc::new(i)))
+        decode_image(encoded).map(|i| {
+            let low = min_alpha(&i.0);
+            Texture3D(Rc::new(i), low)
+        })
     }
 
     /// From a Skia image in memory (decoded, or drawn on a raster surface); `None` for an image that
     /// lives on the GPU only.
     pub fn from_image(image: &drawnui::skia::Image) -> Option<Texture3D> {
-        pixels(image).map(|i| Texture3D(Rc::new(i)))
+        pixels(image).map(|i| {
+            let low = min_alpha(&i.0);
+            Texture3D(Rc::new(i), low)
+        })
     }
 
     /// Width and height in pixels.
@@ -58,13 +82,24 @@ thread_local! {
     static SCENES: RefCell<HashMap<(usize, usize), Weak<Scene>>> = RefCell::new(HashMap::new());
 }
 
-/// The scene of these bytes, read once while any control holds it.
-/// What a control does with a scene from a url once it is read (or could not be).
-pub(super) type UrlDone = Box<dyn FnOnce(&mut drawnui::Cx<'_>, Result<Rc<Scene>, String>)>;
+/// A url being read, shared with the thread reading it: the controls waiting (it wakes them) and
+/// the scene once read.
+#[derive(Default)]
+struct Reading {
+    waiting: Vec<ControlId>,
+    read: Option<Result<Scene, String>>,
+}
 
+type Waiting = std::sync::Arc<std::sync::Mutex<Reading>>;
+
+/// Where a url's scene stands.
 enum UrlEntry {
+    /// Fetched or being read; its controls are woken (`Dirty::DRAW_APPLY`) once it is read.
+    Loading(Waiting),
+    /// Read, kept here until each waiting control took it (`take_url`).
+    Ready(Result<Rc<Scene>, String>, Vec<ControlId>),
+    /// Held by controls: shared while any holds it.
     Loaded(Weak<Scene>),
-    Loading(Vec<UrlDone>),
 }
 
 thread_local! {
@@ -72,53 +107,99 @@ thread_local! {
     static URLS: RefCell<HashMap<String, UrlEntry>> = RefCell::new(HashMap::new());
 }
 
-/// The scene of `url`: at once when a control holds it already (`Some`), else `done` runs when it
-/// arrives. Every control asking for a url while it loads waits for the same fetch, and they
-/// share the one copy read from it. A failure is not remembered: the next request fetches again.
-pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, done: UrlDone) -> Option<Result<Rc<Scene>, String>> {
+/// Asks for the scene of `url` for control `me`: at once when a control holds it already
+/// (`Some`), else `me` is woken with `Dirty::DRAW_APPLY` once it is read and takes it with
+/// `take_url` (call it on every props change while waiting). Every control asking for a url while
+/// it loads waits for the same fetch, and they share the one copy read from it. The file is read
+/// on a thread of its own, never on the UI thread (a city's textures take most of a second on a
+/// phone), except in the browser. A failure is not remembered: the next request fetches again.
+pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Option<Result<Rc<Scene>, String>> {
     let fetch = URLS.with_borrow_mut(|urls| {
-        if let Some(UrlEntry::Loaded(scene)) = urls.get(url)
-            && let Some(scene) = scene.upgrade()
-        {
-            return Err(scene);
-        }
         match urls.get_mut(url) {
+            Some(UrlEntry::Loaded(scene)) => {
+                if let Some(scene) = scene.upgrade() {
+                    return Err(scene);
+                }
+            }
             Some(UrlEntry::Loading(waiting)) => {
-                waiting.push(done);
-                Ok(false)
+                waiting.lock().unwrap_or_else(|e| e.into_inner()).waiting.push(me);
+                return Ok(None);
             }
-            _ => {
-                urls.retain(|_, entry| !matches!(entry, UrlEntry::Loaded(scene) if scene.strong_count() == 0));
-                urls.insert(url.to_owned(), UrlEntry::Loading(vec![done]));
-                Ok(true)
+            Some(UrlEntry::Ready(_, waiting)) => {
+                waiting.push(me);
+                return Ok(None);
             }
+            None => {}
         }
+        urls.retain(|_, entry| !matches!(entry, UrlEntry::Loaded(scene) if scene.strong_count() == 0));
+        let waiting: Waiting = std::sync::Arc::new(std::sync::Mutex::new(Reading { waiting: vec![me], read: None }));
+        urls.insert(url.to_owned(), UrlEntry::Loading(waiting.clone()));
+        Ok(Some(waiting))
     });
-    match fetch {
+    let waiting = match fetch {
         Err(scene) => return Some(Ok(scene)),
-        Ok(false) => return None,
-        Ok(true) => {}
-    }
+        Ok(None) => return None,
+        Ok(Some(waiting)) => waiting,
+    };
     let key = url.to_owned();
     cx.fetch_bytes(url, move |cx, bytes| {
-        let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(Rc::new) };
-        let waiting = URLS.with_borrow_mut(|urls| {
-            let waiting = match urls.remove(&key) {
-                Some(UrlEntry::Loading(waiting)) => waiting,
-                _ => Vec::new(),
-            };
-            if let Ok(scene) = &read {
-                urls.insert(key, UrlEntry::Loaded(Rc::downgrade(scene)));
+        let key = key;
+        let waker = cx.waker();
+        let read = move || {
+            let started = std::time::Instant::now();
+            let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(|scene| Scene { name: key.clone(), ..scene }) };
+            // A model that does not come leaves its view empty and quiet: said once per fetch.
+            if let Err(why) = &read {
+                log!("SkiaModel3D: {key} could not be read: {why}");
             }
-            waiting
-        });
-        for done in waiting {
-            done(cx, read.clone());
-        }
+            if super::render::debug_flag("firstlog") {
+                log!("SkiaModel3D: {key} ({} KB) read in {:.0} ms", bytes.len() / 1024, started.elapsed().as_secs_f32() * 1000.0);
+            }
+            // Handed over and the controls woken under one lock: one that joins later finds it
+            // already there (`take_url` right after `load_url`).
+            let mut reading = waiting.lock().unwrap_or_else(|e| e.into_inner());
+            reading.read = Some(read);
+            for id in &reading.waiting {
+                waker.invalidate(*id, Dirty::DRAW_APPLY);
+            }
+        };
+        // The browser has no threads here: read now.
+        #[cfg(target_os = "emscripten")]
+        read();
+        #[cfg(not(target_os = "emscripten"))]
+        std::thread::spawn(read);
     });
     None
 }
 
+/// The scene of `url` once read, for a control waiting for it (`load_url`): `Some` once, then it
+/// is shared as any loaded scene.
+pub(super) fn take_url(url: &str, me: ControlId) -> Option<Result<Rc<Scene>, String>> {
+    URLS.with_borrow_mut(|urls| {
+        if let Some(UrlEntry::Loading(reading)) = urls.get(url) {
+            let mut reading = reading.lock().unwrap_or_else(|e| e.into_inner());
+            let read = reading.read.take()?;
+            let waiting = std::mem::take(&mut reading.waiting);
+            drop(reading);
+            urls.insert(url.to_owned(), UrlEntry::Ready(read.map(Rc::new), waiting));
+        }
+        let Some(UrlEntry::Ready(read, waiting)) = urls.get_mut(url) else { return None };
+        let at = waiting.iter().position(|id| *id == me)?;
+        waiting.swap_remove(at);
+        let read = read.clone();
+        // ponytail: a waiting control removed before it took the scene keeps it here until the url
+        // is asked for again; a removal hook would let it go at once.
+        if waiting.is_empty() {
+            match &read {
+                Ok(scene) => urls.insert(url.to_owned(), UrlEntry::Loaded(Rc::downgrade(scene))),
+                Err(_) => urls.remove(url),
+            };
+        }
+        Some(read)
+    })
+}
+
+/// The scene of these bytes, read once while any control holds it.
 pub(super) fn shared(bytes: &[u8]) -> Result<Rc<Scene>, String> {
     let key = (bytes.as_ptr() as usize, bytes.len());
     if let Some(scene) = SCENES.with_borrow(|s| s.get(&key).and_then(Weak::upgrade)) {
@@ -143,14 +224,22 @@ pub(super) struct Node {
     pub(super) skin: Option<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Primitive {
     pub(super) positions: Vec<[f32; 3]>,
     pub(super) normals: Vec<[f32; 3]>,
     /// The directions an outline pushes each vertex along; empty = the normals averaged per position.
     pub(super) outline_normals: Vec<[f32; 3]>,
     pub(super) uvs: Vec<[f32; 2]>,
+    /// Additional UVs only when maps disagree. XY/ZW pair normal + MR, emissive + AO.
+    pub(super) map_uvs: [Vec<[f32; 4]>; 2],
+    /// glTF TANGENT (xyz, w = the bitangent's sign); empty = none, the normal map takes its frame
+    /// from the texture coordinates on screen.
+    pub(super) tangents: Vec<[f32; 4]>,
     pub(super) joints: Vec<[f32; 4]>,
     pub(super) weights: Vec<[f32; 4]>,
+    /// glTF COLOR_0 as linear RGBA (RGB files get alpha 1); empty = white.
+    pub(super) colors: Vec<[f32; 4]>,
     pub(super) indices: Vec<u32>,
     pub(super) material: Option<usize>,
 }
@@ -163,6 +252,76 @@ pub(super) struct Material {
     pub(super) texture: Option<usize>,
     pub(super) double_sided: bool,
     pub(super) blend: bool,
+    /// glTF MASK: the alpha under which the surface is cut away.
+    pub(super) mask: Option<f32>,
+    /// The lowest alpha of its base texture (255 without one): whether a texel can cut it away.
+    pub(super) texture_alpha: u8,
+    pub(super) maps: Maps,
+}
+
+/// The lowest alpha of RGBA pixels (255 for none).
+pub(super) fn min_alpha(rgba: &[u8]) -> u8 {
+    rgba.iter().skip(3).step_by(4).copied().min().unwrap_or(255)
+}
+
+/// A glTF material's maps besides its base color: images by index in `Scene::images`, all read
+/// at the first texture coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Maps {
+    /// Tangent-space normal map and its scale.
+    pub(super) normal: Option<(usize, f32)>,
+    /// Metallic (blue) and roughness (green), times `metallic` and the material's roughness.
+    pub(super) metal_rough: Option<usize>,
+    pub(super) metallic: f32,
+    /// Light the surface gives off, linear, times `emissive_map` (sRGB) when there is one.
+    pub(super) emissive: [f32; 3],
+    pub(super) emissive_map: Option<usize>,
+    /// Ambient occlusion (red) and how much of it shows.
+    pub(super) occlusion: Option<(usize, f32)>,
+    /// glTF KHR_materials_unlit: the base color as it is (light already in it, as a photoscan's),
+    /// no light, shadow or glow; tone and fog still apply. Drawn as map bit 16.
+    pub(super) unlit: bool,
+    /// glTF KHR_materials_clearcoat: a clear lacquer over the surface, its strength (0 = none) and
+    /// roughness.
+    pub(super) clearcoat: [f32; 2],
+    /// glTF KHR_materials_anisotropy: its strength (0 = none) and the direction's turn from the
+    /// tangent, in radians.
+    pub(super) anisotropy: [f32; 2],
+    /// glTF KHR_materials_transmission, KHR_materials_ior and KHR_materials_volume: how much
+    /// light goes through (0 = none), the index of refraction, the thickness in scene units.
+    pub(super) transmission: [f32; 3],
+}
+
+impl Default for Maps {
+    fn default() -> Self {
+        Maps { normal: None, metal_rough: None, metallic: 0.0, emissive: [0.0; 3], emissive_map: None, occlusion: None, unlit: false, clearcoat: [0.0; 2], anisotropy: [0.0; 2], transmission: [0.0, 1.5, 0.0] }
+    }
+}
+
+/// glTF KHR_materials_transmission, ior and volume: amount, index of refraction (1.5 by default)
+/// and thickness (0 by default: no bend). Their textures are not read.
+fn transmission(m: &gltf::Material) -> [f32; 3] {
+    let num = |ext: &str, key: &str| m.extension_value(ext).and_then(|e| e.get(key)).and_then(|v| v.as_f64()).map(|v| v as f32);
+    [
+        num("KHR_materials_transmission", "transmissionFactor").unwrap_or(0.0).clamp(0.0, 1.0),
+        num("KHR_materials_ior", "ior").unwrap_or(1.5).max(1.0),
+        num("KHR_materials_volume", "thicknessFactor").unwrap_or(0.0).max(0.0),
+    ]
+}
+
+/// glTF KHR_materials_anisotropy: strength and rotation in radians (the direction texture is not
+/// read).
+fn anisotropy(m: &gltf::Material) -> [f32; 2] {
+    let Some(a) = m.extension_value("KHR_materials_anisotropy") else { return [0.0; 2] };
+    let f = |key: &str| a.get(key).and_then(|v| v.as_f64()).map_or(0.0, |v| v as f32);
+    [f("anisotropyStrength").clamp(0.0, 1.0), f("anisotropyRotation")]
+}
+
+/// glTF KHR_materials_clearcoat: strength and roughness (textures are not read).
+fn clearcoat(m: &gltf::Material) -> [f32; 2] {
+    let Some(c) = m.extension_value("KHR_materials_clearcoat") else { return [0.0; 2] };
+    let f = |key: &str| c.get(key).and_then(|v| v.as_f64()).map_or(0.0, |v| (v as f32).clamp(0.0, 1.0));
+    [f("clearcoatFactor"), f("clearcoatRoughnessFactor")]
 }
 
 pub(super) struct Skin {
@@ -174,14 +333,17 @@ pub(super) enum Path {
     Translation,
     Rotation,
     Scale,
+    Weights,
 }
 
 pub(super) struct Channel {
     pub(super) node: usize,
     pub(super) path: Path,
     pub(super) step: bool,
+    /// glTF CUBICSPLINE: each key holds its in tangent, value and out tangent.
+    pub(super) cubic: bool,
     pub(super) times: Vec<f32>,
-    /// 3 or 4 floats per key.
+    /// 3 or 4 floats per key (three times that for a cubic spline).
     pub(super) values: Vec<f32>,
 }
 
@@ -199,11 +361,18 @@ pub(super) struct Scene {
     pub(super) images: Vec<(Vec<u8>, u32, u32)>,
     pub(super) skins: Vec<Skin>,
     pub(super) animations: Vec<Animation>,
+    pub(super) morphs: crate::morph::Clips,
     /// The scene's box at rest.
     pub(super) bounds: (Vec3, Vec3),
     /// The box and the outline turned around the vertical (`Profile`) at rest (0) and through each
     /// animation (1 + its index), sampled, worked out when a viewer first frames them.
     extents: Vec<std::cell::OnceCell<Extent>>,
+    /// Per mesh, per primitive: the middle and radius of its box at rest (`sphere`).
+    spheres: std::cell::OnceCell<Vec<Vec<(Vec3, f32)>>>,
+    /// Per primitive its simpler versions for far away, made off the frame (`lod`).
+    pub(super) lods: crate::lod::Lods,
+    /// What the logs call it: its url, else the glTF scene's name.
+    pub(super) name: String,
 }
 
 /// The box around a model at rest or through one animation, and its outline turned around the vertical.
@@ -255,31 +424,110 @@ const FOV_DEGREES: f32 = 35.0;
 const AIR: f32 = 1.1;
 
 impl Scene {
-    pub(super) fn load(bytes: &[u8]) -> Result<Scene, String> {
-        let gltf = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
-        let blob = gltf.blob.clone();
-        let buffers: Vec<Vec<u8>> = gltf
-            .buffers()
-            .map(|b| match b.source() {
-                gltf::buffer::Source::Bin => blob.clone().ok_or_else(|| "no binary chunk".to_owned()),
-                gltf::buffer::Source::Uri(uri) => data_uri(uri).ok_or_else(|| format!("external buffer {uri} (use a .glb)")),
-            })
-            .collect::<Result<_, _>>()?;
-        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
+    /// The sphere around primitive `prim` of mesh `mesh` at rest (its box's middle and half
+    /// diagonal), in the mesh's own space.
+    pub(super) fn sphere(&self, mesh: usize, prim: usize) -> (Vec3, f32) {
+        let all = self.spheres.get_or_init(|| {
+            self.meshes
+                .iter()
+                .map(|m| {
+                    m.iter()
+                        .map(|p| {
+                            let (lo, hi) = p.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(*v)), hi.max(Vec3::from(*v))));
+                            if p.positions.is_empty() { (Vec3::ZERO, 0.0) } else { ((lo + hi) * 0.5, (hi - lo).length() * 0.5) }
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+        all.get(mesh).and_then(|m| m.get(prim)).copied().unwrap_or((Vec3::ZERO, 0.0))
+    }
 
-        let images = gltf
-            .images()
-            .map(|image| {
-                let encoded: Vec<u8> = match image.source() {
-                    gltf::image::Source::View { view, .. } => {
-                        let data = &buffers[view.buffer().index()];
-                        data[view.offset()..view.offset() + view.length()].to_vec()
-                    }
-                    gltf::image::Source::Uri { uri, .. } => data_uri(uri).unwrap_or_default(),
-                };
-                decode_image(&encoded).unwrap_or_else(|| (vec![255; 4], 1, 1))
-            })
-            .collect();
+    pub(super) fn load(bytes: &[u8]) -> Result<Scene, String> {
+        Self::with_resources(bytes, &mut |_| None)
+    }
+
+    pub(super) fn with_resources<'a>(bytes: &[u8], resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>) -> Result<Scene, String> {
+        Self::with_finish(bytes, None, resolve)
+    }
+
+    pub(super) fn with_finish<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>) -> Result<Scene, String> {
+        use super::basis::ImageKind;
+        let (gltf, image_plan) = super::meshopt::parse_images(bytes)?;
+        let finishes = super::finishes::plan(&gltf, variant)?;
+        let mut resource = |uri: &str| -> Result<Vec<u8>, String> {
+            if uri.starts_with("data:") {
+                data_uri(uri).ok_or_else(|| "expected base64 glTF data URI".to_owned())
+            } else {
+                resolve(uri).map(<[u8]>::to_vec).ok_or_else(|| format!("missing glTF resource {uri} (provide via GltfAsset3D::resolve)"))
+            }
+        };
+        let mut buffers = Vec::new();
+        for buffer in gltf.buffers() {
+            if super::meshopt::placeholder(&gltf.document, &buffer) {
+                buffers.push(Vec::new());
+                continue;
+            }
+            let data = match buffer.source() {
+                gltf::buffer::Source::Bin => gltf.blob.clone().ok_or_else(|| "no binary chunk".to_owned())?,
+                gltf::buffer::Source::Uri(uri) => resource(uri)?,
+            };
+            if data.len() < buffer.length() {
+                return Err(format!("glTF buffer {} needs {} bytes, got {}", buffer.index(), buffer.length(), data.len()));
+            }
+            buffers.push(data);
+        }
+        for view in gltf.views() {
+            if view.offset().checked_add(view.length()).is_none_or(|end| end > view.buffer().length()) {
+                return Err(format!("glTF buffer view {} exceeds declared buffer", view.index()));
+            }
+        }
+        super::asset::validate_ranges(&gltf.document)?;
+        super::meshopt::expand(&gltf.document, &mut buffers)?;
+        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
+        let mut budget = 256 * 1024 * 1024;
+        let encoded: Vec<_> = gltf.images().map(|image| -> Result<_,String> {
+            let kind = image_plan[image.index()];
+            if kind == ImageKind::Unused { return Ok((kind, Vec::new())); }
+            let bytes = match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                let data = &buffers[view.buffer().index()];
+                data[view.offset()..view.offset() + view.length()].to_vec()
+            }
+            gltf::image::Source::Uri { uri, .. } => resource(uri)?,
+            };
+            if kind == ImageKind::Basis { super::basis::charge(&bytes, &mut budget)?; }
+            Ok((kind,bytes))
+        }).collect::<Result<_, String>>()?;
+        let decode = |(kind,bytes): &(ImageKind,Vec<u8>)| match kind {
+            ImageKind::Normal => decode_image(bytes),
+            ImageKind::Unused => Some((vec![255;4],1,1)),
+            ImageKind::Basis => super::basis::decode(bytes),
+        };
+        // The textures are decoded side by side (most of a big file's read time), except in the
+        // browser, which has no threads here.
+        #[cfg(target_os = "emscripten")]
+        let decoded: Vec<_> = encoded.iter().map(decode).collect();
+        #[cfg(not(target_os = "emscripten"))]
+        let decoded: Vec<_> = std::thread::scope(|scope| {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(encoded.len().max(1));
+            let chunk = encoded.len().div_ceil(workers).max(1);
+            let parts: Vec<_> = encoded.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(decode).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
+        });
+
+        if decoded.len() != encoded.len() {
+            return Err("glTF image decoder stopped before completing all images".to_owned());
+        }
+        let images = gltf.images().zip(decoded).map(|(image, pixels)| match (pixels, image.source()) {
+            (Some(rgba), _) => Ok(rgba),
+            (None, _) if image_plan[image.index()] == ImageKind::Basis =>
+                Err(format!("cannot decode KHR_texture_basisu image {}",image.index())),
+            (None, gltf::image::Source::Uri { uri, .. }) if !uri.starts_with("data:") =>
+                Err(format!("cannot decode external glTF image {uri}")),
+            // Keep legacy fallback for unsupported embedded formats.
+            _ => Ok((vec![255; 4], 1, 1)),
+        }).collect::<Result<Vec<_>, String>>()?;
 
         let materials = gltf
             .materials()
@@ -291,12 +539,27 @@ impl Scene {
                     roughness: pbr.roughness_factor(),
                     texture: pbr.base_color_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
-                    blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
+                    // Seen-through surfaces draw with the blended ones, over what is behind them.
+                    blend: m.alpha_mode() == gltf::material::AlphaMode::Blend || transmission(&m)[0] > 0.0,
+                    mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask).then(|| m.alpha_cutoff().unwrap_or(0.5)),
+                    texture_alpha: pbr.base_color_texture().and_then(|t| images.get(t.texture().source().index())).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
+                    maps: Maps {
+                        normal: m.normal_texture().map(|t| (t.texture().source().index(), t.scale())),
+                        metal_rough: pbr.metallic_roughness_texture().map(|t| t.texture().source().index()),
+                        metallic: pbr.metallic_factor(),
+                        emissive: m.emissive_factor().map(|v| v * m.emissive_strength().unwrap_or(1.0)),
+                        emissive_map: m.emissive_texture().map(|t| t.texture().source().index()),
+                        occlusion: m.occlusion_texture().map(|t| (t.texture().source().index(), t.strength())),
+                        unlit: m.unlit(),
+                        clearcoat: clearcoat(&m),
+                        anisotropy: anisotropy(&m),
+                        transmission: transmission(&m),
+                    },
                 }
             })
             .collect();
 
-        let meshes = gltf
+        let mut meshes: Vec<Vec<Primitive>> = gltf
             .meshes()
             .map(|mesh| {
                 mesh.primitives()
@@ -306,13 +569,24 @@ impl Scene {
                         let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
                         let n = positions.len();
                         let normals = reader.read_normals().map_or_else(|| vec![[0.0, 1.0, 0.0]; n], |r| r.collect());
-                        let uvs = reader.read_tex_coords(0).map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().collect());
+                        let (material, uv) = finishes[mesh.index()][p.index()];
+                        let read = |t: super::finishes::Uv| reader.read_tex_coords(t.set)
+                            .map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().map(|v| t.apply(v)).collect::<Vec<_>>());
+                        let uvs = read(uv[0]);
+                        let map_uvs = if uv[1..].iter().all(|t| *t == uv[0]) {
+                            Default::default()
+                        } else {
+                            [1, 3].map(|i| read(uv[i]).into_iter().zip(read(uv[i+1]))
+                                .map(|([x,y],[u,v])| [x,y,u,v]).collect())
+                        };
+                        let tangents = reader.read_tangents().map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
+                        let tangents = if tangents.len() == n { tangents } else { Vec::new() };
                         let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
                         let weights = reader.read_weights(0).map_or_else(Vec::new, |r| r.into_f32().collect());
+                        let colors = reader.read_colors(0).map_or_else(Vec::new, |r| r.into_rgba_f32().collect::<Vec<_>>());
+                        let colors = if colors.len() == n { colors } else { Vec::new() };
                         let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, joints, weights, indices, material: p.material().index() };
-                        // Vertex colors are folded into the material color only when uniform; a
-                        // per-vertex color set is left out (ponytail above).
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, map_uvs, tangents, joints, weights, colors, indices, material };
                         if primitive.joints.len() != n || primitive.weights.len() != n {
                             (primitive.joints, primitive.weights) = (Vec::new(), Vec::new());
                         }
@@ -355,6 +629,8 @@ impl Scene {
             }
         }
 
+        super::morph::bake(&gltf.document, &buffers, &mut meshes, &mut nodes)?;
+
         let animations: Vec<Animation> = gltf
             .animations()
             .enumerate()
@@ -370,22 +646,22 @@ impl Scene {
                             gltf::animation::util::ReadOutputs::Translations(v) => (Path::Translation, v.flatten().collect()),
                             gltf::animation::util::ReadOutputs::Rotations(v) => (Path::Rotation, v.into_f32().flatten().collect()),
                             gltf::animation::util::ReadOutputs::Scales(v) => (Path::Scale, v.flatten().collect()),
-                            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => return None,
+                            gltf::animation::util::ReadOutputs::MorphTargetWeights(v) => (Path::Weights, v.into_f32().collect()),
                         };
                         let interpolation = c.sampler().interpolation();
                         let cubic = interpolation == gltf::animation::Interpolation::CubicSpline;
-                        // Cubic spline keys hold (in tangent, value, out tangent): keep the values.
-                        let width = if matches!(path, Path::Rotation) { 4 } else { 3 };
-                        let values = if cubic { values.chunks(width * 3).flat_map(|k| k[width..width * 2].to_vec()).collect() } else { values };
-                        Some(Channel { node: c.target().node().index(), path, step: interpolation == gltf::animation::Interpolation::Step, times, values })
+                        Some(Channel { node: c.target().node().index(), path, step: interpolation == gltf::animation::Interpolation::Step, cubic, times, values })
                     })
                     .collect();
                 Animation { name: a.name().map_or_else(|| format!("Animation {}", i + 1), str::to_owned), duration, channels }
             })
             .collect();
 
+        let morphs = crate::morph::Clips::load(&gltf.document, &buffers, &nodes, &meshes, &animations)?;
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents };
+        let lods = crate::lod::Lods::start(&meshes);
+        let name = gltf.scenes().next().and_then(|s| s.name()).unwrap_or("a glTF model").to_owned();
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, morphs, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
@@ -393,7 +669,8 @@ impl Scene {
     /// A scene from parts made in code (`Model3D`): no skins, no animations, no images.
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents };
+        let lods = crate::lod::Lods::start(&meshes);
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), morphs: Default::default(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
         scene.bounds = scene.rest_bounds();
         scene
     }
@@ -433,6 +710,7 @@ impl Scene {
             match c.path {
                 Path::Translation => l.0 = Vec3::from_slice(&sample(c, t, 3)),
                 Path::Rotation => l.1 = Quat::from_slice(&sample(c, t, 4)).normalize(),
+                Path::Weights => {},
                 Path::Scale => l.2 = Vec3::from_slice(&sample(c, t, 3)),
             }
         }
@@ -467,14 +745,18 @@ impl Scene {
     }
 
     /// A primitive's vertices in the scene as posed: skinned by its joints, else moved by its node.
-    pub(super) fn posed_positions(&self, node: usize, primitive: &Primitive, pose: &[Mat4]) -> Vec<Vec3> {
+    pub(super) fn posed_positions(&self, node: usize, pi:usize, primitive: &Primitive, pose: &[Mat4], weights:&crate::morph::Weights) -> Vec<Vec3> {
+        let morph = weights.get(&node).and_then(|w| self.morphs.surfaces.get(&(self.nodes[node].mesh?,pi)).map(|data|(w,data)));
         let joints: Option<Vec<Mat4>> = self.nodes[node].skin.and_then(|s| self.skins.get(s)).map(|skin| skin.joints.iter().zip(&skin.inverse_bind).map(|(j, ibm)| pose[*j] * *ibm).collect());
         primitive
             .positions
             .iter()
             .enumerate()
             .map(|(v, position)| {
-                let at = Vec3::from(*position);
+                let mut at = Vec3::from(*position);
+                if let Some((w,data))=morph {
+                    for (k,&f) in w.iter().enumerate(){at+=Vec3::from_slice(&data[(v*w.len()+k)*3])*f;}
+                }
                 match (&joints, primitive.joints.get(v), primitive.weights.get(v)) {
                     (Some(joints), Some(j), Some(w)) => (0..4).fold(Vec3::ZERO, |sum, k| match joints.get(j[k] as usize) {
                         Some(m) => sum + m.transform_point3(at) * w[k],
@@ -486,23 +768,32 @@ impl Scene {
             .collect()
     }
 
-    /// The nearest surface a ray meets: node, primitive, distance. Hidden nodes and materials are
-    /// passed through.
-    pub(super) fn ray_hit(&self, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<(usize, usize, f32)> {
-        let mut best: Option<(usize, usize, f32)> = None;
+    /// The nearest surface a ray meets. Hidden nodes and materials are passed through.
+    pub(super) fn ray_hit(&self, weights:&crate::morph::Weights, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
         for (i, node) in self.nodes.iter().enumerate() {
             let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)).filter(|_| !hidden[i]) else { continue };
             for (p, primitive) in mesh.iter().enumerate() {
                 if primitive.material.and_then(|m| materials.get(m)).is_some_and(|m| m.hidden) {
                     continue;
                 }
-                let at = self.posed_positions(i, primitive, pose);
+                let at = self.posed_positions(i, p, primitive, pose, weights);
                 for tri in primitive.indices.chunks_exact(3) {
                     let (Some(a), Some(b), Some(c)) = (at.get(tri[0] as usize), at.get(tri[1] as usize), at.get(tri[2] as usize)) else { continue };
-                    if let Some(t) = ray_triangle(from, dir, *a, *b, *c)
-                        && best.is_none_or(|(_, _, d)| t < d)
+                    if let Some((t, u, v)) = ray_triangle(from, dir, *a, *b, *c)
+                        && best.as_ref().is_none_or(|h| t < h.t)
                     {
-                        best = Some((i, p, t));
+                        let n = (*b - *a).cross(*c - *a).normalize_or_zero();
+                        let uv = |k: usize| primitive.uvs.get(tri[k] as usize).copied().unwrap_or([0.0; 2]);
+                        let (ua, ub, uc) = (uv(0), uv(1), uv(2));
+                        let w = 1.0 - u - v;
+                        best = Some(RayHit {
+                            node: i,
+                            primitive: p,
+                            t,
+                            normal: if n.dot(dir) > 0.0 { -n } else { n },
+                            uv: [ua[0] * w + ub[0] * u + uc[0] * v, ua[1] * w + ub[1] * u + uc[1] * v],
+                        });
                     }
                 }
             }
@@ -519,11 +810,11 @@ impl Scene {
     /// returns their box (empty: min above max).
     fn sweep(&self, animation: Option<usize>, each: &mut dyn FnMut(Vec3)) -> (Vec3, Vec3) {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut add = |pose: Vec<Mat4>| {
+        let mut add = |pose: Vec<Mat4>, weights:crate::morph::Weights| {
             for (i, node) in self.nodes.iter().enumerate() {
                 let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)) else { continue };
-                for p in mesh {
-                    for v in self.posed_positions(i, p, &pose) {
+                for (pi,p) in mesh.iter().enumerate() {
+                    for v in self.posed_positions(i, pi, p, &pose, &weights) {
                         (lo, hi) = (lo.min(v), hi.max(v));
                         each(v);
                     }
@@ -531,11 +822,12 @@ impl Scene {
             }
         };
         match animation {
-            None => add(self.pose(None, 0.0)),
+            None => add(self.pose(None, 0.0),Default::default()),
             Some(a) => {
                 let duration = self.animations[a].duration;
                 for s in 0..=BOUNDS_SAMPLES {
-                    add(self.pose(Some(a), duration * s as f32 / BOUNDS_SAMPLES as f32 * 0.999));
+                    let t=duration * s as f32 / BOUNDS_SAMPLES as f32 * 0.999;
+                    add(self.pose(Some(a),t),self.morphs.offsets(&self.animations,Track{animation:a,time:t,looped:true}));
                 }
             }
         }
@@ -630,7 +922,18 @@ pub(super) fn ray(view_proj: Mat4, fx: f32, fy: f32) -> (Vec3, Vec3) {
 }
 
 /// Where a ray meets a triangle, both sides (Moller-Trumbore): the distance along the ray.
-pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+/// Where a ray meets a surface (`Scene::ray_hit`): the normal faces the ray's start, the texture
+/// coordinate is the triangle's at that point.
+pub(super) struct RayHit {
+    pub(super) node: usize,
+    pub(super) primitive: usize,
+    pub(super) t: f32,
+    pub(super) normal: Vec3,
+    pub(super) uv: [f32; 2],
+}
+
+/// Distance along the ray and the point's weights of `b` and `c` (Moller-Trumbore).
+pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
     let (e1, e2) = (b - a, c - a);
     let p = dir.cross(e2);
     let det = e1.dot(p);
@@ -649,17 +952,20 @@ pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
         return None;
     }
     let t = e2.dot(q) * inv;
-    (t > 0.0).then_some(t)
+    (t > 0.0).then_some((t, u, v))
 }
 
 /// The value of a channel at `t`, `width` floats.
 pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
     let keys = c.times.len();
-    if keys == 0 || c.values.len() < keys * width {
+    // A cubic spline key: in tangent, value, out tangent.
+    let stride = if c.cubic { width * 3 } else { width };
+    if keys == 0 || c.values.len() < keys * stride {
         return vec![0.0; width];
     }
     let next = c.times.partition_point(|k| *k <= t);
-    let at = |k: usize| &c.values[k * width..k * width + width];
+    let off = if c.cubic { width } else { 0 };
+    let at = |k: usize| &c.values[k * stride + off..k * stride + off + width];
     if next == 0 {
         return at(0).to_vec();
     }
@@ -672,7 +978,20 @@ pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
     }
     let span = (c.times[k1] - c.times[k0]).max(1e-6);
     let f = ((t - c.times[k0]) / span).clamp(0.0, 1.0);
-    if width == 4 {
+    if c.cubic {
+        // Hermite between the two values, the tangents scaled by the keys' interval (glTF spec,
+        // Appendix C); a rotation comes out normalized.
+        let out0 = &c.values[k0 * stride + 2 * width..k0 * stride + 3 * width];
+        let in1 = &c.values[k1 * stride..k1 * stride + width];
+        let (f2, f3) = (f * f, f * f * f);
+        let (h00, h10, h01, h11) = (2.0 * f3 - 3.0 * f2 + 1.0, f3 - 2.0 * f2 + f, -2.0 * f3 + 3.0 * f2, f3 - f2);
+        let v: Vec<f32> = (0..width).map(|i| h00 * at(k0)[i] + h10 * span * out0[i] + h01 * at(k1)[i] + h11 * span * in1[i]).collect();
+        if matches!(c.path, Path::Rotation) {
+            return Quat::from_slice(&v).normalize().to_array().to_vec();
+        }
+        return v;
+    }
+    if matches!(c.path, Path::Rotation) {
         let (a, b) = (Quat::from_slice(at(k0)), Quat::from_slice(at(k1)));
         return a.slerp(b, f).to_array().to_vec();
     }
@@ -704,6 +1023,8 @@ pub(super) fn data_uri(uri: &str) -> Option<Vec<u8>> {
 
 /// PNG / JPEG / WebP through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(feature="ktx2")]
+    if encoded.starts_with(b"\xabKTX 20\xbb") { return super::basis::decode(encoded); }
     pixels(&drawnui::skia::images::deferred_from_encoded_data(Data::new_copy(encoded), None)?)
 }
 
@@ -715,3 +1036,68 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
     image.read_pixels(&info, &mut pixels, (w * 4) as usize, (0, 0), drawnui::skia::image::CachingHint::Disallow).then_some((pixels, w as u32, h as u32))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Channel, Path};
+    use glam::Quat;
+
+    #[test]
+    fn vertex_colors_come_as_linear_rgba() {
+        let json = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA/wAA/wD/AIAAAP//"}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5121,"normalized":true,"count":3,"type":"VEC4"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":1}},{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        let (colored, plain) = (&scene.meshes[0][0], &scene.meshes[0][1]);
+        assert_eq!(colored.colors[0], [1.0, 0.0, 0.0, 1.0]);
+        assert!((colored.colors[1][3] - 128.0 / 255.0).abs() < 1e-6);
+        assert!(plain.colors.is_empty());
+    }
+
+    #[test]
+    fn a_cubic_spline_follows_its_tangents() {
+        // Two keys 2 s apart, value 0 then 1, out tangent of the first 1 per second, in tangent of the second 0.
+        let c = Channel { node: 0, path: Path::Translation, step: false, cubic: true, times: vec![0.0, 2.0],
+            values: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, /**/ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        // Hermite at the middle: h00 0.5 * 0 + h10 0.125 * 2 * 1 + h01 0.5 * 1 + h11 -0.125 * 2 * 0 = 0.75.
+        assert!((super::sample(&c, 1.0, 3)[0] - 0.75).abs() < 1e-5);
+        assert_eq!(super::sample(&c, 0.0, 3), vec![0.0; 3]);
+        assert_eq!(super::sample(&c, 5.0, 3), vec![1.0, 0.0, 0.0]);
+        // A rotation between two quarter turns comes out of unit length.
+        let q0 = Quat::IDENTITY.to_array();
+        let q1 = Quat::from_rotation_y(1.5).to_array();
+        let z = [0.0f32; 4];
+        let r = Channel { node: 0, path: Path::Rotation, step: false, cubic: true, times: vec![0.0, 1.0], values: [z, q0, z, z, q1, z].concat() };
+        let q = Quat::from_slice(&super::sample(&r, 0.5, 4));
+        assert!((q.length() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_clearcoat_material_keeps_its_lacquer() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_clearcoat"],"materials":[{"extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.8,"clearcoatRoughnessFactor":0.1}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.clearcoat, [0.8, 0.1]);
+        assert_eq!(scene.materials[1].maps.clearcoat, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_brushed_material_keeps_its_direction() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_anisotropy"],"materials":[{"extensions":{"KHR_materials_anisotropy":{"anisotropyStrength":0.6,"anisotropyRotation":1.5}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.anisotropy, [0.6, 1.5]);
+        assert_eq!(scene.materials[1].maps.anisotropy, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_glass_material_draws_with_the_blended_ones() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_transmission","KHR_materials_ior","KHR_materials_volume"],"materials":[{"extensions":{"KHR_materials_transmission":{"transmissionFactor":1.0},"KHR_materials_ior":{"ior":1.77},"KHR_materials_volume":{"thicknessFactor":0.002}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert_eq!(scene.materials[0].maps.transmission, [1.0, 1.77, 0.002]);
+        assert!(scene.materials[0].blend && !scene.materials[1].blend);
+        assert_eq!(scene.materials[1].maps.transmission, [0.0, 1.5, 0.0]);
+    }
+
+    #[test]
+    fn an_unlit_material_keeps_its_color_as_it_is() {
+        let json = br#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_unlit"],"materials":[{"extensions":{"KHR_materials_unlit":{}}},{}]}"#;
+        let scene = super::Scene::load(json).expect("loads");
+        assert!(scene.materials[0].maps.unlit && !scene.materials[1].maps.unlit);
+    }
+}

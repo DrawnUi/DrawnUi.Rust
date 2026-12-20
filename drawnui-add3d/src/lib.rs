@@ -11,26 +11,68 @@
 //! host uses: OpenGL / WebGL2 (the browser, Windows, Linux), Vulkan (Android) and Metal (macOS, iOS).
 // ponytail: one directional light + sky light, base color texture and factor only (no normal,
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
-// tree order; CUBICSPLINE samplers read as linear. Add them when a delivered model needs them.
+// tree order. Add them when a delivered model needs them.
 
+/// A line for the developer (load times, GPU times, shader errors): stderr, or logcat (tag
+/// `drawnui`) on Android, where stderr goes nowhere.
+macro_rules! log {
+    ($($arg:tt)*) => { $crate::log_line(&format!($($arg)*)) };
+}
+
+pub(crate) fn log_line(line: &str) {
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        unsafe extern "C" {
+            fn __android_log_write(priority: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+        }
+        let text = std::ffi::CString::new(line.replace('\0', " ")).unwrap_or_default();
+        // SAFETY: two NUL-terminated strings that live through the call; 4 = ANDROID_LOG_INFO.
+        unsafe { __android_log_write(4, c"drawnui".as_ptr(), text.as_ptr()) };
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{line}");
+}
+
+mod env;
 #[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
 pub mod world;
 mod layer;
+mod lod;
+mod particles;
+mod pick;
 mod player;
 mod render;
+mod meshopt;
+mod codecs;
+mod morph;
+mod post;
+pub use post::{PostChain3D, PostPass3D};
+mod basis;
+mod asset;
+mod finishes;
+pub use asset::GltfAsset3D;
 mod scene;
+use drawnui::lights;
+mod shaders;
 mod shapes;
+mod warmup;
 
+pub use env::{Environment, EnvironmentImage, StudioPanel};
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
+pub use particles::{ParticleKind, Particles3D};
 pub use scene::Texture3D;
 
 pub use shapes::{Mesh3D, Model3D};
+pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     #[cfg(any(windows, target_os = "android", target_os = "emscripten"))]
-    pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D,Quality3D};
-    pub use crate::{LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, SkiaModel3D, SkiaScene3D, Texture3D};
+    pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D};
+    pub use crate::{PostChain3D, PostPass3D};
+    pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
+    pub use crate::{GltfAsset3D, Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, DepthOfField, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, StudioPanel, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -45,6 +87,345 @@ pub enum Look {
     Flat,
 }
 
+/// How lit colors become screen colors (three.js `toneMapping`), after `exposure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapping {
+    /// As they are, clipped at white (the default).
+    #[default]
+    None,
+    /// The ACES filmic curve (three.js `ACESFilmicToneMapping`): a bright sun and deep shadows in
+    /// one image, highlights rolling off instead of clipping.
+    AcesFilmic,
+}
+
+/// Distance fog (three.js `Fog` / `FogExp2`): far surfaces fade toward the fog color, as air does
+/// over a city or a landscape (aerial perspective). Distances in the units of the model and its
+/// `camera`. Drawn with the app's camera (`camera`), where the eye has a position.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Fog {
+    /// No fog (the default).
+    #[default]
+    None,
+    /// Clear up to `near`, fully the fog color from `far` on, a straight blend between.
+    Linear { color: Color, near: f32, far: f32 },
+    /// Thicker with distance, never fully clear: `1 - exp(-(density * distance)^2)`.
+    Exp2 { color: Color, density: f32 },
+}
+
+/// A glow around the bright parts of the image (three.js `UnrealBloomPass`): fire, lamps, lit
+/// windows, emissive materials, the sun on water. The image is drawn with light brighter than
+/// white kept (a half-float target), the parts brighter than `threshold` are blurred over a chain of
+/// smaller copies and added back, then `tone_mapping` and `exposure` make screen colors of it all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bloom {
+    /// How much glow is added (1 = as bright as the parts it comes from).
+    pub strength: f32,
+    /// How far the glow spreads, 0 (tight around the bright parts) to 1 (wide haze).
+    pub radius: f32,
+    /// Linear brightness a part needs to glow: 1 = brighter than white only (emissive materials
+    /// with a strength over 1, fire, lamps); 0 = everything glows a little.
+    pub threshold: f32,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self { strength: 1.0, radius: 0.4, threshold: 1.0 }
+    }
+}
+
+/// Motion blur: what moves on screen between two frames (the camera, a turning model, a running
+/// mob) is smeared along its path, as a camera with an open shutter sees it. Each pixel knows how
+/// far its surface moved since the frame before (a velocity image drawn with the scene), and the
+/// image is blurred along that path in a last pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlur {
+    /// How long the shutter stays open, as a part of the time between frames: 0.5 (the default)
+    /// blurs over half of each move, 1 over all of it.
+    pub shutter: f32,
+    /// Reads along each pixel's path (4 to 16, 8 by default): more is smoother on fast moves.
+    pub samples: u32,
+}
+
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self { shutter: 0.5, samples: 8 }
+    }
+}
+
+/// Ambient occlusion (three.js `SAOPass` / `GTAOPass`): creases, corners and the ground under and
+/// between objects get less of the light from all around, so the image gains contact and depth.
+/// Drawn from the scene's depth at half size, after the scene, darkening it before the glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientOcclusion {
+    /// How far a surface shades the surfaces around it, as a part of the scene's size (a model's
+    /// size; a scene layer's size on screen): 0.05 by default.
+    pub radius: f32,
+    /// How dark the shade gets (1 by default, 0 = none, up to about 3).
+    pub intensity: f32,
+}
+
+impl Default for AmbientOcclusion {
+    fn default() -> Self {
+        Self { radius: 0.05, intensity: 1.0 }
+    }
+}
+
+/// Light shafts (three.js god rays): the sun's light streaming through the gaps between objects and
+/// across the air in front of them. The sun is the scene's first `Directional` light, seen where
+/// nothing is drawn; while it is behind the camera there are none. Drawn from the scene's depth at a
+/// quarter of the size, after the scene, added before the glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightShafts {
+    /// How bright the shafts are, times the sun's own light (0.6 by default).
+    pub strength: f32,
+    /// How far the shafts reach from the sun, as a part of the way to each pixel (0.8 by default; 1 =
+    /// all the way).
+    pub length: f32,
+    /// The sun's size as a part of the control's height (0.06 by default).
+    pub sun_size: f32,
+}
+
+impl Default for LightShafts {
+    fn default() -> Self {
+        Self { strength: 0.6, length: 0.8, sun_size: 0.06 }
+    }
+}
+
+/// Depth of field (three.js `BokehPass`): surfaces nearer or farther than the focus blur as a
+/// camera lens blurs them, so the eye goes to what is sharp. Rack focus = change `focus_distance`
+/// over time (`set_depth_of_field` each frame). Drawn from the scene's depth at half size, after the
+/// scene. Off unless set; OpenGL and WebGL2 (Vulkan and Metal draw the scene sharp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthOfField {
+    /// How far from the camera the sharp plane is, in the scene's units (5 by default).
+    pub focus_distance: f32,
+    /// The depth around the focus that stays fully sharp, its whole width, in the scene's units (0 by
+    /// default).
+    pub focus_range: f32,
+    /// The lens: the blur's width, as a part of the control's height, of a point infinitely far
+    /// (0.02 by default; a thin lens: aperture x distance from the focus / distance).
+    pub aperture: f32,
+    /// The widest blur, as a part of the control's height (0.025 by default).
+    pub max_blur: f32,
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self { focus_distance: 5.0, focus_range: 0.0, aperture: 0.02, max_blur: 0.025 }
+    }
+}
+
+/// A mirror floor (three.js `Reflector`): the model shows upside down in a glossy floor under it,
+/// fading out with the height above the floor, as on a showroom floor or a product page. The floor
+/// is the one the shadows fall on (the bottom of the model's box) and shows nothing but the
+/// reflection: whatever is behind the control stays. Drawn as the model a second time, mirrored, in
+/// the same frame: no image of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MirrorFloor {
+    /// How much of the model the floor reflects where it touches it, 0 to 1 (0.35 by default).
+    pub strength: f32,
+    /// How high above the floor the reflection fades out, as a part of the model's height (0.5 by
+    /// default; 1 = the whole model).
+    pub fade: f32,
+}
+
+impl Default for MirrorFloor {
+    fn default() -> Self {
+        Self { strength: 0.35, fade: 0.5 }
+    }
+}
+
+/// How smooth the edges of 3D controls are (multisampling): the app's level for every 3D control
+/// that does not set its own (`antialias`). A setting for players too, as in a game's graphics
+/// menu: `set_antialias` changes it while the app runs and every 3D control redraws at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Antialias3D {
+    /// Hard edges; nothing extra drawn or kept.
+    Off,
+    /// 2 samples a pixel.
+    X2,
+    /// 4 samples a pixel (the default), or the most the device has.
+    #[default]
+    X4,
+}
+
+impl Antialias3D {
+    /// Samples a pixel.
+    fn samples(self) -> u32 {
+        match self {
+            Antialias3D::Off => 0,
+            Antialias3D::X2 => 2,
+            Antialias3D::X4 => 4,
+        }
+    }
+}
+
+static ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Antialias3D::X4 as u8);
+
+thread_local! {
+    /// The 3D controls alive, redrawn when the level changes.
+    static SMOOTHED: RefCell<Vec<(ControlId, drawnui::Waker)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn level_of(stored: u8) -> Antialias3D {
+    match stored {
+        0 => Antialias3D::Off,
+        1 => Antialias3D::X2,
+        _ => Antialias3D::X4,
+    }
+}
+
+/// The smooth-edges level of every 3D control that does not set its own (`Antialias3D::X4` until
+/// the app sets another).
+pub fn antialias_level() -> Antialias3D {
+    level_of(ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The most samples a 3D control draws with while it is in HDR (bloom or motion blur on): 2 on
+/// phones (Android, iOS), 4 elsewhere. Phone GPUs keep a pixel's samples on chip while they fit:
+/// 4 half-float samples do not, and cost a mid phone about 2 ms a frame more than 2 do, with no
+/// visible difference at phone pixel densities.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const HDR_ANTIALIAS_DEFAULT: Antialias3D = Antialias3D::X2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const HDR_ANTIALIAS_DEFAULT: Antialias3D = Antialias3D::X4;
+
+static HDR_ANTIALIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(HDR_ANTIALIAS_DEFAULT as u8);
+
+/// The most smoothing a 3D control gets while it draws in HDR (bloom or motion blur): `X2` on
+/// phones, `X4` on desktops and in browsers, until the app sets another.
+pub fn hdr_antialias_level() -> Antialias3D {
+    level_of(HDR_ANTIALIAS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets the most smoothing 3D controls get while they draw in HDR (`X4` = as without HDR); they
+/// all redraw at the new level.
+pub fn set_hdr_antialias(level: Antialias3D) {
+    if HDR_ANTIALIAS.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
+/// The resolution 3D controls without their own `pixel_ratio` draw at, as a share of their size
+/// in pixels, scaled up to fill it: 0.8 on Android, 1 elsewhere until the app sets another.
+#[cfg(target_os = "android")]
+const RENDER_SCALE_DEFAULT: f32 = 0.8;
+#[cfg(not(target_os = "android"))]
+const RENDER_SCALE_DEFAULT: f32 = 1.0;
+
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RENDER_SCALE_DEFAULT.to_bits());
+
+/// The resolution every 3D control without its own `pixel_ratio` draws at, as a share of its
+/// size in pixels (0.25 to 1), then scaled up to fill it: 0.8 on Android, 1 elsewhere. Fewer
+/// pixels to shade keep heavy scenes fluid on phones; 1 draws every pixel.
+pub fn render_scale() -> f32 {
+    f32::from_bits(RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets `render_scale` (clamped to 0.25 to 1); every 3D control redraws at it.
+pub fn set_render_scale(scale: f32) {
+    let scale = scale.clamp(0.25, 1.0);
+    if RENDER_SCALE.swap(scale.to_bits(), std::sync::atomic::Ordering::Relaxed) == scale.to_bits() {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
+/// Sets the smooth-edges level of every 3D control that does not set its own; they all redraw at
+/// the new level.
+pub fn set_antialias(level: Antialias3D) {
+    if ANTIALIAS.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW);
+        }
+    });
+}
+
+/// The kind of shadows a `SkiaScene3D` with `shadows(true)` draws: the app's level for every
+/// layer that does not set its own (`shadow_quality`). A setting for players too, as in a game's
+/// graphics menu: `set_shadow_quality` changes it while the app runs and every layer redraws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowQuality3D {
+    /// No shadows.
+    Off,
+    /// A soft dark disc on the ground under each object: about as fast as no shadows (a mid
+    /// phone: 500 objects at 59 fps, 25 with shadow maps).
+    Blob,
+    /// Each object casts its real shape from the lights (shadow maps).
+    Maps,
+}
+
+/// Phones (Android, iOS) draw blob shadows, desktops and browsers shadow maps, until the app sets
+/// another.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SHADOW_QUALITY_DEFAULT: ShadowQuality3D = ShadowQuality3D::Blob;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SHADOW_QUALITY_DEFAULT: ShadowQuality3D = ShadowQuality3D::Maps;
+
+static SHADOW_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SHADOW_QUALITY_DEFAULT as u8);
+
+/// The kind of shadows of every `SkiaScene3D` that does not set its own: `Blob` on phones, `Maps`
+/// on desktops and in browsers until the app sets another.
+pub fn shadow_quality() -> ShadowQuality3D {
+    match SHADOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ShadowQuality3D::Off,
+        1 => ShadowQuality3D::Blob,
+        _ => ShadowQuality3D::Maps,
+    }
+}
+
+/// Sets the kind of shadows of every `SkiaScene3D` that does not set its own; they all redraw.
+pub fn set_shadow_quality(level: ShadowQuality3D) {
+    if SHADOW_QUALITY.swap(level as u8, std::sync::atomic::Ordering::Relaxed) == level as u8 {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW_APPLY);
+        }
+    });
+}
+
+/// A 3D control follows the level from its first props on (`set_antialias` redraws it).
+fn follow_antialias(id: ControlId, waker: &drawnui::Waker) {
+    SMOOTHED.with_borrow_mut(|controls| controls.push((id, waker.clone())));
+}
+
+/// A 3D control went.
+fn unfollow_antialias(id: ControlId) {
+    let _ = SMOOTHED.try_with(|controls| controls.borrow_mut().retain(|(c, _)| *c != id));
+}
+
+/// Samples a pixel for a control: its own choice (`antialias`: on = 4) or the app's level, at
+/// most the HDR level while it draws in HDR (`hdr`).
+fn antialias_samples(own: Option<bool>, hdr: bool) -> u32 {
+    antialias(own, hdr).0
+}
+
+/// The same, and whether the HDR level lowered it: a GPU without that count then takes fewer
+/// samples, never more (Mali has 1 and 4, no 2: the HDR cap of 2 gives 1 there).
+fn antialias(own: Option<bool>, hdr: bool) -> (u32, bool) {
+    let samples = match own {
+        Some(true) => 4,
+        Some(false) => 0,
+        None => antialias_level().samples(),
+    };
+    let cap = hdr_antialias_level().samples();
+    if hdr && cap < samples { (cap, true) } else { (samples, false) }
+}
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -56,8 +437,14 @@ use drawnui::{
     Build, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Gpu, Handled, IdleGpu, IdleGpuCx, LayoutCx, Mut, PaintCx, VelocityAccumulator,
     downcast_state,
 };
+use pick::{PickKind, Picker};
 use player::Player;
 use scene::{MaterialOverride, Scene};
+use shaders::{ShaderState, Slot};
+use lights::Light;
+
+/// The lights' axes from a model's (x right, y toward the front, z up); see `light_space`.
+const MODEL_LIGHT_SPACE: Mat4 = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
 
 /// Where a point of the scene is on screen (`screen_position`): in the control's points from its
 /// top left, and whether the model's own surface lies in front of it (a pin on the far side of a
@@ -91,6 +478,10 @@ pub struct ModelHit {
     pub material: String,
     /// Where the ray met the surface, in scene units.
     pub point: [f32; 3],
+    /// The surface's direction there, facing the viewer.
+    pub normal: [f32; 3],
+    /// The texture coordinate there (glTF: 0..1, v down); slots see the tap as `iMouse` there.
+    pub uv: [f32; 2],
 }
 
 type EndedHandler = Box<dyn FnMut(&mut Mut<'_, SkiaModel3D>, &mut dyn Any, &mut Cx<'_>, &str)>;
@@ -119,12 +510,86 @@ type View = (f32, f32, f32);
 
 /// Two taps on the control closer than this reset the view (`reset_on_double_tap`).
 const DOUBLE_TAP_MS: f64 = 300.0;
+
+/// The item key of the particles (`particles`) in a draw: never a hit.
+const PARTICLES: u32 = u32::MAX;
 /// `reset_view` glides back home in this long, seconds.
 const GLIDE_S: f32 = 0.3;
 /// The scroll's deceleration after a fling: the speed keeps this share of itself each millisecond.
 const FLING_DECELERATION: f32 = 0.998;
 
 /// An outline color for the shader: sRGB, as given.
+/// A camera the app places (`camera`, `set_camera` on `SkiaModel3D`), in the scene's own units
+/// (as `ModelHit::point`, y up as in glTF): where it is, the point it looks at, its vertical field
+/// of view in degrees, and how near and far it sees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera3D {
+    pub position: [f32; 3],
+    pub look_at: [f32; 3],
+    pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Camera3D {
+    pub fn new(position: [f32; 3], look_at: [f32; 3], fov_deg: f32, near: f32, far: f32) -> Camera3D {
+        Camera3D { position, look_at, fov_deg, near, far }
+    }
+
+    /// One frame of a camera trailing `target`: it glides toward `target + offset` and turns toward
+    /// `target`, `stiffness` per second (about 5: catches up in under a second; large = locked on),
+    /// the same on any frame rate. Call it each frame with the frame's seconds, then `set_camera`.
+    pub fn follow(self, target: [f32; 3], offset: [f32; 3], seconds: f32, stiffness: f32) -> Camera3D {
+        let k = 1.0 - (-stiffness.max(0.0) * seconds.max(0.0)).exp();
+        let target = Vec3::from(target);
+        Camera3D {
+            position: Vec3::from(self.position).lerp(target + Vec3::from(offset), k).to_array(),
+            look_at: Vec3::from(self.look_at).lerp(target, k).to_array(),
+            ..self
+        }
+    }
+
+    /// The scene seen through it at this width / height.
+    fn view_proj(&self, aspect: f32) -> Mat4 {
+        let (eye, at) = (Vec3::from(self.position), Vec3::from(self.look_at));
+        let toward = (at - eye).normalize_or(Vec3::NEG_Z);
+        // Looking straight up or down: z is up on screen instead of y.
+        let up = if toward.cross(Vec3::Y).length_squared() < 1e-6 { Vec3::NEG_Z * toward.y.signum() } else { Vec3::Y };
+        let near = self.near.max(1e-4);
+        let proj = Mat4::perspective_rh_gl(self.fov_deg.clamp(1.0, 179.0).to_radians(), aspect, near, self.far.max(near * 1.001));
+        proj * Mat4::look_at_rh(eye, eye + toward, up)
+    }
+}
+
+/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`, `shadow_reach`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowSettings {
+    pub(crate) on: bool,
+    /// How dark the floor's shadows are, 0 = no floor.
+    pub(crate) ground: f32,
+    /// 0 = hard edges, 1 = very soft.
+    pub(crate) soft: f32,
+    /// How far from the camera the sun's shadows go, model units; 0 = the whole model.
+    pub(crate) reach: f32,
+}
+
+impl Default for ShadowSettings {
+    fn default() -> Self {
+        ShadowSettings { on: false, ground: 0.35, soft: 0.5, reach: 0.0 }
+    }
+}
+
+/// The box around `bounds` (lo, hi) moved by `m`.
+pub(crate) fn moved_bounds(m: Mat4, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for i in 0..8 {
+        let p = m.transform_point3(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
+        a = a.min(p);
+        b = b.max(p);
+    }
+    (a, b)
+}
+
 fn outline_color(c: Color) -> [f32; 4] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }
@@ -149,6 +614,16 @@ pub struct SkiaModel3D {
     target: RefCell<Option<render::Target>>,
     /// It rendered once (on screen or ahead, `prefetch_near`): its model and images are on the GPU.
     gpu_ready: Cell<bool>,
+    /// The last frame left objects out: their programs were still being built off the UI thread.
+    left_out: Cell<bool>,
+    /// Drawn without its environment, still being read: drawn again once it is.
+    env_waiting: Cell<bool>,
+    /// Its last render, shown again while nothing it draws changed.
+    last: LastImage,
+    /// Redraws it once those programs are built.
+    waker: Option<drawnui::Waker>,
+    /// Follows the app's lights (`app_lights`): the `Cx::lights_revision` taken last.
+    app_lights: Option<u64>,
     /// Waiting to render ahead (`LayoutCx::request_idle_gpu`).
     prefetch_queued: bool,
     /// The animation asked for by name before the first frame (`Build::animation`).
@@ -159,6 +634,11 @@ pub struct SkiaModel3D {
     nodes: Vec<NodeOverride>,
     materials: Vec<MaterialOverride>,
     events: Vec<Event>,
+    /// What taps and the pointer met, asked and answered in order (`pick`).
+    picks: Picker<ModelHit>,
+    /// `iMouse` of the slots (`fragCoord` units), and whether a press on the surfaces holds it.
+    mouse: [f32; 4],
+    pressed: bool,
     on_ended: Option<EndedHandler>,
     on_tapped: Option<TappedHandler>,
     /// Turn around the vertical axis, degrees; tilt, degrees.
@@ -187,10 +667,39 @@ pub struct SkiaModel3D {
     /// What the view fits, worked out once per scene and framing (`camera`).
     framing: RefCell<Option<Framing>>,
     look: Look,
+    /// Tone mapping and exposure (`tone_mapping`, `exposure`).
+    tone: (ToneMapping, f32),
+    /// Distance fog (`fog`).
+    fog: Fog,
+    /// Glow around the bright parts (`bloom`), `None` = none.
+    bloom: Option<Bloom>,
+    /// Motion blur (`motion_blur`), `None` = none.
+    motion_blur: Option<MotionBlur>,
+    /// Ambient occlusion (`ambient_occlusion`), `None` = none.
+    ambient_occlusion: Option<AmbientOcclusion>,
+    /// Light shafts from the sun (`light_shafts`), `None` = none.
+    light_shafts: Option<LightShafts>,
+    /// Depth of field (`depth_of_field`), `None` = none.
+    depth_of_field: Option<DepthOfField>,
+    /// The app's post shader (`post_shader`), `None` = none.
+    post_chain: Option<crate::PostChain3D>,
+    post_shader: Option<Rc<str>>,
+    /// A mirror floor under the model (`mirror_floor`), `None` = none.
+    mirror_floor: Option<MirrorFloor>,
+    /// Light and reflections from an HDR panorama (`environment`).
+    environment: Option<Environment>,
+    /// The camera and the pose of the frame before, for motion blur.
+    before: RefCell<Option<(Mat4, Vec<Mat4>)>>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
-    /// Smooth edges (multisampling).
-    antialias: bool,
+    /// Smooth edges: its own choice (multisampling at 4 or none), `None` = the app's level.
+    antialias: Option<bool>,
+    shadows: ShadowSettings,
+    lod: bool,
+    /// Pixels per point the frame is drawn at (`pixel_ratio`), `None` = the device density.
+    pixel_ratio: Option<f32>,
+    /// The app's own camera (`camera`): in place of the framed view, drags and zoom.
+    app_camera: Option<Camera3D>,
     /// The view the app set last (build, `set_view_angles`, `set_zoom`): `reset_view` goes back
     /// to it; drags and pinches never change it.
     home: View,
@@ -218,14 +727,37 @@ pub struct SkiaModel3D {
     off_screen: bool,
     /// A url asked for (`source`), loaded at the next props change.
     source: Option<String>,
+    /// The url being read (`scene::take_url`).
+    waiting_url: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
+    /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
+    shaders: ShaderState,
+    /// Snow or rain over the scene (`particles`), its material and, once drawn, its mesh, and the
+    /// slots' inputs with the particles' box added.
+    particles: Option<Particles3D>,
+    particle_materials: Vec<MaterialOverride>,
+    built_particles: RefCell<Vec<particles::BuiltParticles>>,
+    particle_uniforms: RefCell<Vec<(String, Vec<f32>)>>,
+}
+
+impl Drop for SkiaModel3D {
+    fn drop(&mut self) {
+        if self.waker.is_some() {
+            unfollow_antialias(self.id);
+        }
+    }
 }
 
 impl SkiaModel3D {
     /// A model made in code (`Model3D`): smooth shapes, flat colors. Same as `new` otherwise.
     pub fn from_model(model: &Model3D) -> Build<SkiaModel3D> {
         SkiaModel3D::with_scene(Ok(Rc::new(model.to_scene())))
+    }
+
+    /// Share a decoded glTF asset without loading its files again.
+    pub fn from_asset(asset: &GltfAsset3D) -> Build<SkiaModel3D> {
+        SkiaModel3D::with_scene(Ok(asset.0.clone()))
     }
 
     /// A scene from the bytes of a `.glb` (or a `.gltf` with its buffers embedded). It plays its
@@ -258,6 +790,11 @@ impl SkiaModel3D {
             error,
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
+            left_out: Cell::new(false),
+            env_waiting: Cell::new(false),
+            last: LastImage::default(),
+            waker: None,
+            app_lights: None,
             prefetch_queued: false,
             start_animation: None,
             last_ms: None,
@@ -265,6 +802,9 @@ impl SkiaModel3D {
             nodes: vec![NodeOverride::default(); nodes],
             materials: vec![MaterialOverride::default(); materials],
             events: Vec::new(),
+            picks: Picker::default(),
+            mouse: [0.0; 4],
+            pressed: false,
             on_ended: None,
             on_tapped: None,
             yaw: 20.0,
@@ -282,8 +822,24 @@ impl SkiaModel3D {
             frame_animations: None,
             framing: RefCell::new(None),
             look: Look::Lit,
+            tone: (ToneMapping::None, 1.0),
+            fog: Fog::None,
+            bloom: None,
+            motion_blur: None,
+            ambient_occlusion: None,
+            light_shafts: None,
+            depth_of_field: None,
+            post_chain: None,
+            post_shader: None,
+            mirror_floor: None,
+            environment: None,
+            before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
-            antialias: false,
+            antialias: None,
+            shadows: ShadowSettings::default(),
+            lod: true,
+            pixel_ratio: None,
+            app_camera: None,
             home: (20.0, 10.0, 1.0),
             glide: None,
             pinch_zoom: false,
@@ -299,8 +855,14 @@ impl SkiaModel3D {
             laid_out: (0.0, 0.0, 1.0),
             off_screen: false,
             source: None,
+            waiting_url: None,
             load_state: LoadState3D::Ready,
             on_load_state: None,
+            shaders: ShaderState::default(),
+            particles: None,
+            particle_materials: Vec::new(),
+            built_particles: RefCell::new(Vec::new()),
+            particle_uniforms: RefCell::new(Vec::new()),
         };
         let mut build = Build::new(model);
         let id = build.id();
@@ -318,9 +880,9 @@ impl SkiaModel3D {
         self.scene.as_ref().map_or(Vec::new(), |s| s.nodes.iter().map(|n| n.name.clone()).collect())
     }
 
-    /// Smooth edges on (`antialias`).
+    /// Smooth edges on: its own choice (`antialias`), else the app's level (`set_antialias`).
     pub fn antialias(&self) -> bool {
-        self.antialias
+        antialias_samples(self.antialias, false) > 0
     }
 
     /// Where loading from a url stands (`Ready` for a model given as bytes or made in code).
@@ -354,8 +916,17 @@ impl SkiaModel3D {
         let (lo, hi) = scene.bounds;
         // A hit closer than the point by more than a hair of the scene's size covers it.
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
-        let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|(_, _, t)| t < (p - from).dot(dir) - epsilon);
+        let occluded = scene.ray_hit(&self.player.morphs(scene), &pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
         Some(PointOnScreen { x: fx * width / scale, y: fy * height / scale, occluded })
+    }
+
+    /// Where a node is now, posed by its animations and the app's changes, in the scene's units (as
+    /// `Camera3D` and `ModelHit::point`): what a following camera aims at. `None` before the model
+    /// is there or for a name it does not have.
+    pub fn node_position(&self, name: &str) -> Option<[f32; 3]> {
+        let scene = self.scene.as_ref()?;
+        let i = self.node_named(name)?;
+        Some(scene.world(&self.locals(scene)).get(i)?.w_axis.truncate().to_array())
     }
 
     /// The names of the scene's materials (its parts by look), in file order.
@@ -368,9 +939,46 @@ impl SkiaModel3D {
         Some(self.scene.as_ref()?.animations.get(self.player.main?.animation)?.name.as_str())
     }
 
-    /// The file could not be read: why (`None` when it was).
+    /// The file could not be read, or an SkSL slot did not compile: why (`None` when all is well).
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().or(self.shaders.error())
+    }
+
+    /// The lights' space: the model as framed (`camera`), its center at 0 and the sphere around it
+    /// of radius 1, whatever units the file uses; x right, y toward its front, z up.
+    fn light_space(&self) -> Mat4 {
+        self.framing.borrow().as_ref().map_or(MODEL_LIGHT_SPACE, |f| {
+            let radius = ((f.max - f.min).length() * 0.5).max(1e-6);
+            MODEL_LIGHT_SPACE * Mat4::from_scale(Vec3::splat(1.0 / radius)) * Mat4::from_translation(-(f.min + f.max) * 0.5)
+        })
+    }
+
+    /// The material overrides with their names from the file, for messages.
+    fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
+        self.scene
+            .iter()
+            .flat_map(|s| s.materials.iter())
+            .map(|m| format!("material '{}'", m.name))
+            .zip(&self.materials)
+            .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
+    }
+
+    fn set_particles(&mut self, particles: Option<Particles3D>) {
+        if self.particles == particles {
+            return;
+        }
+        self.particle_materials = particles.iter().flat_map(|p| p.sets().enumerate().flat_map(|(i, s)| particles::materials(s.kind(), i))).collect();
+        if particles.is_none() {
+            self.built_particles.get_mut().clear();
+        }
+        self.particles = particles;
+        // Its programs are built and checked again.
+        self.shaders.changed();
+    }
+
+    /// A slot moves with time: its SkSL reads `iTime` (falling particles do).
+    fn shaders_animate(&self) -> bool {
+        self.shaders.animates(self.materials.iter().chain(&self.particle_materials))
     }
 
     fn animation_named(&self, name: &str) -> Option<usize> {
@@ -395,8 +1003,13 @@ impl SkiaModel3D {
     }
 
     fn wants_frames(&self) -> bool {
+        if self.picks.busy() {
+            return true;
+        }
         let flinging = self.fling_speed != (0.0, 0.0);
-        let moving = !self.off_screen && (self.auto_rotate != 0.0 || self.player.busy() || self.glide.is_some() || flinging);
+        // Under the app's camera the framed view's own motion shows nothing.
+        let view_moves = self.app_camera.is_none() && (self.auto_rotate != 0.0 || self.glide.is_some() || flinging);
+        let moving = !self.off_screen && (view_moves || self.shaders_animate() || self.player.busy());
         let unreported = self.on_view_changed.is_some() && self.view() != self.reported_view;
         !self.events.is_empty() || (self.scene.is_some() && (moving || unreported))
     }
@@ -434,24 +1047,26 @@ impl SkiaModel3D {
         }
     }
 
-    /// Starts loading the url asked for, if any.
+    /// Starts loading the url asked for, if any, and takes the scene once read.
     fn load_source(&mut self, cx: &mut Cx) {
         // An empty url waits for `set_source` (an app that starts its loads in an order of its own).
-        let Some(url) = self.source.take().filter(|url| !url.is_empty()) else { return };
-        let id = self.id;
-        let done: scene::UrlDone = Box::new(move |cx, read| {
-            if let Some(mut me) = cx.find_mut::<SkiaModel3D>(id) {
-                me.control_mut().loaded(read);
-                me.mark(Dirty::DRAW_APPLY);
+        if let Some(url) = self.source.take().filter(|url| !url.is_empty()) {
+            self.waiting_url = None;
+            match scene::load_url(cx, &url, self.id) {
+                // Another control holds the scene of this url: shared at once.
+                Some(read) => self.loaded(read),
+                None => {
+                    self.waiting_url = Some(url);
+                    self.load_state = LoadState3D::Loading;
+                    self.events.push(Event::LoadState(LoadState3D::Loading));
+                }
             }
-        });
-        match scene::load_url(cx, &url, done) {
-            // Another control holds the scene of this url: shared at once.
-            Some(read) => self.loaded(read),
-            None => {
-                self.load_state = LoadState3D::Loading;
-                self.events.push(Event::LoadState(LoadState3D::Loading));
-            }
+        }
+        // Read since (its thread woke this control).
+        if let Some(read) = self.waiting_url.as_deref().and_then(|url| scene::take_url(url, self.id)) {
+            self.waiting_url = None;
+            self.last.stale();
+            self.loaded(read);
         }
     }
 
@@ -472,6 +1087,18 @@ impl SkiaModel3D {
 
     fn set_zoom_clamped(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(self.zoom_range.0, self.zoom_range.1);
+    }
+
+    /// Follows `Cx::set_lights` (`app_lights`): watches them, and takes them when they changed.
+    fn follow_lights(&mut self, cx: &mut Cx) {
+        let Some(seen) = self.app_lights else { return };
+        cx.watch_lights(self.id);
+        let revision = cx.lights_revision();
+        if seen != revision {
+            self.app_lights = Some(revision);
+            self.last.stale();
+            self.shaders.set_lights(cx.lights());
+        }
     }
 
     fn update_ticking(&mut self, cx: &mut Cx) {
@@ -553,6 +1180,12 @@ impl SkiaModel3D {
     /// as seen; a turned one fits the model's outline turned around the vertical (a ball keeps its
     /// size at every tilt), a lean toward the pointer over its whole range so hovering never moves
     /// the camera.
+    /// Drawn in a half-float frame with passes after it (bloom, motion blur, ambient occlusion,
+    /// light shafts).
+    fn hdr(&self) -> bool {
+        self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some())
+    }
+
     fn camera(&self, scene: &Rc<Scene>, size: (f32, f32)) -> Mat4 {
         let aspect = size.0 / size.1.max(1.0);
         if let Some(half) = self.ortho {
@@ -572,6 +1205,9 @@ impl SkiaModel3D {
             *framing = Some(Framing::new(scene, self.frame_animations.as_deref()));
         }
         let f = framing.as_mut().expect("just made");
+        if let Some(camera) = &self.app_camera {
+            return camera.view_proj(aspect);
+        }
         if !self.orbit && self.tilt_to_pointer == 0.0 && self.auto_rotate == 0.0 {
             return Scene::camera_as_seen(f.min, f.max, self.yaw, self.pitch, self.zoom, aspect, margin);
         }
@@ -587,13 +1223,28 @@ impl SkiaModel3D {
         Scene::camera_at(center, (f.max - f.min).length() * 0.5 + margin, fit * self.zoom, self.yaw, self.pitch, aspect)
     }
 
+    /// A movement slot moves the surfaces and the control has drawn on a GPU: picks wait for it.
+    fn picks_on_gpu(&self) -> bool {
+        self.gpu_ready.get() && self.shaders.moves(self.materials.iter())
+    }
+
+    /// What is under this point (pixels from the corner): asked of the GPU (`picks_on_gpu`) or the CPU ray now.
+    fn ask(&self, kind: PickKind, x: f32, y: f32, size: (f32, f32)) {
+        let (fx, fy) = (x / size.0, y / size.1);
+        if self.picks_on_gpu() {
+            self.picks.ask(kind, fx, fy);
+        } else {
+            self.picks.answer(kind, if kind == PickKind::Release { None } else { self.hit(x, y, size) }, fx, fy);
+        }
+    }
+
     /// What the ray through this point of the control (pixels from its corner) meets first.
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> Option<ModelHit> {
         let scene = self.scene.as_ref()?;
         let pose = self.world_pose(scene);
         let (from, dir) = scene::ray(self.camera(scene, size), x / size.0, y / size.1);
-        let (node, primitive, t) = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
-        Some(ModelHit { node: scene.nodes[node].name.clone(), material: scene.material_of(node, primitive), point: (from + dir * t).to_array() })
+        let h = scene.ray_hit(&self.player.morphs(scene), &pose, &self.hidden(scene), &self.materials, from, dir)?;
+        Some(ModelHit { node: scene.nodes[h.node].name.clone(), material: scene.material_of(h.node, h.primitive), point: (from + dir * h.t).to_array(), normal: h.normal.to_array(), uv: h.uv })
     }
 }
 
@@ -634,6 +1285,20 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         model.off_screen = off_screen;
         if !off_screen {
             model.advance(delta);
+            if model.shaders_animate() {
+                // The app's shader time: 2D effects and the slots run in step.
+                model.shaders.time = cx.shader_time(time_ms);
+            }
+        }
+        for (kind, hit) in model.picks.take() {
+            let at = hit.as_ref().map(|h| model.shaders.mouse_at(h.uv));
+            match (kind, hit, at) {
+                (PickKind::Tap, Some(hit), _) => model.events.push(Event::Tapped(hit)),
+                (PickKind::Press, _, Some([x, y])) => (model.mouse, model.pressed) = ([x, y, x, y], true),
+                (PickKind::Move, _, Some([x, y])) if model.pressed => model.mouse[..2].copy_from_slice(&[x, y]),
+                (PickKind::Release, ..) if model.pressed => (model.mouse[2], model.mouse[3], model.pressed) = (0.0, 0.0, false),
+                _ => {}
+            }
         }
         let events = std::mem::take(&mut model.events);
         let mut touched = false;
@@ -673,7 +1338,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         let model = me.control_mut();
         let keep = model.wants_frames();
         model.ticking = keep;
-        me.mark(Dirty::DRAW);
+        redraw(me, Dirty::DRAW);
         FrameTick { keep, state_touched: touched }
     })
     .unwrap_or_default()
@@ -694,7 +1359,58 @@ fn prefetch_cost_ms(size: ISize) -> f32 {
     1.0 + (size.width * size.height) as f32 / 30_000.0
 }
 
+/// A 3D control's last render. Without a cached ancestor every frame paints every visible control
+/// (DrawnUI has no partial redraw), so a still model beside something that moves, or in a scroll,
+/// shows this again instead of a new 3D pass. Every change of its own marks it stale.
+#[derive(Default)]
+struct LastImage {
+    changed: Cell<bool>,
+    /// The image and what it was made for: pixels, scale, the GPU context's epoch, the smoothing.
+    kept: RefCell<Option<((ISize, u32, u32, u32), drawnui::skia::Image)>>,
+}
+
+impl LastImage {
+    fn stale(&self) {
+        self.changed.set(true);
+    }
+
+    /// The kept image while nothing changed, else `render`'s, kept.
+    fn get(&self, gpu: &mut Gpu, size: ISize, scale: f32, samples: u32, render: impl FnOnce(&mut Gpu) -> Option<drawnui::skia::Image>) -> Option<drawnui::skia::Image> {
+        let made = (size, scale.to_bits(), gpu.epoch(), samples);
+        if !self.changed.get()
+            && let Some((at, image)) = &*self.kept.borrow()
+            && *at == made
+        {
+            return Some(image.clone());
+        }
+        // Dropped first: a snapshot still held would make the next draw copy the target.
+        self.kept.take();
+        self.changed.set(false);
+        let image = render(gpu)?;
+        *self.kept.borrow_mut() = Some((made, image.clone()));
+        Some(image)
+    }
+}
+
+/// Marks the model for a new frame; a frame that draws it again renders it (`LastImage`).
+fn redraw(me: &mut Mut<'_, SkiaModel3D>, dirty: Dirty) {
+    if dirty.contains(Dirty::DRAW) {
+        me.last.stale();
+    }
+    me.mark(dirty);
+}
+
 impl SkiaModel3D {
+    /// The scene at `size` pixels: the last render again while nothing it draws changed (a still
+    /// model under a parent that repaints), else a new one.
+    fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
+        // The environment read since the last render (its reader woke this control).
+        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
+            self.last.stale();
+        }
+        self.last.get(gpu, size, scale, antialias_samples(self.antialias, self.hdr()), |gpu| self.render(gpu, size, scale))
+    }
+
     /// The scene at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
     fn render(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
         if size.width <= 0 || size.height <= 0 {
@@ -704,9 +1420,65 @@ impl SkiaModel3D {
         let pose = self.world_pose(scene);
         let view_proj = self.camera(scene, (size.width as f32, size.height as f32));
         let hidden = self.hidden(scene);
-        let style = render::Style { fragment: self.fragment, params: self.params, look: self.look, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), antialias: self.antialias };
-        let items = [render::Item { scene, pose: &pose, hidden: &hidden, materials: &self.materials }];
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)?;
+        // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
+        let (w, h) = (size.width as f32, size.height as f32);
+        let pick = self.picks.next((w, h));
+        // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
+        let field = self.light_space();
+        let shadows = (self.shadows.on && !render::debug_flag("noshadow")).then(|| {
+            let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
+            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size, (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach)))
+        });
+        let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
+        self.env_waiting.set(self.environment.is_some() && environment.is_none());
+        let mut style = render::Style { fragment: self.fragment.map(|source| (source, self.params)), look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline_target: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
+        // An environment lights from all around in place of the lights' sky.
+        let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
+        if let Some((uniforms, lights)) = &sky_off {
+            (style.shaders.uniforms, style.shaders.lights) = (uniforms, lights);
+        }
+        // Motion blur: where the surfaces were the frame before (none yet = where they are).
+        let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
+        let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
+        style.before = before.as_ref().map(|b| b.0);
+        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true, morphs: self.player.morphs(scene), skinned: Default::default() };
+        let mut built = self.built_particles.borrow_mut();
+        let mut uniforms = self.particle_uniforms.borrow_mut();
+        let image = match &self.particles {
+            Some(p) => {
+                // Snow, rain, fire...: one more object per kind over the scene, falling through the box around it.
+                particles::build_sets(&mut built, p, |_| scene.bounds, |b| b.face(view_proj));
+                style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
+                let mut items = vec![item];
+                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true, morphs: Default::default(), skinned: Default::default() }));
+                render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)
+            }
+            None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
+        };
+        self.picks.after_draw(
+            pick.is_some(),
+            (w, h),
+            // ponytail: a particle in front of the model answers a tap as nothing; skip particles in the
+            // pick passes (render.rs) once the Metal move there has landed.
+            |p| (p.item != PARTICLES).then(|| ModelHit { node: scene.nodes[p.node].name.clone(), material: scene.material_of(p.node, p.primitive), point: p.point, normal: p.normal, uv: p.uv }),
+            // No GPU pick here: the CPU ray, where the surfaces were before moving.
+            |fx, fy| self.hit(fx * w, fy * h, (w, h)),
+        );
+        self.shaders.drawn(self.labeled_materials());
+        if self.motion_blur.is_some() {
+            *self.before.borrow_mut() = Some((view_proj, pose.clone()));
+            // A move blurred this frame: one more once it stops, so the still image is sharp.
+            if moved {
+                self.last.stale();
+                if let Some(waker) = &self.waker {
+                    waker.invalidate(self.id, Dirty::DRAW);
+                }
+            }
+        } else {
+            self.before.borrow_mut().take();
+        }
+        let image = image?;
+        self.left_out.set(render::waiting());
         self.gpu_ready.set(true);
         Some(image)
     }
@@ -714,12 +1486,22 @@ impl SkiaModel3D {
 
 impl Control for SkiaModel3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
-        if self.fragment.is_none() { render::start_program(); }
+        render::start_program();
+        if self.waker.is_none() {
+            let waker = cx.waker();
+            follow_antialias(self.id, &waker);
+            self.waker = Some(waker);
+        }
         if self.scene.is_some() {
             self.start_named_animation();
         }
         self.load_source(cx);
         self.update_ticking(cx);
+        self.follow_lights(cx);
+    }
+
+    fn on_lights_changed(&mut self, cx: &mut Cx) {
+        self.follow_lights(cx);
     }
 
     fn arrange(&mut self, cx: &mut LayoutCx) {
@@ -737,28 +1519,82 @@ impl Control for SkiaModel3D {
             self.update_ticking(&mut cx.cx());
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
-        if !self.gpu_ready.get() && !self.prefetch_queued {
+        // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
+        let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
+        self.shaders.set_variants(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()), maps, false, self.mirror_floor.is_some());
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.scene.as_ref().is_some_and(|s| s.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
     }
 
     fn idle_gpu(&mut self, cx: &mut IdleGpuCx) -> IdleGpu {
+        // An environment read between frames (the browser): a step in the time left of this one.
+        if self.environment.as_ref().is_some_and(|e| e.image.step((drawnui::FRAME_BUDGET_MS - cx.frame_ms).max(2.0))) {
+            return IdleGpu::Later;
+        }
+        // Levels of detail made between frames (the browser): a primitive at a time.
+        if self.scene.as_ref().is_some_and(|s| s.lods.step(drawnui::FRAME_BUDGET_MS - cx.frame_ms)) {
+            return IdleGpu::Later;
+        }
+        // The slots' programs are built after the first frames, wherever the model is, as games
+        // build their shaders while loading: not in the frame that first shows the model (a cold
+        // compile takes 70-230 ms on desktop GL, which compiles in the call).
+        if self.shaders.prepare(cx.gpu, self.labeled_materials()) {
+            return IdleGpu::Later;
+        }
+        // A frame that left objects out because their programs were still building is drawn
+        // again once they are. The draw after the invalidation can find them building still â€” on
+        // a phone a program takes longer than one frame â€” so the control stays in the idle loop
+        // until a frame leaves nothing out. Without this a still model that was left out twice
+        // was never asked for again, and stood empty until something else redrew it.
+        if self.left_out.take() {
+            self.last.stale();
+            if let Some(waker) = &self.waker {
+                waker.invalidate(self.id, Dirty::DRAW);
+            }
+            return IdleGpu::Later;
+        }
         if self.gpu_ready.get() {
+            // Slots or lights set later (an object added, a material given a slot) are built
+            // after a frame too: such a control keeps being asked.
+            if self.shaders.in_use(self.materials.iter()) {
+                return IdleGpu::Wait;
+            }
+            self.prefetch_queued = false;
             return IdleGpu::Done;
         }
         if self.scene.is_none() || !prefetch_near(cx) {
             return IdleGpu::Wait;
         }
-        let size = ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32);
+        let (size, scale) = drawn_at(ISize::new(cx.rect.width().round() as i32, cx.rect.height().round() as i32), cx.scale, self.pixel_ratio);
         if !cx.fits(prefetch_cost_ms(size)) {
             return IdleGpu::Later;
         }
         self.prefetch_queued = false;
-        if self.render(cx.gpu, size, cx.scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
+        if self.image(cx.gpu, size, scale).is_some() { IdleGpu::Worked } else { IdleGpu::Done }
     }
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
+        // Slots reading `iMouse` follow the press, the drag and the release on the surfaces.
+        let pointer = match gesture.kind {
+            GestureKind::Down => Some(PickKind::Press),
+            GestureKind::Panning => Some(PickKind::Move),
+            GestureKind::Up => Some(PickKind::Release),
+            _ => None,
+        };
+        if let Some(kind) = pointer.filter(|_| self.shaders.reads_mouse(self.materials.iter())) {
+            let rect = cx.base().rect;
+            self.ask(kind, cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
+            self.last.stale();
+            cx.invalidate(Dirty::DRAW);
+            self.update_ticking(&mut cx.cx());
+        }
+        // The app's camera owns the view (as a three.js camera without OrbitControls): drags,
+        // pinches, the wheel and double taps pass on to what is around; taps still hit.
+        if self.app_camera.is_some() && gesture.kind != GestureKind::Tapped {
+            return Handled::No;
+        }
         let handled = match gesture.kind {
             GestureKind::Down => {
                 (self.drag, self.pinch) = (None, None);
@@ -836,25 +1672,35 @@ impl Control for SkiaModel3D {
                 Handled::Yes
             }
             GestureKind::Tapped => {
-                let double = self.reset_on_double_tap && self.last_tap_ms.is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
+                let double = self.reset_on_double_tap && self.app_camera.is_none() && self.last_tap_ms.is_some_and(|t| gesture.time_ms - t < DOUBLE_TAP_MS);
                 self.last_tap_ms = if double { None } else { Some(gesture.time_ms) };
                 if double {
                     self.start_glide();
                 }
                 let rect = cx.base().rect;
-                let hit = if self.on_tapped.is_some() { self.hit(cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height())) } else { None };
+                let (x, y, size) = (cx.point.x - rect.left, cx.point.y - rect.top, (rect.width(), rect.height()));
+                // Hit-tested for the app; picked on the GPU where a movement slot moves the surfaces
+                // and the control has drawn on a GPU.
+                let wanted = self.on_tapped.is_some();
+                let gpu = wanted && self.picks_on_gpu();
+                if gpu {
+                    // Picked after the next frame, where the movement slot drew the surfaces.
+                    self.picks.ask(PickKind::Tap, x / size.0, y / size.1);
+                }
+                let hit = if wanted && !gpu { self.hit(x, y, size) } else { None };
                 match hit {
                     Some(hit) => {
                         self.events.push(Event::Tapped(hit));
                         Handled::Tapped
                     }
-                    None if double => Handled::Tapped,
+                    None if double || gpu => Handled::Tapped,
                     None => Handled::No,
                 }
             }
             _ => Handled::No,
         };
         if handled != Handled::No || self.glide.is_some() {
+            self.last.stale();
             cx.invalidate(Dirty::DRAW);
             self.update_ticking(&mut cx.cx());
         }
@@ -870,9 +1716,22 @@ impl Control for SkiaModel3D {
         let size = ISize::new(rect.width().round() as i32, rect.height().round() as i32);
         let (canvas, scale) = (cx.canvas, cx.scale);
         let Some(gpu) = cx.gpu() else { return };
-        let Some(image) = self.render(gpu, size, scale) else { return };
-        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), SamplingOptions::default(), &Paint::default());
+        let (drawn, drawn_scale) = drawn_at(size, scale, self.pixel_ratio);
+        let Some(image) = self.image(gpu, drawn, drawn_scale) else { return };
+        // At another pixel ratio the frame is scaled to the control, smoothly (as a browser scales a canvas).
+        let sampling = if drawn == size { SamplingOptions::default() } else { SamplingOptions::new(drawnui::skia::FilterMode::Linear, drawnui::skia::MipmapMode::None) };
+        canvas.draw_image_rect_with_sampling_options(&image, None, Rect::from_xywh(rect.left, rect.top, size.width as f32, size.height as f32), sampling, &Paint::default());
     }
+}
+
+/// The size a 3D control's frame is drawn at and its pixels per point: the control's `size` (device
+/// pixels, `scale` per point) at `pixel_ratio` pixels per point (`None` = `scale` x `render_scale`).
+pub(crate) fn drawn_at(size: ISize, scale: f32, pixel_ratio: Option<f32>) -> (ISize, f32) {
+    // No ratio of its own: the app's render scale of the density.
+    let pixel_ratio = pixel_ratio.or_else(|| Some(scale * render_scale()));
+    let Some(ratio) = pixel_ratio.filter(|r| *r > 0.0 && (*r - scale).abs() > 1e-3) else { return (size, scale) };
+    let k = ratio / scale;
+    (ISize::new(((size.width as f32 * k).round() as i32).max(1), ((size.height as f32 * k).round() as i32).max(1)), ratio)
 }
 
 /// Building a `SkiaModel3D` (`use drawnui_add3d::prelude::*`).
@@ -915,9 +1774,158 @@ pub trait Model3DBuild: Sized {
     /// An outline around every shape, `width` points, like an illustration's stroke.
     fn outline(self, width: f32, color: Color) -> Self;
 
-    /// Smooth edges (4x multisampling, or the most the device has). Off by default: on costs about
-    /// 28 more bytes of GPU memory per pixel of the control; the CPU time stays the same.
+    /// Smooth edges for this control only, on (4x multisampling, or the most the device has) or
+    /// off, whatever the app's level (`set_antialias`, 4x by default). Smoothing costs GPU memory
+    /// on desktop and in the browser (about 28 more bytes per pixel of the control at 4x); the CPU
+    /// time stays the same.
     fn antialias(self, on: bool) -> Self;
+
+    /// The app's own camera in place of the framed view (see `Camera3D`): for a level or a room the
+    /// app moves through. While it is set, drags, pinches, the wheel and double taps leave the view
+    /// alone and go on to what is around (a scroll scrolls); taps still answer `on_tapped_3d`.
+    fn camera(self, camera: Camera3D) -> Self;
+
+    /// Shadows (off by default): the model shadows itself and, with `ground_shadow`, a floor under
+    /// it, from the look's own light or, lit by the app (`lights`, `app_lights`), from the first
+    /// directional light and the first spot. Costs a depth pass per casting light each frame.
+    fn shadows(self, on: bool) -> Self;
+
+    /// Levels of detail (on by default): far from the camera a surface draws a simpler version of
+    /// itself, made when the model loads, whose difference stays under a pixel on screen; shadows
+    /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
+    fn lod(self, on: bool) -> Self;
+
+    /// Pixels per point the 3D frame is drawn at (`None`, the default: every pixel the control
+    /// covers on screen), as three.js's `setPixelRatio`: the frame and its glow and blur passes
+    /// are drawn at the control's size in points times the ratio, then scaled to the control with
+    /// a bilinear filter. Fewer pixels are the main saving of 3D on phones: cap it as three.js apps
+    /// do, `Some(density.min(1.5))`. The ratio counts the control's own points, before any scale
+    /// of its parents: inside a parent drawn at a third of its size on a 3x screen, `None` draws
+    /// about one pixel per point and 2.0 four times the pixels that show.
+    fn pixel_ratio(self, ratio: Option<f32>) -> Self;
+
+    /// How dark the shadow on the floor under the model is where it is full, 0 (no floor) to 1;
+    /// 0.35 by default. The floor shows nothing but shadows: whatever is behind the control stays.
+    fn ground_shadow(self, darkness: f32) -> Self;
+
+    /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
+    fn shadow_softness(self, softness: f32) -> Self;
+
+    /// How far from the camera the sun's shadows go, in the model's units (0, the default = the
+    /// whole model). For a big world seen from inside (a town, a landscape): the sun's shadow map
+    /// covers only what the camera sees up to `distance`, so those shadows are sharper and the
+    /// shadow pass skips the parts of the model past it. Farther surfaces show no sun shadow.
+    fn shadow_reach(self, distance: f32) -> Self;
+
+    /// How lit colors become screen colors (`ToneMapping::None` by default).
+    fn tone_mapping(self, mapping: ToneMapping) -> Self;
+
+    /// How bright the lit image is before tone mapping, 1 by default (three.js
+    /// `toneMappingExposure`).
+    fn exposure(self, exposure: f32) -> Self;
+
+    /// Distance fog toward a color (`Fog::None` by default): pick the sky's color at the horizon
+    /// and the city or landscape fades into it with distance.
+    fn fog(self, fog: Fog) -> Self;
+
+    /// A glow around the bright parts of the image (`None` by default): see `Bloom`. Pair it with
+    /// `ToneMapping::AcesFilmic`, which rolls the glow off softly instead of clipping it.
+    fn bloom(self, bloom: Bloom) -> Self;
+
+    /// Motion blur on what moves between frames (`None` by default): see `MotionBlur`.
+    fn motion_blur(self, blur: MotionBlur) -> Self;
+
+    /// Shade in creases, corners and under objects (`None` by default): see `AmbientOcclusion`.
+    fn ambient_occlusion(self, ao: AmbientOcclusion) -> Self;
+
+    /// The sun's light streaming between objects (`None` by default): see `LightShafts`.
+    fn light_shafts(self, shafts: LightShafts) -> Self;
+
+    /// A lens blur in front of and behind the focus (`None` by default): see `DepthOfField`.
+    fn depth_of_field(self, dof: DepthOfField) -> Self;
+
+    /// The app's own effect over the finished scene, with its depth: SkSL
+    /// `half4 post(float2 uv, half4 color)`, `uv` 0..1 over the control (y up), `color` the scene's
+    /// linear light (premultiplied) after motion blur, depth of field and ambient occlusion, before
+    /// the glow and tone mapping. Inside: `dui_scene(uv)` (the scene anywhere), `dui_depth(uv)` (the
+    /// distance from the camera along that pixel's ray, scene units; 1e30 where nothing is drawn),
+    /// `dui_world(uv)` (the surface's world position), `iTime`, `iResolution` and the text's own
+    /// uniforms (`shader_uniform`). OpenGL and WebGL2; a text that does not compile is logged and
+    /// the scene draws without it.
+    fn post_shader(self, sksl: &str) -> Self;
+    /// Replace custom post shader with ordered SkSL passes (GL/WebGL2).
+    fn post_chain(self, chain: crate::PostChain3D) -> Self;
+
+    /// The model reflected in a glossy floor under it (`None` by default): see `MirrorFloor`.
+    fn mirror_floor(self, mirror: MirrorFloor) -> Self;
+
+    /// Light and reflections from an HDR panorama (`None` by default): see `Environment`.
+    fn environment(self, environment: Environment) -> Self;
+
+    /// Snow or rain over the scene: see `Particles3D`. Drawn with the scene (behind what stands in
+    /// front of it, in its fog), cast no shadows and are never tapped.
+    fn particles(self, particles: Particles3D) -> Self;
+
+    /// A glow over the model: a DrawnUI SkSL effect, the same text a `SkiaShaderEffect` takes
+    /// (`half4 main(float2 fragCoord)`), its color (premultiplied) added to the lit surface, unshaded.
+    ///
+    /// Every SkSL slot (`glow_shader`, `color_shader`, `normal_shader`, `movement_shader`,
+    /// `alpha_shader`) reads: `fragCoord` = the surface's texture coordinate times `shader_size`
+    /// (y down, as in 2D); `iResolution` = `shader_size`; `iImageResolution` = the size of the image
+    /// given as `iImage1`, else `shader_size`; `iTime` = the app's shader time in seconds, as 2D
+    /// effects (the model asks for frames while a slot reads it); `iOffset` = 0; `iMouse` = where
+    /// the last tap met the surface, `fragCoord` units in xy and zw (0 before a tap; a slot reading
+    /// it makes taps hit-test, an `on_tapped_3d` or not); `iMaterial` (`float`) = the surface's
+    /// material index in the file, -1 for none; `iPosition`, `iNormal`, `iViewDirection`
+    /// (`float3`) = the surface point, its normal facing the viewer and the direction toward the
+    /// viewer, in the lights' space (see `lights`; in `movement_shader`: the vertex and its normal
+    /// in the model's own units, no view direction); the app's uniforms (`shader_uniform`) and
+    /// `uniform shader` children (`shader_image`, sampled as in 2D: pixels of the image, clamped,
+    /// linear). Taps on a model a `movement_shader` moves are picked on the GPU, where the surfaces
+    /// were drawn. Write portable text as `(fragCoord - iOffset) /
+    /// iResolution`; no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`. A text that does not
+    /// compile draws the model without its slots and is reported by `error`. OpenGL (Windows, Linux)
+    /// only so far; other backends draw the plain surface.
+    fn glow_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The surface's base color from SkSL in place of the material's color and image, lit by the
+    /// model's light and look (see `glow_shader` for what a slot reads).
+    fn color_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The surface's normal from SkSL: its color is a tangent-space normal map (rgb = normal *
+    /// 0.5 + 0.5, green up, as glTF normal textures), so the light shows bumps the mesh does not have.
+    fn normal_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// Moves the vertices from SkSL: rgb = the offset in the model's own units, added before
+    /// skinning, evaluated at each vertex's texture coordinate (a mesh with few vertices moves little).
+    fn movement_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The surface's opacity from SkSL: its alpha multiplies the material's. Surfaces with it are
+    /// drawn with the blended ones (after the opaque, not writing depth).
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self;
+
+    /// The virtual size of the SkSL slots: their `fragCoord` range over the texture and their
+    /// `iResolution` (512 x 512 by default).
+    fn shader_size(self, width: f32, height: f32) -> Self;
+
+    /// Lit by the app's lights (`Light`, at most 8 plus a sky) in place of the look's own light, the
+    /// same light math as lit 2D effects (`LIGHTS_SKSL`). Space: the model as framed, its center at
+    /// 0 and radius 1 (a light at [1.5, 1.5, 2.0] is above, right and in front of any model, a range
+    /// of 3 reaches past it), x right, y toward its front, z up. Lit: sky, diffuse and highlights;
+    /// Toon: two tones from the strongest light; Flat ignores them. No lights = the look's own
+    /// light. OpenGL only so far.
+    fn lights(self, lights: &[Light]) -> Self;
+
+    /// Lit by the app's lights set with `Cx::set_lights` (shared with lit 2D effects), followed
+    /// whenever the app sets them again, in place of `lights`. Nothing runs per frame.
+    fn app_lights(self, on: bool) -> Self;
+
+    /// A custom uniform of the slots, as `SkiaShaderEffect::uniform`: 1 float for `float`, 2 for
+    /// `float2`, n x 2 for `float2[n]`, 16 for `float4x4`. A name no slot declares is skipped.
+    fn shader_uniform(self, name: &str, values: &[f32]) -> Self;
+
+    /// The image a slot's `uniform shader <name>;` child reads (`iImage1`, `iImage2`, any name).
+    fn shader_image(self, name: &str, image: Texture3D) -> Self;
 
     /// Two fingers pinch to zoom, and the wheel with Ctrl (Cmd) or a touchpad pinch zooms; a plain
     /// wheel always goes to the scroll around it. Off by default.
@@ -974,6 +1982,11 @@ pub trait Model3DBuild: Sized {
     /// Runs when a tap lands on the scene's surface (not on empty space around it), with what it
     /// hit: the node, the material and the point.
     fn on_tapped_3d<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, &ModelHit) + 'static) -> Self;
+}
+
+fn with_slot(mut build: Build<SkiaModel3D>, slot: Slot, sksl: String) -> Build<SkiaModel3D> {
+    build.control_mut().shaders.set_slot(slot, Some(&sksl));
+    build
 }
 
 impl Model3DBuild for Build<SkiaModel3D> {
@@ -1052,7 +2065,154 @@ impl Model3DBuild for Build<SkiaModel3D> {
     }
 
     fn antialias(mut self, on: bool) -> Self {
-        self.control_mut().antialias = on;
+        self.control_mut().antialias = Some(on);
+        self
+    }
+
+    fn camera(mut self, camera: Camera3D) -> Self {
+        self.control_mut().app_camera = Some(camera);
+        self
+    }
+
+    fn shadows(mut self, on: bool) -> Self {
+        self.control_mut().shadows.on = on;
+        self
+    }
+
+    fn lod(mut self, on: bool) -> Self {
+        self.control_mut().lod = on;
+        self
+    }
+
+    fn pixel_ratio(mut self, ratio: Option<f32>) -> Self {
+        self.control_mut().pixel_ratio = ratio;
+        self
+    }
+
+    fn ground_shadow(mut self, darkness: f32) -> Self {
+        self.control_mut().shadows.ground = darkness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_softness(mut self, softness: f32) -> Self {
+        self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_reach(mut self, distance: f32) -> Self {
+        self.control_mut().shadows.reach = distance.max(0.0);
+        self
+    }
+
+    fn tone_mapping(mut self, mapping: ToneMapping) -> Self {
+        self.control_mut().tone.0 = mapping;
+        self
+    }
+
+    fn exposure(mut self, exposure: f32) -> Self {
+        self.control_mut().tone.1 = exposure.max(0.0);
+        self
+    }
+
+    fn fog(mut self, fog: Fog) -> Self {
+        self.control_mut().fog = fog;
+        self
+    }
+
+    fn bloom(mut self, bloom: Bloom) -> Self {
+        self.control_mut().bloom = Some(bloom);
+        self
+    }
+
+    fn motion_blur(mut self, blur: MotionBlur) -> Self {
+        self.control_mut().motion_blur = Some(blur);
+        self
+    }
+
+    fn ambient_occlusion(mut self, ao: AmbientOcclusion) -> Self {
+        self.control_mut().ambient_occlusion = Some(ao);
+        self
+    }
+
+    fn light_shafts(mut self, shafts: LightShafts) -> Self {
+        self.control_mut().light_shafts = Some(shafts);
+        self
+    }
+
+    fn depth_of_field(mut self, dof: DepthOfField) -> Self {
+        self.control_mut().depth_of_field = Some(dof);
+        self
+    }
+
+    fn post_chain(mut self, chain: crate::PostChain3D) -> Self {
+        self.control_mut().post_shader = None;
+        self.control_mut().post_chain = Some(chain);
+        self
+    }
+
+    fn post_shader(mut self, sksl: &str) -> Self {
+        self.control_mut().post_chain = None;
+        self.control_mut().post_shader = Some(sksl.into());
+        self
+    }
+
+    fn mirror_floor(mut self, mirror: MirrorFloor) -> Self {
+        self.control_mut().mirror_floor = Some(mirror);
+        self
+    }
+
+    fn environment(mut self, environment: Environment) -> Self {
+        self.control_mut().environment = Some(environment);
+        self
+    }
+
+    fn particles(mut self, particles: Particles3D) -> Self {
+        self.control_mut().set_particles(Some(particles));
+        self
+    }
+
+    fn glow_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Glow, sksl.into())
+    }
+
+    fn color_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Color, sksl.into())
+    }
+
+    fn normal_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Normal, sksl.into())
+    }
+
+    fn movement_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Movement, sksl.into())
+    }
+
+    fn alpha_shader(self, sksl: impl Into<String>) -> Self {
+        with_slot(self, Slot::Alpha, sksl.into())
+    }
+
+    fn shader_size(mut self, width: f32, height: f32) -> Self {
+        self.control_mut().shaders.size = (width, height);
+        self
+    }
+
+    fn lights(mut self, lights: &[Light]) -> Self {
+        self.control_mut().shaders.set_lights(lights);
+        self
+    }
+
+    fn app_lights(mut self, on: bool) -> Self {
+        self.control_mut().app_lights = on.then_some(u64::MAX);
+        self
+    }
+
+    fn shader_uniform(mut self, name: &str, values: &[f32]) -> Self {
+        self.control_mut().shaders.set_uniform(name, values);
+        self
+    }
+
+    fn shader_image(mut self, name: &str, image: Texture3D) -> Self {
+        self.control_mut().shaders.set_image(name, Some(image));
         self
     }
 
@@ -1134,6 +2294,51 @@ pub trait Model3DSet {
     /// An outline around every shape, `width` points (0 = none), from now on.
     fn set_outline(&mut self, width: f32, color: Color);
 
+    /// Shadows on or off from now on (see `Model3DBuild::shadows`): for a graphics setting.
+    fn set_shadows(&mut self, on: bool);
+
+    /// How far from the camera the sun's shadows go from now on (see `Model3DBuild::shadow_reach`).
+    fn set_shadow_reach(&mut self, distance: f32);
+
+    /// Levels of detail on or off from now on (see `Model3DBuild::lod`).
+    fn set_lod(&mut self, on: bool);
+
+    /// The pixels per point the 3D frame is drawn at from now on (see `pixel_ratio`).
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>);
+
+    /// The glow around bright parts from now on (`None` = none): see `Bloom`.
+    fn set_bloom(&mut self, bloom: Option<Bloom>);
+
+    /// Motion blur from now on (`None` = none): see `MotionBlur`.
+    fn set_motion_blur(&mut self, blur: Option<MotionBlur>);
+
+    /// Ambient occlusion from now on (`None` = none): see `AmbientOcclusion`.
+    fn set_ambient_occlusion(&mut self, ao: Option<AmbientOcclusion>);
+
+    /// Light shafts from now on (`None` = none): see `LightShafts`.
+    fn set_light_shafts(&mut self, shafts: Option<LightShafts>);
+
+    /// Depth of field from now on (`None` = none): see `DepthOfField`. Rack focus: call it each frame
+    /// with the focus distance moving.
+    fn set_depth_of_field(&mut self, dof: Option<DepthOfField>);
+
+    /// The post shader from now on (`None` = none): see `post_shader`.
+    fn set_post_shader(&mut self, sksl: Option<&str>);
+    /// Replace custom post processing. None clears single shaders and chains.
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>);
+
+    /// The mirror floor from now on (`None` = none): see `MirrorFloor`.
+    fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>);
+
+    /// The environment from now on (`None` = the sky of the lights): see `Environment`.
+    fn set_environment(&mut self, environment: Option<Environment>);
+
+    /// Snow or rain over the scene (`None` = none): see `Particles3D`.
+    fn set_particles(&mut self, particles: Option<Particles3D>);
+
+    /// The app's camera from now on (see `Model3DBuild::camera`); `None` goes back to the framed view.
+    fn set_camera(&mut self, camera: Option<Camera3D>);
+
     /// Loops the animation with this name, blending into it; false when the scene has none such.
     fn play(&mut self, name: &str) -> bool;
 
@@ -1144,6 +2349,8 @@ pub trait Model3DSet {
 
     /// Plays the animation once and stays on its last frame; nothing goes back.
     fn hold(&mut self, name: &str) -> bool;
+    /// Freeze main clip at seconds, clamped to clip range. Existing layers remain applied.
+    fn pose_at(&mut self, name: &str, seconds: f32) -> bool;
 
     /// Loops another animation together with the main one (another object of the scene: a coin
     /// spinning while the boss attacks). False when the scene has none such.
@@ -1151,6 +2358,18 @@ pub trait Model3DSet {
 
     /// Stops an animation started with `play_layer`.
     fn stop_layer(&mut self, name: &str);
+
+    /// Limits the layer playing this animation to these nodes (bones) and everything under them:
+    /// a wing flap on the wings while the main animation walks. An empty list lifts the limit.
+    /// Set before or while it plays. False when the scene has no such animation or a node is missing.
+    fn set_layer_mask(&mut self, name: &str, nodes: &[&str]) -> bool;
+
+    /// How much of the layer playing this animation shows over what plays below, 0 to 1 (1 = all).
+    fn set_layer_weight(&mut self, name: &str, weight: f32) -> bool;
+
+    /// Adds the layer playing this animation to what plays below: its change from its own first
+    /// frame (a breath or a lean over any walk), as three.js' additive clips.
+    fn set_layer_additive(&mut self, name: &str, additive: bool) -> bool;
 
     /// Stops or resumes all animations where they are.
     fn set_playing(&mut self, on: bool);
@@ -1194,14 +2413,71 @@ pub trait Model3DSet {
     /// (0.4 for leather); `None` = the file's. False when there is no such material.
     fn set_material_roughness(&mut self, name: &str, roughness: Option<f32>) -> bool;
 
+    /// A clear lacquer over a material (glTF KHR_materials_clearcoat): `Some((strength, roughness))`,
+    /// strength 0 to 1 (1 = a full coat that mirrors as glass, 4% head-on, more at grazing angles),
+    /// roughness 0 (mirror) to 1; the coat sits over the color, metal and maps. `None` = the file's.
+    /// Lit look only. False when there is no such material.
+    fn set_material_clearcoat(&mut self, name: &str, coat: Option<(f32, f32)>) -> bool;
+
+    /// Brushed metal (glTF KHR_materials_anisotropy): `Some((strength, rotation))`, strength 0 to 1
+    /// (1 = highlights and reflections drawn out across the brushing), rotation in radians from the
+    /// model's tangents. Models without tangents brush along the texture's u, and surfaces with no
+    /// texture coordinates around the up axis (a turned case's rings). `None` = the file's.
+    /// Lit look only. False when there is no such material.
+    fn set_material_anisotropy(&mut self, name: &str, anisotropy: Option<(f32, f32)>) -> bool;
+
+    /// Glass and other clear materials (glTF KHR_materials_transmission, ior, volume):
+    /// `Some((amount, ior, thickness))`, amount 0 to 1 (1 = clear, tinted by the material's color),
+    /// ior 1.5 for glass and 1.77 for sapphire, thickness in scene units (0 = no bend; a watch
+    /// crystal a few tenths of a millimeter in its own units). What is behind shows through, bent
+    /// where the surface curves and blurred as it is rough; the glass mirrors on top. Drawn with the
+    /// blended surfaces. `None` = the file's. Lit look only. False when there is no such material.
+    fn set_material_transmission(&mut self, name: &str, transmission: Option<(f32, f32, f32)>) -> bool;
+
     /// Puts an image on a material (a skin, a label, a photo, a pattern), in place of the file's
     /// own; `None` = the file's again. The image is multiplied by the material's color: a white
     /// material (or `set_material_color(name, Some(Color::WHITE))`) shows it as it is. False when
     /// there is no such material.
     fn set_material_image(&mut self, name: &str, image: Option<Texture3D>) -> bool;
 
-    /// Smooth edges on or off (see `Model3DBuild::antialias`).
+    /// Smooth edges on or off for this control only (see `Model3DBuild::antialias`).
     fn set_antialias(&mut self, on: bool);
+
+    /// See `Model3DBuild::glow_shader`; `None` = no glow, the plain shader.
+    fn set_glow_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::color_shader`; `None` = the material's color again.
+    fn set_color_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::normal_shader`; `None` = the mesh's normals again.
+    fn set_normal_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::movement_shader`; `None` = the vertices where they are.
+    fn set_movement_shader(&mut self, sksl: Option<&str>);
+
+    /// See `Model3DBuild::alpha_shader`; `None` = the material's opacity again.
+    fn set_alpha_shader(&mut self, sksl: Option<&str>);
+
+    /// A slot for one material only, over the model's (`set_glow_shader`); `None` = the model's
+    /// slot again. False when there is no such material.
+    fn set_material_glow_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_color_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_normal_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_movement_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+    fn set_material_alpha_shader(&mut self, material: &str, sksl: Option<&str>) -> bool;
+
+    /// See `Model3DBuild::shader_size`.
+    fn set_shader_size(&mut self, width: f32, height: f32);
+
+    /// See `Model3DBuild::lights`; an empty list = the look's own light again. Moving a light =
+    /// setting the list again.
+    fn set_lights(&mut self, lights: &[Light]);
+
+    /// See `Model3DBuild::shader_uniform` (DrawnUI SetUniform).
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]);
+
+    /// See `Model3DBuild::shader_image`; `None` = no image for that child.
+    fn set_shader_image(&mut self, name: &str, image: Option<Texture3D>);
 
     /// Distance to the model: 1 = it fits, less = closer. Becomes the home zoom.
     fn set_zoom(&mut self, zoom: f32);
@@ -1231,15 +2507,123 @@ pub trait Model3DSet {
     fn set_source(&mut self, url: &str);
 }
 
+fn set_slot(me: &mut Mut<'_, SkiaModel3D>, slot: Slot, sksl: Option<&str>) {
+    me.control_mut().shaders.set_slot(slot, sksl);
+    // APPLY: the frame loop starts or stops with `iTime`.
+    redraw(me, Dirty::DRAW_APPLY);
+}
+
+fn set_material_slot(me: &mut Mut<'_, SkiaModel3D>, material: &str, slot: Slot, sksl: Option<&str>) -> bool {
+    let model = me.control_mut();
+    let Some(i) = model.material_named(material) else { return false };
+    model.materials[i].shaders.0[slot as usize] = sksl.map(Rc::from);
+    model.shaders.changed();
+    redraw(me, Dirty::DRAW_APPLY);
+    true
+}
+
 impl Model3DSet for Mut<'_, SkiaModel3D> {
     fn set_look(&mut self, look: Look) {
         self.control_mut().look = look;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_outline(&mut self, width: f32, color: Color) {
         self.control_mut().outline = (width.max(0.0), color);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_shadows(&mut self, on: bool) {
+        self.control_mut().shadows.on = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_shadow_reach(&mut self, distance: f32) {
+        self.control_mut().shadows.reach = distance.max(0.0);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_lod(&mut self, on: bool) {
+        self.control_mut().lod = on;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_pixel_ratio(&mut self, ratio: Option<f32>) {
+        self.control_mut().pixel_ratio = ratio;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_bloom(&mut self, bloom: Option<Bloom>) {
+        self.control_mut().bloom = bloom;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_motion_blur(&mut self, blur: Option<MotionBlur>) {
+        self.control_mut().motion_blur = blur;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_ambient_occlusion(&mut self, ao: Option<AmbientOcclusion>) {
+        self.control_mut().ambient_occlusion = ao;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_light_shafts(&mut self, shafts: Option<LightShafts>) {
+        self.control_mut().light_shafts = shafts;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_depth_of_field(&mut self, dof: Option<DepthOfField>) {
+        self.control_mut().depth_of_field = dof;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>) {
+        let control = self.control_mut();
+        if control.post_shader.take().is_some() || control.post_chain != chain {
+            self.control_mut().post_chain = chain;
+            redraw(self, Dirty::DRAW);
+        }
+    }
+
+    fn set_post_shader(&mut self, sksl: Option<&str>) {
+        self.control_mut().post_chain = None;
+        self.control_mut().post_shader = sksl.map(Into::into);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>) {
+        self.control_mut().mirror_floor = mirror;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_environment(&mut self, environment: Option<Environment>) {
+        let me = self.control_mut();
+        me.environment = environment;
+        // One read between frames (the browser) asks for idle time from `arrange`.
+        let mut dirty = Dirty::DRAW;
+        if me.environment.as_ref().is_some_and(|e| e.image.stepping()) {
+            dirty |= Dirty::MEASURE;
+        }
+        redraw(self, dirty);
+    }
+
+    fn set_particles(&mut self, particles: Option<Particles3D>) {
+        self.control_mut().set_particles(particles);
+        // APPLY: the frame loop starts or stops with their fall.
+        redraw(self, Dirty::DRAW_APPLY);
+    }
+
+    fn set_camera(&mut self, camera: Option<Camera3D>) {
+        let model = self.control_mut();
+        if model.app_camera != camera {
+            if camera.is_some() {
+                // A fling or glide under way stops: the framed view is where it was when it comes back.
+                (model.fling_speed, model.glide) = ((0.0, 0.0), None);
+            }
+            model.app_camera = camera;
+            redraw(self, Dirty::DRAW);
+        }
     }
 
     fn play(&mut self, name: &str) -> bool {
@@ -1254,6 +2638,10 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         with_animation(self, name, Player::hold)
     }
 
+    fn pose_at(&mut self, name: &str, seconds: f32) -> bool {
+        seconds.is_finite() && with_animation(self, name, |p,a| p.pose_at(a, seconds))
+    }
+
     fn play_layer(&mut self, name: &str) -> bool {
         with_animation(self, name, Player::add_layer)
     }
@@ -1262,9 +2650,25 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         with_animation(self, name, Player::remove_layer);
     }
 
+    fn set_layer_mask(&mut self, name: &str, nodes: &[&str]) -> bool {
+        let model = self.control_mut();
+        let Some(scene) = model.scene.clone() else { return false };
+        let Some(found) = nodes.iter().map(|n| model.node_named(n)).collect::<Option<Vec<usize>>>() else { return false };
+        let mask = (!found.is_empty()).then(|| scene.hidden_by(|n| found.contains(&n)));
+        with_animation(self, name, |p, a| p.mix(a).mask = mask)
+    }
+
+    fn set_layer_weight(&mut self, name: &str, weight: f32) -> bool {
+        with_animation(self, name, |p, a| p.mix(a).weight = weight)
+    }
+
+    fn set_layer_additive(&mut self, name: &str, additive: bool) -> bool {
+        with_animation(self, name, |p, a| p.mix(a).additive = additive)
+    }
+
     fn set_playing(&mut self, on: bool) {
         self.control_mut().player.playing = on;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_speed(&mut self, speed: f32) {
@@ -1277,12 +2681,12 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         (model.home.0, model.home.1) = (yaw, pitch);
         model.glide = None;
         // APPLY: a view-changed handler hears it.
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_auto_rotate(&mut self, degrees_per_second: f32) {
         self.control_mut().auto_rotate = degrees_per_second;
-        self.mark(Dirty::APPLY);
+        redraw(self, Dirty::APPLY);
     }
 
     fn set_node_visible(&mut self, name: &str, visible: bool) -> bool {
@@ -1314,7 +2718,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].color = color.map(linear);
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1322,7 +2726,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].hidden = !visible;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1330,7 +2734,31 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].roughness = roughness.map(|r| r.clamp(0.0, 1.0));
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_clearcoat(&mut self, name: &str, coat: Option<(f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].clearcoat = coat.map(|(s, r)| [s.clamp(0.0, 1.0), r.clamp(0.0, 1.0)]);
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_anisotropy(&mut self, name: &str, anisotropy: Option<(f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].anisotropy = anisotropy.map(|(s, r)| [s.clamp(0.0, 1.0), r]);
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_transmission(&mut self, name: &str, transmission: Option<(f32, f32, f32)>) -> bool {
+        let model = self.control_mut();
+        let Some(i) = model.material_named(name) else { return false };
+        model.materials[i].transmission = transmission.map(|(a, ior, t)| [a.clamp(0.0, 1.0), ior.max(1.0), t.max(0.0)]);
+        redraw(self, Dirty::DRAW);
         true
     }
 
@@ -1338,13 +2766,73 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         let Some(i) = model.material_named(name) else { return false };
         model.materials[i].image = image;
-        self.mark(Dirty::DRAW);
+        redraw(self, Dirty::DRAW);
         true
     }
 
     fn set_antialias(&mut self, on: bool) {
-        self.control_mut().antialias = on;
-        self.mark(Dirty::DRAW);
+        self.control_mut().antialias = Some(on);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_glow_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Glow, sksl)
+    }
+
+    fn set_color_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Color, sksl)
+    }
+
+    fn set_normal_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Normal, sksl)
+    }
+
+    fn set_movement_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Movement, sksl)
+    }
+
+    fn set_alpha_shader(&mut self, sksl: Option<&str>) {
+        set_slot(self, Slot::Alpha, sksl)
+    }
+
+    fn set_material_glow_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Glow, sksl)
+    }
+
+    fn set_material_color_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Color, sksl)
+    }
+
+    fn set_material_normal_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Normal, sksl)
+    }
+
+    fn set_material_movement_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Movement, sksl)
+    }
+
+    fn set_material_alpha_shader(&mut self, material: &str, sksl: Option<&str>) -> bool {
+        set_material_slot(self, material, Slot::Alpha, sksl)
+    }
+
+    fn set_shader_size(&mut self, width: f32, height: f32) {
+        self.control_mut().shaders.size = (width, height);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_lights(&mut self, lights: &[Light]) {
+        self.control_mut().shaders.set_lights(lights);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_shader_uniform(&mut self, name: &str, values: &[f32]) {
+        self.control_mut().shaders.set_uniform(name, values);
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_shader_image(&mut self, name: &str, image: Option<Texture3D>) {
+        self.control_mut().shaders.set_image(name, image);
+        redraw(self, Dirty::DRAW);
     }
 
     fn set_orthographic(&mut self, half_span: Option<f64>) {
@@ -1366,12 +2854,12 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         model.zoom = zoom.max(0.05);
         model.home.2 = model.zoom;
         model.glide = None;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn reset_view(&mut self) {
         self.control_mut().start_glide();
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 
     fn set_pinch_zoom(&mut self, on: bool) {
@@ -1416,7 +2904,7 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         let model = self.control_mut();
         model.source = Some(url.to_owned());
         model.load_state = LoadState3D::Loading;
-        self.mark(Dirty::DRAW_APPLY);
+        redraw(self, Dirty::DRAW_APPLY);
     }
 }
 
@@ -1424,7 +2912,7 @@ fn with_animation(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut
     let model = me.control_mut();
     let Some(animation) = model.animation_named(name) else { return false };
     f(&mut model.player, animation);
-    me.mark(Dirty::DRAW_APPLY);
+    redraw(me, Dirty::DRAW_APPLY);
     true
 }
 
@@ -1432,7 +2920,7 @@ fn with_node(me: &mut Mut<'_, SkiaModel3D>, name: &str, f: impl FnOnce(&mut Node
     let model = me.control_mut();
     let Some(i) = model.node_named(name) else { return false };
     f(&mut model.nodes[i]);
-    me.mark(Dirty::DRAW);
+    redraw(me, Dirty::DRAW);
     true
 }
 
@@ -1458,18 +2946,98 @@ mod tests {
     }
 
     #[test]
+    fn layers_take_a_mask_a_weight_and_additive_by_name() {
+        use drawnui::prelude::*;
+        use drawnui::testing::Headless;
+        #[derive(Default)]
+        struct App {
+            dragon: Handle<SkiaModel3D>,
+        }
+        let ui = Ui::new(App::default(), |app: &mut App| SkiaModel3D::new(DRAGON).width_request(80).height_request(80).assign(&mut app.dragon));
+        let mut host = Headless::new(ui, 100, 100, 1.0);
+        // The dragon loops its first animation: a few frames, not settle().
+        for _ in 0..3 {
+            host.frame();
+        }
+        let h = host.ui.state.dragon;
+        let mut cx = host.ui.tree.cx();
+        let mut me = cx.get_mut(h).expect("there");
+        let punch = "CharacterArmature|Punch";
+        assert!(me.play_layer(punch));
+        assert!(me.set_layer_mask(punch, &["UpperArm.R", "UpperArm.L"]));
+        assert!(!me.set_layer_mask(punch, &["UpperArm.R", "no such bone"]), "a missing bone says so");
+        assert!(!me.set_layer_mask("no such animation", &["UpperArm.R"]));
+        assert!(me.set_layer_weight(punch, 0.5));
+        assert!(me.set_layer_additive(punch, true));
+        assert!(me.set_layer_mask(punch, &[]), "an empty list lifts the mask");
+        let model = me.control_mut();
+        let mask = model.player.mix(model.animation_named(punch).unwrap());
+        assert!(mask.mask.is_none() && mask.weight == 0.5 && mask.additive);
+    }
+
+    #[test]
+    fn a_model_on_app_lights_follows_cx_set_lights_and_an_other_does_not() {
+        use drawnui::prelude::*;
+        use drawnui::testing::Headless;
+        #[derive(Default)]
+        struct App {
+            follows: Handle<SkiaModel3D>,
+            own: Handle<SkiaModel3D>,
+        }
+        let ball = Model3D::new().part("ball", Mesh3D::sphere(0.5), Color::WHITE);
+        let ui = Ui::new(App::default(), move |app: &mut App| {
+            SkiaLayout::row().children((
+                SkiaModel3D::from_model(&ball).app_lights(true).width_request(50).height_request(50).assign(&mut app.follows),
+                SkiaModel3D::from_model(&ball).width_request(50).height_request(50).assign(&mut app.own),
+            ))
+        });
+        let mut host = Headless::new(ui, 120, 60, 1.0);
+        host.settle();
+        let (follows, own) = (host.ui.state.follows, host.ui.state.own);
+        let lit = |host: &mut Headless<App>, h: Handle<SkiaModel3D>| host.ui.tree.cx().get_mut(h).expect("there").control_mut().shaders.lit();
+        assert!(!lit(&mut host, follows), "no app lights yet: the look's own light");
+        let sun = Light::Directional { direction: [0.0, 1.0, -1.0], color: Color::WHITE, intensity: 1.0 };
+        host.ui.tree.cx().set_lights(&[sun]);
+        assert!(lit(&mut host, follows), "takes the app's lights");
+        assert!(!lit(&mut host, own), "a model without app_lights keeps its own");
+        host.ui.tree.cx().set_lights(&[]);
+        assert!(!lit(&mut host, follows), "no lights again: the look's own light");
+    }
+
+    #[test]
+    fn the_app_level_smooths_every_control_that_does_not_choose_its_own() {
+        assert_eq!(antialias_level(), Antialias3D::X4, "4x by default");
+        assert_eq!(antialias_samples(None, false), 4);
+        set_antialias(Antialias3D::X2);
+        assert_eq!(antialias_samples(None, false), 2);
+        set_antialias(Antialias3D::Off);
+        assert_eq!(antialias_samples(None, false), 0);
+        assert_eq!(antialias_samples(Some(true), false), 4, "a control's own choice wins");
+        set_antialias(Antialias3D::X4);
+        assert_eq!(antialias_samples(Some(false), false), 0);
+        // In HDR at most the HDR level (4 on desktops by default, 2 on phones).
+        assert_eq!(antialias_samples(None, true), HDR_ANTIALIAS_DEFAULT.samples());
+        set_hdr_antialias(Antialias3D::X2);
+        assert_eq!(antialias_samples(Some(true), true), 2);
+        assert_eq!(antialias_samples(Some(true), false), 4, "only in HDR");
+        set_hdr_antialias(HDR_ANTIALIAS_DEFAULT);
+    }
+
+    #[test]
     fn a_broken_file_reports_why() {
         let Err(why) = Scene::load(b"not a model") else { panic!("loaded garbage") };
         assert!(!why.is_empty());
     }
 
     #[test]
-    fn smooth_edges_take_4_samples_or_the_most_the_device_has() {
-        assert_eq!(render::msaa_samples(16), 4);
-        assert_eq!(render::msaa_samples(4), 4);
-        assert_eq!(render::msaa_samples(2), 2);
-        assert_eq!(render::msaa_samples(1), 0, "one sample is no smoothing: the plain path");
-        assert_eq!(render::msaa_samples(0), 0);
+    fn smooth_edges_take_the_level_asked_for_or_the_most_the_device_has() {
+        assert_eq!(render::msaa_level(4, 16), 4);
+        assert_eq!(render::msaa_level(4, 4), 4);
+        assert_eq!(render::msaa_level(4, 2), 2, "a device with 2 gives 2 where 4 was asked");
+        assert_eq!(render::msaa_level(2, 16), 2, "and never more than was asked");
+        assert_eq!(render::msaa_level(0, 16), 0, "off stays off on any device");
+        assert_eq!(render::msaa_level(4, 1), 0, "one sample is no smoothing: the plain path");
+        assert_eq!(render::msaa_level(4, 0), 0);
     }
 
     #[test]

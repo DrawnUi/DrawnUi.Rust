@@ -95,6 +95,26 @@ fn a_still_layer_asks_for_no_frames() {
 }
 
 #[test]
+fn objects_are_found_by_name_after_adds_removes_and_clears() {
+    let mut host = host();
+    let mut layer = host.ui.tree.get_mut(host.ui.state.field).unwrap();
+    for i in 0..50 {
+        assert!(layer.add(&format!("m{i}"), "dragon", i as f32, 10.0, 20.0));
+    }
+    assert!(layer.set_position("m49", 1.0, 2.0) && layer.set_position("m0", 1.0, 2.0));
+    // A removal moves the objects after it: each is still found under its own name.
+    assert!(layer.remove("m10"));
+    assert!(!layer.set_position("m10", 0.0, 0.0));
+    assert!((0..50).filter(|&i| i != 10).all(|i| layer.set_position(&format!("m{i}"), 3.0, 4.0)));
+    // Added again under a name in use: replaced in place, not a second object.
+    assert!(layer.add("m20", "dragon", 0.0, 0.0, 20.0) && layer.add("m10", "dragon", 0.0, 0.0, 20.0));
+    assert!(layer.set_position("m10", 5.0, 5.0) && layer.set_position("m20", 5.0, 5.0));
+    layer.clear();
+    assert!(!layer.set_position("m0", 0.0, 0.0));
+    assert!(layer.add("m0", "dragon", 0.0, 0.0, 20.0) && layer.set_position("m0", 1.0, 1.0));
+}
+
+#[test]
 fn a_layer_scrolled_out_of_view_asks_for_no_frames_until_it_is_back() {
     #[derive(Default)]
     struct Page {
