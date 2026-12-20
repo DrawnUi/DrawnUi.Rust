@@ -2042,6 +2042,15 @@ mod tests {
         assert_eq!(keys(&main), keys(&a));
         assert_eq!(keys(&shadow), keys(&b));
         assert_eq!(keys(&mirror), keys(&expected));
+        let mut probe = ReflectionProbe::new(Vec3::ZERO, 30., 64, 2).unwrap();
+        probe.include(parent);
+        let mut selection = Selection::default();
+        let (p_main, p_shadow, p_mirror) = collect_scene(
+            &w, vp, Some(vp), &mut Stats::default(), Some((&mut selection, &probe)));
+        assert!(!selection.objects.is_empty());
+        assert_eq!(keys(&p_main), keys(&a));
+        assert_eq!(keys(&p_shadow), keys(&b));
+        assert_eq!(keys(&p_mirror), keys(&expected));
         w.mirror_y = Some(w.camera.eye.y);
         assert!(collect_scene(&w, vp, None, &mut Stats::default(), None).2.is_empty());
     }
