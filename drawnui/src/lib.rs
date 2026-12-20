@@ -82,7 +82,7 @@ pub mod prelude {
         TilesSet, TransformAspect,
     };
     pub use crate::controls::label::{
-        FontAttributes, LabelBuild, LabelSet, LineBreakMode, SkiaLabel, TextAlignment, TextTransform,
+        AutoSizeType, FontAttributes, LabelBuild, LabelSet, LineBreakMode, SkiaLabel, TextAlignment, TextTransform,
     };
     pub use crate::controls::label_fps::SkiaLabelFps;
     pub use crate::controls::rich_label::{RichLabelBuild, RichLabelSet, SkiaRichLabel};

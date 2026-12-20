@@ -3,7 +3,7 @@
 //! the text, a run is what one font draws, and everything paint needs is built in measure. The
 //! Chinese / Japanese break rules and the height limit come from the C# engine.
 // ponytail: no shaping (HarfBuzz): emoji sequences, RTL and complex scripts are drawn one glyph
-// per code point. No AutoSize, no Fill* alignments.
+// per code point. AutoSize: FitHorizontal only; no Fill* alignments.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -39,6 +39,19 @@ pub enum TextAlignment {
 /// What happens to text wider than the label. As in both upstream engines only `NoWrap` differs
 /// from `WordWrap`; the three truncation modes wrap too and put the ellipsis at the end of the
 /// last line MaxLines or the height allows.
+/// How the font size follows the room (DrawnUI AutoSizeType).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AutoSizeType {
+    /// The font size is `font_size`.
+    #[default]
+    None,
+    /// Shrinks the font until every paragraph fits the width on one line, nothing is cut by the
+    /// height or `max_lines`, and no line is wider than the label (NoWrap included). Never goes above
+    /// `font_size`: a text that fits keeps it, and the size comes back up when the text gets shorter
+    /// or the label wider. Character spacing is part of the fit.
+    FitHorizontal,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LineBreakMode {
     NoWrap,
@@ -100,6 +113,8 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     text / set_text: String = String::new(), MEASURE;
     /// Points.
     font_size / set_font_size: f32 = 12.0, MEASURE;
+    /// The font size follows the room (DrawnUI AutoSize).
+    auto_size / set_auto_size: AutoSizeType = AutoSizeType::None, MEASURE;
     /// A registered font alias; empty = the default font.
     font_family / set_font_family: String = String::new(), MEASURE;
     /// Aliases tried in order, comma separated, for a character the font has no glyph for
@@ -512,6 +527,8 @@ pub struct SkiaLabel {
     /// Scale and `Reuse::key` of the styles and shaped words in `layout`: a measure that only
     /// changes the room breaks those words into lines again without shaping them.
     shaped: Option<u64>,
+    /// The font size factor of the last layout (AutoSize; 1 = as set).
+    fitted: f32,
 }
 
 /// What a kept layout needs and returns (`SkiaLabel::reuse`).
@@ -656,8 +673,11 @@ impl SkiaLabel {
                 (TextAlignment::End, true) => TextAlignment::Start,
                 (alignment, _) => alignment,
             };
+            // A line wider than the label starts at its left edge and is cut on the right,
+            // whatever the alignment (DrawnUi.Net, measured).
             let x = inner.left + self.extra.2 / 2.0
                 + match alignment {
+                    _ if width > inner.width() => 0.0,
                     TextAlignment::Start => 0.0,
                     TextAlignment::Center => (inner.width() - width) / 2.0,
                     TextAlignment::End => inner.width() - width,
@@ -1889,18 +1909,13 @@ fn fire_span_tap(id: ControlId, _time_ms: f64, state: &mut dyn Any, cx: &mut Cx<
     tick
 }
 
-impl Control for SkiaLabel {
-    /// Text alone: no background, stroke, drop shadow, span backgrounds, underline, strikeout or
-    /// selection (`paint::fold_opacity`).
-    fn folds_opacity(&self, base: &crate::tree::Base) -> bool {
-        !base.p.background_color.is_some_and(|c| c.a() > 0)
-            && !self.has_stroke()
-            && !self.has_shadow()
-            && self.selection.length == 0
-            && self.spans.iter().all(|s| s.background_color.is_none() && !s.underline && !s.strikeout)
-    }
-
-    fn measure(&mut self, cx: &mut LayoutCx, width: f32, height: f32) -> Size {
+impl SkiaLabel {
+    /// One layout with the font sizes times `k` (1 = as set); also whether it fits the width as
+    /// FitHorizontal wants.
+    fn measure_at(&mut self, cx: &mut LayoutCx, width: f32, height: f32, k: f32) -> (Size, bool) {
+        self.fitted = k;
+        // Whole pixels as set; a fitted size keeps its fraction.
+        let font_px = |points: f32| if k == 1.0 { (points * cx.scale).round() } else { points * cx.scale * k };
         let scale = cx.scale;
         let padding = cx.base().p.padding;
         let (px, py) = (padding.horizontal() * scale, padding.vertical() * scale);
@@ -1912,7 +1927,7 @@ impl Control for SkiaLabel {
             && width - px - self.extra.0 >= r.needs.0
             && height - py - self.extra.1 >= r.needs.1
         {
-            return r.size;
+            return (r.size, true);
         }
         self.reuse = None;
         // Everything the shaped words depend on: a measure asked again with these unchanged (a
@@ -1922,7 +1937,7 @@ impl Control for SkiaLabel {
             use std::hash::{Hash, Hasher};
             let p = &self.p;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (scale.to_bits(), cx.fonts.generation(), p.font_size.to_bits(), p.character_spacing.to_bits(), p.font_weight).hash(&mut h);
+            (scale.to_bits(), k.to_bits(), cx.fonts.generation(), p.font_size.to_bits(), p.character_spacing.to_bits(), p.font_weight).hash(&mut h);
             (&p.text, &p.font_family, &p.font_family_fallback, p.fallback_character, p.system_font_fallback, p.keep_spaces_on_line_breaks).hash(&mut h);
             std::mem::discriminant(&p.font_attributes).hash(&mut h);
             std::mem::discriminant(&p.text_transform).hash(&mut h);
@@ -1950,8 +1965,8 @@ impl Control for SkiaLabel {
             let italic = p.font_attributes.is_italic();
             let weight = if p.font_weight > 0 { p.font_weight } else if bold { BOLD } else { 0 };
             let system = p.system_font_fallback;
-            let Some(main) = layout.add_style(cx.fonts, &p.font_family, &p.font_family_fallback, weight, italic, (p.font_size * scale).round(), None, system) else {
-                return Size::new(px, py);
+            let Some(main) = layout.add_style(cx.fonts, &p.font_family, &p.font_family_fallback, weight, italic, font_px(p.font_size), None, system) else {
+                return (Size::new(px, py), true);
             };
             let (mut top, mut bottom) = (0f32, 0f32);
             if p.font_family.is_empty() && let Some(alias) = cx.fonts.default_alias() && self.default_family != alias {
@@ -1970,7 +1985,7 @@ impl Control for SkiaLabel {
                         weight
                     };
                     let family = span.font_family.as_deref().unwrap_or(&p.font_family);
-                    let size = (span.font_size.unwrap_or(p.font_size) * scale).round();
+                    let size = font_px(span.font_size.unwrap_or(p.font_size));
                     let fallback = &p.font_family_fallback;
                     let Some(style) = layout.add_style(cx.fonts, family, fallback, span_weight, italic || span.is_italic, size, Some(index), system) else { continue };
                     layout.add_tokens(cx.fonts, &span.text, style, p.text_transform, p.fallback_character, keep, wrap);
@@ -1990,7 +2005,7 @@ impl Control for SkiaLabel {
                 self.spoken.push_str(&span.text);
             }
             if self.spans.is_empty() && p.text.is_empty() && !keep {
-                return Size::new(px, py);
+                return (Size::new(px, py), true);
             }
             // Text of spaces only, or only hidden spans: one empty line (DrawnUi.React).
             if layout.paragraphs.is_empty() {
@@ -2055,6 +2070,7 @@ impl Control for SkiaLabel {
         }
         kept = kept.min(fit);
         let natural = prm.max_width.is_infinite() && kept == layout.lines.len();
+        let one_line_each = kept == layout.lines.len() && layout.lines.len() == layout.paragraphs.len();
         if kept < layout.lines.len() {
             self.shaped = None;
             layout.truncate(kept, &prm, main);
@@ -2075,12 +2091,61 @@ impl Control for SkiaLabel {
                 text_height += prm.paragraph_space;
             }
         }
+        // C#: every paragraph on one line, nothing cut, no line wider than the box (1 px tolerance).
+        let fits = one_line_each && text_width <= prm.max_width + 1.0;
         self.block = (text_width + self.extra.0, text_height + self.extra.1);
         let size = Size::new(self.block.0.ceil() + px, self.block.1.ceil() + py);
         if natural {
             self.reuse = Some(Reuse { scale, key, needs: (text_width, used), size });
         }
-        size
+        (size, fits)
+    }
+}
+
+impl Control for SkiaLabel {
+    /// Text alone: no background, stroke, drop shadow, span backgrounds, underline, strikeout or
+    /// selection (`paint::fold_opacity`).
+    fn folds_opacity(&self, base: &crate::tree::Base) -> bool {
+        !base.p.background_color.is_some_and(|c| c.a() > 0)
+            && !self.has_stroke()
+            && !self.has_shadow()
+            && self.selection.length == 0
+            && self.spans.iter().all(|s| s.background_color.is_none() && !s.underline && !s.strikeout)
+    }
+
+    fn measure(&mut self, cx: &mut LayoutCx, width: f32, height: f32) -> Size {
+        if self.p.auto_size == AutoSizeType::None || !(width.is_finite() && width > 0.0 && height > 0.0) {
+            return self.measure_at(cx, width, height, 1.0).0;
+        }
+        let (size, fits) = self.measure_at(cx, width, height, 1.0);
+        if fits {
+            return size;
+        }
+        // FitHorizontal: the largest font that fits, to a tenth of a pixel (C# steps down by 0.1 px).
+        let full = self.p.font_size * cx.scale;
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        let mut best = None;
+        while (hi - lo) * full > 0.1 {
+            let k = (lo + hi) / 2.0;
+            let (size, fits) = self.measure_at(cx, width, height, k);
+            if fits {
+                lo = k;
+                best = Some((k, size));
+            } else {
+                hi = k;
+            }
+        }
+        // C# steps down from the set size by 0.1 px: the first size on that grid that fits.
+        let best = best.map(|(k, size)| {
+            let grid = 1.0 - ((1.0 - k) * full / 0.1 - 1e-3).ceil() * 0.1 / full;
+            (grid.min(k), size)
+        });
+        match best {
+            Some((k, size)) if self.fitted == k => size,
+            Some((k, _)) => self.measure_at(cx, width, height, k).0,
+            // Nothing fits even a tenth of a pixel: the smallest size tried.
+            None => self.measure_at(cx, width, height, (0.1 / full).min(1.0)).0,
+        }
     }
 
     fn arrange(&mut self, cx: &mut LayoutCx) {
