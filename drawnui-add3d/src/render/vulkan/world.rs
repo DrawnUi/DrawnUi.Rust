@@ -49,19 +49,72 @@ impl State {
     }
 }
 
+type Programs = HashMap<ProgramId, Program>;
+type Request = (Key, State);
+
+struct Warm {
+    total: usize,
+    ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    job: std::thread::JoinHandle<(Programs, Result<()>)>,
+}
+
+impl Warm {
+    fn start(c: &Context, w: &World3D, programs: &mut Programs, requests: Vec<Request>) -> Result<Self> {
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        // Shader modules, layouts and pipelines belong to this device. Only move
+        // cache ownership after spawn succeeds. Queue submission stays on render thread.
+        let device = c.prep.dev.device.clone();
+        let cache = c.prep.dev.cache;
+        let pack = w.vulkan_pack;
+        let ready = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (progress, cancelled) = (ready.clone(), stop.clone());
+        let total = requests.len();
+        let (tx, rx) = std::sync::mpsc::channel::<Programs>();
+        let job = std::thread::Builder::new().name("world-vk".into()).spawn(move || {
+            let mut programs = rx.recv().unwrap_or_default();
+            let result = requests.into_iter().try_for_each(|(source, state)| {
+                if cancelled.load(Ordering::Relaxed) { return Err("warm-up cancelled".into()); }
+                pipeline(&mut programs, &device, cache, pack, source, state)?;
+                progress.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            (programs, result)
+        }).map_err(|e| e.to_string())?;
+        tx.send(std::mem::take(programs)).map_err(|_| "Vulkan worker stopped".to_string())?;
+        Ok(Self { total, ready, stop, job })
+    }
+
+    fn report(&self, w: &World3D) {
+        *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
+            ready: self.ready.load(std::sync::atomic::Ordering::Relaxed),
+            total: self.total, parallel: true, complete: false,
+        }));
+    }
+
+    fn finish(self, programs: &mut Programs, cancel: bool) -> Result<()> {
+        if cancel { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
+        let (built, status) = self.job.join().map_err(|_| "Vulkan worker panicked".to_string())?;
+        *programs = built;
+        if cancel { Ok(()) } else { status }
+    }
+}
+
 fn pipeline<'a>(
     programs: &'a mut HashMap<ProgramId, Program>,
-    c: &Context,
-    w: &World3D,
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    pack: &[u8],
     source: Key,
     state: State,
 ) -> Result<(&'a Program, vk::Pipeline)> {
     use std::collections::hash_map::Entry;
     let program = match programs.entry(ProgramId::from(source)) {
         Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => e.insert(Program::new(&c.prep.dev.device, source, w.vulkan_pack)?),
+        Entry::Vacant(e) => e.insert(Program::new(device, source, pack)?),
     };
-    let pipe = program.pipeline(c, state)?;
+    let pipe = program.pipeline(device, cache, state)?;
     Ok((program, pipe))
 }
 
@@ -139,7 +192,7 @@ impl Program {
             pipelines: HashMap::new(),
         })
     }
-    fn pipeline(&mut self, c: &Context, state: State) -> Result<vk::Pipeline> {
+    fn pipeline(&mut self, device: &ash::Device, cache: vk::PipelineCache, state: State) -> Result<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&state) {
             return Ok(*p);
         }
@@ -253,9 +306,7 @@ impl Program {
             .layout(self.layout)
             .render_pass(state.pass);
         let p = unsafe {
-            c.prep.dev
-                .device
-                .create_graphics_pipelines(c.prep.dev.cache, &[info], None)
+            device.create_graphics_pipelines(cache, &[info], None)
         }
         .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
         self.pipelines.insert(state, p);
@@ -309,7 +360,8 @@ fn shadow_pass(d: &ash::Device) -> Result<vk::RenderPass> {
 }
 #[derive(Default)]
 pub(super) struct Resources {
-    programs: HashMap<ProgramId, Program>,
+    programs: Programs,
+    warm: Option<Warm>,
     meshes: Vec<(Buffer, Buffer, bool)>,
     textures: Vec<Img>,
     cube: Option<(u64, Img)>,
@@ -323,7 +375,9 @@ pub(super) struct Resources {
     failed: bool,
 }
 impl Resources {
-    pub(super) fn free(self, c: &Context) {
+    pub(super) fn free(mut self, c: &Context) {
+        // Join before destroying render passes, shader layouts or device cache.
+        if let Some(job) = self.warm.take() { let _ = job.finish(&mut self.programs, true); }
         let d = &c.prep.dev.device;
         unsafe {
             for (q, _) in self.queries.values() {
@@ -576,7 +630,31 @@ impl Resources {
         aspect: f32,
         s: &mut Stats,
         serial: u64,
-    ) -> Result<vk::Image> {
+        prepare_only: bool,
+    ) -> Result<Option<vk::Image>> {
+        if let Some(job) = &self.warm {
+            if w.warming_shaders() && !job.job.is_finished() {
+                job.report(w);
+                return Ok(None);
+            }
+            let job = self.warm.take().unwrap();
+            let total = job.total;
+            let cancelled = !w.warming_shaders();
+            job.finish(&mut self.programs, cancelled)?;
+            if !cancelled {
+                *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
+                    ready: total, total, parallel: true, complete: true,
+                }));
+                if prepare_only { return Ok(None); }
+            }
+        }
+        let mut pending = w.warming_shaders().then(|| (std::collections::HashSet::new(), Vec::new()));
+        let mut request = |source: Key, state: State| {
+            if let Some((seen, list)) = &mut pending {
+                if seen.insert((ProgramId::from(source), state)) { list.push((source, state)); }
+                true
+            } else { false }
+        };
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
         let (draws, casters) = gpu::collect(w, vp, light, s);
@@ -650,7 +728,10 @@ impl Resources {
                 for mat in gpu::fade_materials(w) {
                     let m = &w.materials[mat.0];
                     let source = gpu::material_key(w, m, false);
-                    pipeline(&mut self.programs, c, w, source, state.material(m, true))?;
+                    let variant = state.material(m, true);
+                    if !request(source, variant) {
+                        pipeline(&mut self.programs, &c.prep.dev.device, c.prep.dev.cache, w.vulkan_pack, source, variant)?;
+                    }
                 }
             }
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
@@ -666,7 +747,8 @@ impl Resources {
                 let m = mat.map(|i| &w.materials[i]);
                 let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
                 let state = m.map_or(state, |m| state.material(m, opacity < 255));
-                let (program, pipe) = pipeline(&mut self.programs, c, w, key, state)?;
+                if request(key, state) { return Ok(()); }
+                let (program, pipe) = pipeline(&mut self.programs, &c.prep.dev.device, c.prep.dev.cache, w.vulkan_pack, key, state)?;
                 let key = ProgramId::from(key);
                 let bindings = *by_material.entry(mat).or_insert_with(|| {
                     let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
@@ -748,6 +830,12 @@ impl Resources {
                 )?;
             }
             passes.push(pass)
+        }
+        if let Some((_, requests)) = pending {
+            let job = Warm::start(c, w, &mut self.programs, requests)?;
+            job.report(w);
+            self.warm = Some(job);
+            return Ok(None);
         }
         s.uploads += data.len();
         let index = ok(c.slot((data.len() as u64).max(65536)))?;
@@ -974,10 +1062,10 @@ impl Resources {
             );
         }
         self.previous = Some((vp, w.camera.eye, w.time));
-        Ok(self.targets[if post { 2 } else { 0 }]
+        Ok(Some(self.targets[if post { 2 } else { 0 }]
             .as_ref()
             .unwrap()
-            .color)
+            .color))
     }
 }
 pub(crate) fn draw(
@@ -996,7 +1084,12 @@ pub(crate) fn draw(
         if slot.is_none() {
             *slot = Context::new(gpu, epoch)
         }
-        let c = slot.as_mut()?;
+        let Some(c) = slot.as_mut() else {
+            if w.warming_shaders() {
+                *w.warmup.borrow_mut() = Some(Err("Vulkan context initialization failed".into()));
+            }
+            return None;
+        };
         c.free_retired(gpu.completed_serial());
         let id = Rc::downgrade(&w.lifetime);
         let mut r = Resources::default();
@@ -1013,11 +1106,15 @@ pub(crate) fn draw(
         let result = if r.failed {
             None
         } else {
-            match r.frame(c, w, size, aspect, s, gpu.frame_serial()) {
-                Ok(image) => Some(image),
+            match r.frame(c, w, size, aspect, s, gpu.frame_serial(), false) {
+                Ok(image) => image,
                 Err(e) => {
                     eprintln!("Add3D Vulkan World3D: {e}");
-                    r.failed = true;
+                    if w.warming_shaders() {
+                        *w.warmup.borrow_mut() = Some(Err(e));
+                    } else {
+                        r.failed = true;
+                    }
                     None
                 }
             }
@@ -1026,4 +1123,52 @@ pub(crate) fn draw(
         result
     })?;
     import(gpu, image, family, size)
+}
+
+
+/// External Skia owner. Borrow device and queue for host lifetime. No swapchain or
+/// second Skia context. Only accessed from originating canvas render thread.
+#[cfg(feature = "net-world")]
+pub(crate) struct External {
+    c: Box<Context>,
+    world: Resources,
+    serial: u64,
+    pub(crate) failed: bool,
+}
+
+#[cfg(feature = "net-world")]
+impl External {
+    pub(crate) fn new(handles: drawnui::VulkanHandles) -> Option<Self> {
+        let c = Box::new(Context::from_handles(handles, 1)?);
+        Some(Self { c, world: Resources::default(), serial: 0, failed: false })
+    }
+    pub(crate) fn cancel_warmup(&mut self) {
+        if let Some(job) = self.world.warm.take() {
+            let _ = job.finish(&mut self.world.programs, true);
+        }
+    }
+    pub(crate) fn is_current(&self) -> bool { true } // TLS owner, no current GL context
+    pub(crate) fn render(&mut self, w: &World3D, size: ISize, stats: &mut Stats) -> Result<Option<[u64; 4]>> {
+        self.serial += 1;
+        let c = &mut self.c;
+        let image = self.world.frame(c, w, size, size.width as f32 / size.height as f32, stats, self.serial, w.warming_shaders())?;
+        // No frame-completion serial across this ABI. Wait only for replaced
+        // targets (resize / sample count / post changes), never on steady frames.
+        if !c.retired.borrow().is_empty() {
+            check(unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue) })?;
+            c.free_retired(u64::MAX);
+        }
+        let Some(image) = image else { return Ok(None); };
+        let img = &self.world.targets.iter().flatten().find(|t| t.color == image)
+            .ok_or("missing Vulkan resolve target")?.images[0];
+        let allocation = unsafe { c.prep.dev.device.get_image_memory_requirements(image) };
+        Ok(Some([image.as_raw(), img.memory.as_raw(), allocation.size, COLOR_USAGE.as_raw() as u64]))
+    }
+}
+#[cfg(feature = "net-world")]
+impl Drop for External {
+    fn drop(&mut self) {
+        unsafe { let _ = self.c.prep.dev.device.queue_wait_idle(self.c.prep.queue); }
+        std::mem::take(&mut self.world).free(&self.c);
+    }
 }

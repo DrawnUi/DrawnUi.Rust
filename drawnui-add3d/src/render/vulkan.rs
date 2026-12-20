@@ -549,7 +549,10 @@ impl Context {
     /// SAFETY (whole impl): Vulkan calls on the device Skia draws with, from the thread Skia draws
     /// on; every object made here is destroyed in `Drop` after the device is idle.
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
-        let handles = gpu.vulkan_handles()?;
+        Self::from_handles(gpu.vulkan_handles()?, epoch)
+    }
+
+    fn from_handles(handles: drawnui::VulkanHandles, epoch: u32) -> Option<Self> {
         let mut prep = prepared(handles)?;
         let (plain, ground, blob) = prep.programs.take()?;
         let pool = unsafe {

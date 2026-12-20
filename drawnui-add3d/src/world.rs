@@ -596,7 +596,7 @@ pub struct HeatHaze {
     pub flow_speed: f32,
 }
 
-/// Snapshot of GL program availability. Does not include Skia composition or texture uploads.
+/// Snapshot of GL programs or Vulkan pipeline variants. Does not include Skia composition or texture uploads.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ShaderWarmup {
     pub ready: usize,
@@ -605,7 +605,7 @@ pub struct ShaderWarmup {
     pub complete: bool,
 }
 impl World3D {
-    /// Call after scene setup and before mounting. Paint drives preparation on active GL context.
+    /// Call after scene setup and before mounting. Paint drives preparation on active GL context or Vulkan device.
     pub fn warm_up_shaders(&mut self) {
         if !self.warming_shaders(){*self.warmup.get_mut()=Some(Ok(ShaderWarmup::default()));}
     }
@@ -615,7 +615,7 @@ impl World3D {
     pub fn cancel_shader_warmup(&mut self){ self.warmup.take(); }
 }
 pub struct World3D {
-    warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
+    pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,

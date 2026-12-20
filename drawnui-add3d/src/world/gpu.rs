@@ -9,7 +9,7 @@ use drawnui::{
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
 use std::collections::HashMap;
 
-#[cfg(all(feature="net-world",any(windows,target_os="emscripten")))]
+#[cfg(all(feature="net-world",any(windows,target_os="emscripten",target_os="android")))]
 mod net_world;
 mod probe_capture;
 mod probe_selection;
@@ -1555,7 +1555,6 @@ impl World3D {
         };
         #[cfg(target_os = "android")]
         if crate::render::uses_vulkan(gpu) {
-            if self.warming_shaders(){*self.warmup.borrow_mut()=Some(Err("GL warm-up unavailable on Vulkan".into()));}
             let result =
                 crate::render::vulkan::world::draw(self, gpu, size, width / height, &mut stats);
             stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;

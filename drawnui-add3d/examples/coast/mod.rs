@@ -194,6 +194,8 @@ const PAINTS: [(&str, u32); 6] = [
 
 #[derive(Default, Clone)]
 struct App {
+    #[cfg(target_os="android")]
+    loading: Rc<Cell<Option<(usize, usize)>>>,
     garage: Rc<Cell<bool>>,
     azimuth: Rc<Cell<f32>>,
     color: Rc<Cell<usize>>,
@@ -768,6 +770,8 @@ fn animate(
     let mut frame_mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
+    #[cfg(target_os="android")]
+    let loading = app.loading.clone();
     let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
         let preset = app.graphics.get();
@@ -1628,6 +1632,43 @@ fn animate(
             });
         }
     }
+    #[cfg(target_os="android")]
+    {
+        let mut step = step;
+        step(&mut w, 0.);
+        w.warm_up_shaders();
+        let clock = std::time::Instant::now();
+        let mut ticks = 0;
+        let mut last = clock;
+        let mut worst = 0;
+        return SkiaWorld3D::animated_observed(w, move |w, dt| {
+            if loading.get().is_some() {
+                ticks += 1;
+                if ticks > 2 { worst = worst.max(last.elapsed().as_millis()); }
+                last = std::time::Instant::now();
+                if let Some(Ok(status)) = w.shader_warmup() {
+                    if !status.complete {
+                        let pair = Some((status.ready, status.total));
+                        if loading.replace(pair) != pair {
+                            if option_env!("COAST_TRACE") == Some("1") {
+                                eprintln!("CoastWarm {} {} {} {}",clock.elapsed().as_millis(),ticks,status.ready,status.total);
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                if option_env!("COAST_TRACE") == Some("1") {
+                    eprintln!("CoastReady {:?} ms={} ticks={ticks} max={worst}",w.shader_warmup(), clock.elapsed().as_millis());
+                }
+                loading.set(None);
+                step(w, 0.);
+                return true;
+            }
+            step(w, dt)
+        });
+    }
+    #[cfg(not(target_os="android"))]
     SkiaWorld3D::animated_observed(w, step)
 }
 // One finger holds steering until lift or a deliberate reversal. Track
@@ -2009,6 +2050,18 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     swatch(0), swatch(1), swatch(2), swatch(3), swatch(4), swatch(5),
                 )),
             ))),
+        #[cfg(target_os="android")]
+        SkiaLayout::new().fill().z_index(20).background_color(Color::from_rgb(8,17,30))
+            .observe(|me,a: &App| me.set_is_visible(a.loading.get().is_some()))
+            .children(SkiaLayout::column().spacing(12).center().children((
+                SkiaLabel::new("C O A S T").font_size(36).text_color(Color::WHITE).center(),
+                SkiaLabel::new("Preparing track").font_size(15).text_color(ink).center()
+                    .observe(|me,a: &App| {
+                        if let Some((ready,total)) = a.loading.get() {
+                            if total > 0 { me.set_text(format!("Preparing shaders   {ready} / {total}")); }
+                        }
+                    }),
+            ))),
         std::env::var_os("COAST_CAPTURE")
             .map(|p| {
                 Build::new(Capture(Cell::new(0), p.into()))
@@ -2042,6 +2095,8 @@ fn ui() -> Ui<App> {
         std::env::var("COAST_ATMOSPHERE").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3),
         std::env::var("COAST_FOREST").as_deref() != Ok("0"));
     let app = App {
+        #[cfg(target_os="android")]
+        loading: Rc::new(Cell::new(Some((0,0)))) ,
         air: if matches!(air, 1 | 2) { 3 } else { air },
         time_of_day: Rc::new(Cell::new(if matches!(air, 1 | 2) { TimeOfDay::Sunrise } else { TimeOfDay::Midday })),
         weather: Rc::new(Cell::new(if reflections & 2 != 0 { Weather::Wet } else { Weather::Dry })),

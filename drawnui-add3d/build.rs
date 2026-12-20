@@ -44,6 +44,7 @@ fn compose(dir: &Path, name: &str) -> String {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(drawnui_maui_bridge)");
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir")).join("shaders");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("out dir"));
     // Naming any path turns off cargo's default "rerun when a source changes", so the script's
