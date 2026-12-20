@@ -12,7 +12,11 @@ categories = ["gui", "graphics", "rendering", "game-development"]
 # The crate is its code; tests read the example's model from the repository.
 include = ["src/**/*", "README.md", "CHANGELOG.md"]
 
+[features]
+ktx2 = ["dep:basisu"]
+
 [dependencies]
+basisu = { version = "=0.1.1", optional = true }
 # The add-on API (Cx::start_frame_loop, Cx::with_control, downcast_state) and the engine.
 # On release: the drawnui version that has it.
 drawnui = { path = "../drawnui", version = "1.0.1" }

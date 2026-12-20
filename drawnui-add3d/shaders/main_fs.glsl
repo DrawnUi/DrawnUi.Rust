@@ -16,6 +16,13 @@ uniform float u_cut;
 // The material's maps (`scene::Maps`): which are on (1 normal, 2 metallic-roughness, 4 emissive,
 // 8 occlusion), their textures and factors.
 uniform int u_maps;
+#ifdef DUI_MAP_UV
+in vec4 v_uv_nm;
+in vec4 v_uv_ea;
+#define DUI_UV(stream) (((u_maps & 32) != 0) ? (stream) : v_uv)
+#else
+#define DUI_UV(stream) v_uv
+#endif
 uniform sampler2D u_normal_map;
 uniform float u_normal_scale;
 uniform sampler2D u_mr_map;
@@ -79,9 +86,9 @@ layout(location=1) out vec4 o_velocity;
 
 // A tangent-space normal map's color (rgb = n * 0.5 + 0.5, green up, as glTF normal textures) on
 // normal `n`, its frame from the surface's texture coordinates on screen.
-vec3 dui_perturb(vec3 n, vec3 rgb) {
+vec3 dui_perturb(vec3 n, vec3 rgb, vec2 uv) {
     vec3 dp1 = dFdx(v_pos), dp2 = dFdy(v_pos);
-    vec2 duv1 = dFdx(v_uv), duv2 = dFdy(v_uv);
+    vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
     vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
     vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
     vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
@@ -93,9 +100,9 @@ vec3 dui_perturb(vec3 n, vec3 rgb) {
 // The material's normal map on `n`: along the file's tangents (w = the bitangent's sign, 0 = none),
 // else as `dui_perturb`.
 vec3 dui_normal_map(vec3 n) {
-    vec3 m = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
+    vec3 m = texture(u_normal_map, DUI_UV(v_uv_nm.xy)).rgb * 2.0 - 1.0;
     m.xy *= u_normal_scale;
-    if (v_tan.w == 0.0) return dui_perturb(n, m * 0.5 + 0.5);
+    if (v_tan.w == 0.0) return dui_perturb(n, m * 0.5 + 0.5, DUI_UV(v_uv_nm.xy));
     vec3 t = normalize(v_tan.xyz - n * dot(n, v_tan.xyz));
     vec3 b = cross(n, t) * sign(v_tan.w);
     return normalize(mat3(t, b, n) * m);
@@ -254,11 +261,11 @@ void dui_surface() {
     bool dui_unlit = (u_maps & 16) != 0;
     vec3 glow = dui_unlit ? vec3(0.0) : u_emissive;
     if ((u_maps & 1) != 0) n = dui_normal_map(n);
-    if ((u_maps & 2) != 0) { vec4 mr = texture(u_mr_map, v_uv); rough *= mr.g; metal *= mr.b; }
-    if ((u_maps & 4) != 0) glow *= pow(texture(u_emissive_map, v_uv).rgb, vec3(2.2));
-    if ((u_maps & 8) != 0) ao = 1.0 + u_occlusion_strength * (texture(u_occlusion_map, v_uv).r - 1.0);
+    if ((u_maps & 2) != 0) { vec4 mr = texture(u_mr_map, DUI_UV(v_uv_nm.zw)); rough *= mr.g; metal *= mr.b; }
+    if ((u_maps & 4) != 0) glow *= pow(texture(u_emissive_map, DUI_UV(v_uv_ea.xy)).rgb, vec3(2.2));
+    if ((u_maps & 8) != 0) ao = 1.0 + u_occlusion_strength * (texture(u_occlusion_map, DUI_UV(v_uv_ea.zw)).r - 1.0);
 #ifdef DUI_NORMAL
-    n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb);
+    n = dui_perturb(n, dui_normal(v_uv * u_shader_size).rgb, v_uv);
 #endif
     vec3 dui_view = u_eye.w > 0.5 ? normalize(u_eye.xyz - v_pos) : normalize(u_eye.xyz);
     vec3 dui_aniso = vec3(0.0);

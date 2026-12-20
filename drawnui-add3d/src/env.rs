@@ -66,19 +66,59 @@ pub(crate) const ROUGH_64: f32 = 0.25 / 1.16;
 pub(crate) const ROUGH_BANDS: usize = 7;
 const BAND: (usize, usize) = (64, 32);
 
+/// Rectangular studio light painted into HDR panorama before filtering.
+/// Center is [longitude, elevation] in degrees, longitude 0 on +X, 90 on +Z.
+/// Width and height are angular spans before roll. Radiance is additive linear RGB.
+#[derive(Clone, Copy)]
+pub struct StudioPanel {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+    pub roll: f32,
+    pub feather: f32,
+    pub radiance: [f32; 3],
+}
+
+impl StudioPanel {
+    fn paint(&self, row: &mut [f32], elevation: f32) {
+        let dy = elevation - self.center[1];
+        let [w, h] = self.size.map(|n| n * 0.5);
+        if !(w > 0. && h > 0.) || dy.abs() > w.hypot(h) {return;}
+        let (sn, cs) = self.roll.to_radians().sin_cos();
+        let softness = self.feather.clamp(0.001, w.min(h).max(0.001));
+        let step = 1080. / row.len() as f32;
+        for (i, rgb) in row.chunks_exact_mut(3).enumerate() {
+            let dx = ((i as f32 + 0.5) * step - self.center[0]).rem_euclid(360.) - 180.;
+            let edge = (w - (cs*dx + sn*dy).abs()).min(h - (cs*dy - sn*dx).abs());
+            if edge > 0. {
+                let a = (edge / softness).min(1.);
+                for (channel, light) in rgb.iter_mut().zip(self.radiance) {
+                    *channel = (*channel + light.max(0.) * a*a*(3.-2.*a)).min(65504.);
+                }
+            }
+        }
+    }
+}
+
 impl EnvironmentImage {
     /// A Radiance `.hdr` panorama (2:1), shrunk to at most `max_width` pixels wide (1024 is plenty
     /// on a phone, 2048 on a desktop). Reading starts at once, off the frame.
     pub fn from_hdr(bytes: Vec<u8>, max_width: u32) -> Self {
+        Self::from_hdr_with_panels(bytes, max_width, &[])
+    }
+
+    /// Bake studio lights into reflection levels and diffuse lighting once, during HDR load.
+    pub fn from_hdr_with_panels(bytes: Vec<u8>, max_width: u32, panels: &[StudioPanel]) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let reader = Box::new(Reader::new(bytes, max_width.max(16), id));
+        let mut reader = Box::new(Reader::new(bytes, max_width.max(16), id));
+        reader.panels = panels.to_vec();
         #[cfg(not(target_os = "emscripten"))]
         {
             let shared = Arc::new(Shared { state: Mutex::new(State::Thread(Vec::new())) });
             let image = EnvironmentImage(shared.clone());
             // The reader goes to the thread; a copy stays for steps if no thread can start.
-            let fallback = Reader::new(reader.bytes.clone(), reader.max_width, id);
+            let mut fallback = Reader::new(reader.bytes.clone(), reader.max_width, id);
+            fallback.panels.clone_from(&reader.panels);
             let mut reader = reader;
             let spawned = std::thread::Builder::new().name("add3d environment".into()).spawn(move || {
                 let started = std::time::Instant::now();
@@ -166,6 +206,7 @@ fn finish(shared: &Shared, done: Result<EnvData, String>) {
 /// Reading a panorama in steps: the pixels a band of rows at a time, then its size, its levels and
 /// its light.
 struct Reader {
+    panels: Vec<StudioPanel>,
     id: u64,
     bytes: Vec<u8>,
     max_width: u32,
@@ -182,7 +223,7 @@ struct Reader {
 
 impl Reader {
     fn new(bytes: Vec<u8>, max_width: u32, id: u64) -> Self {
-        Self { id, bytes, max_width, at: 0, size: None, rgb: Vec::new(), row: 0, filter: None, spent_ms: 0.0 }
+        Self { panels: Vec::new(), id, bytes, max_width, at: 0, size: None, rgb: Vec::new(), row: 0, filter: None, spent_ms: 0.0 }
     }
 
     /// Reads on for about `budget_ms`; the panorama once all of it is done.
@@ -212,6 +253,9 @@ impl Reader {
             match scanline(&self.bytes, self.at, w, &mut self.rgb) {
                 Ok(next) => self.at = next,
                 Err(why) => return Some(Err(why)),
+            }
+            for panel in &self.panels {
+                panel.paint(&mut self.rgb[self.row*w*3..], 90. - (self.row as f32+0.5)*180./h as f32);
             }
             self.row += 1;
             if self.row % 16 == 0 && (now_ms() - started) as f32 > budget_ms {
@@ -535,6 +579,17 @@ pub(crate) fn f16(v: f32) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn studio_panel_crosses_longitude_seam_and_respects_elevation() {
+        let mut row = vec![0.1; 360*3];
+        let panel = super::StudioPanel { center: [180., 0.], size: [8.,20.], roll: 0., feather: 1., radiance: [4.,2.,1.] };
+        panel.paint(&mut row, 45.);
+        assert!(row.iter().all(|&x| x == 0.1));
+        panel.paint(&mut row, 0.);
+        assert_eq!(&row[..3], &[4.1,2.1,1.1]);
+        assert_eq!(&row[..3], &row[row.len()-3..]);
+        assert_eq!(row[180*3],0.1);
+    }
     use super::*;
 
     /// A flat-coded panorama of `w` x `h` all one RGBE pixel.

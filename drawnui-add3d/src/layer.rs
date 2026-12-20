@@ -43,7 +43,15 @@ struct Model {
     height: f32,
 }
 
+// A field object pays only for one optional pointer. A world object keeps its
+// original model origin and scale so independently authored parts line up.
+struct Spatial {
+    local: Mat4,
+    parent: Option<(String, Option<usize>)>,
+}
+
 struct Object {
+    spatial: Option<Box<Spatial>>,
     name: String,
     model: usize,
     x: f32,
@@ -52,6 +60,7 @@ struct Object {
     facing: f32,
     visible: bool,
     player: Player,
+    offsets: Vec<(usize, Option<Vec3>, Option<Quat>)>,
     materials: Vec<MaterialOverride>,
     /// `iMouse` of its slots (`fragCoord` units).
     mouse: [f32; 4],
@@ -69,6 +78,7 @@ pub struct SkiaScene3D {
     id: ControlId,
     models: Vec<Model>,
     objects: Vec<Object>,
+    camera_3d: Option<super::Camera3D>,
     /// Where each object is in `objects`, by name: rebuilt when a lookup finds it stale.
     places: std::cell::RefCell<std::collections::HashMap<String, usize>>,
     target: RefCell<Option<render::Target>>,
@@ -111,6 +121,9 @@ pub struct SkiaScene3D {
     tone: (super::ToneMapping, f32),
     fog: super::Fog,
     bloom: Option<super::Bloom>,
+    depth_of_field: Option<super::DepthOfField>,
+    post_chain: Option<crate::PostChain3D>,
+    post_shader: Option<String>,
     motion_blur: Option<super::MotionBlur>,
     ambient_occlusion: Option<super::AmbientOcclusion>,
     light_shafts: Option<super::LightShafts>,
@@ -122,6 +135,8 @@ pub struct SkiaScene3D {
     before: RefCell<Option<(Mat4, Vec<(u32, usize, Vec<Mat4>)>)>>,
     /// Outline width in points (0 = none) and color.
     outline: (f32, Color),
+    // Named object survives compaction of objects after removal of a sibling.
+    selection: Option<(String, Option<usize>, f32, Color)>,
     /// Smooth edges: its own choice, `None` = the app's level (see `SkiaModel3D`).
     antialias: Option<bool>,
     shadows: super::ShadowSettings,
@@ -157,6 +172,7 @@ impl SkiaScene3D {
             id: ControlId::from_bits(0),
             models: Vec::new(),
             objects: Vec::new(),
+            camera_3d: None,
             places: Default::default(),
             target: RefCell::new(None),
             gpu_ready: Cell::new(false),
@@ -183,6 +199,9 @@ impl SkiaScene3D {
             tone: (super::ToneMapping::None, 1.0),
             fog: super::Fog::None,
             bloom: None,
+            depth_of_field: None,
+            post_chain: None,
+            post_shader: None,
             motion_blur: None,
             ambient_occlusion: None,
             light_shafts: None,
@@ -190,6 +209,7 @@ impl SkiaScene3D {
             environment: None,
             before: RefCell::new(None),
             outline: (0.0, Color::BLACK),
+            selection: None,
             antialias: None,
             shadows: super::ShadowSettings::default(),
             lod: true,
@@ -224,12 +244,54 @@ impl SkiaScene3D {
         self.shaders.error()
     }
 
+    fn outline_style(&self) -> (Option<(u32, Option<usize>)>, f32, Color) {
+        if let Some((name, node, width, color)) = &self.selection {
+            if let Some(index) = self.place(name) {
+                return (Some((index as u32, *node)), *width, *color);
+            }
+        }
+        (None, self.outline.0, self.outline.1)
+    }
+
     /// Where object `name` is in `objects`: by its name's place, checked (an add, remove or
     /// clear since leaves it stale; it is then made again), so a frame that moves thousands of
     /// objects by name does not search the list for each.
     fn place(&self, name: &str) -> Option<usize> {
         // `add`, `remove` and `clear` keep the places in step with `objects`.
         self.places.borrow().get(name).copied()
+    }
+
+    fn effective_visibility<'a>(&'a self, mut o: &'a Object) -> bool {
+        loop {
+            if !o.visible { return false; }
+            let Some((name, _)) = o.spatial.as_ref().and_then(|s| s.parent.as_ref()) else { return true };
+            let Some(i) = self.place(name) else { return false };
+            o = &self.objects[i];
+        }
+    }
+
+    /// World transform, including all animated parent nodes, in column-major order.
+    pub fn world_transform(&self, name: &str) -> Option<[f32; 16]> {
+        Some(self.placement(&self.objects[self.place(name)?]).to_cols_array())
+    }
+
+    /// Model node's current world matrix, including animation and parent attachments.
+    /// Translation occupies elements 12..15. Useful for camera focus and annotations.
+    pub fn node_world_transform(&self, object: &str, node: &str) -> Option<[f32; 16]> {
+        let o = &self.objects[self.place(object)?];
+        let scene = &self.models[o.model].scene;
+        let index = scene.nodes.iter().position(|n| n.name == node)?;
+        Some((self.placement(o) * Self::anchor_pose(o, scene, index)).to_cols_array())
+    }
+
+    fn detach_children(&mut self, name: &str) {
+        for i in 0..self.objects.len() {
+            let o = &self.objects[i];
+            if o.spatial.as_ref().and_then(|s| s.parent.as_ref()).is_some_and(|(p, _)| p == name) {
+                let local = self.placement(o);
+                self.objects[i].spatial = Some(Box::new(Spatial { local, parent: None }));
+            }
+        }
     }
 
     /// The main animation of an object, by name.
@@ -296,6 +358,7 @@ impl SkiaScene3D {
     /// A ground point (x, y) and a height to the world: an object standing at (x, y) has its foot
     /// at (x, -y, y), its up tilted with the layer.
     fn ground_to_world(&self) -> Mat4 {
+        if self.camera_3d.is_some() { return Self::world_axes(); }
         let t = self.tilt.to_radians();
         Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(0.0, -1.0, 1.0, 0.0), glam::Vec4::new(0.0, t.cos(), t.sin(), 0.0), glam::Vec4::W)
     }
@@ -337,6 +400,21 @@ impl SkiaScene3D {
 
     /// The object's place in the layer: points, y down on the field, nearer the lower it stands.
     fn placement(&self, o: &Object) -> Mat4 {
+        if let Some(spatial) = &o.spatial {
+            let mut result = spatial.local;
+            let mut edge = spatial.parent.as_ref();
+            while let Some((name, node)) = edge {
+                let parent = &self.objects[self.place(name).expect("attached parent")];
+                let data = parent.spatial.as_ref().expect("spatial parent");
+                if let Some(index) = node {
+                    let scene = &self.models[parent.model].scene;
+                    result = Self::anchor_pose(parent, scene, *index) * result;
+                }
+                result = data.local * result;
+                edge = data.parent.as_ref();
+            }
+            return result;
+        }
         let model = &self.models[o.model];
         let scale = o.size / model.height;
         Mat4::from_translation(Vec3::new(o.x, -o.y, o.y))
@@ -356,7 +434,12 @@ impl SkiaScene3D {
 
     /// The lights' (field) space back to world, for directions: what every object's field space
     /// turns (the translations left out).
+    fn world_axes() -> Mat4 {
+        Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W)
+    }
+
     fn lights_to_world(&self) -> Mat4 {
+        if self.camera_3d.is_some() { return Self::world_axes(); }
         let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         (swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians()))).inverse()
     }
@@ -364,6 +447,7 @@ impl SkiaScene3D {
     /// World to field space around an object (see `lights`): its tilted frame back to the ground,
     /// its own up as height, its forward as down the field.
     fn field_space(&self, o: &Object) -> Mat4 {
+        if self.camera_3d.is_some() { return Self::world_axes(); }
         let swap = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         // swap * tilt, then the two translations folded in: every object every frame, one product.
         let mut m = swap * Mat4::from_quat(Quat::from_rotation_x(-self.tilt.to_radians()));
@@ -449,7 +533,9 @@ impl SkiaScene3D {
             // Height over the ground, in disc radii: at two the shadow is gone.
             let up = ((lo.z - z) / (2.0 * r)).clamp(0.0, 1.0);
             // Under its foot: the field point it stands on (`field_space`).
-            let (x, y) = (o.x, o.y);
+            let (x, y) = if o.spatial.is_some() {
+                ((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5)
+            } else { (o.x, o.y) };
             let radius = r * wide * (1.0 - 0.4 * up);
             let at = ground_to_world.transform_point3(Vec3::new(x, y, z));
             if planes.iter().any(|p| p.truncate().dot(at) + p.w < -radius * 1.5) {
@@ -460,15 +546,48 @@ impl SkiaScene3D {
         Some(render::Blobs { strip, z, ground_to_world })
     }
 
+    // Procedural assemblies have no clips. Walk only anchor ancestors instead
+    // of allocating and evaluating every node separately for each attachment.
+    fn anchor_pose(o: &Object, scene: &Scene, index: usize) -> Mat4 {
+        if !scene.animations.is_empty() {
+            return Self::model_pose(o, scene)[index];
+        }
+        let mut result = Mat4::IDENTITY;
+        let mut next = Some(index);
+        while let Some(i) = next {
+            let n = &scene.nodes[i];
+            let (mut t, mut r) = (n.translation, n.rotation);
+            if let Some((_, xyz, rotation)) = o.offsets.iter().find(|entry| entry.0 == i) {
+                t = xyz.unwrap_or(t);
+                r = rotation.unwrap_or(r);
+            }
+            result = Mat4::from_scale_rotation_translation(n.scale, r, t) * result;
+            next = n.parent;
+        }
+        result
+    }
+
+    fn model_pose(o: &Object, scene: &Scene) -> Vec<Mat4> {
+        let mut locals = o.player.locals(scene);
+        for &(i, position, rotation) in &o.offsets {
+            if let Some(v) = position { locals[i].0 = v; }
+            if let Some(q) = rotation { locals[i].1 = q; }
+        }
+        scene.world(&locals)
+    }
+
     /// Every node's world matrix of an object, its place included.
     fn pose(&self, o: &Object) -> Vec<Mat4> {
         let scene = &self.models[o.model].scene;
         let place = self.placement(o);
-        scene.world(&o.player.locals(scene)).into_iter().map(|m| place * m).collect()
+        Self::model_pose(o, scene).into_iter().map(|m| place * m).collect()
     }
 
     /// A straight-on view of the layer in points (`size`), deep enough for any object.
-    fn camera(size: (f32, f32)) -> Mat4 {
+    fn camera(&self, size: (f32, f32)) -> Mat4 {
+        if let Some(camera) = self.camera_3d {
+            return camera.view_proj(size.0 / size.1.max(0.001));
+        }
         let depth = (size.0 + size.1) * 4.0 + 10_000.0;
         Mat4::orthographic_rh_gl(0.0, size.0, -size.1, 0.0, -depth, depth)
     }
@@ -490,12 +609,12 @@ impl SkiaScene3D {
 
     /// The nearest object surface under a point of the layer (points from its corner).
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> Option<SceneHit> {
-        let (from, dir) = scene::ray(Self::camera(size), x / size.0, y / size.1);
+        let (from, dir) = scene::ray(self.camera(size), x / size.0, y / size.1);
         let mut best: Option<(f32, SceneHit)> = None;
-        for o in self.objects.iter().filter(|o| o.visible) {
+        for o in self.objects.iter().filter(|o| self.effective_visibility(o)) {
             let scene = &self.models[o.model].scene;
             let hidden = vec![false; scene.nodes.len()];
-            let Some(h) = scene.ray_hit(&self.pose(o), &hidden, &o.materials, from, dir) else { continue };
+            let Some(h) = scene.ray_hit(&o.player.morphs(scene), &self.pose(o), &hidden, &o.materials, from, dir) else { continue };
             if best.as_ref().is_none_or(|(d, _)| h.t < *d) {
                 let (node, material) = (scene.nodes[h.node].name.clone(), scene.material_of(h.node, h.primitive));
                 best = Some((h.t, SceneHit { object: o.name.clone(), node, material, normal: h.normal.to_array(), uv: h.uv }));
@@ -626,8 +745,8 @@ impl Control for SkiaScene3D {
             return IdleGpu::Later;
         }
         // A frame that left objects out because their programs were still building is drawn
-        // again once they are. The draw after the invalidation can find them building still — on
-        // a phone a program takes longer than one frame — so the control stays in the idle loop
+        // again once they are. The draw after the invalidation can find them building still â€” on
+        // a phone a program takes longer than one frame â€” so the control stays in the idle loop
         // until a frame leaves nothing out. Without this a still model that was left out twice
         // was never asked for again, and stood empty until something else redrew it.
         if self.left_out.take() {
@@ -726,7 +845,7 @@ impl SkiaScene3D {
         if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
             self.last.stale();
         }
-        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), |gpu| self.render(gpu, size, scale))
+        self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), |gpu| self.render(gpu, size, scale))
     }
 
     /// The visible objects at `size` pixels, into its own target: on screen and ahead (`idle_gpu`).
@@ -735,9 +854,9 @@ impl SkiaScene3D {
             return None;
         }
         let scale = scale.max(0.1);
-        let view_proj = Self::camera((size.width as f32 / scale, size.height as f32 / scale));
+        let view_proj = self.camera((size.width as f32 / scale, size.height as f32 / scale));
         // With their place in `objects`: picks are answered frames later, by that key.
-        let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| o.visible).map(|(i, o)| (i as u32, o)).collect();
+        let visible: Vec<(u32, &Object)> = self.objects.iter().enumerate().filter(|(_, o)| self.effective_visibility(o)).map(|(i, o)| (i as u32, o)).collect();
         let poses: Vec<Vec<Mat4>> = visible.iter().map(|(_, o)| self.pose(o)).collect();
         let hidden: Vec<Vec<bool>> = visible.iter().map(|(_, o)| vec![false; self.models[o.model].scene.nodes.len()]).collect();
         // Motion blur: where each object was the frame before, if it was there (same place, same model).
@@ -747,7 +866,7 @@ impl SkiaScene3D {
             .iter()
             .zip(&poses)
             .zip(&hidden)
-            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !self.blobbed(o), skinned: Default::default() })
+            .map(|((&(key, o), pose), hidden)| render::Item { scene: &self.models[o.model].scene, pose, before: was(key, o.model), hidden, materials: &o.materials, field: self.field_space(o), mouse: o.mouse, key, casts: !self.blobbed(o), morphs: o.player.morphs(&self.models[o.model].scene), skinned: Default::default() })
             .collect();
         let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
@@ -755,7 +874,8 @@ impl SkiaScene3D {
         let shadows = self.shadows_of(&visible, size, view_proj);
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline: self.outline.0 * scale, outline_color: super::outline_color(self.outline.1), samples: super::antialias(self.antialias, self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
+        let (outline_target, width, color) = self.outline_style();
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline_target, outline: width * scale, outline_color: super::outline_color(color), samples: super::antialias(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -779,7 +899,7 @@ impl SkiaScene3D {
             });
             style.shaders.uniforms = super::particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
             let field = ground.inverse();
-            items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true, skinned: Default::default() }));
+            items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true, morphs: Default::default(), skinned: Default::default() }));
         }
         let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
         self.picks.after_draw(
@@ -818,9 +938,14 @@ impl SkiaScene3D {
 
 /// Building a `SkiaScene3D` (`use drawnui_add3d::prelude::*`).
 pub trait Scene3DBuild: Sized {
+    /// Perspective camera in world units, Y up. Use add_xyz for model-space origins.
+    fn camera(self, camera: super::Camera3D) -> Self;
     /// A model objects can be made of, by name, from the bytes of a `.glb`. The same bytes used by
     /// other layers or `SkiaModel3D` controls are read once.
     fn model(self, name: impl Into<String>, glb: &[u8]) -> Self;
+    /// Register a decoded glTF asset, sharing meshes and textures.
+    fn model_asset(self, name: impl Into<String>, asset: &super::GltfAsset3D) -> Self;
+
 
     /// A model from a url (the browser fetches it; desktop reads it as a file path), named as with
     /// `model`. `add` places objects of it once it is loaded; until then `add` returns false.
@@ -889,6 +1014,13 @@ pub trait Scene3DBuild: Sized {
 
     /// A glow around the bright parts of the image (see `Model3DBuild::bloom`).
     fn bloom(self, bloom: super::Bloom) -> Self;
+    /// SkSL half4 post(float2 uv, half4 color) on GL/WebGL2. Check dui_depth(uv) for
+    /// background before reading dui_world(uv). UV origin is bottom left.
+    fn post_shader(self, sksl: &str) -> Self;
+    /// Replace custom post shader with ordered SkSL passes (GL/WebGL2).
+    fn post_chain(self, chain: crate::PostChain3D) -> Self;
+    /// Optional lens blur on GL/WebGL2, using scene distances.
+    fn depth_of_field(self, depth_of_field: super::DepthOfField) -> Self;
 
     /// Motion blur on what moves between frames (see `Model3DBuild::motion_blur`).
     fn motion_blur(self, blur: super::MotionBlur) -> Self;
@@ -938,6 +1070,10 @@ pub trait Scene3DBuild: Sized {
 }
 
 impl Scene3DBuild for Build<SkiaScene3D> {
+    fn camera(mut self, camera: super::Camera3D) -> Self {
+        self.control_mut().camera_3d = Some(camera);
+        self
+    }
     fn model(mut self, name: impl Into<String>, glb: &[u8]) -> Self {
         self.control_mut().add_model(name.into(), scene::shared(glb));
         self
@@ -947,6 +1083,12 @@ impl Scene3DBuild for Build<SkiaScene3D> {
         self.control_mut().urls.push((name.into(), url.into()));
         self
     }
+    /// Register a decoded glTF asset, sharing meshes and textures.
+    fn model_asset(mut self, name: impl Into<String>, asset: &super::GltfAsset3D) -> Self {
+        self.control_mut().add_model(name.into(), Ok(asset.0.clone()));
+        self
+    }
+
 
     fn model_from(mut self, name: impl Into<String>, model: &super::Model3D) -> Self {
         self.control_mut().add_model(name.into(), Ok(Rc::new(model.to_scene())));
@@ -1025,6 +1167,23 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn bloom(mut self, bloom: super::Bloom) -> Self {
         self.control_mut().bloom = Some(bloom);
+        self
+    }
+
+    fn post_chain(mut self, chain: crate::PostChain3D) -> Self {
+        self.control_mut().post_shader = None;
+        self.control_mut().post_chain = Some(chain);
+        self
+    }
+
+    fn post_shader(mut self, sksl: &str) -> Self {
+        self.control_mut().post_chain = None;
+        self.control_mut().post_shader = (!sksl.trim().is_empty()).then(|| sksl.to_owned());
+        self
+    }
+
+    fn depth_of_field(mut self, depth_of_field: super::DepthOfField) -> Self {
+        self.control_mut().depth_of_field = Some(depth_of_field);
         self
     }
 
@@ -1116,11 +1275,32 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
 /// Driving a `SkiaScene3D` from handlers (`cx.get_mut(handle)`), `use drawnui_add3d::prelude::*`.
 pub trait Scene3DSet {
+    /// Override a node after clip evaluation. None uses authored or animated value.
+    fn set_node_pose(&mut self, object: &str, node: &str, xyz: Option<[f32; 3]>, degrees: Option<[f32; 3]>) -> bool;
+    /// Directional material highlights. Strength 0..1, rotation in radians.
+    fn set_material_anisotropy(&mut self, name: &str, material: &str, value: Option<(f32, f32)>) -> bool;
+    /// Override thin transmission (amount, index of refraction, world thickness). None restores model defaults.
+    fn set_material_transmission(&mut self, name: &str, material: &str, value: Option<(f32, f32, f32)>) -> bool;
+    /// None restores orthographic field projection. Objects keep their transforms.
+    fn set_camera(&mut self, camera: Option<super::Camera3D>);
+    /// Create an independent model instance in world units, with its authored origin.
+    fn add_xyz(&mut self, name: &str, model: &str, position: [f32; 3]) -> bool;
+    /// Position, XYZ Euler degrees, scale relative to parent or world. Reject invalid transforms.
+    fn set_transform(&mut self, name: &str, position: [f32; 3], degrees: [f32; 3], scale: [f32; 3]) -> bool;
+    /// Interpret child's local transform relative to parent origin or named node. Reject cycles.
+    fn attach(&mut self, child: &str, parent: &str, node: Option<&str>) -> bool;
+    /// Preserve world placement. Removing or replacing a parent also detaches its children.
+    fn detach(&mut self, child: &str) -> bool;
+    /// Scalar clear coat on one material of one object, independent of other instances.
+    fn set_material_clearcoat(&mut self, name: &str, material: &str, coat: Option<(f32, f32)>) -> bool;
     /// How objects are drawn from now on (see `Scene3DBuild::look`); objects and their places stay.
     fn set_look(&mut self, look: super::Look);
 
     /// An outline around every shape, `width` points (0 = none), from now on.
     fn set_outline(&mut self, width: f32, color: Color);
+    /// Limit outline to one opaque object or named mesh node. Invalid names preserve selection.
+    /// With None restore scene-wide outline. Uses depth-tested backfaces, not a screen-space mask.
+    fn set_selection_outline(&mut self, target: Option<(&str, Option<&str>)>, width: f32, color: Color) -> bool;
 
     /// Shadows on or off from now on (see `Scene3DBuild::shadows`): for a graphics setting.
     fn set_shadows(&mut self, on: bool);
@@ -1136,6 +1316,12 @@ pub trait Scene3DSet {
 
     /// The glow around bright parts from now on (`None` = none): see `Bloom`.
     fn set_bloom(&mut self, bloom: Option<super::Bloom>);
+    /// Replace or clear final scene shader. Animate parameters through set_shader_uniform.
+    fn set_post_shader(&mut self, sksl: Option<&str>);
+    /// Replace custom post processing. None clears single shaders and chains.
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>);
+    /// Optional lens blur on GL/WebGL2, using scene distances.
+    fn set_depth_of_field(&mut self, depth_of_field: Option<super::DepthOfField>);
 
     /// Motion blur from now on (`None` = none): see `MotionBlur`.
     fn set_motion_blur(&mut self, blur: Option<super::MotionBlur>);
@@ -1191,6 +1377,8 @@ pub trait Scene3DSet {
 
     /// Plays an object's animation once and holds its last frame.
     fn hold(&mut self, name: &str, animation: &str) -> bool;
+    /// Freeze object's main clip at seconds, clamped to clip range. Other objects keep playing.
+    fn pose_at(&mut self, name: &str, animation: &str, seconds: f32) -> bool;
 
     /// An object's animation speed, 1 = as authored (vary it so a crowd does not move in step).
     fn set_speed(&mut self, name: &str, speed: f32) -> bool;
@@ -1233,9 +1421,122 @@ pub trait Scene3DSet {
 }
 
 impl Scene3DSet for Mut<'_, SkiaScene3D> {
+    fn set_node_pose(&mut self, object: &str, node: &str, xyz: Option<[f32; 3]>, degrees: Option<[f32; 3]>) -> bool {
+        if xyz.into_iter().chain(degrees).any(|v| !Vec3::from(v).is_finite()) { return false; }
+        with_object(self, object, Dirty::DRAW, |o, scene| {
+            let Some(i) = scene.nodes.iter().position(|n| n.name == node) else { return false };
+            let rotation = degrees.map(|v| {
+                let [x,y,z] = v.map(f32::to_radians);
+                Quat::from_euler(glam::EulerRot::XYZ, x, y, z)
+            });
+            let value = (i, xyz.map(Vec3::from), rotation);
+            if let Some(j) = o.offsets.iter().position(|entry| entry.0 == i) {
+                if xyz.is_none() && degrees.is_none() { o.offsets.swap_remove(j); }
+                else { o.offsets[j] = value; }
+            } else if xyz.is_some() || degrees.is_some() { o.offsets.push(value); }
+            true
+        })
+    }
+
+    fn set_material_anisotropy(&mut self, name: &str, material: &str, value: Option<(f32, f32)>) -> bool {
+        with_object(self, name, Dirty::DRAW, |o, scene| {
+            let Some(i) = scene.materials.iter().position(|m| m.name == material) else { return false };
+            o.materials[i].anisotropy = value.map(|(s,r)| [s.clamp(0.,1.), r]);
+            true
+        })
+    }
+
+    fn set_material_transmission(&mut self, name: &str, material: &str, value: Option<(f32, f32, f32)>) -> bool {
+        if value.is_some_and(|(a, i, t)| !a.is_finite() || !i.is_finite() || !t.is_finite()) { return false }
+        with_object(self, name, Dirty::DRAW, |o, scene| {
+            let Some(i) = scene.materials.iter().position(|m| m.name == material) else { return false };
+            o.materials[i].transmission = value.map(|(a, ior, t)| [a.clamp(0., 1.), ior.max(1.), t.max(0.)]);
+            true
+        })
+    }
+
+    fn set_camera(&mut self, camera: Option<super::Camera3D>) {
+        if self.control_mut().camera_3d != camera {
+            self.control_mut().camera_3d = camera;
+            redraw(self, Dirty::DRAW);
+        }
+    }
+
+    fn add_xyz(&mut self, name: &str, model: &str, position: [f32; 3]) -> bool {
+        if !Vec3::from(position).is_finite() || !self.add(name, model, 0., 0., 1.) { return false; }
+        self.set_transform(name, position, [0.; 3], [1.; 3])
+    }
+
+    fn set_transform(&mut self, name: &str, position: [f32; 3], degrees: [f32; 3], scale: [f32; 3]) -> bool {
+        let [x, y, z] = degrees.map(f32::to_radians);
+        let scale = Vec3::from(scale);
+        if !scale.is_finite() || scale.abs().min_element() < 1e-8 || !Vec3::from(position).is_finite()
+            || !degrees.iter().all(|d| d.is_finite()) { return false; }
+        let local = Mat4::from_scale_rotation_translation(scale, Quat::from_euler(glam::EulerRot::XYZ, x, y, z), position.into());
+        with_object(self, name, Dirty::DRAW, |o, _| {
+            o.spatial.get_or_insert_with(|| Box::new(Spatial { local, parent: None })).local = local;
+            true
+        })
+    }
+
+    fn attach(&mut self, child: &str, parent: &str, node: Option<&str>) -> bool {
+        let l = self.control_mut();
+        let (Some(i), Some(j)) = (l.place(child), l.place(parent)) else { return false };
+        if l.objects[i].spatial.is_none() || l.objects[j].spatial.is_none() { return false; }
+        let mut cursor = j;
+        loop {
+            if cursor == i { return false; }
+            let Some((name, _)) = l.objects[cursor].spatial.as_ref().and_then(|s| s.parent.as_ref()) else { break };
+            let Some(next) = l.place(name) else { return false };
+            cursor = next;
+        }
+        let index = if let Some(name) = node {
+            let scene = &l.models[l.objects[j].model].scene;
+            let Some(index) = scene.nodes.iter().position(|n| n.name == name) else { return false };
+            Some(index)
+        } else { None };
+        l.objects[i].spatial.as_mut().unwrap().parent = Some((parent.to_owned(), index));
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn detach(&mut self, child: &str) -> bool {
+        let l = self.control_mut();
+        let Some(i) = l.place(child) else { return false };
+        if l.objects[i].spatial.as_ref().is_none_or(|s| s.parent.is_none()) { return false; }
+        let local = l.placement(&l.objects[i]);
+        l.objects[i].spatial = Some(Box::new(Spatial { local, parent: None }));
+        redraw(self, Dirty::DRAW);
+        true
+    }
+
+    fn set_material_clearcoat(&mut self, name: &str, material: &str, coat: Option<(f32, f32)>) -> bool {
+        with_object(self, name, Dirty::DRAW, |o, s| {
+            let Some(i) = s.materials.iter().position(|m| m.name == material) else { return false };
+            o.materials[i].clearcoat = coat.map(|(a,b)| [a.clamp(0.,1.),b.clamp(0.,1.)]);
+            true
+        })
+    }
+
     fn set_look(&mut self, look: super::Look) {
         self.control_mut().look = look;
         redraw(self, Dirty::DRAW);
+    }
+
+    fn set_selection_outline(&mut self, target: Option<(&str, Option<&str>)>, width: f32, color: Color) -> bool {
+        let layer = self.control_mut();
+        layer.selection = if let Some((name, node)) = target {
+            if !width.is_finite() || width <= 0. { return false }
+            let Some(key) = layer.place(name) else { return false };
+            let scene = &layer.models[layer.objects[key].model].scene;
+            let node = if let Some(label) = node {
+                let Some(index) = scene.nodes.iter().position(|n| n.name == label && n.mesh.is_some()) else { return false };
+                Some(index)
+            } else { None };
+            Some((name.to_owned(), node, width, color))
+        } else { None };
+        redraw(self, Dirty::DRAW);
+        true
     }
 
     fn set_outline(&mut self, width: f32, color: Color) {
@@ -1261,6 +1562,29 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn set_pixel_ratio(&mut self, ratio: Option<f32>) {
         self.control_mut().pixel_ratio = ratio;
         redraw(self, Dirty::DRAW);
+    }
+
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>) {
+        let control = self.control_mut();
+        if control.post_shader.take().is_some() || control.post_chain != chain {
+            self.control_mut().post_chain = chain;
+            redraw(self, Dirty::DRAW);
+        }
+    }
+
+    fn set_post_shader(&mut self, sksl: Option<&str>) {
+        let source = sksl.filter(|s| !s.trim().is_empty());
+        if self.control_mut().post_chain.take().is_some() || self.control_mut().post_shader.as_deref() != source {
+            self.control_mut().post_shader = source.map(str::to_owned);
+            redraw(self, Dirty::DRAW);
+        }
+    }
+
+    fn set_depth_of_field(&mut self, lens: Option<super::DepthOfField>) {
+        if self.control_mut().depth_of_field != lens {
+            self.control_mut().depth_of_field = lens;
+            redraw(self, Dirty::DRAW);
+        }
     }
 
     fn set_bloom(&mut self, bloom: Option<super::Bloom>) {
@@ -1310,6 +1634,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
         let Some(m) = layer.models.iter().position(|m| m.name == model) else { return false };
         let scene = &layer.models[m].scene;
         let object = Object {
+            spatial: None,
             name: name.to_owned(),
             model: m,
             x,
@@ -1318,12 +1643,17 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             facing: 0.0,
             visible: true,
             player: Player::new(Some(scene)),
+            offsets: Vec::new(),
             mouse: [0.0; 4],
             materials: vec![MaterialOverride::default(); scene.materials.len()],
             blob: false,
         };
         match layer.place(name) {
-            Some(i) => layer.objects[i] = object,
+            Some(i) => {
+                layer.detach_children(name);
+                if layer.selection.as_ref().is_some_and(|s| s.0 == name) { layer.selection = None; }
+                layer.objects[i] = object;
+            }
             None => {
                 layer.places.get_mut().insert(name.to_owned(), layer.objects.len());
                 layer.objects.push(object);
@@ -1336,6 +1666,8 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
     fn remove(&mut self, name: &str) -> bool {
         let layer = self.control_mut();
         let before = layer.objects.len();
+        layer.detach_children(name);
+        if layer.selection.as_ref().is_some_and(|s| s.0 == name) { layer.selection = None; }
         layer.objects.retain(|o| o.name != name);
         let removed = layer.objects.len() != before;
         if removed {
@@ -1347,6 +1679,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn clear(&mut self) {
         let layer = self.control_mut();
+        layer.selection = None;
         layer.objects.clear();
         layer.places.get_mut().clear();
         redraw(self, Dirty::DRAW_APPLY);
@@ -1354,6 +1687,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_position(&mut self, name: &str, x: f32, y: f32) -> bool {
         with_object(self, name, Dirty::DRAW, |o, _| {
+            if o.spatial.is_some() { return false; }
             (o.x, o.y) = (x, y);
             true
         })
@@ -1361,6 +1695,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_facing(&mut self, name: &str, degrees: f32) -> bool {
         with_object(self, name, Dirty::DRAW, |o, _| {
+            if o.spatial.is_some() { return false; }
             o.facing = degrees;
             true
         })
@@ -1375,6 +1710,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn set_size(&mut self, name: &str, size: f32) -> bool {
         with_object(self, name, Dirty::DRAW, |o, _| {
+            if o.spatial.is_some() { return false; }
             o.size = size;
             true
         })
@@ -1397,6 +1733,12 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
 
     fn hold(&mut self, name: &str, animation: &str) -> bool {
         with_object(self, name, Dirty::DRAW_APPLY, |o, s| s.animation_named(animation).map(|a| o.player.hold(a)).is_some())
+    }
+
+    fn pose_at(&mut self, name: &str, animation: &str, seconds: f32) -> bool {
+        seconds.is_finite() && with_object(self, name, Dirty::DRAW_APPLY, |o,s| {
+            s.animation_named(animation).map(|a| o.player.pose_at(a, seconds)).is_some()
+        })
     }
 
     fn set_speed(&mut self, name: &str, speed: f32) -> bool {
@@ -1537,6 +1879,94 @@ mod tests {
     use super::*;
     use drawnui::prelude::*;
     use drawnui::testing::Headless;
+
+    #[test]
+    fn selection_tracks_object_after_removal_and_restores_global_outline() {
+        #[derive(Default)]
+        struct App { field: Handle<SkiaScene3D> }
+        let shape = Model3D::new().part("part", Mesh3D::cuboid(1., 1., 1.), Color::WHITE);
+        let mut ui = Ui::new(App::default(), |app: &mut App| {
+            SkiaScene3D::new().model_from("shape", &shape)
+                .outline(1., Color::BLACK).assign(&mut app.field)
+        });
+        let field = ui.state.field;
+        let mut cx = ui.tree.cx();
+        let mut m = cx.get_mut(field).unwrap();
+        assert!(m.add_xyz("left", "shape", [-1.,0.,0.]));
+        assert!(m.add_xyz("right", "shape", [1.,0.,0.]));
+        let pass = "half4 post(float2 uv, half4 color) { return color; }";
+        m.set_post_shader(Some(pass));
+        assert_eq!(m.control_mut().post_shader.as_deref(), Some(pass));
+        let chain = crate::PostChain3D::new([crate::PostPass3D::new("a",pass),crate::PostPass3D::new("b",pass)]).unwrap();
+        m.set_post_chain(Some(chain));
+        assert!(m.control_mut().post_shader.is_none());
+        assert_eq!(m.control_mut().post_chain.as_ref().unwrap().target_count(), 1);
+        m.set_post_shader(Some("  "));
+        assert!(m.control_mut().post_chain.is_none());
+        assert!(m.control_mut().post_shader.is_none());
+        m.set_post_shader(Some(pass));
+        m.set_post_shader(None);
+        assert!(m.control_mut().post_shader.is_none());
+        assert!(m.set_selection_outline(Some(("right",Some("part"))), 2., Color::WHITE));
+        assert!(!m.set_selection_outline(Some(("right",Some("bad"))), 2., Color::BLACK));
+        assert_eq!(m.control_mut().outline_style(), (Some((1,Some(0))),2.,Color::WHITE));
+        assert!(m.remove("left"));
+        assert_eq!(m.control_mut().outline_style().0, Some((0,Some(0))));
+        assert!(m.set_node_pose("right","part",Some([2.,0.,0.]),None));
+        assert_eq!(m.control_mut().node_world_transform("right","part").unwrap()[12],3.);
+        assert!(m.add_xyz("right", "shape", [0.;3]));
+        assert_eq!(m.control_mut().outline_style(), (None,1.,Color::BLACK));
+        assert!(m.set_selection_outline(Some(("right",None)), 2., Color::WHITE));
+        assert!(m.set_selection_outline(None, 0., Color::BLACK));
+        assert_eq!(m.control_mut().outline_style(), (None,1.,Color::BLACK));
+    }
+
+    #[test]
+    fn assembly_uses_shared_camera_depth_and_animated_anchors() {
+        #[derive(Default)]
+        struct App { field: Handle<SkiaScene3D> }
+        let base = Model3D::new().part("socket", Mesh3D::cuboid(1., 1., 0.2), Color::WHITE).at(1., 0., 0.);
+        let strap = Model3D::new().part("link", Mesh3D::cuboid(0.5, 0.5, 0.2), Color::WHITE);
+        let camera = crate::Camera3D::new([0.,0.,5.], [0.;3], 45., 0.1, 100.);
+        let ui = Ui::new(App::default(), |app: &mut App| {
+            SkiaScene3D::new().model_from("base", &base).model_from("strap", &strap)
+                .camera(camera).width_request(100).height_request(100).assign(&mut app.field)
+        });
+        let mut host = Headless::new(ui, 100, 100, 1.);
+        host.settle();
+        let field = host.ui.state.field;
+        let mut cx = host.ui.tree.cx();
+        let mut m = cx.get_mut(field).unwrap();
+        assert!(m.add_xyz("band","strap",[0.,0.,0.5]));
+        assert!(m.add_xyz("watch","base",[-1.,0.,0.]));
+        assert!(!m.set_material_transmission("band", "bad", Some((1., 1.5, 0.1))));
+        assert!(!m.set_material_transmission("band", "link", Some((1., f32::NAN, 0.1))));
+        assert!(m.set_material_transmission("band", "link", Some((1., 1.77, 0.1))));
+        assert!(m.set_material_transmission("band", "link", None));
+        assert!(!m.attach("band","watch",Some("unknown")));
+        assert!(m.attach("band","watch",Some("socket")));
+        assert!(!m.attach("watch","band",None));
+        assert!(!m.set_transform("band",[0.;3],[0.;3],[0.;3]));
+        assert_eq!(m.control_mut().hit(50.,50.,(100.,100.)).unwrap().object, "band");
+        m.set_visible("watch",false);
+        assert!(m.control_mut().hit(50.,50.,(100.,100.)).is_none());
+        m.set_visible("watch",true);
+        assert!(m.set_node_pose("watch","socket",Some([2.,0.,0.]),None));
+        assert_eq!(m.control_mut().world_transform("band").unwrap()[12], 1.);
+        m.set_transform("watch",[0.;3],[0.,0.,90.],[2.;3]);
+        let before = m.control_mut().world_transform("band").unwrap();
+        assert!((before[13] - 4.).abs() < 1e-5);
+        assert!(m.remove("watch"));
+        assert_eq!(m.control_mut().world_transform("band").unwrap(), before);
+        assert!(!m.detach("band"));
+        assert!(m.add_xyz("watch","base",[0.;3]));
+        assert!(m.attach("band","watch",None));
+        assert!(m.detach("band"));
+        assert!(m.attach("band","watch",Some("socket")));
+        assert!(m.add_xyz("watch","strap",[0.;3]));
+        assert!(!m.detach("band"));
+        assert!(m.control_mut().world_transform("band").is_some());
+    }
 
     #[test]
     fn shadows_follow_the_app_level_a_layer_choice_and_blob_objects() {

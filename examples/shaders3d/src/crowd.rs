@@ -112,6 +112,30 @@ pub(crate) fn start(cx: &mut Cx, crowd: Handle<SkiaScene3D>, asked: Rc<Crowd>) {
     let _ = cx.action_on_tick(crowd, move |time_ms, cx| {
         let dt = last.map_or(0.0, |l| ((time_ms - l) / 1000.0) as f32).min(0.1);
         last = Some(time_ms);
+        // TEMP bench log (never commit)
+        {
+            thread_local! { static B: std::cell::RefCell<(u32, Vec<f64>, f64)> = const { std::cell::RefCell::new((0, Vec::new(), 0.0)) }; }
+            B.with_borrow_mut(|(n, iv, prev)| {
+                *n += 1;
+                if *n > 60 { iv.push(time_ms - *prev); }
+                *prev = time_ms;
+                if iv.len() == 300 {
+                    let total: f64 = iv.iter().sum();
+                    let mut s = iv.clone(); s.sort_by(f64::total_cmp);
+                    let med = s[150];
+                    let missed = iv.iter().filter(|&&d| d > 1.5 * med).count();
+                    let b = |lo: f64, hi: f64| iv.iter().filter(|&&d| d >= lo && d < hi).count();
+                    let line = format!("[rsbench] {:.2} fps, median {med:.3} ms ({:.2} Hz), over 1.5x {missed} of 300, max {:.1} ms | <12 {} | ~16.7 {} | ~33 {} | ~50 {} | >58 {}\n", 300.0 * 1000.0 / total, 1000.0 / med, s[299], b(0.0, 12.0), b(12.0, 25.0), b(25.0, 41.7), b(41.7, 58.3), b(58.3, 1e9));
+                    #[cfg(target_os = "emscripten")]
+                    {
+                        unsafe extern "C" { fn emscripten_run_script(script: *const std::ffi::c_char); }
+                        if let Ok(js) = std::ffi::CString::new(format!("console.log({0:?});fetch('/rsbench?'+encodeURIComponent({0:?})).catch(()=>{{}}).finally(()=>{{if(new URLSearchParams(location.search).get('S3D_EXIT'))location.replace('about:blank')}})", line.trim())) { unsafe { emscripten_run_script(js.as_ptr()) }; }
+                    }
+                    if let Some(p) = std::env::var_os("RSBENCH_LOG") { use std::io::Write; if let Ok(mut fl) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = fl.write_all(line.as_bytes()); } }
+                    iv.clear();
+                }
+            });
+        }
         let Some(mut field) = cx.get_mut(crowd) else { return };
         let count = asked.count.get();
         if shown != count {

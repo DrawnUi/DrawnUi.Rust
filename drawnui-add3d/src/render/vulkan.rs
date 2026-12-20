@@ -2453,7 +2453,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 let scene = item.scene;
                 for (i, node) in scene.nodes.iter().enumerate() {
                     let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
-                    if item.hidden.get(i).copied().unwrap_or(false) {
+                    if (render.outline && !style.outlines(item.key, i)) || item.hidden.get(i).copied().unwrap_or(false) {
                         continue;
                     }
                     let skin = node.skin.and_then(|s| scene.skins.get(s));

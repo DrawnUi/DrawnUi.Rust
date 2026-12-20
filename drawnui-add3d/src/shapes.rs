@@ -16,6 +16,8 @@ pub struct Mesh3D {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     indices: Vec<u32>,
+    /// Analytic tangent along increasing U for turned surfaces.
+    tangents: Vec<[f32; 4]>,
     /// Texture coordinates per vertex, (0, 0) = the image's top left.
     uvs: Vec<[f32; 2]>,
     /// Outline directions per vertex; empty = the normals averaged per position.
@@ -57,6 +59,35 @@ impl Mesh3D {
         mesh
     }
 
+    /// Turn a continuous curved profile, smoothing shading between adjacent bands.
+    /// For domes, end at radius zero to make normals meet on axis. Use lathe for hard edges.
+    pub fn lathe_smooth(profile: &[(f32, f32)], segments: usize) -> Mesh3D {
+        let mut mesh = Self::lathe(profile, segments);
+        let stride = 2 * (segments.max(3) + 1);
+        let mut remaining = mesh.normals.as_mut_slice();
+        for (i, &(radius, _)) in profile.iter().enumerate() {
+            if remaining.is_empty() { break }
+            let (band, next) = remaining.split_at_mut(stride);
+            for j in (0..stride).step_by(2) {
+                if i == 0 && radius == 0.0 {
+                    band[j] = [0., band[j][1].signum(), 0.];
+                }
+                if profile[i+1].0 == 0.0 {
+                    band[j+1] = [0., band[j+1][1].signum(), 0.];
+                }
+                if !next.is_empty() {
+                    let n = Vec3::from(band[j+1]) + Vec3::from(next[j]);
+                    if let Some(unit) = n.try_normalize() {
+                        band[j+1] = unit.to_array();
+                        next[j] = unit.to_array();
+                    }
+                }
+            }
+            remaining = next;
+        }
+        mesh
+    }
+
     /// A profile turned around the vertical axis: `(radius, height)` points from bottom to top (a
     /// cup, a vase, a coin's rim). Each step of the profile is its own band, so corners stay sharp.
     /// An image wraps once around and runs from the top of the profile to its bottom, by length
@@ -82,6 +113,9 @@ impl Mesh3D {
                     mesh.positions.push([r * cos, y, r * sin]);
                     mesh.normals.push([nr * cos, ny, nr * sin]);
                     mesh.uvs.push([1.0 - u, v]);
+                    // U decreases with azimuth and V decreases along profile.
+                    // Interpolate around rim instead of deriving one direction per triangle.
+                    mesh.tangents.push([sin, 0., -cos, -1.]);
                 }
             }
             for s in 0..segments as u32 {
@@ -555,6 +589,57 @@ impl Model3D {
         self
     }
 
+    /// Combine selected fixed, opaque leaves with matching surface settings and vertex
+    /// layout under the same parent. First part keeps its name and pivot. Picking and
+    /// material changes then address that whole group. Call after constructing all parts.
+    /// Absorbed names disappear. Exclude parts accessed independently by name, including
+    /// animated or recolored parts. Nonuniform and reflected scales stay separate.
+    pub fn batch_static(mut self, select: impl Fn(&str) -> bool) -> Self {
+        use std::collections::{HashMap, HashSet};
+        let parents: HashSet<_> = self.parts.iter().filter_map(|p| p.parent.clone()).collect();
+        let mut groups = HashMap::new();
+        let mut output: Vec<Part> = Vec::with_capacity(self.parts.len());
+        for p in self.parts {
+            let n = p.mesh.positions.len();
+            if p.mesh.normals.len() != n || p.mesh.uvs.len() != n
+                || (!p.mesh.tangents.is_empty() && p.mesh.tangents.len() != n)
+                || (!p.mesh.outline.is_empty() && p.mesh.outline.len() != n)
+                || !select(&p.name) || parents.contains(&p.name) || p.color.a() != 255
+                || p.mesh.positions.is_empty() || !p.scale.is_finite() || p.scale.x <= 0.
+                || p.scale != Vec3::splat(p.scale.x) {
+                output.push(p);
+                continue;
+            }
+            let key = (p.parent.clone(), [p.color.r(),p.color.g(),p.color.b()], p.metallic.to_bits(), p.roughness.to_bits(),
+                p.emissive.map(f32::to_bits), p.mesh.tangents.is_empty(), p.mesh.outline.is_empty());
+            let index = *groups.entry(key).or_insert(output.len());
+            if index == output.len() {
+                output.push(p);
+                continue;
+            }
+            let first = &mut output[index];
+            let inv = first.rotation.conjugate();
+            let rotation = inv * p.rotation;
+            let shift = inv * (p.translation - first.translation) / first.scale.x;
+            let scale = p.scale.x / first.scale.x;
+            let mesh = &mut first.mesh;
+            let base = mesh.positions.len() as u32;
+            mesh.positions.extend(p.mesh.positions.into_iter().map(|v|
+                (shift + rotation * Vec3::from_array(v) * scale).to_array()));
+            let turn = |v| (rotation * Vec3::from_array(v)).to_array();
+            mesh.normals.extend(p.mesh.normals.into_iter().map(turn));
+            mesh.outline.extend(p.mesh.outline.into_iter().map(turn));
+            mesh.tangents.extend(p.mesh.tangents.into_iter().map(|[x,y,z,w]| {
+                let [x,y,z] = turn([x,y,z]);
+                [x,y,z,w]
+            }));
+            mesh.uvs.extend(p.mesh.uvs);
+            mesh.indices.extend(p.mesh.indices.into_iter().map(|i| i + base));
+        }
+        self.parts = output;
+        self
+    }
+
     pub(super) fn to_scene(&self) -> Scene {
         let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
         let nodes = self
@@ -582,8 +667,9 @@ impl Model3D {
                     normals: p.mesh.normals.clone(),
                     // Only a mesh that gave one for every vertex keeps its own outline directions.
                     outline_normals: if p.mesh.outline.len() == n { p.mesh.outline.clone() } else { Vec::new() },
+                    map_uvs: Default::default(),
                     uvs: if p.mesh.uvs.len() == n { p.mesh.uvs.clone() } else { vec![[0.0, 0.0]; n] },
-                    tangents: Vec::new(),
+                    tangents: p.mesh.tangents.clone(),
                     joints: Vec::new(),
                     weights: Vec::new(),
                     colors: Vec::new(),
@@ -614,6 +700,49 @@ impl Model3D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_batch_keeps_incomplete_vertex_channels_separate() {
+        let shape = Mesh3D::cuboid(1., 1., 1.);
+        let mut missing_uv = shape.clone();
+        missing_uv.uvs.clear();
+        let mut missing_normal = shape.clone();
+        missing_normal.normals.clear();
+        let m = Model3D::new()
+            .part("textured", shape.clone(), Color::WHITE)
+            .part("no-uv", missing_uv, Color::WHITE)
+            .part("no-normal", missing_normal, Color::WHITE)
+            .batch_static(|_| true);
+        assert_eq!(m.parts.len(), 3);
+        assert_eq!(m.parts[0].mesh.uvs, shape.uvs);
+    }
+
+    #[test]
+    fn static_batch_preserves_world_vertices_indices_and_named_controls() {
+        let shape = || Mesh3D::cylinder(0.2, 0.1);
+        let model = Model3D::new()
+            .part("pin", shape(), Color::WHITE).at(1.,2.,3.).turned(0.,0.,45.).scaled(2.,2.,2.)
+            .part("other", shape(), Color::WHITE).at(5.,1.,2.).turned(30.,0.,0.)
+            .part("driver", shape(), Color::WHITE)
+            .part("leaf", shape(), Color::WHITE).inside("driver")
+            .part("glass", shape(), Color::from_argb(90,255,255,255))
+            .part("finish", shape(), Color::WHITE).surface(0.5,0.7)
+            .part("animated", shape(), Color::WHITE)
+            .part("scaled", shape(), Color::WHITE).scaled(2.,1.,1.);
+        let n = model.parts[0].mesh.positions.len();
+        let point = |p: &Part, i| p.translation + p.rotation * (p.scale * Vec3::from_array(p.mesh.positions[i]));
+        let expected = point(&model.parts[1], 3);
+        let m = model.batch_static(|s| s != "animated");
+        assert_eq!(m.parts.len(), 7);
+        let p = &m.parts[0];
+        assert_eq!(p.name, "pin");
+        assert!((point(p,n+3)-expected).length() < 1e-5);
+        assert_eq!(p.mesh.tangents.len(), n*2);
+        assert_eq!(p.mesh.uvs.len(), n*2);
+        assert!(p.mesh.indices.iter().all(|&i| (i as usize) < n*2));
+        assert_eq!(m.parts[1].name,"driver");
+        assert_eq!(m.parts[2].parent.as_deref(), Some("driver"));
+    }
 
     fn star() -> Path {
         let mut b = drawnui::skia::PathBuilder::new();
@@ -775,6 +904,32 @@ mod tests {
         let path = Path::from_svg(include_str!("../tests/drawnui_wordmark.svgpath").trim()).expect("the wordmark parses");
         front_matches_fill(&path, 4.0).unwrap();
         assert!(faces_outward(&Mesh3D::extrude(&path, 4.0)));
+    }
+
+    #[test]
+    fn smooth_dome_shares_normals_across_bands_and_at_pole() {
+        let p = [(1., 0.), (0.7, 0.7), (0., 1.)];
+        let lens = Mesh3D::lathe_smooth(&p, 8);
+        assert_ne!(Mesh3D::lathe(&p, 8).normals[1], lens.normals[1]);
+        for j in (0..18).step_by(2) {
+            assert_eq!(lens.normals[j+1], lens.normals[j+18]);
+            assert_eq!(lens.normals[j+19], [0.,1.,0.]);
+        }
+    }
+
+    #[test]
+    fn turned_surfaces_have_continuous_uv_tangents() {
+        let mesh = Mesh3D::lathe(&[(0.5, 0.), (1., 0.), (1., 1.)], 16);
+        assert_eq!(mesh.positions.len(), mesh.tangents.len());
+        for (n, t) in mesh.normals.iter().zip(&mesh.tangents) {
+            let axis = Vec3::new(t[0], t[1], t[2]);
+            assert!(axis.is_normalized() && axis.dot(Vec3::from(*n)).abs() < 1e-5);
+            assert_eq!(t[3], -1.);
+        }
+        for band in mesh.tangents.chunks_exact(34) {
+            assert!((band[0][0] - band[32][0]).abs() < 1e-5);
+            assert_eq!(band[0][2], -1.);
+        }
     }
 
     #[test]

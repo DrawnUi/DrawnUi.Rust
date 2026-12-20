@@ -224,12 +224,15 @@ pub(super) struct Node {
     pub(super) skin: Option<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Primitive {
     pub(super) positions: Vec<[f32; 3]>,
     pub(super) normals: Vec<[f32; 3]>,
     /// The directions an outline pushes each vertex along; empty = the normals averaged per position.
     pub(super) outline_normals: Vec<[f32; 3]>,
     pub(super) uvs: Vec<[f32; 2]>,
+    /// Additional UVs only when maps disagree. XY/ZW pair normal + MR, emissive + AO.
+    pub(super) map_uvs: [Vec<[f32; 4]>; 2],
     /// glTF TANGENT (xyz, w = the bitangent's sign); empty = none, the normal map takes its frame
     /// from the texture coordinates on screen.
     pub(super) tangents: Vec<[f32; 4]>,
@@ -330,6 +333,7 @@ pub(super) enum Path {
     Translation,
     Rotation,
     Scale,
+    Weights,
 }
 
 pub(super) struct Channel {
@@ -357,6 +361,7 @@ pub(super) struct Scene {
     pub(super) images: Vec<(Vec<u8>, u32, u32)>,
     pub(super) skins: Vec<Skin>,
     pub(super) animations: Vec<Animation>,
+    pub(super) morphs: crate::morph::Clips,
     /// The scene's box at rest.
     pub(super) bounds: (Vec3, Vec3),
     /// The box and the outline turned around the vertical (`Profile`) at rest (0) and through each
@@ -439,39 +444,90 @@ impl Scene {
     }
 
     pub(super) fn load(bytes: &[u8]) -> Result<Scene, String> {
-        let gltf = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
-        let blob = gltf.blob.clone();
-        let buffers: Vec<Vec<u8>> = gltf
-            .buffers()
-            .map(|b| match b.source() {
-                gltf::buffer::Source::Bin => blob.clone().ok_or_else(|| "no binary chunk".to_owned()),
-                gltf::buffer::Source::Uri(uri) => data_uri(uri).ok_or_else(|| format!("external buffer {uri} (use a .glb)")),
-            })
-            .collect::<Result<_, _>>()?;
-        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
+        Self::with_resources(bytes, &mut |_| None)
+    }
 
-        let encoded: Vec<Vec<u8>> = gltf
-            .images()
-            .map(|image| match image.source() {
-                gltf::image::Source::View { view, .. } => {
-                    let data = &buffers[view.buffer().index()];
-                    data[view.offset()..view.offset() + view.length()].to_vec()
-                }
-                gltf::image::Source::Uri { uri, .. } => data_uri(uri).unwrap_or_default(),
-            })
-            .collect();
-        let decode = |encoded: &Vec<u8>| decode_image(encoded).unwrap_or_else(|| (vec![255; 4], 1, 1));
+    pub(super) fn with_resources<'a>(bytes: &[u8], resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>) -> Result<Scene, String> {
+        Self::with_finish(bytes, None, resolve)
+    }
+
+    pub(super) fn with_finish<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>) -> Result<Scene, String> {
+        use super::basis::ImageKind;
+        let (gltf, image_plan) = super::meshopt::parse_images(bytes)?;
+        let finishes = super::finishes::plan(&gltf, variant)?;
+        let mut resource = |uri: &str| -> Result<Vec<u8>, String> {
+            if uri.starts_with("data:") {
+                data_uri(uri).ok_or_else(|| "expected base64 glTF data URI".to_owned())
+            } else {
+                resolve(uri).map(<[u8]>::to_vec).ok_or_else(|| format!("missing glTF resource {uri} (provide via GltfAsset3D::resolve)"))
+            }
+        };
+        let mut buffers = Vec::new();
+        for buffer in gltf.buffers() {
+            if super::meshopt::placeholder(&gltf.document, &buffer) {
+                buffers.push(Vec::new());
+                continue;
+            }
+            let data = match buffer.source() {
+                gltf::buffer::Source::Bin => gltf.blob.clone().ok_or_else(|| "no binary chunk".to_owned())?,
+                gltf::buffer::Source::Uri(uri) => resource(uri)?,
+            };
+            if data.len() < buffer.length() {
+                return Err(format!("glTF buffer {} needs {} bytes, got {}", buffer.index(), buffer.length(), data.len()));
+            }
+            buffers.push(data);
+        }
+        for view in gltf.views() {
+            if view.offset().checked_add(view.length()).is_none_or(|end| end > view.buffer().length()) {
+                return Err(format!("glTF buffer view {} exceeds declared buffer", view.index()));
+            }
+        }
+        super::asset::validate_ranges(&gltf.document)?;
+        super::meshopt::expand(&gltf.document, &mut buffers)?;
+        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
+        let mut budget = 256 * 1024 * 1024;
+        let encoded: Vec<_> = gltf.images().map(|image| -> Result<_,String> {
+            let kind = image_plan[image.index()];
+            if kind == ImageKind::Unused { return Ok((kind, Vec::new())); }
+            let bytes = match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                let data = &buffers[view.buffer().index()];
+                data[view.offset()..view.offset() + view.length()].to_vec()
+            }
+            gltf::image::Source::Uri { uri, .. } => resource(uri)?,
+            };
+            if kind == ImageKind::Basis { super::basis::charge(&bytes, &mut budget)?; }
+            Ok((kind,bytes))
+        }).collect::<Result<_, String>>()?;
+        let decode = |(kind,bytes): &(ImageKind,Vec<u8>)| match kind {
+            ImageKind::Normal => decode_image(bytes),
+            ImageKind::Unused => Some((vec![255;4],1,1)),
+            ImageKind::Basis => super::basis::decode(bytes),
+        };
         // The textures are decoded side by side (most of a big file's read time), except in the
         // browser, which has no threads here.
         #[cfg(target_os = "emscripten")]
-        let images: Vec<(Vec<u8>, u32, u32)> = encoded.iter().map(decode).collect();
+        let decoded: Vec<_> = encoded.iter().map(decode).collect();
         #[cfg(not(target_os = "emscripten"))]
-        let images: Vec<(Vec<u8>, u32, u32)> = std::thread::scope(|scope| {
+        let decoded: Vec<_> = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(encoded.len().max(1));
             let chunk = encoded.len().div_ceil(workers).max(1);
             let parts: Vec<_> = encoded.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(decode).collect::<Vec<_>>())).collect();
             parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
         });
+
+        if decoded.len() != encoded.len() {
+            return Err("glTF image decoder stopped before completing all images".to_owned());
+        }
+        let images = gltf.images().zip(decoded).map(|(image, pixels)| match (pixels, image.source()) {
+            (Some(rgba), _) => Ok(rgba),
+            (None, _) if image_plan[image.index()] == ImageKind::Basis =>
+                Err(format!("cannot decode KHR_texture_basisu image {}",image.index())),
+            (None, gltf::image::Source::Uri { uri, .. }) if !uri.starts_with("data:") =>
+                Err(format!("cannot decode external glTF image {uri}")),
+            // Keep legacy fallback for unsupported embedded formats.
+            _ => Ok((vec![255; 4], 1, 1)),
+        }).collect::<Result<Vec<_>, String>>()?;
 
         let materials = gltf
             .materials()
@@ -503,7 +559,7 @@ impl Scene {
             })
             .collect();
 
-        let meshes: Vec<Vec<Primitive>> = gltf
+        let mut meshes: Vec<Vec<Primitive>> = gltf
             .meshes()
             .map(|mesh| {
                 mesh.primitives()
@@ -513,7 +569,16 @@ impl Scene {
                         let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
                         let n = positions.len();
                         let normals = reader.read_normals().map_or_else(|| vec![[0.0, 1.0, 0.0]; n], |r| r.collect());
-                        let uvs = reader.read_tex_coords(0).map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().collect());
+                        let (material, uv) = finishes[mesh.index()][p.index()];
+                        let read = |t: super::finishes::Uv| reader.read_tex_coords(t.set)
+                            .map_or_else(|| vec![[0.0, 0.0]; n], |r| r.into_f32().map(|v| t.apply(v)).collect::<Vec<_>>());
+                        let uvs = read(uv[0]);
+                        let map_uvs = if uv[1..].iter().all(|t| *t == uv[0]) {
+                            Default::default()
+                        } else {
+                            [1, 3].map(|i| read(uv[i]).into_iter().zip(read(uv[i+1]))
+                                .map(|([x,y],[u,v])| [x,y,u,v]).collect())
+                        };
                         let tangents = reader.read_tangents().map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
                         let tangents = if tangents.len() == n { tangents } else { Vec::new() };
                         let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
@@ -521,7 +586,7 @@ impl Scene {
                         let colors = reader.read_colors(0).map_or_else(Vec::new, |r| r.into_rgba_f32().collect::<Vec<_>>());
                         let colors = if colors.len() == n { colors } else { Vec::new() };
                         let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, tangents, joints, weights, colors, indices, material: p.material().index() };
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, map_uvs, tangents, joints, weights, colors, indices, material };
                         if primitive.joints.len() != n || primitive.weights.len() != n {
                             (primitive.joints, primitive.weights) = (Vec::new(), Vec::new());
                         }
@@ -564,6 +629,8 @@ impl Scene {
             }
         }
 
+        super::morph::bake(&gltf.document, &buffers, &mut meshes, &mut nodes)?;
+
         let animations: Vec<Animation> = gltf
             .animations()
             .enumerate()
@@ -579,7 +646,7 @@ impl Scene {
                             gltf::animation::util::ReadOutputs::Translations(v) => (Path::Translation, v.flatten().collect()),
                             gltf::animation::util::ReadOutputs::Rotations(v) => (Path::Rotation, v.into_f32().flatten().collect()),
                             gltf::animation::util::ReadOutputs::Scales(v) => (Path::Scale, v.flatten().collect()),
-                            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => return None,
+                            gltf::animation::util::ReadOutputs::MorphTargetWeights(v) => (Path::Weights, v.into_f32().collect()),
                         };
                         let interpolation = c.sampler().interpolation();
                         let cubic = interpolation == gltf::animation::Interpolation::CubicSpline;
@@ -590,10 +657,11 @@ impl Scene {
             })
             .collect();
 
+        let morphs = crate::morph::Clips::load(&gltf.document, &buffers, &nodes, &meshes, &animations)?;
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
         let lods = crate::lod::Lods::start(&meshes);
         let name = gltf.scenes().next().and_then(|s| s.name()).unwrap_or("a glTF model").to_owned();
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
+        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, morphs, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
         scene.bounds = scene.rest_bounds();
         Ok(scene)
     }
@@ -602,7 +670,7 @@ impl Scene {
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
         let lods = crate::lod::Lods::start(&meshes);
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), morphs: Default::default(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
         scene.bounds = scene.rest_bounds();
         scene
     }
@@ -642,6 +710,7 @@ impl Scene {
             match c.path {
                 Path::Translation => l.0 = Vec3::from_slice(&sample(c, t, 3)),
                 Path::Rotation => l.1 = Quat::from_slice(&sample(c, t, 4)).normalize(),
+                Path::Weights => {},
                 Path::Scale => l.2 = Vec3::from_slice(&sample(c, t, 3)),
             }
         }
@@ -676,14 +745,18 @@ impl Scene {
     }
 
     /// A primitive's vertices in the scene as posed: skinned by its joints, else moved by its node.
-    pub(super) fn posed_positions(&self, node: usize, primitive: &Primitive, pose: &[Mat4]) -> Vec<Vec3> {
+    pub(super) fn posed_positions(&self, node: usize, pi:usize, primitive: &Primitive, pose: &[Mat4], weights:&crate::morph::Weights) -> Vec<Vec3> {
+        let morph = weights.get(&node).and_then(|w| self.morphs.surfaces.get(&(self.nodes[node].mesh?,pi)).map(|data|(w,data)));
         let joints: Option<Vec<Mat4>> = self.nodes[node].skin.and_then(|s| self.skins.get(s)).map(|skin| skin.joints.iter().zip(&skin.inverse_bind).map(|(j, ibm)| pose[*j] * *ibm).collect());
         primitive
             .positions
             .iter()
             .enumerate()
             .map(|(v, position)| {
-                let at = Vec3::from(*position);
+                let mut at = Vec3::from(*position);
+                if let Some((w,data))=morph {
+                    for (k,&f) in w.iter().enumerate(){at+=Vec3::from_slice(&data[(v*w.len()+k)*3])*f;}
+                }
                 match (&joints, primitive.joints.get(v), primitive.weights.get(v)) {
                     (Some(joints), Some(j), Some(w)) => (0..4).fold(Vec3::ZERO, |sum, k| match joints.get(j[k] as usize) {
                         Some(m) => sum + m.transform_point3(at) * w[k],
@@ -696,7 +769,7 @@ impl Scene {
     }
 
     /// The nearest surface a ray meets. Hidden nodes and materials are passed through.
-    pub(super) fn ray_hit(&self, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<RayHit> {
+    pub(super) fn ray_hit(&self, weights:&crate::morph::Weights, pose: &[Mat4], hidden: &[bool], materials: &[MaterialOverride], from: Vec3, dir: Vec3) -> Option<RayHit> {
         let mut best: Option<RayHit> = None;
         for (i, node) in self.nodes.iter().enumerate() {
             let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)).filter(|_| !hidden[i]) else { continue };
@@ -704,7 +777,7 @@ impl Scene {
                 if primitive.material.and_then(|m| materials.get(m)).is_some_and(|m| m.hidden) {
                     continue;
                 }
-                let at = self.posed_positions(i, primitive, pose);
+                let at = self.posed_positions(i, p, primitive, pose, weights);
                 for tri in primitive.indices.chunks_exact(3) {
                     let (Some(a), Some(b), Some(c)) = (at.get(tri[0] as usize), at.get(tri[1] as usize), at.get(tri[2] as usize)) else { continue };
                     if let Some((t, u, v)) = ray_triangle(from, dir, *a, *b, *c)
@@ -737,11 +810,11 @@ impl Scene {
     /// returns their box (empty: min above max).
     fn sweep(&self, animation: Option<usize>, each: &mut dyn FnMut(Vec3)) -> (Vec3, Vec3) {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut add = |pose: Vec<Mat4>| {
+        let mut add = |pose: Vec<Mat4>, weights:crate::morph::Weights| {
             for (i, node) in self.nodes.iter().enumerate() {
                 let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)) else { continue };
-                for p in mesh {
-                    for v in self.posed_positions(i, p, &pose) {
+                for (pi,p) in mesh.iter().enumerate() {
+                    for v in self.posed_positions(i, pi, p, &pose, &weights) {
                         (lo, hi) = (lo.min(v), hi.max(v));
                         each(v);
                     }
@@ -749,11 +822,12 @@ impl Scene {
             }
         };
         match animation {
-            None => add(self.pose(None, 0.0)),
+            None => add(self.pose(None, 0.0),Default::default()),
             Some(a) => {
                 let duration = self.animations[a].duration;
                 for s in 0..=BOUNDS_SAMPLES {
-                    add(self.pose(Some(a), duration * s as f32 / BOUNDS_SAMPLES as f32 * 0.999));
+                    let t=duration * s as f32 / BOUNDS_SAMPLES as f32 * 0.999;
+                    add(self.pose(Some(a),t),self.morphs.offsets(&self.animations,Track{animation:a,time:t,looped:true}));
                 }
             }
         }
@@ -912,12 +986,12 @@ pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
         let (f2, f3) = (f * f, f * f * f);
         let (h00, h10, h01, h11) = (2.0 * f3 - 3.0 * f2 + 1.0, f3 - 2.0 * f2 + f, -2.0 * f3 + 3.0 * f2, f3 - f2);
         let v: Vec<f32> = (0..width).map(|i| h00 * at(k0)[i] + h10 * span * out0[i] + h01 * at(k1)[i] + h11 * span * in1[i]).collect();
-        if width == 4 {
+        if matches!(c.path, Path::Rotation) {
             return Quat::from_slice(&v).normalize().to_array().to_vec();
         }
         return v;
     }
-    if width == 4 {
+    if matches!(c.path, Path::Rotation) {
         let (a, b) = (Quat::from_slice(at(k0)), Quat::from_slice(at(k1)));
         return a.slerp(b, f).to_array().to_vec();
     }
@@ -949,6 +1023,8 @@ pub(super) fn data_uri(uri: &str) -> Option<Vec<u8>> {
 
 /// PNG / JPEG / WebP through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(feature="ktx2")]
+    if encoded.starts_with(b"\xabKTX 20\xbb") { return super::basis::decode(encoded); }
     pixels(&drawnui::skia::images::deferred_from_encoded_data(Data::new_copy(encoded), None)?)
 }
 

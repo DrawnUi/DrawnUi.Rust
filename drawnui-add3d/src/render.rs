@@ -65,6 +65,7 @@ pub(super) fn material_programs(items: &[Item], slots: &Slots) -> Option<(Vec<(S
 /// One object to draw: its scene, every node's world matrix (the object's place included), the
 /// nodes hidden and the materials changed.
 pub(super) struct Item<'a> {
+    pub(super) morphs: crate::morph::Weights,
     pub(super) scene: &'a Rc<Scene>,
     pub(super) pose: &'a [Mat4],
     /// Its pose the frame before, for motion blur (`None` = it was not there: no blur).
@@ -84,6 +85,12 @@ pub(super) struct Item<'a> {
     pub(super) skinned: std::cell::OnceCell<Vec<Option<(glam::Vec3, f32)>>>,
 }
 
+impl Style<'_> {
+    fn outlines(&self, key: u32, node: usize) -> bool {
+        self.outline_target.is_none_or(|(object, index)| object == key && index.is_none_or(|i| i == node))
+    }
+}
+
 /// How a control draws its objects: the look, and an outline around every shape.
 pub(super) struct Style<'a> {
     pub(super) look: super::Look,
@@ -101,6 +108,13 @@ pub(super) struct Style<'a> {
     /// Light shafts from the sun (`shafts_of`): drawn from the depth (the same second target) at
     /// half size and added in the last pass, in the frames where the sun is seen.
     pub(super) light_shafts: Option<Shafts>,
+    /// Depth of field: drawn from the depth (the same second target) at half size and mixed in the
+    /// last pass by each pixel's blur circle. GL and WebGL2.
+    pub(super) depth_of_field: Option<super::DepthOfField>,
+    /// The app's post shader (SkSL `half4 post(float2 uv, half4 color)`): run in the last pass on
+    /// the scene with its depth, before the glow and tone mapping. GL and WebGL2.
+    pub(super) post_shader: Option<&'a str>,
+    pub(super) post_chain: Option<&'a crate::PostChain3D>,
     /// The mirror floor (`mirror_of`): the scene drawn once more, mirrored across the floor, first.
     pub(super) mirror: Option<Mirror>,
     /// Light and reflections from a panorama, once it is read (`None` = the lights' sky).
@@ -108,6 +122,7 @@ pub(super) struct Style<'a> {
     /// The camera of the frame before (`None` = no frame before: no blur this frame).
     pub(super) before: Option<Mat4>,
     /// Outline width in pixels (0 = none).
+    pub(super) outline_target: Option<(u32, Option<usize>)>,
     pub(super) outline: f32,
     /// Outline color, sRGB, premultiplied by the shader.
     pub(super) outline_color: [f32; 4],
@@ -246,6 +261,15 @@ pub(super) fn shadow_key(casters: &[Caster], items: &[Item], waiting: &[bool]) -
     for (item, wait) in items.iter().zip(waiting) {
         (Rc::as_ptr(item.scene) as usize, wait, item.hidden, item.casts).hash(&mut h);
         item.pose.iter().for_each(|m| matrix(&mut h, m));
+        // Hash in node order, independent of per-frame map iteration.
+        if !item.morphs.is_empty() {
+            for i in 0..item.scene.nodes.len() {
+                if let Some(ws)=item.morphs.get(&i) {
+                    i.hash(&mut h);
+                    for w in ws {w.to_bits().hash(&mut h);}
+                }
+            }
+        }
         item.materials.iter().for_each(|m| m.hidden.hash(&mut h));
     }
     h.finish()
@@ -664,6 +688,7 @@ mod over_joints_tests {
 }
 
 fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
+    if item.morphs.contains_key(&node) {return true;}
     let ((center, radius), pose) = if item.scene.nodes[node].skin.is_some() {
         // Placed by its joints, in the world: the shadow pass's field space around it.
         let Some(sphere) = skinned_sphere(item, node) else { return true };
@@ -904,6 +929,8 @@ pub(super) fn debug_flag(name: &str) -> bool {
                 let n = unsafe { __system_property_get(c"debug.drawnui.3d".as_ptr(), value.as_mut_ptr().cast()) };
                 String::from_utf8_lossy(&value[..n.max(0) as usize]).into_owned()
             }
+            #[cfg(target_os = "emscripten")]
+            return crate::render::bench_query("DRAWNUI_3D_DEBUG").unwrap_or_default();
             #[cfg(not(target_os = "android"))]
             std::env::var("DRAWNUI_3D_DEBUG").unwrap_or_default()
         })
@@ -1051,6 +1078,7 @@ mod gl {
     const INSTANCE_FLOATS: usize = 36;
     /// The texture unit of the joint rows, read by the vertex shader (above the shadow maps).
     const JOINT_UNIT: u32 = 16;
+    const MORPH_UNIT: u32 = 17;
     /// Texels a row of the joint texture holds (a joint matrix is 4 of them).
     const JOINT_ROW: usize = 1024;
     /// Rows the joint texture may have: the least every GL ES 3 device has.
@@ -1144,6 +1172,9 @@ mod gl {
                     if !kept[n] && !super::may_show(planes, item, i, m, pi, pick == 3) {
                         continue;
                     }
+                    // Authored rest geometry lives in static buffers. Only live
+                    // offsets need separate uniforms and individual draws.
+                    if item.morphs.contains_key(&i) { continue; }
                     let key = BatchKey {
                         scene: Rc::as_ptr(scene) as usize,
                         mesh: m,
@@ -1167,7 +1198,7 @@ mod gl {
                     // copies drawn one at a time (Intel Arc, 5000 barrels of 9000 indices: 22 vs 60 fps;
                     // at 1700 indices instanced holds 60): those stay single there.
                     // Vertex colors only exist in the program for one surface at a time.
-                    if !p.colors.is_empty() || (level_count(scene, m, pi, level) > ANGLE_BATCH_MAX && angle_d3d()) {
+                    if !p.colors.is_empty() || !p.map_uvs[0].is_empty() || (level_count(scene, m, pi, level) > ANGLE_BATCH_MAX && angle_d3d()) {
                         continue;
                     }
                     let g = *by_key.entry(key).or_insert_with(|| {
@@ -1308,6 +1339,7 @@ mod gl {
         frame: u32,
         color: u32,
         depth: u32,
+        extra: Vec<Level>,
         down: Vec<Level>,
         up: Vec<Level>,
         /// The second color target of `frame` (0 = none) and its format: how far each pixel's surface
@@ -1322,6 +1354,8 @@ mod gl {
         /// With light shafts: the sun's light reaching each pixel through the air at a quarter of the size, then
         /// smoothed along the rays.
         shafts: Option<(Level, Level)>,
+        /// With depth of field: the scene gathered over each pixel's blur circle, at half size.
+        dof: Option<Level>,
     }
 
     /// Motion blur's images: the velocity (full size, the scene frame's second target), the blurred
@@ -1391,10 +1425,34 @@ mod gl {
         (upload(&data.levels), upload(std::slice::from_ref(&data.rough)))
     }
 
+    fn prepare_levels(p: &mut Post, chain: Option<&crate::PostChain3D>) {
+        let scales = chain.map_or(&[][..], |c| c.0.scales.as_slice());
+        let size = |d: u8| ISize::new((p.size.width / d as i32).max(1), (p.size.height / d as i32).max(1));
+        if p.extra.len() == scales.len() && p.extra.iter().zip(scales).all(|(l,d)| l.size == size(*d)) { return; }
+        // SAFETY: only this target owns these images, current context is active.
+        unsafe {
+            for l in p.extra.drain(..) {
+                glDeleteFramebuffers(1, &l.frame);
+                glDeleteTextures(1, &l.texture);
+            }
+            for d in scales {
+                p.extra.push(half_float_level(size(*d)));
+                if glCheckFramebufferStatus(FRAMEBUFFER) != 0x8CD5 {
+                    log!("Add3D: incomplete post target, skipping custom passes");
+                    for l in p.extra.drain(..) {
+                        glDeleteFramebuffers(1,&l.frame);
+                        glDeleteTextures(1,&l.texture);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     fn free_post(post: Post) {
         // SAFETY: as `shader`; these objects belong to this target only.
         unsafe {
-            for l in post.down.iter().chain(&post.up) {
+            for l in post.down.iter().chain(&post.up).chain(&post.extra) {
                 glDeleteFramebuffers(1, &l.frame);
                 glDeleteTextures(1, &l.texture);
             }
@@ -1404,7 +1462,7 @@ mod gl {
             if post.second != 0 {
                 glDeleteTextures(1, &post.second);
             }
-            for l in [post.ao, post.shafts].into_iter().flatten().flat_map(|(a, b)| [a, b]) {
+            for l in [post.ao, post.shafts].into_iter().flatten().flat_map(|(a, b)| [a, b]).chain(post.dof) {
                 glDeleteFramebuffers(1, &l.frame);
                 glDeleteTextures(1, &l.texture);
             }
@@ -1425,9 +1483,9 @@ mod gl {
 
     /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
     /// cannot draw half floats; frees them when bloom goes off.
-    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, ao: bool, shafts: bool, size: ISize) -> Option<&Post> {
+    fn ensure_post(target: &mut Option<Target>, on: bool, motion: bool, ao: bool, shafts: bool, dof: bool, read_depth: bool, size: ISize) -> Option<&Post> {
         let target = target.as_mut()?;
-        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion || p.ao.is_some() != ao || p.shafts.is_some() != shafts) {
+        if !on || NO_HALF_FLOAT.get() || target.post.as_ref().is_some_and(|p| p.size != size || p.motion.is_some() != motion || p.ao.is_some() != ao || p.shafts.is_some() != shafts || p.dof.is_some() != dof || p.second_format != super::second_format(motion, ao || shafts || dof || read_depth, RG16F, RGBA16F)) {
             if let Some(p) = target.post.take() {
                 free_post(p);
             }
@@ -1455,7 +1513,7 @@ mod gl {
             }
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
             // The velocity or the depth (two half floats), both (four).
-            let second_format = super::second_format(motion, ao || shafts, RG16F, RGBA16F);
+            let second_format = super::second_format(motion, ao || shafts || dof || read_depth, RG16F, RGBA16F);
             let second = (second_format != 0).then(|| {
                 let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
                 // SAFETY: as `shader`; the texture goes on the scene frame as its second target, its
@@ -1478,7 +1536,8 @@ mod gl {
             // Soft light: a quarter of the size is enough, and a quarter of the half's cost.
             let quarter = super::shafts_size(size);
             let shafts = shafts.then(|| (half_float_level(quarter), half_float_level(quarter)));
-            let post = Post { size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao, shafts };
+            let dof = dof.then(|| half_float_level(half));
+            let post = Post { extra: Vec::new(), size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao, shafts, dof };
             if !complete {
                 log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
@@ -2075,10 +2134,14 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         fn glReadBuffer(source: u32);
         fn glDeleteTextures(n: i32, textures: *const u32);
         fn glCreateShader(kind: u32) -> u32;
+        fn glDeleteShader(shader: u32);
+        fn glDetachShader(program: u32, shader: u32);
+        fn glDeleteProgram(program: u32);
         fn glShaderSource(shader: u32, count: i32, strings: *const *const u8, lengths: *const i32);
         fn glCompileShader(shader: u32);
         fn glGetShaderiv(shader: u32, name: u32, out: *mut i32);
         fn glGetShaderInfoLog(shader: u32, size: i32, length: *mut i32, log: *mut u8);
+        fn glGetProgramInfoLog(program: u32, size: i32, length: *mut i32, log: *mut u8);
         fn glCreateProgram() -> u32;
         fn glAttachShader(program: u32, shader: u32);
         fn glLinkProgram(program: u32);
@@ -2203,8 +2266,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
         let version = if es { "#version 300 es" } else { "#version 330" };
-        let copies = if instancing { "#define DUI_INSTANCING\n" } else { "" };
-        source.replacen("#version 300 es", &format!("{version}\n{copies}#define DUI_MAX_JOINTS {}", max_joints()), 1).into()
+        let copies = if instancing { "#define DUI_INSTANCING\n" } else { "#define DUI_MAP_UV\n" };
+        source.replacen("#version 300 es", &format!("{version}\n{copies}#define DUI_MAX_JOINTS {}\n#define DUI_MORPH", max_joints()), 1).into()
     }
 
     /// A shader handed to the GL to compile; its status is not asked (asking waits for the compile).
@@ -2278,6 +2341,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     struct Uniforms {
         instanced: i32,
         joint_rows: i32,
+        morph_data: i32,
+        morph_count: i32,
+        morph_weights: i32,
         model: i32,
         view_proj: i32,
         joints: i32,
@@ -2356,10 +2422,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const _: () = assert!(MAP_UNIT + 4 <= SHADOW_UNIT && SHADOW_UNIT + MAX_CASTERS as u32 <= 16);
 
     /// How many of a slot's `images` get a unit: as many as fit under the environment's units
-    /// with the empty one and, when a slot reads `iMaterialImage`, its unit (5, else 6). The
+    /// with the empty one and, when a slot reads `iMaterialImage`, its unit (5, else 6). Glass reserves 1 further unit. The
     /// others read the empty unit, said once in the log.
-    pub(super) fn child_images(images: usize, reads_material: bool) -> u32 {
-        let fit = CHILD_UNITS - 1 - reads_material as u32;
+    pub(super) fn child_images(images: usize, reads_material: bool, glass: bool) -> u32 {
+        let fit = CHILD_UNITS - 1 - reads_material as u32 - glass as u32;
         if images as u32 > fit {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2373,6 +2439,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// its levels of detail (`lod`: one index buffer, per level its byte offset and count), uploaded
     /// the first time one is drawn; its textures.
     struct Model {
+        morphs: HashMap<(usize,usize),u32>,
         meshes: Vec<Vec<(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>)>>,
         textures: Vec<u32>,
     }
@@ -2501,6 +2568,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         worker_lost: bool,
         /// The bloom passes' programs, made the first time a control draws with bloom.
         post: std::cell::OnceCell<PostPrograms>,
+        /// The last pass with an app's post shader, by its text; `None` = it did not compile.
+        post_custom: RefCell<std::collections::VecDeque<(String, bool, Option<Rc<PostProgram>>)>>,
         // ponytail: a panorama's texture stays until the context goes; free it with its image when
         // apps switch between many.
         /// Environment panoramas with their levels, by `EnvData::id`.
@@ -2632,7 +2701,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
             if ok == 0 {
-                log!("SkiaModel3D: the shader program did not link");
+                let mut l = vec![0u8; 2048];
+                let mut n = 0;
+                glGetProgramInfoLog(program, 2048, &mut n, l.as_mut_ptr());
+                log!("SkiaModel3D: the shader program did not link: {}", String::from_utf8_lossy(&l[..n.max(0) as usize]));
             }
             (program, uniforms(program))
         }
@@ -2649,6 +2721,9 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             Uniforms {
                 instanced: loc("u_instanced"),
                 joint_rows: loc("u_joint_rows"),
+                morph_data: loc("u_morph_data"),
+                morph_count: loc("u_morph_count"),
+                morph_weights: loc("u_morph_weights[0]"),
                 model: loc("u_model"),
                 view_proj: loc("u_view_proj"),
                 joints: loc("u_joints"),
@@ -2952,7 +3027,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         vao: u32,
         down: (u32, [i32; 3]),
         up: (u32, [i32; 5]),
-        last: (u32, [i32; 14]),
+        last: (u32, [i32; 20]),
+        dof: (u32, [i32; 5]),
         shafts: (u32, [i32; 8]),
         blur: (u32, [i32; 6]),
         ao: (u32, [i32; 5]),
@@ -3015,6 +3091,78 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// where nothing is drawn (screen-space light scattering).
     pub(super) const POST_SHAFTS_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_shafts_fs.glsl"));
 
+    /// Depth of field at half size: the scene gathered over each pixel's blur circle (`dof.glsl`).
+    pub(super) const POST_DOF_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_dof_fs.glsl"));
+
+    /// The last pass's uniforms, in the order `PostPrograms::last` holds them.
+    const LAST_NAMES: &[&str] = &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao", "u_shafts_on", "u_shafts", "u_shafts_color", "u_dof_on", "u_dofed", "u_dof_depth", "u_dof_ba", "u_dof_inverse", "u_dof"];
+
+    /// The last pass with the app's post shader `text` (SkSL `half4 post(float2 uv, half4 color)`),
+    /// built the first time it is drawn; `None` when it does not compile (logged once; the plain last
+    /// pass draws).
+    // ponytail: compiled on the frame that first needs it (one hitch per text); hand it to the GL
+    // worker as slot programs are when apps swap post shaders while animating.
+    pub(super) fn post_last_text(text: &str) -> (String, Vec<shaders::Decl>) {
+        let mut decls = Vec::new();
+        let code = shaders::library_code(text, &mut decls);
+        let fs = format!("{SKSL_PRELUDE}{}{code}", shaders::glsl_declarations(&decls));
+        (POST_LAST_FS.replacen("//DUI_POST_BEGIN", "#define DUI_POST", 1).replacen("//DUI_POST\n", &fs, 1), decls)
+    }
+
+    type PostProgram = (u32, [i32; 20], SlotProgram, [i32; 2]);
+
+    fn post_custom(context: &Context, text: &str, intermediate: bool) -> Option<Rc<PostProgram>> {
+        // Programs belong to this GL context. Retain only recent sources, including failures.
+        let mut cache = context.post_custom.borrow_mut();
+        if let Some(index) = cache.iter().position(|(source, stage, _)| *stage == intermediate && source == text) {
+            let entry = cache.remove(index).unwrap();
+            let program = entry.2.clone();
+            cache.push_front(entry);
+            return program;
+        }
+        let (mut fs, decls) = post_last_text(text);
+        if intermediate {
+            fs = fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
+        }
+        // SAFETY: as `compile`.
+        let built = unsafe {
+            let (vs, f) = (check(compile(0x8B31, POST_VS)), compile(0x8B30, &fs));
+            if let Some(why) = failed(f) {
+                glDeleteShader(vs);
+                glDeleteShader(f);
+                log!("SkiaModel3D post shader: {why}");
+                None
+            } else {
+                let program = glCreateProgram();
+                glAttachShader(program, vs);
+                glAttachShader(program, f);
+                glLinkProgram(program);
+                let mut ok = 0;
+                glGetProgramiv(program, 0x8B82, &mut ok);
+                for stage in [vs, f] {
+                    glDetachShader(program, stage);
+                    glDeleteShader(stage);
+                }
+                if ok == 0 {
+                    glDeleteProgram(program);
+                    log!("SkiaModel3D post shader: the program did not link");
+                    None
+                } else {
+                    let locs: [i32; 20] = LAST_NAMES.iter().map(|n| location(program, n)).collect::<Vec<_>>().try_into().expect("20");
+                    Some(Rc::new((program, locs, slot_finish(program, &decls, &Slots::default()), [location(program, "u_previous"), location(program, "u_input") ])))
+                }
+            }
+        };
+        cache.push_front((text.to_owned(), intermediate, built.clone()));
+        if cache.len() > 16 {
+            if let Some((_, _, Some(old))) = cache.pop_back() {
+                // SAFETY: same active GL context. Previous draws retain their own GL references.
+                unsafe { glDeleteProgram(old.0); }
+            }
+        }
+        built
+    }
+
     fn post_programs() -> PostPrograms {
         let link = |fs: &str| {
             // SAFETY: as `compile`.
@@ -3029,7 +3177,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         };
         let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
         let (tiles, near, env) = (link(POST_TILES_FS), link(POST_NEAR_FS), link(ENV_BACKGROUND_FS));
-        let (ao, ao_blur, shafts) = (link(POST_AO_FS), link(POST_AO_BLUR_FS), link(POST_SHAFTS_FS));
+        let (ao, ao_blur, shafts, dof) = (link(POST_AO_FS), link(POST_AO_BLUR_FS), link(POST_SHAFTS_FS), link(POST_DOF_FS));
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -3038,7 +3186,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             vao,
             down: (down, locs(down, &["u_src", "u_texel", "u_threshold"]).try_into().expect("3")),
             up: (up, locs(up, &["u_small", "u_texel", "u_small_gain", "u_level", "u_level_gain"]).try_into().expect("5")),
-            last: (last, locs(last, &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao", "u_shafts_on", "u_shafts", "u_shafts_color"]).try_into().expect("14")),
+            last: (last, locs(last, LAST_NAMES).try_into().expect("20")),
+            dof: (dof, locs(dof, &["u_scene", "u_dof_depth", "u_dof_ba", "u_dof_inverse", "u_dof"]).try_into().expect("5")),
             shafts: (shafts, locs(shafts, &["u_depth", "u_ba", "u_sun", "u_disc", "u_aspect", "u_length", "u_pass", "u_src"]).try_into().expect("8")),
             ao: (ao, locs(ao, &["u_depth", "u_inverse", "u_radius", "u_intensity", "u_ba"]).try_into().expect("5")),
             ao_blur: (ao_blur, locs(ao_blur, &["u_ao", "u_apart", "u_dir"]).try_into().expect("3")),
@@ -3053,7 +3202,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// glow's chain down and back up, then the scene plus its glow, tone mapped, into `output`.
     /// `aa`: smooth the edges in the last pass (the scene drawn without multisampling).
     /// `ao`: ambient occlusion, its radius in world units and clip space to world.
-    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, shafts: Option<super::Shafts>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
+    fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, shafts: Option<super::Shafts>, dof: Option<(crate::DepthOfField, Mat4)>, mut custom: Option<(Rc<PostProgram>, &Shaders, Mat4)>, chain: Option<&crate::PostChain3D>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
         let pp = context.post.get_or_init(post_programs);
         // Without bloom: no chain, the last pass adds no glow.
         let n = if bloom.is_some() { p.down.len() } else { 0 };
@@ -3071,7 +3220,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glDisable(CULL_FACE);
             glDisable(BLEND);
             glBindVertexArray(pp.vao);
-            for unit in 0..6 {
+            for unit in 0..8 {
                 unbind_sampler(unit);
             }
             let draw_into = |l: &Level| {
@@ -3190,6 +3339,27 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 _ => None,
             };
+            // Depth of field: the scene gathered over each pixel's blur circle, at half size.
+            let dof_values = dof.map(|(d, inverse)| (inverse, [d.focus_distance.max(0.0), d.focus_range.max(0.0), d.aperture.max(0.0), d.max_blur.max(0.0)]));
+            let dofed = match (dof_values, p.dof) {
+                (Some((inverse, values)), Some(half)) if p.second != 0 => {
+                    let (prog, [scene, depth, ba, inverse_at, values_at]) = pp.dof;
+                    timer_pass("dof");
+                    glUseProgram(prog);
+                    draw_into(&half);
+                    bind(0, p.color);
+                    bind(1, p.second);
+                    glUniform1i(scene, 0);
+                    glUniform1i(depth, 1);
+                    glUniform1i(ba, p.motion.is_some() as i32);
+                    glUniformMatrix4fv(inverse_at, 1, 0, inverse.to_cols_array().as_ptr());
+                    glUniform4fv(values_at, 1, values.as_ptr());
+                    glDrawArrays(TRIANGLES, 0, 3);
+                    bind(1, 0);
+                    Some(half.texture)
+                }
+                _ => None,
+            };
             // The glow reads the scene as drawn.
             let scene_color = p.color;
             if n >= 2 {
@@ -3224,9 +3394,61 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     glDrawArrays(TRIANGLES, 0, 3);
                 }
             }
-            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at, ao_on, ao_at, shafts_on, shafts_at, shafts_color]) = pp.last;
+            // Intermediate passes run in linear space. Built-in compositing and tone
+            // mapping happen once in final pass. Abort entire chain on compile failure.
+            let mut previous = scene_color;
+            let mut input = scene_color;
+            if let (Some(plan), Some((_, shaders, inverse))) = (chain.map(|c| &c.0), &custom) {
+                unbind_sampler(8);
+                unbind_sampler(9);
+                let mut valid = p.extra.len() == plan.scales.len();
+                if valid {
+                    for (i, &slot) in plan.outputs.iter().enumerate() {
+                        let Some(pass) = post_custom(context, &plan.passes[i].source, true) else {
+                            valid = false;
+                            break;
+                        };
+                        let out = &p.extra[slot];
+                        let tap = plan.inputs[i].map_or(scene_color, |j| p.extra[j].texture);
+                        debug_assert!(out.texture != previous && out.texture != tap);
+                        timer_pass("post stage");
+                        draw_into(out);
+                        glUseProgram(pass.0);
+                        bind(0, scene_color);
+                        bind(7, p.second);
+                        bind(8, previous);
+                        bind(9, tap);
+                        glUniform1i(pass.1[0], 0);
+                        glUniform1i(pass.1[16], 7);
+                        glUniform1i(pass.1[17], p.motion.is_some() as i32);
+                        glUniformMatrix4fv(pass.1[18], 1, 0, inverse.to_cols_array().as_ptr());
+                        glUniform1i(pass.3[0], 8);
+                        glUniform1i(pass.3[1], 9);
+                        glUniform1f(pass.2.time, shaders.time);
+                        glUniform2f(pass.2.resolution, out.size.width as f32, out.size.height as f32);
+                        write_values(&pass.2, shaders.uniforms);
+                        glDrawArrays(TRIANGLES, 0, 3);
+                        previous = out.texture;
+                    }
+                    input = plan.inputs.last().copied().flatten().map_or(scene_color, |j| p.extra[j].texture);
+                }
+                if !valid { custom = None; }
+            }
+            let (prog, [scene, glow, strength, tone_at, exposure, blur_on, blurred_at, near_at, aa_at, ao_on, ao_at, shafts_on, shafts_at, shafts_color, dof_on, dofed_at, dof_depth, dof_ba, dof_inverse, dof_at]) = custom.as_ref().map_or(pp.last, |c| (c.0.0, c.0.1));
             timer_pass("last");
             glUseProgram(prog);
+            if let Some((c, shaders, _)) = &custom {
+                if chain.is_some() {
+                    bind(8, previous);
+                    bind(9, input);
+                    glUniform1i(c.3[0], 8);
+                    glUniform1i(c.3[1], 9);
+                }
+                let sp = &c.2;
+                glUniform1f(sp.time, shaders.time);
+                glUniform2f(sp.resolution, p.size.width as f32, p.size.height as f32);
+                write_values(sp, shaders.uniforms);
+            }
             glBindFramebuffer(FRAMEBUFFER, output);
             glViewport(0, 0, p.size.width, p.size.height);
             bind(0, scene_color);
@@ -3253,8 +3475,23 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             glUniform1i(shafts_on, if rays.is_none() { 0 } else if super::debug_flag("shaftsshow") { 2 } else { 1 });
             let c = rays.map_or([0.0; 3], |r| r.1);
             glUniform3fv(shafts_color, 1, c.as_ptr());
+            glUniform1i(dof_on, dofed.is_some() as i32);
+            bind(6, dofed.unwrap_or(0));
+            // The depth: for the depth of field and for the app's post shader.
+            let depth_read = dofed.is_some() || custom.is_some();
+            bind(7, if depth_read { p.second } else { 0 });
+            glUniform1i(dofed_at, 6);
+            glUniform1i(dof_depth, 7);
+            glUniform1i(dof_ba, p.motion.is_some() as i32);
+            if let Some((inverse, values)) = dof_values {
+                glUniformMatrix4fv(dof_inverse, 1, 0, inverse.to_cols_array().as_ptr());
+                glUniform4fv(dof_at, 1, values.as_ptr());
+            } else if let Some((_, _, inverse)) = &custom {
+                glUniformMatrix4fv(dof_inverse, 1, 0, inverse.to_cols_array().as_ptr());
+            }
             glDrawArrays(TRIANGLES, 0, 3);
-            for unit in [5, 4, 3, 2, 1, 0] {
+            if chain.is_some() { bind(9, 0); bind(8, 0); }
+            for unit in [7, 6, 5, 4, 3, 2, 1, 0] {
                 bind(unit, 0);
             }
             glBindVertexArray(0);
@@ -3357,7 +3594,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
+            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
         })
     }
 
@@ -3478,6 +3715,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                             attribute(5, bytes(&super::outline_normals(p)), 3);
                             attribute(6, bytes(&p.tangents), 4);
                             attribute(7, bytes(&p.colors), 4);
+                            attribute(8, bytes(&p.map_uvs[0]), 4);
+                            attribute(9, bytes(&p.map_uvs[1]), 4);
                             let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
                             glBindVertexArray(0);
                             (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
@@ -3485,7 +3724,25 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         .collect()
                 })
                 .collect();
-            Model { meshes, textures }
+            let mut morphs=HashMap::new();
+            for (&key,data) in &scene.morphs.surfaces {
+                // One-row textures can use exact width. Longer streams use
+                // shader row stride, with padding only on last row.
+                let width = data.len().min(2048);
+                let h = data.len().div_ceil(width);
+                let mut padded = std::borrow::Cow::Borrowed(data);
+                if data.len() != h * width {
+                    padded.to_mut().resize(width * h, [0.; 4]);
+                }
+                let mut tex=0;
+                glGenTextures(1,&mut tex);
+                glBindTexture(TEXTURE_2D,tex);
+                glTexParameteri(TEXTURE_2D,0x2801,NEAREST as i32);
+                glTexParameteri(TEXTURE_2D,0x2800,NEAREST as i32);
+                glTexImage2D(TEXTURE_2D,0,0x8814,width as i32,h as i32,0,RGBA,FLOAT,padded.as_ptr().cast());
+                morphs.insert(key,tex);
+            }
+            Model { meshes, textures, morphs }
         }
     }
 
@@ -3498,7 +3755,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             return model.clone();
         }
         let model = Rc::new(upload(scene));
-        context.models.retain(|_, (weak, _)| weak.strong_count() > 0);
+        context.models.retain(|_, (weak, old)| {
+            if weak.strong_count() > 0 { return true; }
+            // Only release in owning context, never on a context-loss Drop.
+            for tex in old.morphs.values() { unsafe { glDeleteTextures(1,tex); } }
+            false
+        });
         context.models.insert(key, (Rc::downgrade(scene), model.clone()));
         model
     }
@@ -3555,8 +3817,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     }
 
     /// The unit the frame behind seen-through surfaces is read from (`u_transmit_map`).
-    // ponytail: a fixed unit below the maps; slot programs with five or more images would share it.
-    const TRANSMIT_UNIT: u32 = 7;
+    pub(super) const TRANSMIT_UNIT: u32 = ENV_ROUGH_UNIT - 1;
 
     /// Copies the frame drawn so far (`frame`, resolved from its samples) into the texture
     /// seen-through surfaces read, with its mipmaps for rough glass, and binds it on `TRANSMIT_UNIT`.
@@ -3567,6 +3828,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             // SAFETY: GL calls on the context the scene draws with.
             unsafe {
                 glActiveTexture(TEXTURE0 + TRANSMIT_UNIT);
+                unbind_sampler(TRANSMIT_UNIT);
                 if tex == 0 {
                     glGenTextures(1, &mut tex);
                     glGenFramebuffers(1, &mut fbo);
@@ -3776,12 +4038,17 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // Ambient occlusion reads the scene's depth after it is drawn, then darkens it in the last pass.
         let ao = style.ambient_occlusion.is_some();
         let shafts = style.light_shafts.is_some();
-        let post = ensure_post(target, style.bloom.is_some() || motion || ao || shafts, motion, ao, shafts, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
+        let dof = style.depth_of_field.is_some();
+        let custom = style.post_shader.is_some() || style.post_chain.is_some();
+        let post = ensure_post(target, style.bloom.is_some() || motion || ao || shafts || dof || custom, motion, ao, shafts, dof, custom, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
+        if let Some(p) = target.as_mut().and_then(|t| t.post.as_mut()) {
+            prepare_levels(p, style.post_chain);
+        }
         let second = post.map_or(0, |p| p.2);
         let motion = post.is_some_and(|p| p.1);
         // What the surfaces write into the second target (`DEPTH_OUT`): the depth for ambient
         // occlusion and light shafts.
-        let second_out = super::second_out(motion, post.is_some() && (ao || shafts));
+        let second_out = super::second_out(motion, post.is_some() && (ao || shafts || dof || custom));
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
@@ -3860,11 +4127,18 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glDepthFunc(LESS);
                 glFrontFace(CCW);
                 glCullFace(BACK);
-                let units = child_images(shaders.images.len(), reads_material);
+                // Only inspect materials when children could reach transmission sampler.
+                let count = shaders.images.len();
+                let crowded = count >= (TRANSMIT_UNIT - 1 - reads_material as u32) as usize;
+                let glass = slotted_draw && crowded && items.iter().any(|item| {
+                    item.materials.iter().any(|m| m.transmission.is_some_and(|t| t[0] > 0.))
+                        || item.scene.materials.iter().any(|m| m.maps.transmission[0] > 0.)
+                });
+                let units = child_images(count, reads_material, glass);
                 for k in (0..=units).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     bind_sampler(1 + k, context.child_sampler);
-                    let texture = shaders.images.get(k as usize).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
+                    let texture = shaders.images.get(..units as usize).and_then(|images| images.get(k as usize)).and_then(|(_, i)| context.images.get(&(Rc::as_ptr(&i.0) as usize))).map_or(0, |e| e.1);
                     glBindTexture(TEXTURE_2D, texture);
                 }
                 for k in 0..MAX_CASTERS as u32 {
@@ -3919,6 +4193,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                     primed.push(id);
                     glUniform1i(u.joint_rows, JOINT_UNIT as i32);
+                    glUniform1i(u.morph_data, MORPH_UNIT as i32);
+                    glUniform1i(u.morph_count, 0);
                     glUniformMatrix4fv(u.view_proj, 1, 0, vp.to_cols_array().as_ptr());
                     if u.transmit_map >= 0 {
                         glUniform1i(u.transmit_map, TRANSMIT_UNIT as i32);
@@ -3986,7 +4262,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                     // Equal surfaces of several objects (same model, primitive, program and material
                     // values but the color): one instanced draw, led by the first of them.
-                    let batched = if instancing && !pass_blend && (pick == 0 || pick == 3) {
+                    let batched = if instancing && !(outline_pass && style.outline_target.is_some()) && !pass_blend && (pick == 0 || pick == 3) {
                         batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, camera_before, &rows, &planes, &kept, (lod_on, view_proj, size), &mut |item, i, m, pi| {
                             (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
                         })
@@ -4005,7 +4281,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         let scene = item.scene;
                         for (i, node) in scene.nodes.iter().enumerate() {
                             let (Some(m), Some(vaos)) = (node.mesh, node.mesh.and_then(|m| gl.meshes.get(m))) else { continue };
-                            if item.hidden.get(i).copied().unwrap_or(false) {
+                            if (outline_pass && !style.outlines(item.key, i)) || item.hidden.get(i).copied().unwrap_or(false) {
                                 continue;
                             }
                             let skin = node.skin.and_then(|s| scene.skins.get(s));
@@ -4150,7 +4426,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     (t.is_some() as i32) << unit
                                 };
                                 let on = if pick == 0 {
-                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0)) | (maps.unlit as i32) << 4
+                                    map(0, maps.normal.map(|n| n.0)) | map(1, maps.metal_rough) | map(2, maps.emissive_map) | map(3, maps.occlusion.map(|o| o.0)) | (maps.unlit as i32) << 4 | ((!p.map_uvs[0].is_empty() as i32) << 5)
                                 } else {
                                     0
                                 };
@@ -4178,6 +4454,16 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 }
                                 let tex0 = texture.copied().unwrap_or(0);
                                 if seen.tex0 != Some(tex0) { seen.tex0 = Some(tex0); glBindTexture(TEXTURE_2D, tex0); }
+                                if let Some(weights) = item.morphs.get(&i) {
+                                    let tex = &gl.morphs[&(m, pi)];
+                                    glActiveTexture(TEXTURE0 + MORPH_UNIT);
+                                    unbind_sampler(MORPH_UNIT);
+                                    glBindTexture(TEXTURE_2D,*tex);
+                                    glActiveTexture(TEXTURE0);
+                                    glUniform1i(u.morph_count,weights.len() as i32);
+                                    glUniform1fv(u.morph_weights,weights.len() as i32,weights.as_ptr());
+
+                                }
                                 let new_vao = seen.vao != Some(*vao);
                                 if new_vao { seen.vao = Some(*vao); glBindVertexArray(*vao); }
                                 let level = match lead {
@@ -4230,6 +4516,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     }
                                     _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, offset),
                                 }
+                                if item.morphs.contains_key(&i) { glUniform1i(u.morph_count, 0); }
                             }
                         }
                     }
@@ -4413,12 +4700,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                 }
                 glBindVertexArray(0);
-                for k in (0..=units + 1).filter(|_| slotted_draw) {
+                for k in (0..=units + reads_material as u32).filter(|_| slotted_draw) {
                     glActiveTexture(TEXTURE0 + 1 + k);
                     glBindTexture(TEXTURE_2D, 0);
                     bind_sampler(1 + k, 0);
                 }
-                for unit in (MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32).chain([JOINT_UNIT]) {
+                for unit in [TRANSMIT_UNIT].into_iter().chain(MAP_UNIT..MAP_UNIT + 4).chain(SHADOW_UNIT..SHADOW_UNIT + MAX_CASTERS as u32).chain([JOINT_UNIT,MORPH_UNIT]) {
                     glActiveTexture(TEXTURE0 + unit);
                     glBindTexture(TEXTURE_2D, 0);
                 }
@@ -4456,7 +4743,10 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 if let Some(p) = target.post.as_ref() {
                     let ao = style.ambient_occlusion.map(|(a, radius)| (a, radius, view_proj.inverse()));
-                    post_passes(context, p, style.bloom, style.motion_blur, ao, style.light_shafts, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
+                    let dof = style.depth_of_field.map(|d| (d, view_proj.inverse()));
+                    let custom = style.post_chain.map(|chain| chain.0.passes.last().unwrap().source.as_str())
+                        .or(style.post_shader).and_then(|text| post_custom(context, text, false)).map(|c| (c, &style.shaders, view_proj.inverse()));
+                    post_passes(context, p, style.bloom, style.motion_blur, ao, style.light_shafts, dof, custom, style.post_chain, style.tone, output, msaa.is_none() && style.samples.0 > 0 && !super::debug_flag("noaa"));
                 }
                 timer_done();
                 glBindFramebuffer(FRAMEBUFFER, 0);
@@ -4546,6 +4836,7 @@ mod shader_text_tests {
             ("post_near_fs", include_str!(concat!(env!("OUT_DIR"), "/post_near_fs.glsl"))),
             ("post_blur_fs", include_str!(concat!(env!("OUT_DIR"), "/post_blur_fs.glsl"))),
             ("post_shafts_fs", include_str!(concat!(env!("OUT_DIR"), "/post_shafts_fs.glsl"))),
+            ("post_dof_fs", include_str!(concat!(env!("OUT_DIR"), "/post_dof_fs.glsl"))),
             ("env_background_vs", include_str!(concat!(env!("OUT_DIR"), "/env_background_vs.glsl"))),
             ("env_background_fs", include_str!(concat!(env!("OUT_DIR"), "/env_background_fs.glsl"))),
         ] {
@@ -4662,7 +4953,7 @@ mod shadow_tests {
             let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
             let poses = vec![pose; scene.nodes.len()];
             let hidden = vec![false; scene.nodes.len()];
-            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, skinned: Default::default() };
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, morphs: Default::default(), skinned: Default::default() };
             let to_clip = vp * if shadow { field * pose } else { pose };
             let drawn = scene.meshes[mesh][0].positions.iter().any(|p| {
                 let c = to_clip * Vec3::from(*p).extend(1.0);
@@ -4717,7 +5008,7 @@ mod shadow_tests {
             let view = Mat4::look_at_rh(place(&mut r, 12.0) + Vec3::new(0.0, 0.0, 15.0), Vec3::ZERO, Vec3::Y);
             let vp = if shadow { Mat4::orthographic_rh_gl(-4.0, 4.0, -4.0, 4.0, 1.0, 40.0) * view } else { Mat4::perspective_rh_gl(0.8, 1.5, 0.5, 60.0) * view };
             let hidden = vec![false; scene.nodes.len()];
-            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, skinned: Default::default() };
+            let item = Item { scene: &scene, pose: &poses, before: None, hidden: &hidden, materials: &[], field, mouse: [0.0; 4], key: 0, casts: true, morphs: Default::default(), skinned: Default::default() };
             let skin = &scene.skins[0];
             let moves: Vec<Mat4> = skin.joints.iter().zip(&skin.inverse_bind).map(|(j, ibm)| poses[*j] * *ibm).collect();
             let p = &scene.meshes[mesh][0];
@@ -4797,16 +5088,19 @@ mod vk_tests {
     fn slot_children_stay_under_the_environment_units() {
         for images in 0..10 {
             for material in [false, true] {
-                let units = super::gl::child_images(images, material);
+                let glass = super::gl::child_images(images, material, true);
+                assert!(1 + glass + (material as u32) < super::gl::TRANSMIT_UNIT);
+                assert_eq!(glass as usize, images.min(if material { 4 } else { 5 }));
+                let units = super::gl::child_images(images, material, false);
                 assert!(units as usize <= images);
                 // Images on 1..=units, the empty unit after them, then iMaterialImage.
                 let top = 1 + units + material as u32;
                 assert!(top < super::gl::ENV_ROUGH_UNIT, "{images} images, material {material}: unit {top}");
             }
         }
-        assert_eq!(super::gl::child_images(6, false), 6, "6 images without iMaterialImage keep their units");
-        assert_eq!(super::gl::child_images(6, true), 5);
-        assert_eq!(super::gl::child_images(5, true), 5);
+        assert_eq!(super::gl::child_images(6, false, false), 6, "6 images without iMaterialImage keep their units");
+        assert_eq!(super::gl::child_images(6, true, false), 5);
+        assert_eq!(super::gl::child_images(5, true, false), 5);
     }
 
     #[test]
@@ -4869,6 +5163,19 @@ mod vk_tests {
             let t = translate(super::gl::POST_VS, fs).expect("a motion blur pass");
             assert!(!t.textures.is_empty());
         }
+        // The app's post shader: its SkSL in the last pass, with the depth helpers and its own uniform.
+        let (fs, decls) = super::gl::post_last_text("uniform float uBand;\nhalf4 post(float2 uv, half4 color) { float d = dui_depth(uv); float3 w = dui_world(uv); return d > 1e29 ? color : mix(color, dui_scene(uv + float2(0.001, 0.0)), 0.5) * (fract(d / uBand + w.y * 0.0) < 0.5 ? 1.0 : 0.6); }\n");
+        assert!(decls.iter().any(|d| d.name == "uBand"));
+        let t = translate(super::gl::POST_VS, &fs).expect("a post shader");
+        let (stage, _) = super::gl::post_last_text("half4 post(float2 uv, half4 color) { return color + dui_input(uv) * 0.2 + dui_previous(uv) * 0.1; }\n");
+        let stage = stage.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
+        translate(super::gl::POST_VS, &stage).expect("intermediate pass translation");
+        assert!(t.blocks[FS_BLOCK].get("uBand").is_some());
+        // Depth of field: the gather reads the scene and the depth, its circle from a 4 x 4 inverse.
+        let t = translate(super::gl::POST_VS, super::gl::POST_DOF_FS).expect("the depth of field pass");
+        assert_eq!(t.textures.len(), 2);
+        assert!(t.blocks[FS_BLOCK].get("u_dof").is_some() && t.blocks[FS_BLOCK].get("u_dof_inverse").is_some());
+        translate_msl(super::gl::POST_VS, super::gl::POST_DOF_FS).expect("the depth of field pass on Metal");
         // Ambient occlusion: the shade (a 4 x 4 matrix among its uniforms) and the blur, on both.
         for fs in [super::gl::POST_AO_FS, super::gl::POST_AO_BLUR_FS] {
             let t = translate(super::gl::POST_VS, fs).expect("an ambient occlusion pass");
@@ -4906,4 +5213,13 @@ struct Seen {
     velocity: Option<i32>,
     mouse: Option<[f32; 4]>,
     field: Option<Mat4>,
+}
+
+// TEMP bench (never commit)
+#[cfg(target_os = "emscripten")]
+pub fn bench_query(key: &str) -> Option<String> {
+    unsafe extern "C" { fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char; }
+    let js = std::ffi::CString::new(format!("new URLSearchParams(location.search).get('{key}')||''")).ok()?;
+    let v = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned();
+    (!v.is_empty()).then_some(v)
 }

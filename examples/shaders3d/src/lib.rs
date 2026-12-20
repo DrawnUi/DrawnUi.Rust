@@ -262,6 +262,13 @@ pub(crate) fn setting(key: &str) -> Option<String> {
         let n = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
         return (n > 0).then(|| String::from_utf8_lossy(&value[..n as usize]).into_owned());
     }
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" { fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char; }
+        let js = std::ffi::CString::new(format!("new URLSearchParams(location.search).get('{key}')||''")).ok()?;
+        let v = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned();
+        return (!v.is_empty()).then_some(v);
+    }
     #[allow(unreachable_code)]
     std::env::var(key).ok()
 }

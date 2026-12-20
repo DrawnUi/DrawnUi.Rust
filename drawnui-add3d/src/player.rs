@@ -64,6 +64,14 @@ impl Player {
         self.start(animation, false);
     }
 
+    /// Sample one non-looped clip without cross-fade or advancing time.
+    pub(super) fn pose_at(&mut self, animation: usize, seconds: f32) {
+        self.main = Some(Track { animation, time: seconds.max(0.), looped: false });
+        self.fading = None;
+        self.back_to = None;
+        self.playing = false;
+    }
+
     /// Loops another animation together with the main one.
     pub(super) fn add_layer(&mut self, animation: usize) {
         if !self.layers.iter().any(|l| l.animation == animation) {
@@ -123,6 +131,58 @@ impl Player {
             None => self.playing = !self.layers.is_empty(),
         }
         Some(ended)
+    }
+
+    pub(super) fn morphs(&self, scene: &Scene) -> crate::morph::Weights {
+        let mut state = crate::morph::Weights::new();
+        if scene.morphs.rest.is_empty() {
+            return state;
+        }
+        let offsets = |track| scene.morphs.offsets(&scene.animations, track);
+        if let Some(main) = self.main {
+            state = offsets(main);
+            if let Some((from, elapsed)) = self.fading {
+                let f = (elapsed / self.fade).clamp(0., 1.);
+                for ws in state.values_mut() {
+                    for w in ws {
+                        *w *= f;
+                    }
+                }
+                for (node, old) in offsets(from) {
+                    let v = state.entry(node).or_insert_with(|| vec![0.; old.len()]);
+                    for (w, o) in v.iter_mut().zip(old) {
+                        *w += o * (1. - f);
+                    }
+                }
+            }
+        }
+        for layer in &self.layers {
+            let mix = self
+                .mixes
+                .iter()
+                .find(|(id, _)| *id == layer.animation)
+                .map(|(_, mix)| mix);
+            let f = mix.map_or(1., |m| m.weight.clamp(0., 1.));
+            let first = mix
+                .filter(|m| m.additive)
+                .map(|_| offsets(Track { time: 0., ..*layer }));
+            for (node, ws) in offsets(*layer) {
+                if mix
+                    .and_then(|m| m.mask.as_ref())
+                    .is_some_and(|mask| !mask.get(node).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                let v = state.entry(node).or_insert_with(|| vec![0.; ws.len()]);
+                for (i, w) in v.iter_mut().enumerate() {
+                    *w += f * (ws[i] - first.as_ref().map_or(*w, |a| a[&node][i]));
+                }
+            }
+        }
+        // Only drop zero deltas after cross-fades and layers. An additive layer
+        // can subtract its first key even when current sample equals rest.
+        state.retain(|_, weights| weights.iter().any(|&w| w != 0.));
+        state
     }
 
     /// The local transform of every node: the file's, then the animations' (blended while fading).

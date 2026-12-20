@@ -3,7 +3,7 @@
 //! compiles it while the app runs (slots are app SkSL: there is no fixed set to compile ahead):
 //! - `#ifdef` resolved, object macros expanded (SkSL's type names), precision qualifiers dropped;
 //! - loose uniforms into one std140 block per stage (`bool` as `int`), the joints into their own;
-//! - `sampler2D` / `sampler2DShadow` split into a texture and a sampler (naga reads no combined
+//! - `sampler2D` / `sampler2DShadow` and cube samplers split into texture and sampler (naga reads no combined
 //!   samplers, nor a sampler as a function argument: `dui_eval` takes both parts);
 //! - varyings located by name, the color output at location 0;
 //! - GL's depth (-1..1) moved into Vulkan's (0..1) at the end of the vertex shader; clip space
@@ -308,6 +308,17 @@ fn preprocess(src: &str) -> String {
                 }
             }
         }
+        // Stage interfaces and block members must each have their own declaration.
+        if t.ends_with(';') && t.contains(',') && !t.contains(['(', '{', '=']) {
+            let mut parts = t.split_whitespace().filter(|word| !matches!(*word, "highp" | "mediump" | "lowp"));
+            if let (Some(q @ ("in" | "out" | "uniform")), Some(ty)) = (parts.next(), parts.next()) {
+                let names = parts.collect::<String>();
+                for name in names.trim_end_matches(';').split(',') {
+                    out.push_str(&format!("{q} {ty} {name};\n"));
+                }
+                continue;
+            }
+        }
         // GL ES names the vertex's index gl_VertexID, Vulkan GLSL gl_VertexIndex.
         out.push_str(&line.replace("gl_VertexID", "gl_VertexIndex"));
         out.push('\n');
@@ -330,7 +341,7 @@ fn declaration<'a>(t: &'a str, qualifier: &str) -> Option<(&'a str, &'a str)> {
 fn samplers(src: &str) -> Vec<(String, bool)> {
     src.lines()
         .filter_map(|l| declaration(l.trim(), "uniform "))
-        .filter(|(ty, _)| matches!(*ty, "sampler2D" | "sampler2DShadow"))
+        .filter(|(ty, _)| matches!(*ty, "sampler2D" | "sampler2DShadow" | "samplerCube"))
         .map(|(ty, name)| (name.to_string(), ty == "sampler2DShadow"))
         .collect()
 }
@@ -410,10 +421,11 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
         if let Some((ty, name)) = declaration(&t, "uniform ") {
             let decl = t.trim_start_matches("uniform ").split_whitespace().collect::<Vec<_>>().join(" ");
             match ty {
-                "sampler2D" | "sampler2DShadow" => {
+                "sampler2D" | "sampler2DShadow" | "samplerCube" => {
                     let b = textures.iter().find(|x| x.name == name).map_or(0, |x| x.binding);
-                    let sampler = if ty == "sampler2D" { "sampler" } else { "samplerShadow" };
-                    body.push_str(&format!("layout(set = 1, binding = {b}) uniform texture2D {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
+                    let sampler = if ty == "sampler2DShadow" { "samplerShadow" } else { "sampler" };
+                    let image = if ty == "samplerCube" { "textureCube" } else { "texture2D" };
+                    body.push_str(&format!("layout(set = 1, binding = {b}) uniform {image} {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
                     renamed(&mut macros, name, format!("{ty}({name}_t, {name}_s)"));
                 }
                 "bool" => {
@@ -467,7 +479,7 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
             body.push_str(&format!("layout(location = 0) {t}\n"));
             continue;
         }
-        if vertex && t == "void main() {" {
+        if vertex && matches!(t, "void main() {" | "void main(){") {
             body.push_str("void dui_vk_main() {\n");
             wrapped = true;
             continue;
@@ -717,6 +729,19 @@ impl Reader<'_> {
 #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cube_and_compact_stage_declarations() {
+        let vs = "out vec3 uv, n;\nvoid main(){\nuv=vec3(1.);n=vec3(0.);gl_Position=vec4(1.);\n}";
+        let fs = "in vec3 n,uv;\nuniform samplerCube sky;\nout vec4 color;\nvoid main(){\ncolor=textureLod(sky,uv+n,0.);\n}";
+        let (v, _, _) = texts(vs, fs, false);
+        assert!(v.contains("dui_vk_main();"));
+        let vk = translate(vs, fs).unwrap();
+        assert_eq!(vk.textures[0].name, "sky");
+        assert!(!vk.textures[0].shadow);
+        #[cfg(not(target_os = "android"))]
+        assert!(translate_msl(vs, fs).unwrap().fs.contains("texturecube"));
+    }
 
     #[test]
     fn defines_with_a_value_count_as_defined() {

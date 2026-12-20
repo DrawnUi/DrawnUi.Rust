@@ -29,6 +29,12 @@ uniform highp mat4 u_before;
 out vec3 v_nrm;
 out vec3 v_pos;
 out vec2 v_uv;
+#ifdef DUI_MAP_UV
+layout(location=8) in vec4 a_uv_nm;
+layout(location=9) in vec4 a_uv_ea;
+out vec4 v_uv_nm;
+out vec4 v_uv_ea;
+#endif
 out vec4 v_tan;
 // glTF COLOR_0, multiplied into the base color; white without one.
 out vec4 v_color;
@@ -63,13 +69,36 @@ mat4 dui_row(int i) {
                 texelFetch(u_joint_rows, at + ivec2(2, 0), 0), texelFetch(u_joint_rows, at + ivec2(3, 0), 0));
 }
 #endif
+#ifdef DUI_MORPH
+// Vertex-major RGB deltas: position, normal and tangent for each target.
+uniform highp sampler2D u_morph_data;
+uniform highp int u_morph_count;
+uniform highp float u_morph_weights[8];
+vec3 dui_delta(int i) {
+    return texelFetch(u_morph_data, ivec2(i % 2048, i / 2048), 0).xyz;
+}
+#endif
 //DUI_SLOTS
 void main() {
     vec3 dui_p = a_pos;
+    vec3 dui_n = a_nrm;
+    vec3 dui_t = a_tangent.xyz;
+    vec3 dui_o = a_outline_nrm;
+#ifdef DUI_MORPH
+    for (int j = 0; j < u_morph_count; ++j) {
+        int idx = 3 * (gl_VertexID * u_morph_count + j);
+        float weight = u_morph_weights[j];
+        dui_p += weight * dui_delta(idx);
+        vec3 normalDelta = weight * dui_delta(idx + 1);
+        dui_n += normalDelta;
+        dui_o += normalDelta;
+        dui_t += weight * dui_delta(idx + 2);
+    }
+#endif
 #ifdef DUI_INPUTS
     // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
-    iPosition = a_pos;
-    iNormal = a_nrm;
+    iPosition = dui_p;
+    iNormal = dui_n;
     iViewDirection = vec3(0.0);
 #endif
 #ifdef DUI_MOVEMENT
@@ -98,9 +127,20 @@ void main() {
     }
 #endif
     mat4 m = model * skin;
-    v_nrm = mat3(m) * a_nrm;
-    v_tan = vec4(mat3(m) * a_tangent.xyz, a_tangent.w);
+    mat3 normalFrame = mat3(m);
+#ifdef DUI_INSTANCING
+    // Explicit affine batches mark unused draw model (M44 zero, M11 one).
+    if (u_instanced && u_model[3].w == 0.0 && u_model[0].x == 1.0) {
+        normalFrame = mat3(cross(m[1].xyz, m[2].xyz), cross(m[2].xyz, m[0].xyz), cross(m[0].xyz, m[1].xyz));
+    }
+#endif
+    v_nrm = normalFrame * dui_n;
+    v_tan = vec4(mat3(m) * dui_t, a_tangent.w);
     v_uv = a_uv;
+#ifdef DUI_MAP_UV
+    v_uv_nm = a_uv_nm;
+    v_uv_ea = a_uv_ea;
+#endif
 #ifdef DUI_INSTANCING
     v_color = vec4(1.0);
 #else
@@ -121,7 +161,7 @@ void main() {
     if (u_outline > 0.0) {
         // The outline pass: the back faces pushed out along their smoothed normals (one per
         // position, so hard edges do not split), a fixed number of pixels on screen.
-        vec4 n = u_view_proj * vec4(mat3(m) * a_outline_nrm, 0.0);
+        vec4 n = u_view_proj * vec4(normalFrame * dui_o, 0.0);
         vec2 dir = normalize(n.xy + vec2(1e-6));
         gl_Position.xy += dir * u_outline * 2.0 / u_viewport * gl_Position.w;
         // A little behind: where it meets a surface at the same depth, the surface wins.

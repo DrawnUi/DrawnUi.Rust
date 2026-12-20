@@ -41,13 +41,22 @@ mod particles;
 mod pick;
 mod player;
 mod render;
+mod meshopt;
+mod codecs;
+mod morph;
+mod post;
+pub use post::{PostChain3D, PostPass3D};
+mod basis;
+mod asset;
+mod finishes;
+pub use asset::GltfAsset3D;
 mod scene;
 use drawnui::lights;
 mod shaders;
 mod shapes;
 mod warmup;
 
-pub use env::{Environment, EnvironmentImage};
+pub use env::{Environment, EnvironmentImage, StudioPanel};
 pub use layer::{Scene3DBuild, Scene3DSet, SceneHit, SkiaScene3D};
 pub use particles::{ParticleKind, Particles3D};
 pub use scene::Texture3D;
@@ -57,8 +66,9 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
+    pub use crate::{PostChain3D, PostPass3D};
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, prepare_shaders, ParticleKind};
+    pub use crate::{GltfAsset3D, Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, DepthOfField, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, StudioPanel, prepare_shaders, ParticleKind};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).
@@ -174,6 +184,30 @@ pub struct LightShafts {
 impl Default for LightShafts {
     fn default() -> Self {
         Self { strength: 0.6, length: 0.8, sun_size: 0.06 }
+    }
+}
+
+/// Depth of field (three.js `BokehPass`): surfaces nearer or farther than the focus blur as a
+/// camera lens blurs them, so the eye goes to what is sharp. Rack focus = change `focus_distance`
+/// over time (`set_depth_of_field` each frame). Drawn from the scene's depth at half size, after the
+/// scene. Off unless set; OpenGL and WebGL2 (Vulkan and Metal draw the scene sharp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthOfField {
+    /// How far from the camera the sharp plane is, in the scene's units (5 by default).
+    pub focus_distance: f32,
+    /// The depth around the focus that stays fully sharp, its whole width, in the scene's units (0 by
+    /// default).
+    pub focus_range: f32,
+    /// The lens: the blur's width, as a part of the control's height, of a point infinitely far
+    /// (0.02 by default; a thin lens: aperture x distance from the focus / distance).
+    pub aperture: f32,
+    /// The widest blur, as a part of the control's height (0.025 by default).
+    pub max_blur: f32,
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self { focus_distance: 5.0, focus_range: 0.0, aperture: 0.02, max_blur: 0.025 }
     }
 }
 
@@ -637,6 +671,11 @@ pub struct SkiaModel3D {
     ambient_occlusion: Option<AmbientOcclusion>,
     /// Light shafts from the sun (`light_shafts`), `None` = none.
     light_shafts: Option<LightShafts>,
+    /// Depth of field (`depth_of_field`), `None` = none.
+    depth_of_field: Option<DepthOfField>,
+    /// The app's post shader (`post_shader`), `None` = none.
+    post_chain: Option<crate::PostChain3D>,
+    post_shader: Option<Rc<str>>,
     /// A mirror floor under the model (`mirror_floor`), `None` = none.
     mirror_floor: Option<MirrorFloor>,
     /// Light and reflections from an HDR panorama (`environment`).
@@ -708,6 +747,11 @@ impl SkiaModel3D {
         SkiaModel3D::with_scene(Ok(Rc::new(model.to_scene())))
     }
 
+    /// Share a decoded glTF asset without loading its files again.
+    pub fn from_asset(asset: &GltfAsset3D) -> Build<SkiaModel3D> {
+        SkiaModel3D::with_scene(Ok(asset.0.clone()))
+    }
+
     /// A scene from the bytes of a `.glb` (or a `.gltf` with its buffers embedded). It plays its
     /// first animation in a loop; drags turn it. Controls showing the same bytes share one copy.
     #[allow(clippy::new_ret_no_self)]
@@ -775,6 +819,9 @@ impl SkiaModel3D {
             motion_blur: None,
             ambient_occlusion: None,
             light_shafts: None,
+            depth_of_field: None,
+            post_chain: None,
+            post_shader: None,
             mirror_floor: None,
             environment: None,
             before: RefCell::new(None),
@@ -860,7 +907,7 @@ impl SkiaModel3D {
         let (lo, hi) = scene.bounds;
         // A hit closer than the point by more than a hair of the scene's size covers it.
         let epsilon = (hi - lo).length().max(1e-3) * 1e-3;
-        let occluded = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
+        let occluded = scene.ray_hit(&self.player.morphs(scene), &pose, &self.hidden(scene), &self.materials, from, dir).is_some_and(|h| h.t < (p - from).dot(dir) - epsilon);
         Some(PointOnScreen { x: fx * width / scale, y: fy * height / scale, occluded })
     }
 
@@ -1119,7 +1166,7 @@ impl SkiaModel3D {
     /// Drawn in a half-float frame with passes after it (bloom, motion blur, ambient occlusion,
     /// light shafts).
     fn hdr(&self) -> bool {
-        self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()
+        self.bloom.is_some() || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some())
     }
 
     fn camera(&self, scene: &Rc<Scene>, size: (f32, f32)) -> Mat4 {
@@ -1168,7 +1215,7 @@ impl SkiaModel3D {
         let scene = self.scene.as_ref()?;
         let pose = scene.world(&self.locals(scene));
         let (from, dir) = scene::ray(self.camera(scene, size), x / size.0, y / size.1);
-        let h = scene.ray_hit(&pose, &self.hidden(scene), &self.materials, from, dir)?;
+        let h = scene.ray_hit(&self.player.morphs(scene), &pose, &self.hidden(scene), &self.materials, from, dir)?;
         Some(ModelHit { node: scene.nodes[h.node].name.clone(), material: scene.material_of(h.node, h.primitive), point: (from + dir * h.t).to_array(), normal: h.normal.to_array(), uv: h.uv })
     }
 }
@@ -1356,7 +1403,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
+        let mut style = render::Style { look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline_target: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1366,7 +1413,7 @@ impl SkiaModel3D {
         let before = self.motion_blur.and_then(|_| self.before.borrow().clone());
         let moved = before.as_ref().is_some_and(|(vp, p)| *vp != view_proj || *p != pose);
         style.before = before.as_ref().map(|b| b.0);
-        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true, skinned: Default::default() };
+        let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true, morphs: self.player.morphs(scene), skinned: Default::default() };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
         let image = match &self.particles {
@@ -1375,7 +1422,7 @@ impl SkiaModel3D {
                 particles::build_sets(&mut built, p, |_| scene.bounds, |b| b.face(view_proj));
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
                 let mut items = vec![item];
-                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true, skinned: Default::default() }));
+                items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true, morphs: Default::default(), skinned: Default::default() }));
                 render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)
             }
             None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
@@ -1469,8 +1516,8 @@ impl Control for SkiaModel3D {
             return IdleGpu::Later;
         }
         // A frame that left objects out because their programs were still building is drawn
-        // again once they are. The draw after the invalidation can find them building still — on
-        // a phone a program takes longer than one frame — so the control stays in the idle loop
+        // again once they are. The draw after the invalidation can find them building still â€” on
+        // a phone a program takes longer than one frame â€” so the control stays in the idle loop
         // until a frame leaves nothing out. Without this a still model that was left out twice
         // was never asked for again, and stood empty until something else redrew it.
         if self.left_out.take() {
@@ -1759,6 +1806,21 @@ pub trait Model3DBuild: Sized {
     /// The sun's light streaming between objects (`None` by default): see `LightShafts`.
     fn light_shafts(self, shafts: LightShafts) -> Self;
 
+    /// A lens blur in front of and behind the focus (`None` by default): see `DepthOfField`.
+    fn depth_of_field(self, dof: DepthOfField) -> Self;
+
+    /// The app's own effect over the finished scene, with its depth: SkSL
+    /// `half4 post(float2 uv, half4 color)`, `uv` 0..1 over the control (y up), `color` the scene's
+    /// linear light (premultiplied) after motion blur, depth of field and ambient occlusion, before
+    /// the glow and tone mapping. Inside: `dui_scene(uv)` (the scene anywhere), `dui_depth(uv)` (the
+    /// distance from the camera along that pixel's ray, scene units; 1e30 where nothing is drawn),
+    /// `dui_world(uv)` (the surface's world position), `iTime`, `iResolution` and the text's own
+    /// uniforms (`shader_uniform`). OpenGL and WebGL2; a text that does not compile is logged and
+    /// the scene draws without it.
+    fn post_shader(self, sksl: &str) -> Self;
+    /// Replace custom post shader with ordered SkSL passes (GL/WebGL2).
+    fn post_chain(self, chain: crate::PostChain3D) -> Self;
+
     /// The model reflected in a glossy floor under it (`None` by default): see `MirrorFloor`.
     fn mirror_floor(self, mirror: MirrorFloor) -> Self;
 
@@ -2032,6 +2094,23 @@ impl Model3DBuild for Build<SkiaModel3D> {
         self
     }
 
+    fn depth_of_field(mut self, dof: DepthOfField) -> Self {
+        self.control_mut().depth_of_field = Some(dof);
+        self
+    }
+
+    fn post_chain(mut self, chain: crate::PostChain3D) -> Self {
+        self.control_mut().post_shader = None;
+        self.control_mut().post_chain = Some(chain);
+        self
+    }
+
+    fn post_shader(mut self, sksl: &str) -> Self {
+        self.control_mut().post_chain = None;
+        self.control_mut().post_shader = Some(sksl.into());
+        self
+    }
+
     fn mirror_floor(mut self, mirror: MirrorFloor) -> Self {
         self.control_mut().mirror_floor = Some(mirror);
         self
@@ -2194,6 +2273,15 @@ pub trait Model3DSet {
     /// Light shafts from now on (`None` = none): see `LightShafts`.
     fn set_light_shafts(&mut self, shafts: Option<LightShafts>);
 
+    /// Depth of field from now on (`None` = none): see `DepthOfField`. Rack focus: call it each frame
+    /// with the focus distance moving.
+    fn set_depth_of_field(&mut self, dof: Option<DepthOfField>);
+
+    /// The post shader from now on (`None` = none): see `post_shader`.
+    fn set_post_shader(&mut self, sksl: Option<&str>);
+    /// Replace custom post processing. None clears single shaders and chains.
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>);
+
     /// The mirror floor from now on (`None` = none): see `MirrorFloor`.
     fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>);
 
@@ -2216,6 +2304,8 @@ pub trait Model3DSet {
 
     /// Plays the animation once and stays on its last frame; nothing goes back.
     fn hold(&mut self, name: &str) -> bool;
+    /// Freeze main clip at seconds, clamped to clip range. Existing layers remain applied.
+    fn pose_at(&mut self, name: &str, seconds: f32) -> bool;
 
     /// Loops another animation together with the main one (another object of the scene: a coin
     /// spinning while the boss attacks). False when the scene has none such.
@@ -2432,6 +2522,25 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
         redraw(self, Dirty::DRAW);
     }
 
+    fn set_depth_of_field(&mut self, dof: Option<DepthOfField>) {
+        self.control_mut().depth_of_field = dof;
+        redraw(self, Dirty::DRAW);
+    }
+
+    fn set_post_chain(&mut self, chain: Option<crate::PostChain3D>) {
+        let control = self.control_mut();
+        if control.post_shader.take().is_some() || control.post_chain != chain {
+            self.control_mut().post_chain = chain;
+            redraw(self, Dirty::DRAW);
+        }
+    }
+
+    fn set_post_shader(&mut self, sksl: Option<&str>) {
+        self.control_mut().post_chain = None;
+        self.control_mut().post_shader = sksl.map(Into::into);
+        redraw(self, Dirty::DRAW);
+    }
+
     fn set_mirror_floor(&mut self, mirror: Option<MirrorFloor>) {
         self.control_mut().mirror_floor = mirror;
         redraw(self, Dirty::DRAW);
@@ -2476,6 +2585,10 @@ impl Model3DSet for Mut<'_, SkiaModel3D> {
 
     fn hold(&mut self, name: &str) -> bool {
         with_animation(self, name, Player::hold)
+    }
+
+    fn pose_at(&mut self, name: &str, seconds: f32) -> bool {
+        seconds.is_finite() && with_animation(self, name, |p,a| p.pose_at(a, seconds))
     }
 
     fn play_layer(&mut self, name: &str) -> bool {
