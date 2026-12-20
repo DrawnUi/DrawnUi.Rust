@@ -431,9 +431,16 @@ impl Images {
         }
     }
 
-    /// The holds of scrolls that are gone (removed mid-fling) are released.
+    /// The holds of scrolls that are gone (removed mid-fling) are released; failed and retrying
+    /// images that are gone are forgotten.
     pub(crate) fn release_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
         self.holds.retain(|s| alive(*s));
+        self.failed.retain(|c| alive(*c));
+        self.retries.retain(|_, r| {
+            r.controls.retain(|c| alive(*c));
+            // A retry whose request is out keeps its count until the answer.
+            !r.controls.is_empty() || r.due_ms.is_none()
+        });
     }
 
     /// Requests the host should drop: no control waits for them anymore. `Ui` sends them with the
@@ -579,11 +586,19 @@ impl Images {
     /// The control moved on from `source` (or went): its share of the source's retry ends; the
     /// timer goes with its last control.
     pub(crate) fn cancel_retry(&mut self, source: &str, control: ControlId) {
+        self.failed.retain(|c| *c != control);
         let Some(r) = self.retries.get_mut(source) else { return };
         r.controls.retain(|c| *c != control);
         if r.controls.is_empty() {
             self.retries.remove(source);
         }
+    }
+
+    /// Failed images remembered for the network-back reload, and controls waiting in retry timers
+    /// (tests: neither grows past the controls that exist).
+    #[doc(hidden)]
+    pub fn failed_and_retrying(&self) -> (usize, usize) {
+        (self.failed.len(), self.retries.values().map(|r| r.controls.len()).sum())
     }
 
     /// When the next retry timer is due.
@@ -798,7 +813,11 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     }
     let images = &mut tree.images;
     images.events.append(&mut events);
-    images.failed.append(&mut failed);
+    for control in failed {
+        if !images.failed.contains(&control) {
+            images.failed.push(control);
+        }
+    }
     match &decoded {
         Some(_) => {
             images.retries.remove(&source);
@@ -807,7 +826,11 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             let now = images.now_ms;
             let r = images.retries.entry(source.clone()).or_default();
             let done = r.done;
-            r.controls.extend(retry.into_iter().filter(|(_, n)| *n < 0 || done < *n as u32).map(|(c, _)| c));
+            for (control, n) in retry {
+                if (n < 0 || done < n as u32) && !r.controls.contains(&control) {
+                    r.controls.push(control);
+                }
+            }
             if r.controls.is_empty() {
                 images.retries.remove(&source);
             } else if r.due_ms.is_none() {

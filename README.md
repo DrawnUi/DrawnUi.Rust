@@ -114,7 +114,7 @@ DrawnUI is MIT licensed in every language and on every platform: desktop, mobile
   loads JSON and opens links, the same API as DrawnUI for .NET and React.
 - **Accessibility:** UI Automation on Windows, VoiceOver on macOS and iOS, TalkBack on Android, Orca on Linux,
   an ARIA layer in the browser.
-- **Fast:** every DrawnUI cache type, images decoded off the frame thread, bitmaps made on background threads, a
+- **Fast:** every DrawnUI cache type, images decoded off the frame thread and loaded again after a failure, bitmaps made on background threads, a
   lost GPU context that comes back on its own.
 - **Tested:** about 900 headless tests, many of them ports of DrawnUI for .NET's tests with the same numbers.
 
@@ -124,7 +124,7 @@ Please star ⭐ if you like it!
 
 | Crate | What it is | Version |
 |---|---|---|
-| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.12 |
+| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.13 |
 | [`drawnui-add3d`](https://crates.io/crates/drawnui-add3d) | 3D add-on: real 3D models in DrawnUI screens (glTF scenes with skeleton animations, many objects on one game field, shapes made in code); demo at [add3d.drawnui.net](https://add3d.drawnui.net) | 1.0.1 |
 | [`drawnui-maps`](https://crates.io/crates/drawnui-maps) | maps add-on: OpenStreetMap maps with pins, routes and areas, pan, pinch, fling and fly-to, on desktop, phones and browser | 0.1.0 |
 | [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.3 |

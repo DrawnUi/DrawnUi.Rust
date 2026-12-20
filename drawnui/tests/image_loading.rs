@@ -654,3 +654,33 @@ fn a_recycled_list_swapped_fast_never_shows_a_wrong_picture() {
         assert!(host.ui.tree.images.take_requests().is_empty());
     }
 }
+
+#[test]
+fn recycled_failing_cells_leave_no_growing_lists() {
+    let sources: Vec<String> = (0..8).map(|i| format!("down{i}.png")).collect();
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let mut host = gallery(&refs, |image| image.retry_loading(-1));
+    for round in 1..=200usize {
+        deliver(&mut host, |_| None);
+        for i in 0..8 {
+            set_source(&mut host, i, &format!("down{}.png", round * 10 + i));
+        }
+        host.frame_after(300.0);
+    }
+    deliver(&mut host, |_| None);
+    host.frame();
+    let (failed, retrying) = host.ui.tree.images.failed_and_retrying();
+    assert!(failed <= 8 && retrying <= 8, "failed {failed}, retrying {retrying}");
+}
+
+#[test]
+fn a_control_that_fails_again_is_listed_once() {
+    let mut host = gallery(&["down.png"], |image| image.retry_loading(-1));
+    for _ in 0..10 {
+        deliver(&mut host, |_| None);
+        host.frame_after(16000.0);
+    }
+    // Right after the last failure: once in each list.
+    assert_eq!(deliver(&mut host, |_| None), ["down.png"]);
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (1, 1));
+}

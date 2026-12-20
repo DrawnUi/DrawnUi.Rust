@@ -180,7 +180,8 @@ frame; the old app, its wasm memory and its listeners go with the old frame.
 to show panics and engine warnings. Canvas CSS: `width: 100vw; height: 100vh; height: 100dvh`
 (dvh: the height Safari's toolbars leave free; with 100vh alone the bottom of the canvas sits under
 them on an iPhone), `display: block`,
-`touch-action: none`. Load large fallback fonts (emoji) through the font fallback so they never
+`touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+-webkit-tap-highlight-color: transparent` (without the last four a long press in iPhone Safari selects the canvas). Load large fallback fonts (emoji) through the font fallback so they never
 delay the first frame (see Emoji and symbols).
 
 **Saving a file the app made (export) on the web.** Desktop and Android browsers download a
@@ -803,6 +804,17 @@ a ticker, an animation of the app), call `cx.scroll_by(scroll, dx, dy)`: points 
 content is, positive toward the end (down, right), kept inside the content. Calls frame after frame
 count as scrolling, as a fling does: `SkiaScroll::is_scrolling()` stays true and hover waits until a
 frame passes without a call.
+
+## Images that fail to load
+
+- `SkiaImage::retry_loading(n)` (default 1): after a failed load the image tries again, waiting 1 s, 4 s,
+  15 s, then 15 s between tries. 0 = no retry, -1 = until the source changes. Every control showing the
+  same source shares one timer and one request. A new source (a recycled cell) ends the old one's
+  retries at once, so a late picture never lands on new data.
+- In the browser, failed images also load again when the page is back online (the `online` event),
+  whatever `retry_loading` says.
+- `has_error()` is true while the image shows nothing because of a failure; `on_error` runs once per
+  failed load.
 
 ## Images: one full copy per source
 
