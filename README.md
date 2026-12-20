@@ -110,6 +110,8 @@ DrawnUI is MIT licensed in every language and on every platform: desktop, mobile
   fragment programs.
 - **Gestures:** tap, pan, fling, long press, hover, context menu, mouse wheel and touchpad.
 - **Keyboard:** Tab, arrows, Enter and Escape move through every control, list, menu and dialog.
+- **Talks to its page:** `Fiddle` reads the URL query, sends events to the embedding page, takes messages from it,
+  loads JSON and opens links, the same API as DrawnUI for .NET and React.
 - **Accessibility:** UI Automation on Windows, VoiceOver on macOS and iOS, TalkBack on Android, Orca on Linux,
   an ARIA layer in the browser.
 - **Fast:** every DrawnUI cache type, images decoded off the frame thread, bitmaps made on background threads, a
@@ -225,6 +227,26 @@ Per platform:
 - **Hot reload in the browser** (feature `hot-reload`): the app is built as an emscripten side module
   and swapped into the running engine with its state. Link that module with `-Bsymbolic`, so it runs
   its own code and not the previous module's; see [`hotreload.md`](hotreload.md).
+
+## Talking to the page (Fiddle API)
+
+The same `Fiddle` API as DrawnUI for .NET and React, so one embedding page works with every engine.
+
+```rust
+let q = Fiddle::query();                         // ?city=Paris&zoom=6
+let zoom = q.double("zoom", 5.0);                // text, int, double, bool, csv, list, has, keys
+Fiddle::emit("pin", drawnui::serde_json::json!({ "lat": 48.85 }))?;   // { fiddle: "pin", app, data } to the page
+Fiddle::on_message(|app: &mut App, cx, name, data| { /* page: postMessage({ fiddle: name, data }) */ });
+Fiddle::load("https://example.com/data.json", |app: &mut App, cx, json| {}, |app: &mut App, cx, error| {})?;
+Fiddle::open("https://example.com/checkout")?;   // embedded: { fiddle: "open", url } to the page
+Fiddle::hold_ready(); /* ... */ Fiddle::ready();  // "ready" waits for your first complete frame
+```
+
+In the browser the query is the page's, events and links go to the embedding page by `postMessage` and a
+`fiddle` DOM event, and loads are fetched by the page. On desktop and phones the query comes from a launch
+argument (`"?city=Paris"` or `--query=city=Paris`, else `DRAWNUI_QUERY`), events go to `Fiddle::on_emit`, links
+open in the browser and loads are fetched directly (feature `http`). Limits: event and message data up to 4 KB,
+names 1-64 characters, https loads up to 256 KB, 32 at a time.
 
 ## AI skills
 

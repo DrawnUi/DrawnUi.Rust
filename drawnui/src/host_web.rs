@@ -452,6 +452,10 @@ fn url(hash: Option<String>) -> String {
 ///                    control it is in is left out, a group named by its title has no name.
 ///   `f N`            the engine moved the keyboard to node N (an arrow in a group): focus it
 ///   `F 1` / `F 0`     the page goes fullscreen / leaves it (`Cx::set_fullscreen`)
+///   `E NAME\tJSON`   `Fiddle::emit`: the event to the embedding page
+///   `O URL`          `Fiddle::open`: to the embedding page, else the page goes there
+///   `L ID URL`       `Fiddle::load`: fetch URL, answer with `dui_fiddle_loaded`
+///   `R`              `Fiddle::ready`: the held "ready" may go out after the next frame
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
     let s = state(s);
@@ -485,6 +489,8 @@ pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
         })
     } else if std::mem::take(&mut host.paste) {
         Some("v".to_owned())
+    } else if let Some(message) = crate::fiddle::take_output() {
+        Some(message)
     } else if let Some(nodes) = host.accessibility.take() {
         use std::fmt::Write;
         let clean = |t: &str| t.replace(['\t', '\n', '\r', '\u{1e}', '\u{1f}'], " ");
@@ -680,4 +686,37 @@ pub extern "C" fn dui_asset(s: *mut WebState, id: u32, ptr: *mut u8, len: usize)
     // A null pointer reports a failed load.
     let bytes = if ptr.is_null() { Vec::new() } else { unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec() };
     state(s).app.asset(id, bytes);
+}
+
+fn utf8<'a>(ptr: *const u8, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap_or("")
+}
+
+/// The page's Fiddle mode (empty: `wasm`) and query string (`location.search`), before `dui_create`.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_fiddle_start(mode: *const u8, mode_len: usize, search: *const u8, search_len: usize) {
+    crate::fiddle::start(utf8(mode, mode_len), utf8(search, search_len));
+}
+
+/// The answer to `L ID URL`: `ok` 1 with the JSON text, 0 with the error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_fiddle_loaded(id: u32, ok: i32, text: *const u8, len: usize) {
+    let text = utf8(text, len).to_owned();
+    crate::fiddle::loaded(id, if ok != 0 { Ok(text) } else { Err(text) });
+}
+
+/// A message from the embedding page (`{ fiddle: name, data }`); 0 when refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_fiddle_message(name: *const u8, name_len: usize, json: *const u8, json_len: usize) -> i32 {
+    let data = serde_json::from_str::<serde_json::Value>(utf8(json, json_len)).unwrap_or(serde_json::Value::Null);
+    crate::Fiddle::post_message(utf8(name, name_len), data).is_ok() as i32
+}
+
+/// 1 while the app holds its "ready" message (`Fiddle::hold_ready`).
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_fiddle_holding() -> i32 {
+    crate::Fiddle::is_holding_ready() as i32
 }

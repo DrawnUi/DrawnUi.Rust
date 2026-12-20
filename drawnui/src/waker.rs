@@ -42,6 +42,16 @@ impl Waker {
         }
     }
 
+    /// Asks for a frame without marking anything (work queued elsewhere waits for it). From any
+    /// thread.
+    pub(crate) fn request_frame(&self) {
+        if !self.0.pending.swap(true, Ordering::Relaxed)
+            && let Some(request) = self.0.frame_requested.get()
+        {
+            request();
+        }
+    }
+
     /// Feature `designer`: asks for one frame even while the window is minimized or covered (the
     /// host shows none then): the host draws it off screen at the window's last size, and
     /// `Ui::on_after_frame` runs, so a tool gets its answer. From any thread; nothing is shown.

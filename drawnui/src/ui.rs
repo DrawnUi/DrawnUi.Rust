@@ -1064,6 +1064,10 @@ impl<S: 'static> Ui<S> {
 
     /// The marks other threads made through the waker since the last frame.
     fn apply_woken(&mut self) {
+        let waker = self.tree.waker.clone();
+        if crate::fiddle::run(&mut self.state, &mut Cx { tree: &mut self.tree }, &waker) {
+            self.state_dirty = true;
+        }
         let mut woken = std::mem::take(&mut self.tree.woken);
         self.tree.waker.take(&mut woken);
         for (id, dirty) in woken.drain(..) {

@@ -1,5 +1,7 @@
 //! An OpenStreetMap map with pins (drawnui-maps): drag to pan, pinch, the wheel or a double tap to
-//! zoom, tap a pin or a city button to fly there.
+//! zoom, tap a pin or a city button to fly there. The page URL picks the start (`?city=Tokyo&zoom=10`),
+//! a page that embeds it flies it with `postMessage({ fiddle: "city", data: "Paris" })` and hears
+//! the pins tapped (`{ fiddle: "pin" }`).
 
 use drawnui::prelude::*;
 use drawnui_maps::prelude::*;
@@ -54,11 +56,24 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
         .iter()
         .map(|(name, lat, lon)| if *name == "Tokyo" { MapPin::new(*lat, *lon).view(app.tokyo) } else { MapPin::new(*lat, *lon).label(*name) })
         .collect();
-    let (_, lat, lon) = CITIES[0];
+    // The page's URL picks the start: ?city=Tokyo&zoom=10 (Fiddle::query, any case).
+    let query = Fiddle::query();
+    let city = query.text("city", "");
+    let (_, lat, lon) = CITIES.iter().copied().find(|(name, _, _)| name.eq_ignore_ascii_case(&city)).unwrap_or(CITIES[0]);
+    let zoom = query.double("zoom", 5.0);
+    // A page that embeds the map flies it with postMessage({ fiddle: "city", data: "Paris" }).
+    Fiddle::on_message(|app: &mut App, cx, name, data| {
+        if name == "city"
+            && let Some((_, lat, lon)) = CITIES.iter().copied().find(|(n, _, _)| data.as_str().is_some_and(|d| n.eq_ignore_ascii_case(d)))
+            && let Some(mut map) = cx.get_mut(app.map)
+        {
+            map.fly_to(lat, lon, 12.0);
+        }
+    });
     SkiaLayout::new().fill().children((
         SkiaMap::new(TileSource::open_street_map("DrawnUiMapsSample/0.1 (+https://github.com/DrawnUi/DrawnUi.Rust)"))
             .map_center(lat, lon)
-            .map_zoom(5.0)
+            .map_zoom(zoom)
             .pins(pins)
             .children((tokyo,))
             // A route through the European cities.
@@ -75,6 +90,8 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             })
             .on_pin_tapped(|me, _app: &mut App, _cx, index| {
                 let pin = me.control_mut().pins()[index].clone();
+                // The embedding page hears which pin was tapped.
+                let _ = Fiddle::emit("pin", drawnui::serde_json::json!({ "lat": pin.lat, "lon": pin.lon, "label": pin.label }));
                 let zoom = me.control_mut().zoom().max(12.0);
                 me.fly_to(pin.lat, pin.lon, zoom);
             })
@@ -88,7 +105,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             .vertical_options(LayoutOptions::Start)
             .children((SkiaLayout::column().spacing(10.0).horizontal_options(LayoutOptions::Start).children((
                 SkiaLabel::new("Maps").font_size(20.0).text_color(Color::WHITE).accessibility_role(Aria::HEADING),
-                SkiaLabel::new(status_text(lat, lon, 5.0)).font_size(13.0).text_color(Color::from_rgb(0xB8, 0xBE, 0xCC)).assign(&mut app.status),
+                SkiaLabel::new(status_text(lat, lon, zoom)).font_size(13.0).text_color(Color::from_rgb(0xB8, 0xBE, 0xCC)).assign(&mut app.status),
                 SkiaLayout::wrap().spacing(8.0).accessibility_role(Aria::TOOLBAR).children((0..CITIES.len()).map(city_button).collect::<Vec<_>>()),
             )),)),
     ))

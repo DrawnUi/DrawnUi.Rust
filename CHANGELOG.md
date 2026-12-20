@@ -4,6 +4,17 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- `Fiddle` API, the same as DrawnUI for .NET and React: `Fiddle::query()` with typed helpers (`text`, `int`,
+  `double`, `bool`, `csv`, `list`), `emit` events to the embedding page, `on_message` for messages the page
+  sends to the running app, `load` JSON from https, `open` links, `hold_ready` / `ready` for the first
+  complete frame, `mode`. Desktop and phones read the query from launch arguments and fetch directly.
+- Maps sample: the page URL picks the start city and zoom, an embedding page flies the map and hears
+  the pins tapped.
+
 ## 1.8.10 (crates.io, 2026-12-19)
 
 ### Added

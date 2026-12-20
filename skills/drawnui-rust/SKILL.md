@@ -1013,6 +1013,37 @@ still reach the soft keyboard and the accessibility overlay. Use it for full-scr
 `Enabled` (the default) leaves the page what the app does not use (the wheel) and the page's CSS
 decides touch panning. Native hosts ignore it.
 
+## Talking to the page and the outside (Fiddle API)
+
+`drawnui::Fiddle` (in the prelude) is the same API as DrawnUI for .NET `Fiddle` and DrawnUi.React, with the
+same names and the same messages, so one embedding page serves every engine.
+
+- **Query:** `Fiddle::query()` gives a `FiddleQuery`: `get`, `has`, `keys`, `count`, `text(key, fallback)`,
+  `int`, `double`, `bool` (`1`, `true`, `yes`, `on`), `csv` (numbers, bad items skipped), `list`. Keys match
+  in any case, `+` is a space, `%XX` decoded, keys 1-64 and values up to 2048 characters kept.
+  Browser: the page's `location.search` (or `window.fiddleSearch`). Desktop and phones: a launch argument
+  `"?a=1&b=2"` or `--query=a=1&b=2`, else the `DRAWNUI_QUERY` variable. Read it while building the tree.
+- **Events out:** `Fiddle::emit(name, data)` (`data`: anything that becomes a `serde_json::Value`, at most
+  4 KB as JSON; name 1-64 characters, else `Err`). Browser: `{ fiddle: name, app, data }` by `postMessage`
+  to the embedding page, and a `fiddle` event on the page itself. Desktop and phones: the handler set with
+  `Fiddle::on_emit(|name, json| ...)`.
+- **Messages in:** `Fiddle::on_message(|app: &mut App, cx, name, data| ...)` runs on the UI thread with the
+  app's state at the next frame; change controls through `cx` as in any handler. The embedding page sends
+  `iframe.contentWindow.postMessage({ fiddle: name, data }, '*')`; `ready` and `open` are the host's own
+  names and never arrive. From Rust (a desktop host, a socket thread, a test): `Fiddle::post_message`.
+- **JSON in:** `Fiddle::load(url, on_json, on_error)`: https only, URL up to 2048 characters, 32 loads at a
+  time, answers up to 256 KB, both callbacks with the app's state. Browser: the page fetches it, so the
+  server must allow the page's origin (CORS). Desktop and phones: fetched directly, feature `http`, 5 s.
+  Errors read `HTTP 404`, `bad JSON: ...`, `response too large (> 256 KB)`.
+- **Links:** `Fiddle::open(url)` (http and https). Embedded: `{ fiddle: 'open', url }` to the page, which
+  decides; a page of its own goes there; desktop and phones open the browser.
+- **Ready:** the page announces "ready" after the first frame. `Fiddle::hold_ready()` while building
+  holds it (a picture still downloading), `Fiddle::ready()` releases it after the next frame. Pages ask
+  `isHoldingReady()` from the object `DrawnUi.start` resolves to and wait for the
+  `drawnui-ready-released` window event.
+- `Fiddle::mode()`: `"wasm"` in the browser (or the page's `DrawnUi.start({ fiddleMode })`), `"native"`
+  elsewhere.
+
 ## Pinch and turn (two fingers)
 
 The first finger drives the pointer as always. While a second one is down, every Panning carries

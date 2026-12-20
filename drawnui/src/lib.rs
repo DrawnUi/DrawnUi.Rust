@@ -14,6 +14,7 @@ mod control;
 pub mod effects;
 pub mod controls;
 pub mod lights;
+mod fiddle;
 mod fonts;
 mod gestures;
 mod gpu;
@@ -36,7 +37,9 @@ pub use animated_frames::{FramePlayer, FramesBuild, FramesSet};
 pub use animators::{AnimationId, Easing, FrameFn, FrameTick, ValueAnimator, easing};
 pub use bakes::BakeRequest;
 pub use control::{Control, FRAME_BUDGET_MS, GestureCx, Handled, Has, IdleGpu, IdleGpuCx, LayoutCx, PaintCx};
+pub use fiddle::{EMIT_MAX_BYTES, Fiddle, FiddleError, FiddleQuery, LOAD_MAX_BYTES, LOADS_MAX};
 pub use fonts::Fonts;
+pub use serde_json;
 pub use gestures::{ContextMenuSource, Gesture, GestureKind, LONG_PRESS_MS, Manipulation, MouseButton, TouchEffect, VelocityAccumulator};
 pub use gpu::{GlLoad, GlTarget, GlTicket, GlWorker, Gpu, GpuApi, VulkanHandles};
 pub use images::{Frames, ImageRequest, Images};
@@ -107,7 +110,7 @@ pub mod prelude {
     pub use crate::controls::svg::{SkiaSvg, SvgBuild, SvgSet};
     pub use crate::skia::{BlendMode, Color, PaintCap, Point, Rect, Size, TileMode};
     pub use crate::{
-        AccessibilityNode, AnimationId, Aria, Build, CacheType, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, PageMeta, Screenshot,
+        AccessibilityNode, AnimationId, Aria, Build, CacheType, Fiddle, FiddleQuery, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, PageMeta, Screenshot,
         ControlId, CornerRadius, Cursor, Cx, Dirty, Easing, Gesture, GestureCx, GestureKind, GradientType, Handle, Handled,
         Has, InputKey, IntoChildren, KeyEvent, KeyKind, Keyboard, LayoutCx, LayoutOptions, LockTouch, Modifiers,
         MouseButton, Mut, PaintCx, PopupAnchor, PopupId, PopupWindowOptions, SystemTheme, TooltipStyle, GesturesMode, GpuBackend, RenderingModeType, SkiaGradient, SkiaShadow, Thickness, Ui, ValueAnimator, Waker, easing, props,

@@ -171,7 +171,7 @@ function drawnUiVersioned(url) {
 }
 
 window.DrawnUi = {
-  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [] }) {
+  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [], fiddleMode }) {
     // The page's loading screen (dev/build.ps1 puts one in every page): it shows how much of the
     // app's wasm arrived, and goes with the app's first drawn frame.
     let loader = document.querySelector(".drawnui-loader");
@@ -179,6 +179,27 @@ window.DrawnUi = {
     const module = await create();
     if (untrack) untrack();
     if (configure) configure(module);
+    // Fiddle API (drawnui::Fiddle): the page's mode and query reach the app before it is made,
+    // as the .NET player gives them.
+    const fiddleApp = (() => {
+      const m = location.pathname.match(/\/(?:a|p)\/([^/]+)/) || location.hash.match(/[#&]play=([^&]+)/);
+      return m ? decodeURIComponent(m[1]) : null;
+    })();
+    const embedded = window.parent !== window;
+    const fiddleSend = (msg) => {
+      if (embedded) window.parent.postMessage(msg, "*");
+      window.dispatchEvent(new CustomEvent("fiddle", { detail: msg }));
+    };
+    if (module._dui_fiddle_start) {
+      const enc = new TextEncoder();
+      const mode = enc.encode(fiddleMode || "");
+      const search = enc.encode(window.fiddleSearch ?? location.search);
+      const ptr = module._dui_alloc(mode.length + search.length + 1);
+      module.HEAPU8.set(mode, ptr);
+      module.HEAPU8.set(search, ptr + mode.length);
+      module._dui_fiddle_start(ptr, mode.length, ptr + mode.length, search.length);
+      module._dui_free(ptr, mode.length + search.length + 1);
+    }
     const app = module._dui_create();
     // Fonts of the page: registered before anything is laid out (an engine without it skips them).
     const utf8 = new TextEncoder();
@@ -1169,6 +1190,44 @@ ${drawnUiDecodeImage}
           case "u":
             window.open(rest, "_blank", "noopener");
             break;
+          case "E": {
+            // Fiddle::emit: the .NET player's message, so one embed-page listener serves every engine.
+            const tab = rest.indexOf("\t");
+            let data = null;
+            try { data = JSON.parse(rest.slice(tab + 1)); } catch {}
+            fiddleSend({ fiddle: rest.slice(0, tab), app: fiddleApp, data });
+            break;
+          }
+          case "O":
+            if (embedded) window.parent.postMessage({ fiddle: "open", url: rest }, "*");
+            else location.href = rest;
+            break;
+          case "L": {
+            const space = rest.indexOf(" ");
+            const id = Number(rest.slice(0, space));
+            const answer = (ok, text) => {
+              const bytes = new TextEncoder().encode(text);
+              const ptr = module._dui_alloc(bytes.length + 1);
+              module.HEAPU8.set(bytes, ptr);
+              module._dui_fiddle_loaded(id, ok, ptr, bytes.length);
+              module._dui_free(ptr, bytes.length + 1);
+              requestFrame();
+            };
+            fetch(rest.slice(space + 1), { headers: { Accept: "application/json" } })
+              .then(async (r) => {
+                if (!r.ok) return answer(0, "HTTP " + r.status);
+                const text = await r.text();
+                if (text.length > 256 * 1024) return answer(0, "response too large (> 256 KB)");
+                answer(1, text);
+              })
+              .catch((e) => answer(0, String((e && e.message) || e)));
+            break;
+          }
+          case "R":
+            // Fiddle::ready: the held "ready" may go out after the next frame.
+            requestFrame();
+            requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("drawnui-ready-released")));
+            break;
           case "F": {
             // Cx::set_fullscreen. The output is applied in the animation frame right after the
             // tap or key, still inside the browser's user-activation window. A refusal (no user
@@ -1282,6 +1341,27 @@ ${drawnUiDecodeImage}
 
     pumpAssets();
     requestFrame();
-    return { module, app, requestFrame, snapshot, ...(module._dui_hot_swap ? { hotSwap } : {}) };
+    // Fiddle::on_message: the embedding page talks to the running app with
+    // iframe.contentWindow.postMessage({ fiddle: name, data }, '*'); the host's own names stay out.
+    if (module._dui_fiddle_message) {
+      window.addEventListener("message", (e) => {
+        const m = e.data;
+        if (!m || typeof m.fiddle !== "string" || m.fiddle === "ready" || m.fiddle === "open") return;
+        let json;
+        try { json = JSON.stringify(m.data ?? null); } catch { return; }
+        const enc = new TextEncoder();
+        const [n, j] = [enc.encode(m.fiddle), enc.encode(json)];
+        const ptr = module._dui_alloc(n.length + j.length + 1);
+        module.HEAPU8.set(n, ptr);
+        module.HEAPU8.set(j, ptr + n.length);
+        module._dui_fiddle_message(ptr, n.length, ptr + n.length, j.length);
+        module._dui_free(ptr, n.length + j.length + 1);
+        requestFrame();
+      });
+    }
+    // Fiddle::hold_ready: the page that sends "ready" asks this first and, while it is true,
+    // waits for the "drawnui-ready-released" event.
+    const isHoldingReady = () => !!(module._dui_fiddle_holding && module._dui_fiddle_holding());
+    return { module, app, requestFrame, snapshot, isHoldingReady, ...(module._dui_hot_swap ? { hotSwap } : {}) };
   },
 };
