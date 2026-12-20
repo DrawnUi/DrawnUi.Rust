@@ -1144,6 +1144,16 @@ pub(crate) fn batches_at(
     }
     Ok(())
 }
+// Camera motion restores opaque alpha after main pass packs depth into it.
+// Finish can do that job when projection is unchanged. Object blur runs earlier.
+#[cfg(any(not(target_vendor = "apple"), test))]
+fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bool {
+    if w.camera.ortho_height.is_some() { return false; }
+    if w.heat_haze.iter().any(Option::is_some) { return true; }
+    w.shutter > 0. && (previous.is_none_or(|(last, _, _)| last != vp)
+        || (w.volume_settings().is_none() && w.post_processing.and_then(PostProcessing3D::active).is_none()))
+}
+
 pub(crate) fn motion(
     w: &World3D,
     previous: Option<(Mat4, Vec3, f32)>,
@@ -1518,9 +1528,7 @@ impl Renderer {
             // Reproject opaque scenery only. Store reciprocal eye depth in spare
             // alpha during main pass. Post restores one before handing image to Skia.
             let original = (target.color, target.fbo);
-            let (output, read) = if (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
-                && w.camera.ortho_height.is_none()
-            {
+            let (output, read) = if camera_pass(w, r.previous, vp) {
                 let key = MOTION;
                 let p = match r.programs.entry(key.into()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -1735,6 +1743,22 @@ impl World3D {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_camera_requires_opaque_finish_before_skipping_reprojection() {
+        let mut w = World3D::new(Camera3D::perspective(45., 0.05, 500.));
+        let vp = Mat4::IDENTITY;
+        let previous = Some((vp, Vec3::ZERO, 0.));
+        w.shutter = 0.012;
+        assert!(camera_pass(&w, previous, vp));
+        w.post_processing = Some(PostProcessing3D { bloom: 0.3, ..Default::default() });
+        assert!(!camera_pass(&w, previous, vp));
+        assert!(camera_pass(&w, None, vp));
+        assert!(camera_pass(&w, previous, Mat4::from_translation(Vec3::X)));
+        w.heat_haze[0] = Some(HeatHaze { start: Vec3::ZERO, end: Vec3::X, radius: 0.1,
+            strength: 1., flow_speed: 0. });
+        assert!(camera_pass(&w, previous, vp));
+    }
+
     #[test]
     fn surface_hook_is_optional_and_precedes_lighting() {
         let src = world_fragment(include_str!("standard.frag"));
