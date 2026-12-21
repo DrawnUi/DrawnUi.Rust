@@ -829,6 +829,8 @@ pub extern "C" fn dui_world_adaptive_v1(id: u64, hz: f32, dt_ms: f32, min: f32, 
     }
     access(id, |h| {
         let r = &mut h.w.resolution;
+        r.density = None;
+        r.density_state = None;
         r.set_auto_refresh(hz);
         if r.minimum != min || r.maximum != max || dt_ms == 0. {
             r.minimum = min;
@@ -837,6 +839,27 @@ pub extern "C" fn dui_world_adaptive_v1(id: u64, hz: f32, dt_ms: f32, min: f32, 
             r.reset();
         }
         r.sample(dt_ms);
+        r.scale.to_bits()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_density_v1(id: u64, hz: f32, dt: f32, min: f32, max: f32,
+    width: u32, height: u32, scale: f32, density: f32, budget: u32) -> u32 {
+    if [hz, scale, density].iter().any(|v| !v.is_finite() || *v <= 0.)
+        || !dt.is_finite() || dt < 0. || width == 0 || height == 0 || budget == 0
+        || !(0.25..=1.).contains(&min) || !(min..=1.).contains(&max) {
+        return 0;
+    }
+    access(id, |h| {
+        let r = &mut h.w.resolution;
+        r.minimum = min;
+        r.maximum = max;
+        r.set_auto_refresh(hz);
+        r.density = Some(Density3D { pixels_per_point: density, pixel_budget: budget });
+        if dt == 0. { r.density_state = None; }
+        r.update_viewport(width as f32, height as f32, scale);
+        r.sample(dt);
         r.scale.to_bits()
     })
 }

@@ -513,6 +513,8 @@ impl Quality3D {
             maximum: if mobile { 0.8 } else { 1. },
             target_ms: (self != Self::Full).then_some(auto_ms),
             auto_ms,
+            density: None,
+            density_state: None,
             minimum_pixels: if mobile { 520_000 } else { 0 },
             reference_pixels: if mobile { 1_800_000 } else { 0 },
             elapsed: 0.,
@@ -522,7 +524,17 @@ impl Quality3D {
     }
 }
 
+/// Optional adaptive start density and recovery budget, in physical scene pixels.
+/// Explicit minimum scale takes precedence over budget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Density3D {
+    pub pixels_per_point: f32,
+    pub pixel_budget: u32,
+}
+
 pub struct Resolution {
+    pub density: Option<Density3D>,
+    density_state: Option<(Density3D, f32, f32, f32, f32)>,
     pub scale: f32,
     pub minimum: f32,
     pub maximum: f32,
@@ -562,9 +574,41 @@ impl Resolution {
         self.samples = 0;
         self.fast = 0;
     }
+    /// Hosted controls supply viewport automatically. Direct callers pass physical
+    /// dimensions and actual canvas pixels per logical point before sampling.
+    pub fn update_viewport(&mut self, width: f32, height: f32, rendering_scale: f32) {
+        self.fit_density(width * height, rendering_scale);
+    }
+
+    fn fit_density(&mut self, area: f32, rendering_scale: f32) {
+        let Some(policy) = self.density.filter(|d| self.target_ms.is_some()
+            && d.pixels_per_point.is_finite() && d.pixels_per_point > 0. && d.pixel_budget > 0)
+        else {
+            self.density_state = None;
+            return;
+        };
+        if !area.is_finite() || area <= 0. || !rendering_scale.is_finite() || rendering_scale <= 0. {
+            return;
+        }
+        let state = (policy, area, rendering_scale, self.minimum, self.maximum);
+        if self.density_state == Some(state) { return; }
+        self.density_state = Some(state);
+        self.scale = (policy.pixels_per_point / rendering_scale)
+            .clamp(self.minimum.clamp(0.25, 1.), self.ceiling());
+        self.reset();
+    }
+
+    fn ceiling(&self) -> f32 {
+        let mut limit = self.maximum;
+        if let Some((d, area, ..)) = self.density_state {
+            limit = limit.min((d.pixel_budget as f32 / area).sqrt());
+        }
+        limit.clamp(self.minimum.clamp(0.25, 1.), 1.)
+    }
+
     pub(super) fn effective_scale(&self, width: f32, height: f32) -> f32 {
         let scale = self.scale.clamp(0.25, 1.);
-        if self.target_ms.is_none() {
+        if self.target_ms.is_none() || self.density_state.is_some() {
             return scale;
         }
         let area = (width * height).max(1.);
@@ -609,7 +653,7 @@ impl Resolution {
         // At 60 Hz, vsync can hide spare capacity even at full speed.
         let recovery = if target <= 17. { 1.01 } else { 0.97 };
         self.fast = if ratio < recovery { self.fast + 1 } else { 0 };
-        let ceiling = self.maximum.clamp(self.minimum.clamp(0.25, 1.), 1.);
+        let ceiling = self.ceiling();
         if ratio > 1.08 {
             // Pixel area scales quadratically with linear resolution.
             let step = (self.scale * (1. - ratio.sqrt().recip()) * 20.).round().clamp(1., 2.);
@@ -641,6 +685,36 @@ fn parent_changes_preserve_order_and_local_pose() {
 }
 
 #[cfg(test)]
+#[test]
+fn density_budget_preserves_feedback_and_manual_limits() {
+    let mut r = Quality3D::Mobile.resolution();
+    r.minimum = 0.25;
+    r.maximum = 1.;
+    r.density = Some(Density3D { pixels_per_point: 1.65, pixel_budget: 1_300_000 });
+    for (w,h,d,expected) in [(1280.,720.,1.,1.), (1920.,1080.,1.,0.7918),
+        (2622.,1206.,3.,0.55), (2800.,1260.,3.5,0.47143)] {
+        r.update_viewport(w,h,d);
+        assert!((r.effective_scale(w,h) - expected).abs() < 0.001);
+    }
+    let ms = r.target_ms.unwrap();
+    for _ in 0..16 { r.update_viewport(2800.,1260.,3.5); r.sample(ms * 1.5); }
+    assert!(r.scale < 0.47);
+    for _ in 0..960 { r.sample(ms * 0.5); }
+    assert!((r.scale - (1_300_000f32 / (2800.*1260.)).sqrt()).abs() < 0.0001);
+    r.update_viewport(1280.,720.,3.);
+    assert!((r.scale - 0.55).abs() < 0.001);
+    r.update_viewport(1280.,720.,1.);
+    assert_eq!(r.scale, 1.);
+    r.minimum = 0.7;
+    r.maximum = 0.7;
+    r.update_viewport(3840.,2160.,3.);
+    assert_eq!(r.scale, 0.7);
+    r.target_ms = None;
+    r.scale = 1.;
+    r.update_viewport(3840.,2160.,3.);
+    assert_eq!(r.effective_scale(3840.,2160.), 1.);
+}
+
 #[test]
 fn auto_budget_tracks_display_not_quality() {
     for q in [Quality3D::Desktop, Quality3D::Mobile] {
@@ -985,6 +1059,7 @@ pub struct SkiaWorld3D {
     pub world: World3D,
     offscreen: bool,
     viewport_area: f32,
+    viewport_density: f32,
     id: ControlId,
     last: Option<f64>,
     animate: Option<Box<dyn FnMut(&mut World3D, f32) -> bool>>,
@@ -1020,6 +1095,7 @@ impl SkiaWorld3D {
             world,
             offscreen: false,
             viewport_area: 0.,
+            viewport_density: 1.,
             id: ControlId::from_bits(0),
             last: None,
             animate,
@@ -1059,6 +1135,7 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
         if let Some(step) = s.animate.as_mut() {
             touched = step(&mut s.world, dt);
         }
+        s.world.resolution.fit_density(s.viewport_area, s.viewport_density);
         me.mark(Dirty::DRAW);
     });
     FrameTick {
@@ -1078,9 +1155,13 @@ impl Control for SkiaWorld3D {
         let area = rect.width() * rect.height();
         if area > 0. {
             if self.animate.is_some() {
-                self.world.resolution.resize(self.viewport_area, area);
+                if self.world.resolution.density.is_none() {
+                    self.world.resolution.resize(self.viewport_area, area);
+                }
             }
             self.viewport_area = area;
+            self.viewport_density = cx.base().scale;
+            self.world.resolution.fit_density(area, self.viewport_density);
         }
         if self.offscreen && !cx.visible_rect().is_empty() {
             self.offscreen = false;
