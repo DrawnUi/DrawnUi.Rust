@@ -1058,6 +1058,9 @@ same names and the same messages, so one embedding page serves every engine.
   app's state at the next frame; change controls through `cx` as in any handler. The embedding page sends
   `iframe.contentWindow.postMessage({ fiddle: name, data }, '*')`; `ready` and `open` are the host's own
   names and never arrive. From Rust (a desktop host, a socket thread, a test): `Fiddle::post_message`.
+  Keep the iframe in view while it takes messages: WebKit runs an off-screen iframe at about 1 frame a
+  second, so a change sent from a control below it draws late. After each `postMessage`, scroll the
+  iframe back into view when it is not fully visible (drawnui-web-tweaks, section 3).
 - **JSON in:** `Fiddle::load(url, on_json, on_error)`: https only, URL up to 2048 characters, 32 loads at a
   time, answers up to 256 KB, both callbacks with the app's state. Browser: the page fetches it, so the
   server must allow the page's origin (CORS). Desktop and phones: fetched directly, feature `http`, 5 s.
