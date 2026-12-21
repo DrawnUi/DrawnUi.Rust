@@ -1,3 +1,4 @@
+#undef worldAtmosphere
 uniform bool warmSky,sunsetSky;
 uniform float overcast;
 uniform float nightLevel;
@@ -11,7 +12,8 @@ void main(){
     }
     if(airControl.x>0.){
         vec3 color=sunsetSky?coastSunsetSky(sky,ray,sun):!warmSky?pow(sky,vec3(2.2)):coastMorningSky(sky,ray,sun);
-        sky=pow(worldAtmosphere(color,eye,eye+ray*520.,sun),vec3(1./2.2));
+        vec3 lit=worldAtmosphere(color,eye,eye+ray*520.,sun);
+        sky=pow(lit,vec3(1./2.2));
     }
     outputColor=vec4(sky,1.);
 }

@@ -12,7 +12,7 @@ void main(){
     vec3 ray=normalize(P-eye);
     vec3 v=vec3(dot(ray.xz,side),ray.y-C.z*dot(ray.xz,D.zw),dot(ray.xz,D.zw));
     float reach=C.x;
-    float extent=.9+.275*reach;
+    float extent=.9+.435*reach;
     vec3 edge=mix(vec3(-extent,0.,0.),vec3(extent,1.,reach),step(vec3(0.),v));
     vec3 exits=abs(edge-p)/max(abs(v),vec3(.00001));
     float stride=min(exits.x,min(exits.y,exits.z))/10.;
@@ -20,12 +20,12 @@ void main(){
     for(int i=0;i<10;i++){
         vec3 s=p+v*((float(i)+.5)*stride);
         float d=s.z;
-        float x=abs(s.x)-(.61+.035*d);
-        vec2 r=vec2(x,(s.y-.62+.065*d))/vec2(.19+.23*d,.075+.082*d);
+        float x=abs(s.x)-(.59+.045*d);
+        vec2 r=vec2(x,(s.y-.555+.115*d))/vec2(.16+.39*d,.065+.105*d);
         float cone=1.-smoothstep(.28,1.,dot(r,r));
         float fade=1.-smoothstep(.35*reach,reach,d);
         light+=cone*fade/(1.+.16*d*d);
     }
-    float haze=.26*C.a*(1.-exp(-light*stride*1.8))*step(.5,beamCount);
+    float haze=.19*C.a*(1.-exp(-light*stride*1.8))*step(.5,beamCount);
     outputColor=vec4(vec3(.81,.91,1.)*haze,0.);
 }

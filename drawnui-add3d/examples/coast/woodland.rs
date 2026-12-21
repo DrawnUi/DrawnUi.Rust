@@ -83,7 +83,7 @@ impl Crown {
             );
         }
     }
-    fn grow(seed: i32, bush: bool) -> Mesh3D {
+    fn grow(seed: i32, bush: bool, distant: bool) -> Mesh3D {
         let mut tree = Self::default();
         let lean = radial(noise(seed) * TAU) * 0.115;
         let mut base = Vec3::ZERO;
@@ -93,7 +93,7 @@ impl Crown {
             let h = (i + 1) as f32 / levels as f32;
             let end = Vec3::Y * h * 0.86 + lean * h + radial(noise(k + 1) * TAU) * 0.025;
             let radius = |t: f32| (1. - t) * 0.023 + 0.004;
-            tree.limb(base, end, radius(i as f32 / levels as f32), radius(h), 7);
+            tree.limb(base, end, radius(i as f32 / levels as f32), radius(h), if distant { 4 } else { 7 });
             if bush || i >= 2 {
                 for j in 0..3 {
                     let key = k + j * 2307;
@@ -109,14 +109,16 @@ impl Crown {
                         let tip = elbow
                             + fork * span * (0.22 + noise(m + 6) * 0.44)
                             + Vec3::Y * (0.02 + noise(m + 7) * 0.17);
-                        tree.limb(elbow, tip, 0.006, 0.001, 3);
+                        // Same seeded tips and outer leaf sprays at all ranges.
+                        // Fine twigs and inner fill sit inside the canopy.
+                        if !distant { tree.limb(elbow, tip, 0.006, 0.001, 3); }
                         let size = if bush {
                             0.52
                         } else {
                             0.155 + noise(m + 8) * 0.088
                         };
                         tree.foliage(tip, fork, size, m + 9, if bush { 3 } else { 5 });
-                        if !bush {
+                        if !bush && !distant {
                             tree.foliage(elbow.lerp(tip, 0.38), dir, size * 0.85, m + 57, 2);
                         }
                     }
@@ -189,8 +191,10 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
         Some(include_bytes!("nature/fern_02_alpha_1k.jpg")),
     );
     let ferns = w.mesh(scan(include_bytes!("nature/fern_02-2.mesh")));
-    let trees = [19, 321, 6781].map(|seed| w.mesh(Crown::grow(seed, false)));
-    let bush = w.mesh(Crown::grow(509, true));
+    let seeds = [19, 321, 6781];
+    let trees = seeds.map(|seed| w.mesh(Crown::grow(seed, false, false)));
+    let distant = seeds.map(|seed| w.mesh(Crown::grow(seed, false, true)));
+    let bush = w.mesh(Crown::grow(509, true, false));
     for (i, &site) in grove.iter().enumerate() {
         let h = 5. + noise(i as i32 * 27) * 6.;
         let center = site - Vec3::Y * 1.45;
@@ -199,6 +203,7 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
         );
         let id = colored(w, None, trees[i % 3], leaf, model,
             [0xb1cf90, 0x92b899, 0xd6dd94, 0x9fb466][i % 4]);
+        detail.crowns.push((id, distant[i % 3], leaf));
         let node = w.node(id);
         node.casts_shadow = false;
         node.data = Vec4::new(center.y, h, 0.87, 0.);
@@ -271,6 +276,7 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
             );
             let id = colored(w, None, mesh, mat, model, color);
             let node = w.node(id);
+            if layer == 1 { detail.crowns.push((id, distant[choice], leaf)); }
             detail.small.push((id, [135., 290., 105., 82.][layer as usize]));
             node.casts_shadow = layer != 3 && p.x < 22.;
             node.data = Vec4::new(center.y, height, 0.72 + 0.41 * p.random(4), 0.);
@@ -282,7 +288,8 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
 #[test]
 fn woodland_geometry_and_clearances() {
     for bush in [true, false] {
-        Crown::grow(19, bush);
+        Crown::grow(19, bush, false);
+        Crown::grow(19, bush, true);
     }
     scan(include_bytes!("nature/fern_02-2.mesh"));
     scan(include_bytes!("nature/rock_moss_set_01-0.mesh"));

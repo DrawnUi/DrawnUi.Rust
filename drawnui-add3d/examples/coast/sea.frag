@@ -39,6 +39,7 @@ void main(){
               .3*(texture(planarMap,st-spread)+texture(planarMap,st+spread));
     // Reflected target clears to transparent sky. Fade uncovered samples into sky radiance.
     if(nightLevel>0.)sky*=vec3(.21,.30,.45)*(1.45-nightLevel);
+    // Mirror alpha already includes distant coverage.
     vec3 reflected=hasPlanar?land.rgb+sky*(1.-land.a):sky;
     float facing=clamp(dot(view,n),0.,1.);
     float fresnel=.024+.976*pow(1.-facing,5.);

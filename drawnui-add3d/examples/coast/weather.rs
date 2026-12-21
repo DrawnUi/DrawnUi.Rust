@@ -82,6 +82,8 @@ impl Weather {
             "paintDark".into(),
             Uniform::Float(if night { 1. } else { 0. }),
         );
+        world.scene_uniforms.insert("horizonSky".into(), Uniform::Vec4(Vec4::new(
+            cloud, if air==6 {1.} else if night {0.68} else {0.}, air as f32, SUN_POWER)));
         for id in sky {
             let uniforms = &mut world.material_mut(id).uniforms;
             uniforms.insert(

@@ -13,6 +13,9 @@ void main(){
     vec3 pigment=baseColor.rgb*C.rgb;
     if(hasBase)pigment*=texture(baseMap,UV).rgb;
     vec3 radiance=pow(max(outputColor.rgb,vec3(0.)),vec3(2.2));
-    radiance+=vec3(.64,.81,1.)*beam*(.042+.53*pigment);
+    // Preserve low-beam spill across dark pavement near bumper. Keep
+    // reflective vertical faces on existing pigment response.
+    float road=smoothstep(.76,.96,n.y);
+    radiance+=vec3(.69,.84,1.)*beam*(.042+.53*pigment+.095*road);
     outputColor.rgb=pow(radiance,vec3(1./2.2));
 }

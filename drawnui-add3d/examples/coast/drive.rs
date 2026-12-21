@@ -128,6 +128,7 @@ pub(super) struct Controls {
     pub abs_active: Rc<Cell<bool>>,
     pub lap: Rc<Cell<u32>>,
     pub racing: Rc<Cell<bool>>,
+    pub start_signal: Rc<Cell<Option<f32>>>,
     pub result_age: Rc<Cell<f32>>,
     pub finish_ms: Rc<Cell<u32>>,
     pub tenths: Rc<Cell<u32>>,
@@ -534,13 +535,12 @@ impl Default for Drive {
 }
 // Keep timing stripe at original location with shorter grid.
 pub(super) const GRID_ORIGIN: f32 = 39.6;
-pub(super) const FINISH_HOLD: f32 = 1.5;
+pub(super) const FINISH_HOLD: f32 = 0.35;
 pub(super) const RESULT_SECONDS: f32 = 5.;
 
-// Continue through line at race speed. Cut to constant slow motion with tracking shot.
+// Keep actual crossing speed across camera cut, independent of frame rate.
 pub(super) fn finish_travel(age: f32, speed: f32) -> f32 {
-    age.min(FINISH_HOLD) * speed
-        + (age - FINISH_HOLD).max(0.) * (speed * 0.32).max(5.)
+    age * speed
 }
 
 fn shuffle<T>(items: &mut [T], seed: &mut u64) {
@@ -580,6 +580,17 @@ impl Drive {
             r.launch=0.;
         }
     }
+    // Positive seconds until launch, then negative seconds since green.
+    pub(super) fn start_signal(&self) -> Option<f32> {
+        if self.grid_wait > 0. {
+            Some(self.grid_wait)
+        } else if self.elapsed < 0.8 {
+            Some(-(self.elapsed as f32))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn standing_start(c: &Controls) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_nanos() as u64;
@@ -620,7 +631,7 @@ impl Drive {
         d.yaw = heading(d.progress as f32);
         d.speed = 0.;
         d.load = 0.;
-        d.grid_wait = 2.;
+        d.grid_wait = 3.;
         for car in &mut d.traffic { car.speed = 0.; }
         c.map.set(d.progress as f32);
         c.finish_ms.set(0);
@@ -1397,7 +1408,10 @@ mod tests {
         let c = Controls::default();
         let mut d = Drive::draw_grid(&c, 42);
         let grid = d.traffic;
-        for _ in 0..120 { d.update(&c, 1. / 60.); }
+        for beat in [3., 2., 1.] {
+            assert!((d.start_signal().unwrap() - beat).abs() < 0.001);
+            for _ in 0..60 { d.update(&c, 1. / 60.); }
+        }
         assert_eq!(d.progress, grid[0].s);
         assert_eq!(d.elapsed, 0.);
         assert_eq!(c.place.get(), 1+grid.iter().filter(|r|r.s>d.progress).count() as u32);
@@ -1406,9 +1420,11 @@ mod tests {
         }
         for _ in 0..30 { d.update(&c, 1. / 60.); }
         assert!(d.speed > 4. && d.speed <= 6.1);
+        assert!(d.start_signal().unwrap() < 0.);
         assert!(d.traffic.iter().any(|r| r.speed == 0.));
         assert!(d.traffic.iter().any(|r| r.speed > 4.));
         for _ in 0..180 { d.update(&c,1./60.); }
+        assert_eq!(d.start_signal(), None);
         let (lo,hi)=d.traffic.iter().fold((69f32,0f32),|(lo,hi),r|(lo.min(r.speed),hi.max(r.speed)));
         assert!(hi-lo>15., "launch speeds {lo}..{hi}");
     }
@@ -1419,7 +1435,7 @@ mod tests {
         c.manual.set(true);
         let mut d = Drive::draw_grid(&c, 42);
         c.held.set(4);
-        for _ in 0..145 {
+        for _ in 0..205 {
             d.update(&c, 1. / 60.);
         }
         assert!(d.progress > 0. && d.progress < START_LINE as f64);
@@ -1753,10 +1769,10 @@ mod tests {
     fn finish_tracking_keeps_moving_to_last_frame() {
         let cut = FINISH_HOLD;
         let end = cut + RESULT_SECONDS;
-        assert_eq!(finish_travel(cut, 40.), 60.);
+        assert_eq!(finish_travel(cut, 40.), 14.);
         for speed in [2., 28., 68.] {
             let last = finish_travel(end, speed) - finish_travel(end - 1., speed);
-            assert!(last >= 4.99);
+            assert!((last - speed).abs() < 0.001);
             assert!((last - (finish_travel(cut + 1., speed) - finish_travel(cut, speed))).abs() < 0.001);
         }
     }
@@ -1789,11 +1805,12 @@ mod tests {
             d.update(&c,1./60.);
             assert_eq!(d.progress,stop);
             let first_draw=d.draw;
-            for _ in 0..90 { d.update(&c, 1./60.); }
+            // Sample just after camera cut, then advance through result.
+            for _ in 0..(FINISH_HOLD * 60.).ceil() as usize { d.update(&c, 1./60.); }
             assert_eq!(first_draw, d.draw);
             assert!(c.result_age.get() >= FINISH_HOLD);
             assert_eq!(c.place.get(), rank);
-            for _ in 0..300 { d.update(&c, 1./60.); }
+            for _ in 0..(RESULT_SECONDS * 60.).ceil() as usize { d.update(&c, 1./60.); }
             assert_ne!(first_draw,d.draw);
             assert!(!c.manual.get() && !c.racing.get());
             assert!(d.grid_wait>1.9);

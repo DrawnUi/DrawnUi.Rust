@@ -340,7 +340,147 @@ fn nose(x: f32, t: f32, depth: f32) -> Vec3 {
     p + v(tangent.z, 0., -tangent.x).normalize() * depth
 }
 
-fn fascia(trim: &mut Surface, lights: &mut Surface) {
+// Lamp coordinates run outboard from grille and down from brow.
+fn lamp_span(u: f32) -> f32 {
+    1. - 0.67 * u.powi(5) - 0.36 * (1. - u).powi(7)
+}
+
+fn lamp_face(k: f32, u: f32, t: f32, depth: f32) -> Vec3 {
+    nose(k * (0.528 + 0.427*u + 0.021*t*(1.-u)),
+         0.198 - 0.086*u + (t-0.5)*0.264*lamp_span(u), depth)
+}
+
+// Press painted panel behind reflector bowls. Keep original seams at hood and sides.
+fn recessed_front(x: f32, t: f32) -> Vec3 {
+    let mut u = (x.abs() - 0.538) / 0.417;
+    if !(-0.04..1.04).contains(&u) { return end(-1., x, t); }
+    // Invert swept fascia coordinates before rounding recess at both tips.
+    let mut y = 0.5;
+    for _ in 0..3 {
+        y = 0.5 + (t - 0.198 + 0.086*u) / (0.264 * lamp_span(u.clamp(0.,1.)));
+        u = (x.abs() - 0.528 - 0.021*y.clamp(0.,1.)) / (0.427 - 0.021*y.clamp(0.,1.));
+    }
+    let r = ((u - 0.455) / 0.486).powi(2) + ((y - 0.49) / 0.491).powi(2);
+    let inset = ((0.96 - r) * 2.6).clamp(0., 1.);
+    nose(x, t, -0.049 * inset)
+}
+
+// Blender master and exporter live beside mesh. Each material section has
+// batch + RGB, two u16 counts, packed positions/normals and triangle indices.
+// Mirror right-hand assembly here so both lamps share one authored asset.
+fn projector_lamps(k: f32, trim: &mut Surface, metal: &mut Surface,
+                   emit: &mut Surface, cover: &mut Surface) {
+    imported_parts(include_bytes!("art/shaka/lamp.mesh"), v(k * 0.66, 0.53, -2.18),
+        100000., k, &mut [trim, metal, emit, cover], |tag| {
+            // Negative U distinguishes geometry from filtered traffic atlas.
+            ((tag & 127) as usize, [-1., (tag >> 7) as f32])
+        });
+}
+
+fn imported_parts(mut bytes: &[u8], origin: Vec3, scale: f32, k: f32,
+                  batches: &mut [&mut Surface], section: impl Fn(u8) -> (usize, [f32; 2])) {
+    let mirror = v(k, 1., 1.);
+    while !bytes.is_empty() {
+        let (batch, uv) = section(bytes[0]);
+        let s = &mut batches[batch];
+        let color = tint(u32::from_be_bytes([0, bytes[1], bytes[2], bytes[3]])).to_array();
+        let vertices = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let indices = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let base = s.points.len() as u32;
+        let (points, rest) = bytes[8..].split_at(vertices * 12);
+        for p in points.chunks_exact(12) {
+            let value = |i: usize| i16::from_le_bytes([p[i], p[i+1]]) as f32;
+            let pos = v(value(0), value(2), value(4)) / scale;
+            let normal = v(value(6), value(8), value(10)) / 32767.;
+            s.points.push((origin + mirror * pos).to_array());
+            s.normals.push((mirror * normal).to_array());
+            s.uv.push(uv);
+            s.colors.push(color);
+        }
+        let (triangles, tail) = rest.split_at(indices * 2);
+        for tri in triangles.chunks_exact(6) {
+            let id = |i: usize| base + u16::from_le_bytes([tri[i], tri[i+1]]) as u32;
+            let (a,b,c) = (id(0),id(2),id(4));
+            s.indices.extend(if k > 0. { [a,b,c] } else { [a,c,b] });
+        }
+        bytes = tail;
+    }
+}
+
+fn wheel_parts() -> [Surface; 2] {
+    let [mut rim, mut brake] = [Surface::default(), Surface::default()];
+    imported_parts(include_bytes!("art/shaka/wheel.mesh"), Vec3::ZERO, 50000., 1.,
+        &mut [&mut rim, &mut brake], |tag| {
+            ((tag >> 7) as usize, [((tag & 127) as f32 + 0.5) * 0.25, 0.5])
+        });
+    [rim, brake]
+}
+
+pub(super) fn fit_wheels(w: &mut World3D, car: &mut Car, mirror: MaterialId) -> [(NodeId, Mat4); 4] {
+    let [wheel, brake] = wheel_parts().map(|part| part.upload(w));
+    // Share tunnel lighting. Constant UV per section selects roughness and
+    // metallic channels for rubber, alloy, steel and caliper enamel.
+    let mut m = w.material_mut(mirror).clone();
+    m.metallic = 1.;
+    m.roughness = 1.;
+    m.reflectivity = 0.8;
+    m.exposure = 0.95;
+    // Suppress painted sky/grass bounce on rubber while preserving PBR
+    // highlights and reflected tunnel strips on exposed metal.
+    m.uniforms.insert("paintDark".into(), Uniform::Float(1.));
+    let finishes = Texture::rgba(4, 1, vec![
+        0,199,0,255, 0,59,224,255, 0,110,173,255, 0,82,46,255,
+    ], false);
+    m.textures.insert("metalRoughMap".into(), w.texture(finishes));
+    let mat = w.material(m);
+    let [left, rear] = car.axles;
+    let offset = width(1.32) - 0.132;
+    [(left, true, 0.), (car.front_right.unwrap(), false, 0.),
+     (rear, true, -offset), (rear, false, offset)].map(|(hub, left, x)| {
+        let mount = Mat4::from_translation(Vec3::X * x);
+        let angle = if left { PI } else { 0. };
+        let rim = w.add(Some(hub), wheel, mat, mount * Mat4::from_rotation_y(angle));
+        car.secondary_casters.push(rim);
+        // Keep calipers on trailing side of both wheels.
+        let fixed = mount * Mat4::from_rotation_z(angle);
+        let id = w.add(Some(hub), brake, mat, fixed);
+        w.node(id).casts_shadow = false;
+        (id, fixed)
+    })
+}
+
+#[test]
+fn shaka_wheel_fits_hub() {
+    for part in wheel_parts() {
+        assert!(!part.indices.is_empty());
+        assert!(part.indices.iter().all(|&i| (i as usize) < part.points.len()));
+        assert!(part.points.iter().all(|&[x,y,z]| x.abs() < 0.16 && y.hypot(z) < 0.369));
+        assert!(part.uv.iter().all(|&[u,_]| (0.0..1.0).contains(&u)));
+        assert!(part.normals.iter().all(|&n| (Vec3::from(n).length() - 1.).abs() < 0.001));
+    }
+}
+
+#[test]
+fn shaka_optics_are_mirrored_and_indexed() {
+    let [mut trim, mut metal, mut light, mut glass] = std::array::from_fn(|_| Surface::default());
+    for k in [1., -1.] {
+        projector_lamps(k, &mut trim, &mut metal, &mut light, &mut glass);
+    }
+    assert!(light.uv.contains(&[-1., 0.]) && light.uv.contains(&[-1., 1.]));
+    for part in [trim, metal, light, glass] {
+        let count = part.points.len() / 2;
+        assert!(count > 0);
+        assert!(part.indices.iter().all(|&i| (i as usize) < count * 2));
+        for i in 0..count {
+            let [x,y,z] = part.points[i];
+            assert_eq!(part.points[i+count], [-x,y,z]);
+            assert!((0.4..0.94).contains(&x) && (0.35..0.7).contains(&y) && (-2.4..-1.82).contains(&z));
+            assert!((Vec3::from(part.normals[i]).length() - 1.).abs() < 0.001);
+        }
+    }
+}
+
+fn fascia(trim: &mut Surface, lights: &mut Surface, metal: &mut Surface, cover: &mut Surface) {
     let (n, rows) = if trim.compact { (10, 2) } else if trim.distant { (16, 4) } else { (36, 8) };
     // Radiator throat, rolled surround and horizontal vanes.
     let mouth = |u: f32, t: f32, depth| {
@@ -370,17 +510,15 @@ fn fascia(trim: &mut Surface, lights: &mut Surface) {
                 trim.grid(n/2,1,k<0.,0x424b52,|u,t| duct(u,0.17+j as f32*0.26+0.062*t,0.027-0.005*t));
             }
         }
-        // Smoked swept housings, twin projector cups and curved running light.
-        let lens = |u: f32, t: f32, depth| {
-            let span = 1. - 0.67*u.powi(5) - 0.36*(1.-u).powi(7);
-            nose(k*(0.528 + 0.427*u + 0.021*t*(1.-u)), 0.198-0.086*u+(t-0.5)*0.264*span, depth)
-        };
-        // Pad mesh beyond optical boundary. Fragment coverage smooths
-        // housing, guides and projector rings even on non-MSAA targets.
-        let start = lights.uv.len();
-        lights.grid(n, rows, k<0., WHITE, |u,t| lens(1.06*u-0.03,1.24*t-0.12,0.017));
-        for uv in &mut lights.uv[start..] {
-            *uv = [1.06*(uv[0]-0.003)/0.994-0.03, 1.24*(4.*uv[1]-0.012)/0.976-0.12];
+        if trim.distant {
+            // Retain filtered optics for traffic, including far mesh swaps.
+            let start = lights.uv.len();
+            lights.grid(n, rows, k<0., WHITE, |u,t| lamp_face(k,1.06*u-0.03,1.24*t-0.12,0.017));
+            for uv in &mut lights.uv[start..] {
+                *uv = [1.06*(uv[0]-0.003)/0.994-0.03, 1.24*(4.*uv[1]-0.012)/0.976-0.12];
+            }
+        } else {
+            projector_lamps(k, trim, metal, lights, cover);
         }
         if !trim.compact {
             // Hood shut line follows raised fender.
@@ -514,6 +652,7 @@ pub(super) struct Coupe {
     exhaust: (MeshId, MaterialId),
     bore: (MeshId, MaterialId),
     glass: MaterialId,
+    headlamp: MaterialId,
     parts: Vec<(MeshId, MaterialId, bool)>,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -585,13 +724,24 @@ impl Coupe {
         roof.patch(32, 42, true, WHITE, |u, t| {
             canopy(2. * u - 1., 2.94 * t - 1.35)
         });
-        fascia(&mut trim, &mut lights);
+        let mut cover = Surface::default();
+        fascia(&mut trim, &mut lights, &mut lenses, &mut cover);
         for k in [-1., 1.] {
             shell.panel = 1;
             if k < 0. {
                 let start = shell.uv.len();
                 let (nx,ny) = if compact { (14,5) } else if distant { (24,9) } else { (36,18) };
-                shell.grid(nx,ny,false,WHITE,|u,t| end(-1.,2.*u-1.,t));
+                if distant {
+                    shell.grid(nx,ny,false,WHITE,|u,t| end(-1.,2.*u-1.,t));
+                } else {
+                    // The stamped return lies inside black seal. Keep continuous
+                    // panel normals right up to it, even on triangles straddling lip.
+                    shell.grid(72,32,false,WHITE,|u,t| end(-1.,2.*u-1.,t));
+                    for (i, p) in shell.points[start..].iter_mut().enumerate() {
+                        let x = (i % 73) as f32 / 36. - 1.;
+                        *p = recessed_front(x, (i / 73) as f32 / 32.).to_array();
+                    }
+                }
                 // Continue hood stripes to grille without duplicating rear livery.
                 for uv in &mut shell.uv[start..] {
                     let t = (uv[1]*4.-1.).max(0.);
@@ -825,14 +975,31 @@ impl Coupe {
                 ..Default::default()
             }),
             glass,
-            parts: vec![
+            headlamp,
+            parts: {
+                let mut parts = vec![
                 (shell.upload(w), paint, true),
                 (logos.upload(w), sponsor, false),
                 (windows.upload(w), glass, false),
                 (lenses.upload(w), mirror, false),
                 (trim.upload(w), mat, false),
                 (lights.upload(w), headlamp, false),
-            ],
+                ];
+                if !distant {
+                    let crystal = w.material(Material3D {
+                        shading: Shading::MetallicRoughness,
+                        metallic: 0.78,
+                        roughness: 0.09,
+                        reflectivity: 1.,
+                        color: Vec4::new(0.71, 0.85, 1., 0.19),
+                        blend: Blend::Alpha,
+                        depth_write: false,
+                        ..Default::default()
+                    });
+                    parts.push((cover.upload(w), crystal, false));
+                }
+                parts
+            },
         }
     }
     pub(super) fn spawn(
@@ -846,6 +1013,7 @@ impl Coupe {
     ) -> Car {
         let id = w.group(None, Mat4::IDENTITY);
         let mut panels = Vec::new();
+        let mut headlights = None;
         // LOD hysteresis keeps the whole body stable around the switch.
         // Leave material, instance data and transforms unchanged in all passes.
         // Wheels and recessed trim mostly fall inside body shadow. Keep full
@@ -854,6 +1022,9 @@ impl Coupe {
         let mut levels = Vec::new();
         let mut lod = |node, mesh, material| levels.push((node,mesh,material));
         for (index, &(mesh, m, paint)) in self.parts.iter().enumerate() {
+            // Clear cover is player-only. Near rivals retain solid projector
+            // geometry and swap to filtered lamp material at distance.
+            if far.is_some_and(|f| index >= f.parts.len()) { continue; }
             let part = colored(
                 w,
                 Some(id),
@@ -863,8 +1034,9 @@ impl Coupe {
                 if paint { color } else { WHITE },
             );
             if let Some(far) = far {
-                lod(part, far.parts[index].0, m);
+                lod(part, far.parts[index].0, far.parts[index].1);
             }
+            if m == self.headlamp { headlights = Some(part); }
             if paint || m == self.glass {
                 panels.push(part);
             } else {
@@ -911,7 +1083,12 @@ impl Coupe {
         let exhaust = w.add(Some(id), self.exhaust.0, self.exhaust.1, Mat4::IDENTITY);
         let bore = w.add(Some(exhaust), self.bore.0, self.bore.1, Mat4::IDENTITY);
         let rear = w.add(Some(id), self.rear.0, self.rear.1, Mat4::IDENTITY);
-        let axles = self.axles.map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY));
+        let mut axle = |mesh| if far.is_none() {
+            w.group(Some(id), Mat4::IDENTITY)
+        } else {
+            w.add(Some(id), mesh, self.tire, Mat4::IDENTITY)
+        };
+        let axles = self.axles.map(&mut axle);
         if let Some(far) = far {
             lod(roof, far.roof.0, self.roof.1);
             lod(blade, far.wing[0], wing_materials[0]);
@@ -924,12 +1101,13 @@ impl Coupe {
                 lod(node, mesh, self.tire);
             }
         }
-        let front_right = self.front_right.map(|mesh| w.add(Some(id), mesh, self.tire, Mat4::IDENTITY));
+        let front_right = self.front_right.map(axle);
         secondary_casters.extend([exhaust, bore, rear, plates]);
         secondary_casters.extend(axles);
         secondary_casters.extend(front_right);
         Car {
             secondary_casters,
+            headlights: headlights.expect("headlamp assembly"),
             levels,
             id,
             roof,
@@ -944,14 +1122,14 @@ impl Coupe {
 }
 
 impl Car {
-    pub fn set_detail(&self, w: &mut World3D, graphics: Graphics) {
+    pub fn set_detail(&self, w: &mut World3D, graphics: Graphics, scale: f32) {
         for &id in &self.secondary_casters {
             w.node(id).casts_shadow = graphics != Graphics::Low;
         }
         for &(id,mesh,mat) in &self.levels {
             let node = w.node(id);
             if let Some((near,far)) = graphics.traffic() {
-                node.set_distant_lod(near,far,mesh,mat);
+                node.set_distant_lod(near * scale, far * scale, mesh, mat);
             } else {
                 node.clear_distant_lod();
             }
@@ -969,5 +1147,6 @@ pub(super) struct Car {
     pub roof: NodeId,
     pub exposed: [NodeId; 4],
     pub rear: NodeId,
+    pub headlights: NodeId,
     pub exhaust: NodeId,
 }

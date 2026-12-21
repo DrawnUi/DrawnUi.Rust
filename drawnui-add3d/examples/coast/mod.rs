@@ -208,8 +208,11 @@ struct App {
     fullscreen: bool,
     hidden: bool,
     settings: bool,
+    settings_scroll: drawnui::Handle<SkiaScroll>,
+    motion: Rc<Cell<[f32; 4]>>,
     canvas_width: f32,
     canvas_height: f32,
+    viewport_points: Rc<Cell<f32>>,
     shadow_off: Rc<Cell<bool>>,
     adaptive: Rc<Cell<bool>>,
     scene_size: Rc<Cell<(i32, i32)>>,
@@ -217,15 +220,27 @@ struct App {
     skip_object_motion: bool,
     analytic_fog: bool,
     reflections: Rc<Cell<u8>>,
-    planar_divisor: u32,
+    planar_level: Rc<Cell<[f32;4]>>,
+    shadow_level: Rc<Cell<[f32;4]>>,
+    #[cfg(target_os="emscripten")]
+    smaa: Rc<Cell<[bool;4]>>,
+    targets: Rc<Cell<[u32;4]>>,
+    display_hz: Rc<Cell<u32>>,
     hold_grid: bool,
     planar_rivals: Option<usize>,
     graphics: Rc<Cell<Graphics>>,
+    limits: Rc<Cell<[graphics::Limits; 4]>>,
+    visibility: Rc<Cell<[f32; 4]>>,
     air: u8,
     weather: Rc<Cell<Weather>>,
     time_of_day: Rc<Cell<TimeOfDay>>,
     skip_finish: bool,
-    depth_focus: bool,
+    dof: Rc<Cell<[f32; 4]>>,
+    reflection_steps: Rc<Cell<[f32; 4]>>,
+    lod: Rc<Cell<[f32; 4]>>,
+    aa_levels: Rc<Vec<i32>>,
+    aa: Rc<Cell<[f32; 4]>>,
+    sea_level: Rc<Cell<[f32; 4]>>,
     woodland: bool,
     shafts: Rc<Cell<bool>>,
     legacy_paint: Rc<Cell<bool>>,
@@ -347,6 +362,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let far = coupe::Coupe::new(&mut w, paint, glass, mat, lamp, sponsor, mirror, coupe::Detail::Far);
     let curb = circuit::grandstand(&mut w, cube, roadside);
     let sky = w.material(Material3D {
+        vertex: Some(include_str!("coast_sky.vert")),
         fragment: Some(concat!(
             coast_stage!("atmosphere.glsl", "sky"),
             "\n",
@@ -545,9 +561,9 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     mesh.edit(0..mesh.vertices().len(), |vertices| {
         for v in vertices { v.position[1] += 0.43; }
     });
-    detail.post_lod = Some((plain_post, roadside));
+    detail.post_lod = Some((plain_post, roadside, steel));
     gantry::build(&mut w, steel);
-    crossing::build(&mut w, cube, steel);
+    crossing::build(&mut w, cube, steel, &mut detail);
     for i in 0..(LAP as usize / 2) {
         let d = i as f32 * 2.;
 
@@ -656,7 +672,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     }).collect();
     let halos = cars.iter().map(|car| lamps::rear(&mut w, car.id)).collect();
     let harbor = harbor::Harbor::new(&mut w, flag, flag_mat);
-    animate(w, app, cars, sky_id, [sky, sea], asphalt_mat, [paint, player_paint], halos, harbor, detail, interior)
+    animate(w, app, cars, mirror, sky_id, [sky, sea], asphalt_mat, [paint, player_paint], halos, harbor, detail, interior)
 }
 
 // Both shader paths use lacquer to adjust road lighting and broad reflections.
@@ -671,7 +687,8 @@ fn paint_finish(material: &mut Material3D, legacy: bool) {
 fn animate(
     mut w: World3D,
     app: App,
-    cars: Vec<coupe::Car>,
+    mut cars: Vec<coupe::Car>,
+    mirror: MaterialId,
     sky: NodeId,
     skies: [MaterialId; 2],
     asphalt: MaterialId,
@@ -681,15 +698,18 @@ fn animate(
     detail: graphics::Scenery,
     interior: [NodeId; 2],
 ) -> Build<SkiaWorld3D> {
+    let brakes = coupe::fit_wheels(&mut w, &mut cars[0], mirror);
     if !app.skip_object_motion {
         for rival in cars.iter().skip(1) {
             w.set_object_motion(rival.id, true);
         }
     }
+    let front_glows: Vec<_> = cars.iter().map(|car| lamps::FrontGlow::new(&mut w, car.id)).collect();
     let mut last_view = None;
+    let mut previous_height = 0f32;
     let mut lamps = lamps::Lamps::new(&mut w, harbor.roots());
     let mobile = mobile_profile();
-    let adaptive = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
+    let platform = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
     // Keep fixed-resolution capture runs comparable across builds.
     app.adaptive.set(app.paint_view.get() == 0 && (mobile || std::env::var_os("COAST_TEST").is_none()));
     let mut legacy = app.legacy_paint.get();
@@ -703,13 +723,18 @@ fn animate(
     let mut clock = app.time_of_day.get();
     let mut air = clock.light(app.air);
     let mut reflections = 0;
+    let mut last_planar=None;
+
     let road = w.material_mut(asphalt);
     let shoulder = road.textures["aoMap"];
     let original = (road.textures["baseMap"], road.textures["wearMap"], road.uniforms["detailParams"].clone());
     let mut winter_maps = None;
     let mut snow_road = false;
     let mut graphics = None;
+    let mut previous_lod = 0.;
+    let mut last_sampling = None;
     let mut settling_frames = 0u8;
+    let mut recovery = graphics::DesktopRecovery::default();
     let mut previous_scale = None;
     #[cfg(target_os = "emscripten")]
     let mut reported_size = {
@@ -719,14 +744,18 @@ fn animate(
         (unsafe { emscripten_run_script_int(c"typeof globalThis.coastSceneSize === 'function' ? 1 : 0".as_ptr()) } != 0)
             .then_some((0, 0))
     };
-    let mut quality = app.graphics.get().quality(adaptive, app.adaptive.get());
+    let mut quality = app.graphics.get().quality(platform, app.adaptive.get());
+    let mut previous_limits = None;
+    let mut preset_max = 1.;
     app.graphics.get().configure(&mut w, quality);
+    let policy=Some(drawnui_add3d::world::Density3D{pixels_per_point:1.65,pixel_budget:1_300_000});
+    w.resolution.density=policy;
     let embers = sparks::Sparks::nodes(&mut w);
     let mut afterfire = sparks::Afterfire::default();
     let contacts = tunnel::contact_shadows(&mut w);
     let shafts = tunnel::shafts(&mut w);
     let mut snow = None;
-    let mut rain: [Option<weather::Rain>; 3] = [None, None, None];
+    let mut rain: [Option<weather::Rain>; 4] = [None, None, None, None];
     let mut spray = spray::Spray::default();
     let mut deposits = [weather::Deposit::default(); GRID];
     let mut last_speed = [None::<f32>; GRID];
@@ -779,10 +808,20 @@ fn animate(
         let changed = graphics != Some(preset);
         let lightweight = preset == Graphics::Low;
         let reduced_fx = lightweight || (mobile && preset == Graphics::Medium);
+        let distance = app.visibility.get()[preset as usize];
+        let cap = (distance < w.camera.far).then_some(distance);
+        if changed || w.visibility_distance != cap {
+            w.visibility_distance = cap;
+            w.scene_uniforms.insert("horizonLimit".into(), Uniform::Float(cap.unwrap_or(0.)));
+        }
+        let lod = app.lod.get()[preset as usize] / 100.;
+        if changed || previous_lod != lod {
+            detail.apply(w, preset, lod);
+            for car in &cars { car.set_detail(w, preset, lod); }
+            previous_lod = lod;
+        }
         if changed {
-            detail.apply(w, preset);
-            w.mirror_y = (!reduced_fx).then_some(-4.5);
-            for car in &cars { car.set_detail(w, preset); }
+
             graphics = Some(preset);
             w.reset_motion_history();
         }
@@ -846,7 +885,9 @@ fn animate(
         road.uniforms.insert("snowBlend".into(), Uniform::Float(snow_amount));
         road.uniforms.insert("rainFilm".into(), Uniform::Float(rainfall));
         let next = (app.reflections.get() & !2) | if water > 0. { 2 } else { 0 };
-        if changed || reflections != next {
+        let divisor=[0u32,4,3,2,1][app.planar_level.get()[preset as usize] as usize];
+        let planar_dirty=last_planar.replace(divisor)!=Some(divisor);
+        if changed || reflections != next || planar_dirty {
             if first_frame || (next ^ reflections) & 1 != 0 {
                 let enabled = next & 1 != 0;
                 w.material_mut(paints[1]).set_probe_strength(if enabled { 0.85 } else { 0. });
@@ -856,9 +897,9 @@ fn animate(
                     probe
                 }));
             }
-            if changed || (next ^ reflections) & 6 != 0 {
+            if changed || (next ^ reflections) & 6 != 0 || planar_dirty {
                 let wet = next & 2 != 0;
-                let planar = wet && !reduced_fx && next & 4 != 0;
+                let planar = wet && !lightweight && divisor > 0 && next & 4 != 0;
                 w.screen_reflections = (wet && !lightweight).then(|| {
                     if reduced_fx {
                         ScreenReflections { steps: 12, distance: 12., ..Default::default() }
@@ -868,7 +909,7 @@ fn animate(
                 });
                 // Reflect selected cars at road level without moving sea mirror.
                 w.set_planar_reflection(planar.then(|| {
-                    PlanarReflection::new(0., app.planar_divisor).unwrap()
+                    PlanarReflection::new(0., divisor).unwrap()
                 }));
                 let road = w.material_mut(asphalt);
                 road.planar_receiver = planar;
@@ -877,6 +918,9 @@ fn animate(
 
             }
             reflections = next;
+        }
+        if let Some(ssr) = w.screen_reflections.as_mut() {
+            ssr.steps = app.reflection_steps.get()[preset as usize] as u8;
         }
         if changed || fading || first_frame {
             w.material_mut(asphalt).set_wetness((water > 0.).then_some((0.93 * water, 0.16, 0.50, 0.93)));
@@ -974,6 +1018,10 @@ fn animate(
                 55 => tunnel::EXIT + 52.,
                 56 => 1530.,
                 57 => 665.,
+                67..=68 => crossing::MID - 20.,
+                64 => tunnel::ENTRY + 70.,
+                65 => tunnel::ENTRY + 6.,
+                66 => tunnel::EXIT + 16.,
                 _ => 180.,
             };
             drive.x = 0.;
@@ -1068,6 +1116,11 @@ fn animate(
         } else {
             pace = 0.;
         }
+        app.controls.start_signal.set(if view == 0 && grid_visible && !garage && !app.hold_grid {
+            drive.start_signal()
+        } else {
+            None
+        });
         if view == 0 && !garage && last_draw.replace(drive.draw) != Some(drive.draw) {
             w.reset_motion_history();
             travel.fill((None,0.));
@@ -1128,9 +1181,10 @@ fn animate(
         }
         w.time = t;
         let gulls = harbor.update(w, t, air);
-        let blur = !result && !reduced_fx && !paused && !app.sharp.get();
-        w.shutter = if blur { 1. / 165. } else { 0. };
-        let road_motion = if blur { drive.speed / (150. * ROAD_TILE) } else { 0. };
+        let motion = app.motion.get()[preset as usize] / 100.;
+        let blur = motion > 0. && !result && !paused && !app.sharp.get();
+        w.shutter = if blur { motion / 165. } else { 0. };
+        let road_motion = if blur { motion * drive.speed / (150. * ROAD_TILE) } else { 0. };
         w.material_mut(asphalt).uv_motion = [0., road_motion];
         let x = drive.x;
         let manual = app.controls.manual.get();
@@ -1156,17 +1210,28 @@ fn animate(
             let aspect = width.max(1) as f32 / height.max(1) as f32;
             let wide = aspect >= 1.2;
             let u = age / drive::RESULT_SECONDS;
-            let angle = 0.34 + 0.84 * u * (1.6 - 0.6 * u);
+            // Hold front three-quarter view longer at night to show beam pools.
+            let sweep = u * (1.6 - 0.6 * u);
+            let angle = if air >= 5 { 0.21 + 0.76 * sweep } else { 0.34 + 0.84 * sweep };
             // Orbit on infield side of car to stay clear of barriers.
             let side = if x > 0. { -1. } else { 1. };
             let rot = road_rotation(d, yaw);
-            let eye = center + rot * v(side * angle.sin() * 6.4, 0.78 + u * 0.66, -angle.cos() * 6.4);
+            // Leave room for rear wing as silhouette widens toward broadside.
+            let radius = 6.4 + 0.54 * u;
+            // For side-by-side finishes, track from above nearby traffic.
+            let crowded = drive.traffic.iter().skip(1).any(|r| {
+                let gap = (r.s - drive.progress + 5.).rem_euclid(LAP as f64);
+                gap < 14. && (r.x - x) * side >= -1.
+            });
+            let lift = if crowded { 5. } else { 0. };
+            let height = if air >= 5 { 1.54 + 0.30 * u } else { 0.78 + 0.66 * u };
+            let eye = center + rot * v(side * angle.sin() * radius, height + lift, -angle.cos() * radius);
             let aim = center + rot * v(0., 0.72, -0.28);
             let right = (aim - eye).cross(Vec3::Y).normalize();
             let span = if wide { (0.79 / aspect).max(0.29) } else { (0.54 / aspect).max(0.55) };
             w.camera.fov_y_degrees = 2. * span.atan().to_degrees();
             w.camera.eye = eye;
-            w.camera.target = if wide { aim - right * if side > 0. { 1.62 } else { 1.92 } } else { aim + Vec3::Y * (1.7 * span) };
+            w.camera.target = if wide { aim - right * if side > 0. { 1.62 } else { 1.92 - 0.24 * u } } else { aim + Vec3::Y * (1.7 * span) };
         } else if garage {
             let (sin, cos) = app.azimuth.get().sin_cos();
             let (width, height) = app.scene_size.get();
@@ -1176,6 +1241,25 @@ fn animate(
             w.camera.fov_y_degrees = 2. * span.atan().to_degrees();
             w.camera.eye = center + road_rotation(d, yaw) * v(6.*sin, 1.52, -6.*cos);
             w.camera.target = center + Vec3::Y * if short { 0.17 } else { 0.39 };
+        } else if (67..=68).contains(&view) {
+            let rot = road_rotation(d, yaw);
+            let (eye, aim, fov) = if view == 67 {
+                (v(2.52, 0.56, -1.72), v(0.99, 0.36, -1.32), 32.)
+            } else {
+                (v(5.9, 1.03, -0.8), v(0., 0.55, 0.), 31.)
+            };
+            w.camera.fov_y_degrees = fov;
+            w.camera.eye = center + rot * eye;
+            w.camera.target = center + rot * aim;
+        } else if (61..=66).contains(&view) {
+            let rot = road_rotation(d, yaw);
+            w.camera.fov_y_degrees = 23.;
+            w.camera.eye = center + rot * match view {
+                62 => v(0.23, 0.61, -3.18),
+                63 => v(1.57, 0.69, -2.79),
+                _ => v(1.09, 0.71, -3.18),
+            };
+            w.camera.target = center + rot * v(0.66, 0.50, -2.18);
         } else if (35..=37).contains(&view) {
             let rot = road_rotation(d, yaw);
             let offset = match view {
@@ -1242,10 +1326,13 @@ fn animate(
         }
         drive.sparks.draw(w, &embers);
         w.node(sky).local = tr(w.camera.eye, Vec3::splat(820.));
-        let requested = preset.quality(adaptive, app.adaptive.get() && !garage);
+        let requested = preset.quality(platform, app.adaptive.get() && !garage);
         if changed || quality != requested {
             quality = requested;
-            preset.configure(w, quality);
+            preset.configure(w, quality);w.resolution.density=policy;
+            previous_limits = None;
+            preset_max = w.resolution.maximum;
+            recovery = graphics::DesktopRecovery::default();
             // Discard transition costs from resizing render targets and
             // activating passes before sampling steady frame intervals.
             settling_frames = if first_frame { 0 } else { 2 };
@@ -1253,7 +1340,55 @@ fn animate(
             w.resolution.sample(0.); // discard timing history, keep preset scale
             settling_frames -= 1;
         }
-        preset.limit_downstep(w, quality);
+        if quality == Quality3D::Desktop && matches!(preset, Graphics::Medium | Graphics::High) {
+            recovery.update(&mut w.resolution, dt);
+        }
+        if app.adaptive.get() && !garage {
+            let limits = app.limits.get()[preset as usize];
+            let floor = limits.min / 100.;
+            if previous_limits != Some(limits) {
+                let r = &mut w.resolution;
+                if apple_mobile() {
+                    limits.apply(r);
+                } else {
+                    // Other hosts retain release160's minimum-only behavior.
+                    r.reference_pixels = 0;
+                    r.minimum_pixels = 0;
+                    r.maximum = preset_max.max(floor);
+                    if preset == Graphics::Ultra {
+                        r.target_ms = (floor < 1.).then_some(1000. / 60.);
+                    }
+                    if previous_limits.is_some_and(|old: graphics::Limits| r.scale <= old.min / 100. + 0.001) {
+                        r.scale = floor;
+                    }
+                    r.scale = r.scale.clamp(floor, r.maximum);
+                    r.sample(0.);
+                }
+                recovery = graphics::DesktopRecovery::default();
+                previous_limits = Some(limits);
+            }
+            preset.limit_downstep(w, quality, floor);
+            if mobile {
+                let selected = app.targets.get()[preset as usize];
+                let rate = tuning_rate(preset, selected, app.display_hz.get());
+                let r = &mut w.resolution;
+                let target = (floor < r.maximum).then_some(1000. / rate);
+                if r.target_ms != target {
+                    r.target_ms = target;
+                    r.sample(0.);
+                    settling_frames = 2;
+                }
+            }
+        }
+        let samples = app.aa_levels[app.aa.get()[preset as usize] as usize];
+        let divisor = [0, 4, 3, 2, 1][app.sea_level.get()[preset as usize] as usize];
+        if changed || last_sampling != Some((samples, divisor, quality)) {
+            w.msaa = samples > 1;
+            w.mirror_y = (divisor != 0).then_some(-4.5);
+            w.scene_uniforms.insert("coastTuningSamples".into(), Uniform::Int(samples));
+            w.scene_uniforms.insert("coastTuningMirrorDivisor".into(), Uniform::Int(divisor.max(1)));
+            last_sampling = Some((samples, divisor, quality));
+        }
         // Past both portal sight lines, tunnel lighting comes from baked
         // lamps. Keep tire contacts, but skip outdoor sun casters with reduced effects.
         let deep_inside = (tunnel::ENTRY + 105. ..tunnel::EXIT - 105.).contains(&d);
@@ -1263,8 +1398,9 @@ fn animate(
         w.material_mut(asphalt).screen_reflection =
             if reflections & 2 != 0 && !deep_inside { 0.90 * water } else { 0. };
         // Preserve long shadows and full approach distance across presets.
-        w.shadow = (!app.shadow_off.get() && !sheltered).then_some(ShadowMap3D {
-            resolution: if reduced_fx { 512 } else { quality.shadow_size() },
+        let shadow_size=[0,512,1024,2048][app.shadow_level.get()[preset as usize] as usize];
+        w.shadow = (!app.shadow_off.get() && !sheltered && shadow_size>0).then_some(ShadowMap3D {
+            resolution: shadow_size,
             span: 105.,
             center: point(d + 26., 0., 0.),
             bias: 0.00015,
@@ -1290,10 +1426,10 @@ fn animate(
                 w.node(layer.node).visible = false;
             }
             // Keep one lazy rain mesh set per density so slider changes reuse GPU resources.
-            let density = if !mobile || !reduced_fx { 2 } else if lightweight { 0 } else { 1 };
+            let density = if !mobile { 3 } else if lightweight { 0 } else if reduced_fx { 1 } else { 2 };
             for (i, layer) in rain.iter_mut().enumerate() {
                 if rainfall > 0. && i == density {
-                    let drops = [320, 500, if mobile { 800 } else { 1560 }][i];
+                    let drops = [320,500,800,1560][i];
                     let layer = layer.get_or_insert_with(|| weather::Rain::new(w, mobile, drops));
                     let velocity = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * drive.speed;
                     layer.update(w, eye_station, t, velocity, air, rainfall);
@@ -1301,10 +1437,29 @@ fn animate(
                     layer.hide(w);
                 }
             }
-            w.post_processing = if app.skip_finish || reduced_fx {
+            // Stats refer to last render. Pair with corresponding logical height
+            // so fullscreen changes never mix old pixels with new points.
+            let height = app.scene_size.get().1 as f32;
+            let px_per_pt = if previous_height > 0. && height > 0. {
+                height / previous_height
+            } else { 1. };
+            previous_height = app.viewport_points.get();
+            let points = app.dof.get()[preset as usize];
+            let blur_pixels = (points * px_per_pt).min(16.);
+            // Above driving default, progressively bring softening closer.
+            // At max, focus spans 0-36 m with full blur by 76 m.
+            let mix = ((points - 0.75) / (6. - 0.75)).clamp(0., 1.);
+            let strength = 1. - (1. - mix).powi(3);
+            w.post_processing = if app.skip_finish || (reduced_fx && blur_pixels == 0.) {
                 None
             } else {
-                Some(weather::finish(air, app.depth_focus))
+                let lens = weather::finish(air, false);
+                Some(PostProcessing3D {
+                    blur_pixels,
+                    focus_distance: lens.focus_distance - 40. * strength,
+                    focus_range: lens.focus_range - 40. * strength,
+                    ..if reduced_fx { PostProcessing3D::default() } else { lens }
+                })
             };
         }
         if bench {
@@ -1321,6 +1476,7 @@ fn animate(
                 front_right,
                 roof,
                 rear,
+                headlights,
                 exhaust,
                 exposed,
                 wing,
@@ -1334,7 +1490,9 @@ fn animate(
                 (d, x, yaw, drive.speed)
             } else {
                 let r = drive.traffic[i];
-                let z = (r.s + drive::finish_travel(elapsed, r.speed) as f64).rem_euclid(LAP as f64) as f32;
+                // Preserve gaps at flag. Unconstrained rivals could otherwise pass through
+                // tracking camera or player after collision simulation has stopped.
+                let z = (r.s + coast as f64).rem_euclid(LAP as f64) as f32;
                 (z, r.x, heading(z) - r.vx.atan2(r.speed.max(5.)), r.speed)
             };
             let [rain, frost] = deposits[i].step(weather, z, speed, if view == 0 { pace } else { 30. });
@@ -1399,10 +1557,12 @@ fn animate(
             roads[i] = (z, lane, speed);
             // Use road pose before suspension and engine motion.
             let opacity = tunnel::enclosure(z);
-            let beam = if air >= 5 { 1. } else { opacity };
+            let beam = tunnel::low_beam(z, air >= 5);
+            w.node(*headlights).data.x = beam;
+            front_glows[i].update(w, beam, visibility, distance);
             w.node(shafts[i]).tint.w = if fog > 0. {
                 let mist = w.volumetric_fog.map(|f| f.strength).or_else(|| w.atmosphere.map(|m| m.strength * fog)).unwrap_or(0.);
-                (beam + mist * if air >= 5 { 0.95 } else { 0.55 }) * visibility
+                beam * (1. + mist * if air >= 5 { 0.95 } else { 0.55 }) * visibility
             } else { beam };
             let shadows = sheltered || w.shadow.is_some();
             let contact = w.node(contacts[i]);
@@ -1463,6 +1623,11 @@ fn animate(
                 here + Vec3::Y * if view == 18 && i == 0 { 2.4 } else { -RIDE_DROP },
             ) * body;
             if i == 0 {
+                // Cancel only wheel roll, preserving steering and suspension.
+                let unspin = Mat4::from_quat(spin.conjugate());
+                for &(caliper, mount) in &brakes {
+                    w.node(caliper).local = unspin * mount;
+                }
                 let pipes = w.node(*id).local * w.node(*exhaust).local;
                 afterfire.draw(w, &embers, pipes, speed, mode == 3);
                 if reduced_fx || mode == 3 {
@@ -1769,6 +1934,33 @@ impl drawnui::Control for Capture {
         }
     }
 }
+const AUTO:u32=0;
+const PRESET:u32=1;
+fn auto_target(hz:u32)->f32 {
+    let hz=if hz==0 {60.} else {hz as f32};
+    hz*0.5
+}
+fn rate_label(rate:f32)->String {
+    if (rate-rate.round()).abs()<0.001 {format!("{rate:.0}")}
+    else {format!("{rate:.2}").trim_end_matches('0').to_string()}
+}
+fn tuning_rate(p:Graphics,mode:u32,hz:u32)->f32 {
+    match mode {
+        AUTO=>auto_target(hz),
+        PRESET=>match p {
+            Graphics::Low|Graphics::Medium=>38.,
+            Graphics::High=>30.,
+            Graphics::Ultra=>60.,
+        },
+        manual=>manual as f32,
+    }
+}
+fn apple_mobile()->bool {
+    #[cfg(all(target_os="ios",not(target_abi="macabi")))]
+    unsafe {unsafe extern "C"{fn tuning_mobile()->i32;} return tuning_mobile()!=0;}
+    #[cfg(not(all(target_os="ios",not(target_abi="macabi"))))]
+    false
+}
 fn mobile_profile() -> bool {
     #[cfg(all(feature = "coast-tuned", target_os = "emscripten"))]
     let mobile = {
@@ -1779,7 +1971,7 @@ fn mobile_profile() -> bool {
         unsafe { emscripten_run_script_int(c"globalThis.coastMobile ? 1 : 0".as_ptr()) != 0 }
     };
     #[cfg(not(all(feature = "coast-tuned", target_os = "emscripten")))]
-    let mobile = cfg!(all(feature = "coast-tuned", target_os = "android"));
+    let mobile = apple_mobile() || cfg!(all(feature = "coast-tuned", target_os = "android"));
     mobile
 }
 
@@ -1828,12 +2020,87 @@ fn screen_mode() -> ScreenMode {
         };
     }
     #[cfg(not(target_os = "emscripten"))]
-    if cfg!(target_os = "android") { ScreenMode::Standalone } else { ScreenMode::Toggle }
+    if cfg!(target_os = "android") || apple_mobile() { ScreenMode::Standalone } else { ScreenMode::Toggle }
+}
+
+fn touch_dial(dial: graphics::GraphicsDial) -> Build<graphics::GraphicsDial> {
+    let mut vertical = None;
+    let mut last_y = 0.;
+    Build::new(dial).fill().consume_gestures(move |me, a: &mut App, cx, g| {
+        use drawnui::GestureKind::*;
+        if !g.touch { return false; }
+        match g.kind {
+            Down => {
+                vertical = None;
+                last_y = 0.;
+                true
+            }
+            Panning | Tapped => {
+                let scale = me.base().scale.max(0.1);
+                if g.kind == Panning {
+                    let dy = g.total.y;
+                    if *vertical.get_or_insert_with(|| dy.abs() >= g.total.x.abs()) {
+                        cx.scroll_by(a.settings_scroll, 0., (last_y - dy) / scale);
+                        last_y = dy;
+                        return true;
+                    }
+                }
+                if let Some(pt) = cx.gesture_point() {
+                    let inset = graphics::DIAL_HEIGHT * 0.5;
+                    if g.kind == Panning || pt.y >= 50. - graphics::DIAL_HEIGHT {
+                        me.touch_value((pt.x - inset) / (198. - 2. * inset));
+                        // Touch writes shared cells directly, bypassing slider property changes.
+                        me.mark(Dirty::DRAW);
+                    }
+                }
+                true
+            }
+            Up => true,
+            _ => false,
+        }
+    })
+}
+
+fn resolution_slider(a: &App, endpoint: graphics::Endpoint) -> Build<SkiaLayout> {
+    use graphics::{Dial, Endpoint, GraphicsDial, Limits};
+    let value = move |a: &App| a.limits.get()[a.graphics.get() as usize].value(endpoint);
+    let label = match endpoint {
+        Endpoint::Min => "Minimum 3D resolution in percent",
+        Endpoint::Max => "Maximum 3D resolution in percent",
+    };
+    // Slider also reports programmatic changes one frame later. Ignore those echoes
+    // so a queued update cannot overwrite a new drag or the next preset.
+    let shown = Rc::new(Cell::new((a.graphics.get(), value(a))));
+    let last = shown.clone();
+    SkiaLayout::new().width_request(198).height_request(50).children((
+        SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+            .slider_height(graphics::DIAL_HEIGHT)
+            .thumb_color(Some(Color::TRANSPARENT))
+            .track_color(Some(Color::TRANSPARENT))
+            .track_selected_color(Some(Color::TRANSPARENT))
+            .min(25).max(100).step(5).end(value(a))
+            .accessibility_label(label)
+            .observe(move |me, a: &App| {
+                let v = value(a);
+                shown.set((a.graphics.get(), v));
+                me.set_end(v);
+            })
+            .on_end_changed(move |_, a: &mut App, _, v| {
+                let (preset, old) = last.get();
+                if preset == a.graphics.get() && old != v && old == value(a) {
+                    Limits::update(&a.limits, preset, endpoint, v);
+                }
+            }),
+        touch_dial(GraphicsDial(a.graphics.clone(), Dial::Resolution(a.limits.clone(), endpoint))),
+    ))
 }
 
 fn build(a: &mut App) -> Build<SkiaLayout> {
     let screen = screen_mode();
     let compact = mobile_profile() || cfg!(target_os = "android");
+    // Landscape on the test iPhone. Keep controls clear on either rotation.
+    let side = if apple_mobile() {62.} else {0.};
+    let bottom = if apple_mobile() {24.} else {0.};
     let mut last_size = (0, 0);
     // Match dial backplate after its 80% opacity layer.
     let dial = Color::from_argb(141, 7, 14, 23);
@@ -1877,23 +2144,12 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             garage: a.garage.clone(), azimuth: a.azimuth.clone(),
             zoom: a.zoom.clone(), controls: a.controls.clone(), anchor: 0., pinch: false,
         }).fill(),
-        Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true)
+        Build::new(hud::Instruments(a.controls.clone())).fill().margin((side,0.,side,bottom)).input_transparent(true)
             .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get())),
         SkiaLayout::new()
-            .fill()
+            .fill().margin((side,0.,side,bottom))
             .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get() && a.controls.finish_ms.get() == 0))
             .children((
-                SkiaLabelFps::new()
-                    .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::End)
-                    .margin((0., 0., 16., 14.)).padding((8, 4, 8, 4)).font_size(12)
-                    .observe(move |me, a: &App| {
-                        let narrow = a.canvas_width < 490.;
-                        me.set_is_visible(!a.settings || (a.canvas_height >= 470. && !narrow));
-                        me.set_vertical_options(if narrow { LayoutOptions::Start } else { LayoutOptions::End });
-                        me.set_margin((0., if narrow { 62. } else { 0. }, 16., 14.));
-                    })
-                    .text_color(hud_text)
-                    .background_color(Color::from_argb(125, 9, 22, 36)).input_transparent(true),
                 SkiaLayout::row()
                     .horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
                     .margin((0., 0., 0., 16.)).spacing(6)
@@ -1952,11 +2208,20 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .background_color(Color::from_argb(246, 12, 25, 40))
                     .observe(|me, a: &App| {
                         me.set_is_visible(a.settings);
-                        me.set_margin(if a.canvas_height < 299. { (0., 6., 66., 0.) }
+                        me.set_margin(if a.canvas_height < 638. { (0., 6., 66., 0.) }
                                       else { (0., 62., 16., 0.) });
                     })
-                    .children(SkiaLayout::column().spacing(6)
-                        .observe(|me, a: &App| me.set_spacing(if a.canvas_height < 239. { 3. } else { 6. }))
+                    .children(SkiaScroll::new().fill_x().assign(&mut a.settings_scroll)
+                        .scroll_bar(SkiaScrollBar::new().auto_hide(false).is_draggable(true)
+                            .thickness(5).edge_margin(1).grab_padding(9)
+                            .thumb_color(Color::from_rgb(150,177,198)))
+                        .observe(|me, a: &App| {
+                            let top = if a.canvas_height < 638. { 6. } else { 62. };
+                            let room = (a.canvas_height - top - 60.).max(100.);
+                            me.set_height_request(if room < 906. { room } else { -1. });
+                        })
+                        .content(SkiaLayout::column().spacing(6)
+                        .observe(|me, a: &App| me.set_spacing(if a.canvas_height < 579. { 3. } else { 6. }))
                         .children((
                         SkiaButton::new("Fullscreen")
                             .corner_radius(9).font_size(13).height_request(36).width_request(198)
@@ -1965,7 +2230,10 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                                 me.set_is_visible(screen == ScreenMode::Toggle);
                                 me.set_text(if a.fullscreen { "Windowed" } else { "Fullscreen" })
                             })
-                            .on_tapped(|_, _: &mut App, cx| cx.set_fullscreen(!cx.is_fullscreen())),
+                            .on_tapped(|_, a: &mut App, cx| {
+                                a.settings = false;
+                                cx.set_fullscreen(!cx.is_fullscreen());
+                            }),
                         SkiaLabel::new(screen.help().unwrap_or_default())
                             .width_request(198).font_size(11).text_color(ink)
                             .observe(move |me, _: &App| me.set_is_visible(screen.help().is_some())),
@@ -1995,11 +2263,204 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                                     let level = Graphics::level(value.round() as usize);
                                     if a.graphics.replace(level) != level { level.save(); }
                                 }),
-                            Build::new(graphics::GraphicsDial(a.graphics.clone())).fill().input_transparent(true),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Quality)),
+                        )),
+                        SkiaLayout::column().spacing(6).children((
+                        SkiaButton::new("Target FPS").width_request(198).height_request(36)
+                            .corner_radius(9).padding(2).font_size(13).background_color(row).text_color(ink)
+                            .observe(|me,a:&App|{
+                                me.set_is_visible(mobile_profile());
+                                let p=a.graphics.get();
+                                let mode=a.targets.get()[p as usize];
+                                let rate=tuning_rate(p,mode,a.display_hz.get());
+                                let limits = a.limits.get()[p as usize];
+                                let text=if limits.min == limits.max {
+                                    format!("fixed {:.0}%", limits.min)
+                                } else {match mode {
+                                    AUTO=>format!("Auto {rate}"),
+                                    PRESET=>format!("Preset {rate}"),
+                                    _=>rate.to_string()
+                                }};
+                                me.set_text(format!("Target FPS  {text}"));
+                            })
+                            .on_tapped(|_,a:&mut App,_|{
+                                let mut modes=a.targets.get();
+                                let i=a.graphics.get() as usize;
+                                let limits = a.limits.get()[i];
+                                if limits.min == limits.max { return; }
+                                modes[i]=match modes[i]{AUTO=>PRESET,PRESET=>30,30=>60,60=>90,90=>120,_=>AUTO};
+                                a.targets.set(modes);
+                            }),
+                        resolution_slider(a, graphics::Endpoint::Min),
+                        resolution_slider(a, graphics::Endpoint::Max)
+                            .observe(|me, _: &App| me.set_is_visible(apple_mobile())),
+                        SkiaLayout::new().width_request(198).height_request(50).children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(50).max(850).step(10)
+                                .end(a.visibility.get()[a.graphics.get() as usize])
+                                .accessibility_label("Visibility in meters")
+                                .observe(|me, a: &App| me.set_end(a.visibility.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut distances = a.visibility.get();
+                                    distances[a.graphics.get() as usize] = value;
+                                    a.visibility.set(distances);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Visibility(a.visibility.clone()))),
+                        )),
+                        )),
+                        SkiaLayout::column().spacing(6).children((
+                        SkiaLayout::new().width_request(198).height_request(50).children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(6).step(0.05)
+                                .end(a.dof.get()[a.graphics.get() as usize])
+                                .accessibility_label("Depth of field blur in points")
+                                .observe(|me, a: &App| me.set_end(a.dof.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut strengths = a.dof.get();
+                                    strengths[a.graphics.get() as usize] = value;
+                                    a.dof.set(strengths);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Dof(a.dof.clone()))),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50).children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(100).step(5)
+                                .end(a.motion.get()[a.graphics.get() as usize])
+                                .accessibility_label("Motion blur percent")
+                                .observe(|me, a: &App| me.set_end(a.motion.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut strengths = a.motion.get();
+                                    strengths[a.graphics.get() as usize] = value;
+                                    a.motion.set(strengths);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Motion(a.motion.clone()))),
+                        )),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .observe(|me, a: &App| me.set_is_visible(a.graphics.get() != Graphics::Low))
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(4).max(64).step(1)
+                                .end(a.reflection_steps.get()[a.graphics.get() as usize])
+                                .accessibility_label("Wet road reflection steps")
+                                .observe(|me, a: &App| me.set_end(a.reflection_steps.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut steps = a.reflection_steps.get();
+                                    steps[a.graphics.get() as usize] = value;
+                                    a.reflection_steps.set(steps);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Reflections(a.reflection_steps.clone()))),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(50).max(500).step(5)
+                                .end(a.lod.get()[a.graphics.get() as usize])
+                                .accessibility_label("LOD distance percent")
+                                .observe(|me, a: &App| me.set_end(a.lod.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut levels = a.lod.get();
+                                    levels[a.graphics.get() as usize] = value;
+                                    a.lod.set(levels);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Lod(a.lod.clone()))),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max((a.aa_levels.len()-1).max(1) as f32).step(1)
+                                .end(a.aa.get()[a.graphics.get() as usize])
+                                .accessibility_label("MSAA samples")
+                                .observe(|me, a: &App| me.set_end(a.aa.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut levels = a.aa.get();
+                                    levels[a.graphics.get() as usize] = value.min((a.aa_levels.len()-1) as f32);
+                                    a.aa.set(levels);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Samples(a.aa.clone(), a.aa_levels.clone()))),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(4).step(1)
+                                .end(a.sea_level.get()[a.graphics.get() as usize])
+                                .accessibility_label("Sea reflection resolution")
+                                .observe(|me, a: &App| me.set_end(a.sea_level.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut levels = a.sea_level.get();
+                                    levels[a.graphics.get() as usize] = value;
+                                    a.sea_level.set(levels);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Sea(a.sea_level.clone()))),
+                        )),
+                        SkiaLayout::column().spacing(6).children((
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(3).step(1)
+                                .end(a.shadow_level.get()[a.graphics.get() as usize])
+                                .accessibility_label("Shadow resolution")
+                                .observe(|me, a: &App| me.set_end(a.shadow_level.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut levels = a.shadow_level.get();
+                                    levels[a.graphics.get() as usize] = value;
+                                    a.shadow_level.set(levels);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Shadows(a.shadow_level.clone()))),
+                        )),
+                        SkiaLayout::new().width_request(198).height_request(50).observe(|me,a:&App|me.set_is_visible(a.graphics.get()!=Graphics::Low))
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(4).step(1)
+                                .end(a.planar_level.get()[a.graphics.get() as usize])
+                                .accessibility_label("Planar car reflection resolution")
+                                .observe(|me, a: &App| me.set_end(a.planar_level.get()[a.graphics.get() as usize]))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let mut levels = a.planar_level.get();
+                                    levels[a.graphics.get() as usize] = value;
+                                    a.planar_level.set(levels);
+                                }),
+                            touch_dial(graphics::GraphicsDial(a.graphics.clone(), graphics::Dial::Planar(a.planar_level.clone()))),
                         )),
                         SkiaLabel::new("Build 4")
                             .observe(move |me, a: &App| {
-                                me.set_is_visible(a.canvas_height >= 239.);
+                                me.set_is_visible(true);
                                 let size = a.scene_size.get();
                                 if size != last_size && size.0 > 0 {
                                     last_size = size;
@@ -2008,7 +2469,8 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                             })
                             .horizontal_options(LayoutOptions::Center).font_size(11)
                             .text_color(Color::from_rgb(156, 178, 199)).input_transparent(true),
-                    ))),
+                        )),
+                    )))),
                 SkiaShape::new().horizontal_options(LayoutOptions::End)
                     .vertical_options(LayoutOptions::Start)
                     .width_request(42).height_request(42).corner_radius(21)
@@ -2022,7 +2484,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                         .center().input_transparent(true)),
             )),
         SkiaLayout::row().horizontal_options(LayoutOptions::Start).vertical_options(LayoutOptions::Start)
-            .margin((12.,13.,0.,0.)).spacing(4)
+            .margin((12.+side,13.,0.,0.)).spacing(4)
             .observe(|me,a: &App| me.set_is_visible(a.garage.get()))
             .children((
                 digit(10), digit(1),
@@ -2032,7 +2494,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             )),
         SkiaButton::new("Garage")
             .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::Start)
-            .width_request(84).height_request(40).margin((0.,13.,66.,0.)).corner_radius(20)
+            .width_request(84).height_request(40).margin((0.,13.,66.+side,0.)).corner_radius(20)
             .background_color(dial).text_color(ink).font_size(14)
             .observe(|me, a: &App| {
                 me.set_is_visible(!a.hidden && !a.settings && a.controls.finish_ms.get() == 0);
@@ -2040,7 +2502,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
             })
             .on_tapped(|_, a: &mut App, _| a.toggle_garage()),
         SkiaShape::new().horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
-            .width_request(288).margin((0.,0.,0.,12.)).padding(10).corner_radius(23).background_color(row)
+            .width_request(288).margin((0.,0.,0.,12.+bottom)).padding(10).corner_radius(23).background_color(row)
             .observe(|me, a: &App| me.set_is_visible(a.garage.get()))
             .children(SkiaLayout::column().spacing(7).children((
                 SkiaLabel::new("Paint").font_size(13).text_color(ink)
@@ -2081,7 +2543,7 @@ fn ui() -> Ui<App> {
         }
         unsafe {
             (emscripten_run_script_int(c"new URLSearchParams(location.search).get('paint')==='legacy'?1:0".as_ptr()) != 0,
-             emscripten_run_script_int(c"Number(new URLSearchParams(location.search).get('paintTest'))".as_ptr()).clamp(0, 60) as u8,
+             emscripten_run_script_int(c"Number(new URLSearchParams(location.search).get('paintTest'))".as_ptr()).clamp(0, 68) as u8,
              emscripten_run_script_int(c"((p)=>(p.get('probe')==='1'?1:0)+(p.get('ssr')==='1'?2:0)+(p.get('planar')==='0'?0:4))(new URLSearchParams(location.search))".as_ptr()) as u8,
              emscripten_run_script_int(c"Number(new URLSearchParams(location.search).get('atmosphere')??3)".as_ptr()).clamp(0, 3) as u8,
              emscripten_run_script_int(c"new URLSearchParams(location.search).get('forest')==='0'?0:1".as_ptr()) != 0)
@@ -2094,22 +2556,69 @@ fn ui() -> Ui<App> {
             | (((std::env::var("COAST_PLANAR").as_deref() != Ok("0")) as u8) << 2),
         std::env::var("COAST_ATMOSPHERE").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3),
         std::env::var("COAST_FOREST").as_deref() != Ok("0"));
+    // Local desktop High comparisons. Read once per navigation, never persist.
+    #[cfg(target_os = "emscripten")]
+    let high_visibility = {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        unsafe { emscripten_run_script_int(c"(()=>{const d=Number(new URLSearchParams(location.search).get('visibility'));return Number.isInteger(d)&&d>=1&&d<=850?d:750})()".as_ptr()) as f32 }
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    let high_visibility = 750.;
+    // Only offer counts supported for both attachments. WebGL rounds
+    // unsupported counts up, which would make a 2x setting misleading.
+    #[cfg(target_os = "emscripten")]
+    let mask = unsafe {
+        unsafe extern "C" { fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32; }
+        emscripten_run_script_int(c"(()=>{const g=document.createElement('canvas').getContext('webgl2');if(!g)return 0;const counts=f=>g.getInternalformatParameter(g.RENDERBUFFER,f,g.SAMPLES),a=counts(g.RGBA8),b=counts(g.DEPTH_COMPONENT24);const m=[2,4].reduce((m,n)=>a.includes(n)&&b.includes(n)?m|n:m,0);g.getExtension('WEBGL_lose_context')?.loseContext();return m})()".as_ptr())
+    };
+    #[cfg(all(target_os="ios",not(target_abi="macabi")))]
+    let mask = {
+        use objc2_metal::{MTLDevice,MTLCreateSystemDefaultDevice};
+        let d=MTLCreateSystemDefaultDevice().unwrap();
+        [2,4].into_iter().filter(|&n| d.supportsTextureSampleCount(n as usize)).sum::<i32>()
+    };
+    #[cfg(not(any(all(target_os="ios",not(target_abi="macabi")),target_os="emscripten")))]
+    let mask=4;
+
+    let aa_levels = Rc::new(vec![1].into_iter().chain([2,4].into_iter().filter(|n| mask & n != 0)).collect::<Vec<i32>>());
+    let top = (aa_levels.len()-1) as f32;
+    let mobile = mobile_profile();
     let app = App {
         #[cfg(target_os="android")]
         loading: Rc::new(Cell::new(Some((0,0)))) ,
+        motion: Rc::new(Cell::new([0.,if mobile {0.} else {100.},100.,100.])),
+        aa: Rc::new(Cell::new([0.,0.,0.,top])),
+        aa_levels,
+        sea_level: Rc::new(Cell::new(if mobile { [0.,0.,2.,2.] } else { [1.,1.,2.,2.] })),
         air: if matches!(air, 1 | 2) { 3 } else { air },
         time_of_day: Rc::new(Cell::new(if matches!(air, 1 | 2) { TimeOfDay::Sunrise } else { TimeOfDay::Midday })),
         weather: Rc::new(Cell::new(if reflections & 2 != 0 { Weather::Wet } else { Weather::Dry })),
         woodland,
         shafts: Rc::new(Cell::new(air >= 2)),
         reflections: Rc::new(Cell::new(reflections)),
-        planar_divisor: 2,
+        planar_level: Rc::new(Cell::new([0.,if mobile {0.} else {1.},1.,3.])),
+        shadow_level: Rc::new(Cell::new([1.,1.,1.,3.])) ,
         planar_rivals: None,
-        depth_focus: true,
+        dof: Rc::new(Cell::new([0., if mobile {0.} else {0.75}, 0.75, 0.75])),
+        lod: Rc::new(Cell::new([100.,if mobile {100.} else {200.},425.,100.])),
+        reflection_steps: Rc::new(Cell::new([4., if mobile {4.} else {9.}, 17., 24.])),
         graphics: Rc::new(Cell::new(Graphics::load())),
+        limits: Rc::new(Cell::new({
+            let floors = if mobile { [25.,35.,55.,100.] } else { [40.,45.,65.,100.] };
+            let mut defaults = World3D::new(Camera3D::perspective(57., 0.15, 850.));
+            std::array::from_fn(|i| {
+                let p = Graphics::level(i);
+                let platform = if mobile { Quality3D::Mobile } else { Quality3D::Desktop };
+                p.configure(&mut defaults, p.quality(platform, true));
+                graphics::Limits { min: floors[i], max: (defaults.resolution.maximum * 100.).round() }
+            })
+        })),
+        visibility: Rc::new(Cell::new([300.,if mobile {330.} else {510.},high_visibility,850.])),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
-        hidden: view != 0 && view < 58,
+        hidden: view != 0 && !(58..=60).contains(&view),
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
         sound: if cfg!(test) || view != 0 { None } else { sound::Sound::open().map(Rc::new) },
         ..App::default()
@@ -2119,24 +2628,36 @@ fn ui() -> Ui<App> {
         let mut app = app;
         unsafe {
             unsafe extern "C" { fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32; }
+            app.muted.set(emscripten_run_script_int(
+                c"new URLSearchParams(location.search).get('audio')==='0'?1:0".as_ptr()
+            ) != 0);
             app.hold_grid = view == 0 && emscripten_run_script_int(
                 c"new URLSearchParams(location.search).get('grid')==='1'?1:0".as_ptr()
             ) != 0;
             app.skip_finish = emscripten_run_script_int(
                 c"new URLSearchParams(location.search).get('post')==='0'?1:0".as_ptr()
             ) != 0;
-            app.depth_focus = emscripten_run_script_int(
+            if emscripten_run_script_int(
                 c"new URLSearchParams(location.search).get('dof')==='0'?0:1".as_ptr()
-            ) != 0;
+            ) == 0 { app.dof.set([0.; 4]); }
             app.analytic_fog = emscripten_run_script_int(
                 c"new URLSearchParams(location.search).get('volume')==='0'?1:0".as_ptr()
             ) != 0;
             app.skip_object_motion = emscripten_run_script_int(
                 c"new URLSearchParams(location.search).get('motion')==='0'?1:0".as_ptr()
             ) != 0;
-            app.planar_divisor = emscripten_run_script_int(
+            let smaa_override = emscripten_run_script_int(c"((v)=>v==='1'?1:v==='0'?0:-1)(new URLSearchParams(location.search).get('smaa'))".as_ptr());
+            app.smaa.set(match smaa_override {
+                0 => [false;4],
+                1 => [true;4],
+                _ => [!mobile,true,true,false],
+            });
+            let divisor = emscripten_run_script_int(
                 c"Number(new URLSearchParams(location.search).get('planarDivisor')??(globalThis.coastMobile?3:2))".as_ptr()
             ).clamp(1,4) as u32;
+            let level=(5-divisor) as f32;
+            let high_level = if emscripten_run_script_int(c"new URLSearchParams(location.search).has('planarDivisor')?1:0".as_ptr()) != 0 { level } else { 1. };
+            app.planar_level.set([0.,if mobile {0.} else {high_level},high_level,level]);
             if view != 0 {
                 app.controls.camera.set(emscripten_run_script_int(
                     c"Number(new URLSearchParams(location.search).get('camera')??0)".as_ptr()
@@ -2163,6 +2684,20 @@ fn ui() -> Ui<App> {
             if let Some(&time) = TimeOfDay::ALL.get(index as usize) {
                 app.time_of_day.set(time);
             }
+        }
+        app
+    };
+    #[cfg(all(target_os="ios",not(target_abi="macabi")))]
+    let app = {
+        let mut app=app;
+        if mobile {
+        unsafe {unsafe extern "C" {fn tuning_max()->i32;} app.display_hz.set(tuning_max() as u32);}
+        app.graphics.set(Graphics::High);
+        app.adaptive.set(true);
+        app.settings=false;
+        app.apply_weather(Weather::Wet);
+        app.time_of_day.set(TimeOfDay::Midday);
+        app.controls.manual.set(false);
         }
         app
     };
@@ -2208,11 +2743,17 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
             false
         })
     } else { ui };
+    #[cfg(all(target_os="ios",not(target_abi="macabi")))]
+    let ui=ui.mobile_fullscreen(apple_mobile());
     ui.on_canvas_resized(|a, size, _| {
         a.canvas_width = size.width;
         a.canvas_height = size.height;
+        a.viewport_points.set(size.height);
     })
-        .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
+        .on_fullscreen_changed(|a, on, _| {
+            if a.fullscreen != on { a.settings = false; }
+            a.fullscreen = on;
+        })
         .on_visibility_changed(|a, visible, _| {
             if let Some(sound) = &a.sound {
                 sound.audio.set_paused(!visible);
@@ -2283,6 +2824,7 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
             }
             if e.key == "KeyF" && !e.repeat && !e.modifiers().ctrl && !e.modifiers().meta {
                 if screen_mode() == ScreenMode::Toggle {
+                    a.settings = false;
                     cx.set_fullscreen(!cx.is_fullscreen());
                 } else {
                     a.hidden = false;
@@ -2302,6 +2844,8 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
         )
 }
 pub fn run() {
+    #[cfg(all(target_os="ios",not(target_abi="macabi")))]
+    drawnui::set_max_fps(120);
     drawnui::run_sized("Coast / DrawnUI World3D", 1152., 648., || Box::new(ui()));
 }
 
@@ -2358,7 +2902,9 @@ fn garage_orbits_without_steering_and_keeps_paint() {
     let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
     host.frame();
     host.ui.state.pause.set(true);
-    host.pan((1044.,33.),(1044.,33.),16.,1);
+    assert!(host.key_down("KeyG", Default::default()));
+    host.key_up("KeyG", Default::default());
+    host.frame();
     assert!(host.ui.state.garage.get());
     let angle = host.ui.state.azimuth.get();
     host.pan((400.,300.),(630.,300.),200.,10);
@@ -2373,7 +2919,9 @@ fn garage_orbits_without_steering_and_keeps_paint() {
         host.pan(pos,pos,16.,1);
         assert_eq!(host.ui.state.color.get(),i);
     }
-    host.pan((1044.,33.),(1044.,33.),16.,1);
+    assert!(host.key_down("KeyG", Default::default()));
+    host.key_up("KeyG", Default::default());
+    host.frame();
     assert!(!host.ui.state.garage.get());
     assert!(host.ui.state.pause.get());
     assert_eq!(host.ui.state.color.get(),5);
@@ -2389,7 +2937,7 @@ fn settings_and_camera_buttons() {
     }
     tap(&mut host, 1115., 33.);
     assert!(host.ui.state.settings);
-    assert!(host.ui.state.depth_focus);
+    assert_eq!(host.ui.state.dof.get()[Graphics::Medium as usize], 0.75);
     assert_eq!(host.ui.state.graphics.get(), Graphics::Medium);
     let saved = host.ui.state.adaptive.get();
     for (x, expected) in [(1106., Graphics::Ultra), (941., Graphics::Low), (1051., Graphics::High), (996., Graphics::Medium)] {
@@ -2399,8 +2947,21 @@ fn settings_and_camera_buttons() {
         assert!(!host.ui.state.shadow_off.get());
         assert!(!host.ui.state.sharp.get());
     }
+        {
+    tap(&mut host, 982., 347.);
+    let distance = host.ui.state.visibility.get()[Graphics::Medium as usize];
+    assert!((distance - 250.).abs() <= 10., "{distance}");
+    assert_eq!(host.ui.state.visibility.get()[Graphics::High as usize], 750.);
+    tap(&mut host, 1024., 405.);
+    assert!((host.ui.state.dof.get()[Graphics::Medium as usize] - 3.).abs() < 0.10);
+    assert_eq!(host.ui.state.dof.get()[Graphics::High as usize], 0.75);
+    assert_eq!(host.ui.state.visibility.get()[Graphics::Medium as usize], distance);
+    }
     tap(&mut host, 1023., 94.);
     assert_eq!(host.take_fullscreen_request(), Some(true));
+    assert!(!host.ui.state.settings);
+    tap(&mut host, 1115., 33.);
+    assert!(host.ui.state.settings);
     assert!(!host.ui.state.controls.abs_off.get());
     tap(&mut host, 1074., 136.);
     assert!(host.ui.state.controls.abs_off.get());
@@ -2452,9 +3013,13 @@ fn reflection_switches_are_independent() {
 fn fullscreen_round_trip() {
     let mut host = drawnui::testing::Headless::new(ui(), 1152, 648, 1.);
     for state in [true, false] {
+        host.ui.state.settings = true;
         assert!(host.key_down("KeyF", Default::default()));
+        assert!(!host.ui.state.settings);
         assert_eq!(host.take_fullscreen_request(), Some(state));
+        host.ui.state.settings = true;
         host.fullscreen(state);
+        assert!(!host.ui.state.settings);
         host.key_up("KeyF", Default::default());
     }
 }
@@ -2534,5 +3099,17 @@ fn pedal_targets_keep_point_size() {
         let [left, top, width, height] = host.ui.state.controls.pedal_bounds.get().unwrap();
         assert_eq!([left / scale, top / scale, width / scale, height / scale],
                    [8., h as f32 - 182., 72., 84.]);
+    }
+}
+
+#[test]
+fn coast_auto_policy() {
+    for (hz,expected) in [(1,0.5),(30,15.),(60,30.),(90,45.),(120,60.),(144,72.)] {
+        for (p,base) in [(Graphics::Low,38.),(Graphics::Medium,38.),(Graphics::High,30.),(Graphics::Ultra,60.)] {
+            assert_eq!(tuning_rate(p,AUTO,hz),expected);
+            assert_eq!(tuning_rate(p,PRESET,hz),base);
+            for value in [30,60,90,120] { assert_eq!(tuning_rate(p,value,hz),value as f32); }
+        }
+        eprintln!("Auto {hz} Hz => {} FPS",rate_label(expected));
     }
 }

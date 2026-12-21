@@ -166,6 +166,89 @@ impl Lamps {
     }
 }
 
+// Anchor additive billboards just ahead of Shaka's emitting surfaces in
+// car space. World3D applies facing independently for each mirror and camera.
+pub(super) struct FrontGlow {
+    projectors: [[NodeId; 2]; 2],
+    guides: [[NodeId; 7]; 2],
+}
+
+impl FrontGlow {
+    pub fn new(w: &mut World3D, car: NodeId) -> Self {
+        let mut source = |side: f32, p: Vec3, outward: f32, size, pixels, power, range| {
+            w.add_glow(Some(car), v(side * (p.x + outward * 0.018), p.y, p.z - 0.015), Glow3D {
+                size,
+                min_pixels: pixels,
+                direction: v(side * outward, 0., -1.),
+                power,
+                fade_start: range * 0.65,
+                max_distance: range,
+                ..Default::default()
+            })
+        };
+        let projectors = [-1., 1.].map(|side| [
+            source(side, v(0.589, 0.556, -2.243), 0., 0.46, 18., 1.85, 250.),
+            source(side, v(0.687, 0.586, -2.199), 0.42, 0.29, 15., 0.85, 135.),
+        ]);
+        // Short range only. At distance running strip and outer projector merge.
+        let guides = [-1., 1.].map(|side| [
+            v(0.524, 0.541, -2.266), v(0.557, 0.582, -2.247),
+            v(0.611, 0.613, -2.220), v(0.673, 0.634, -2.188),
+            v(0.743, 0.636, -2.146), v(0.786, 0.619, -2.112),
+            v(0.817, 0.592, -2.079),
+        ].map(|p| {
+            // Guide wraps around fender. Face its halo along local lens
+            // normal so it stays visible in oblique finish and garage views.
+            let outward = 0.3 + (p.x - 0.52) * 2.;
+            source(side, p, outward, 0.19, 10., 0.85, 19.)
+        }));
+        Self { projectors, guides }
+    }
+
+    pub fn update(&self, w: &mut World3D, beam: f32, visibility: f32, distance: f32) {
+        let ice = v(0.59, 0.79, 1.);
+        for [low, running] in self.projectors {
+            w.node(low).visible = beam > 0.;
+            w.node(low).tint = ice.extend(1.32 * beam * visibility);
+            w.node(running).tint = ice.extend((1.08 + 0.14 * beam) * visibility);
+        }
+        // Near camera resolves actual continuous LED mesh. Fade in helper
+        // sprites only as strip narrows, avoiding isolated dots on bodywork.
+        let guide = ((distance - 3.0) / 2.0).clamp(0., 1.);
+        for strip in self.guides {
+            for id in strip {
+                let node = w.node(id);
+                node.visible = guide > 0. && distance < 20.;
+                node.tint = ice.extend((0.37 + 0.04 * beam) * visibility * guide);
+            }
+        }
+    }
+}
+
+#[test]
+fn front_glows_follow_low_beams_without_extinguishing_running_lamps() {
+    let mut w = World3D::new(Camera3D::perspective(57., 0.15, 850.));
+    let root = w.group(None, Mat4::IDENTITY);
+    let glow = FrontGlow::new(&mut w, root);
+    for beam in [0., 0.5, 1., 0.] {
+        glow.update(&mut w, beam, 1., 4.);
+        for [low, running] in glow.projectors {
+            assert_eq!(w.node(low).visible, beam > 0.);
+            assert_eq!(w.node(low).tint.w, 1.32 * beam);
+            assert!(w.node(running).tint.w >= 1.);
+            assert!(w.node(running).data.w >= 15.);
+            assert!(w.node(low).data.z < 0.);
+        }
+        for (side, strip) in [-1., 1.].into_iter().zip(glow.guides) {
+            for id in strip {
+                let n = w.node(id);
+                assert!(n.visible && n.tint.w > 0. && n.data.w >= 10.);
+                assert!(n.data.x * side > 0. && n.data.z < 0.);
+            }
+        }
+    }
+}
+
 pub(super) fn rear(w: &mut World3D, parent: NodeId) -> [NodeId; 2] {
     [-1., 1.].map(|side| {
         w.add_glow(

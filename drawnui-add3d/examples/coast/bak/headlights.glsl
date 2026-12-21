@@ -15,19 +15,19 @@ float beamLight(vec3 p,vec3 n){
         if(d<.05||d>reach)continue;
         float height=p.y-beamHeight[i/4][j]-d*beamSlope[i/4][j];
         float x=abs(dot(delta,vec2(-lamp.w,lamp.z)));
-        float width=.20+d*.245;
+        float width=.28+.395*d;
         if(x>.8+width)continue;
-        float center=.61+d*.035;
+        float center=.59+.045*d;
         vec2 radial=(vec2(x,-x)-center)/width;
         vec2 cones=1.-smoothstep(vec2(.42),vec2(1.),abs(radial));
         float spread=(cones.x+cones.y)*1.65/(1.+.008*d*d);
-        float low=1.-smoothstep(.62+.008*d,1.08+.017*d,height);
-        float road=smoothstep(.35,3.4,d);
+        float low=1.-smoothstep(.40-.015*d,.675-.015*d,height);
+        float road=smoothstep(.12,1.95,d);
         float incidence=max(0.,dot(n.xz,-lamp.zw));
         float side=incidence+.19*length(n.xz);
         float facing=max(side,.64*max(0.,n.y)*road);
         float fade=(1.-smoothstep(6.,31.,d))*(1.-smoothstep(reach-1.35,reach,d));
-        sum+=spread*low*facing*fade*smoothstep(.05,.6,d);
+        sum+=spread*low*facing*fade*smoothstep(.05,.45,d);
     }
     return 1.65*sum/(1.+.68*sum);
 }

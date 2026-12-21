@@ -6,7 +6,7 @@ float4 coastShaft(float3 P, float4 C, float4 D, float3 eye, float beamCount){
     float3 ray=normalize(P-eye);
     float3 v=float3(dot(ray.xz,side),ray.y-C.z*dot(ray.xz,D.zw),dot(ray.xz,D.zw));
     float reach=C.x;
-    float extent=.9+.275*reach;
+    float extent=.9+.435*reach;
     float3 edge=mix(float3(-extent,0.,0.),float3(extent,1.,reach),step(float3(0.),v));
     float3 exits=abs(edge-p)/max(abs(v),float3(.00001));
     float stride=min(exits.x,min(exits.y,exits.z))/6.;
@@ -14,12 +14,12 @@ float4 coastShaft(float3 P, float4 C, float4 D, float3 eye, float beamCount){
     for(int i=0;i<6;i++){
         float3 s=p+v*((float(i)+.5)*stride);
         float d=s.z;
-        float x=abs(s.x)-(.61+.027*d);
-        float2 r=float2(x,(s.y-.62+.065*d))/float2(.19+.23*d,.075+.082*d);
+        float x=abs(s.x)-(.59+.045*d);
+        float2 r=float2(x,(s.y-.555+.115*d))/float2(.16+.39*d,.065+.105*d);
         float cone=exp2(-3.8*dot(r,r));
         float fade=1.-smoothstep(.35*reach,reach,d);
         light+=cone*fade/(1.+.16*d*d);
     }
-    float haze=.095*C.a*(1.-exp(-light*stride*1.8))*step(.5,beamCount);
+    float haze=.18*C.a*(1.-exp(-light*stride*1.8))*step(.5,beamCount);
     return float4(float3(.81,.91,1.)*haze,0.);
 }

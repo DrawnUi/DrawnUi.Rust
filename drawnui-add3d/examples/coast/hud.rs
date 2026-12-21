@@ -42,7 +42,7 @@ use drawnui::skia::{Paint, Rect, paint::Style};
 // Tabular, forward-leaning figures. Build outlines once, including counters.
 fn figures() -> Vec<drawnui::skia::Path> {
     use drawnui::skia::PathBuilder;
-    let outlines: [&[(i32, i32)]; 11] = [
+    let outlines: [&[(i32, i32)]; 13] = [
         &[
             (4, 0),
             (13, 0),
@@ -170,6 +170,11 @@ fn figures() -> Vec<drawnui::skia::Path> {
         ],
         // Drive indicator shares digit cap height, forward lean and stroke.
         &[(0, 0), (12, 0), (17, 5), (17, 19), (12, 24), (0, 24)],
+        // Starting signal shares countdown weight and slant. O uses zero.
+        &[(4, 0), (13, 0), (17, 4), (17, 8), (12, 8), (12, 5),
+          (5, 5), (5, 19), (12, 19), (12, 15), (8, 15), (8, 10),
+          (17, 10), (17, 20), (13, 24), (4, 24), (0, 20), (0, 4)],
+        &[(0, 0), (6, 0), (5, 16), (1, 16)],
     ];
     outlines
         .iter()
@@ -188,6 +193,9 @@ fn figures() -> Vec<drawnui::skia::Path> {
                 path.close();
             };
             polygon(outline);
+            if i == 12 {
+                polygon(&[(0, 19), (6, 19), (6, 24), (0, 24)]);
+            }
             if i == 10 {
                 polygon(&[(5, 5), (5, 19), (10, 19), (12, 17), (12, 7), (10, 5)]);
             }
@@ -229,7 +237,7 @@ fn readout(
     canvas.scale((scale, scale));
     let width: f32 = text
         .bytes()
-        .map(|b| if b.is_ascii_digit() || b == b'D' { 20. } else { 9. })
+        .map(|b| if b.is_ascii_digit() || matches!(b, b'D' | b'G' | b'O') { 20. } else { 9. })
         .sum();
     canvas.translate((1.5 - width * 0.5, -12.));
     GLYPHS.with(|glyphs| {
@@ -242,7 +250,13 @@ fn readout(
                 canvas.translate((9., 0.));
                 continue;
             }
-            let index = if digit == b'D' { 10 } else { (digit - b'0') as usize };
+            let index = match digit {
+                b'O' => 0,
+                b'D' => 10,
+                b'G' => 11,
+                b'!' => 12,
+                _ => (digit - b'0') as usize,
+            };
             canvas.draw_path(&glyphs[index], &ink);
             canvas.translate((20., 0.));
         }
@@ -304,6 +318,43 @@ fn pedal(c: &drawnui::skia::Canvas, gas: bool, down: bool) {
 
 pub struct Instruments(pub drive::Controls);
 impl Instruments {
+    fn start_lights(&self, cx: &mut drawnui::PaintCx, remaining: f32) {
+        let go = remaining <= 0.;
+        let digit = remaining.ceil() as u32;
+        let age = digit as f32 - remaining;
+        let alpha = if go { ((0.8 - age) / 0.3).clamp(0., 1.) } else { 1. };
+        let size = (cx.rect.height() / 700.).min(cx.rect.width() / 520.);
+        let pulse = 1. + 0.14 * (1. - age / 0.2).max(0.).powi(2);
+        let c = cx.canvas;
+        let mut p = Paint::default();
+        p.set_anti_alias(true);
+        let color = |a: u8, r, g, b| Color::from_argb((a as f32 * alpha) as u8, r, g, b);
+        let green = color(255, 72, 255, 167);
+        c.save();
+        c.translate((cx.rect.left + cx.rect.width() * 0.5, cx.rect.top + cx.rect.height() * 0.29));
+        c.scale((size, size));
+        p.set_color(color(209, 6, 17, 31));
+        let w = if go { 97. } else { 60. };
+        c.draw_round_rect(Rect::from_xywh(-w, -71., 2. * w, 130.), 16., 16., &p);
+        for i in 0..3 {
+            let pos = ((i as f32 - 1.) * 29., -49.);
+            let lit = go || i + digit <= 3;
+            let lamp = if go { green } else { color(255, 255, 58, 47) };
+            if lit {
+                p.set_color(lamp).set_alpha_f(0.21 * alpha);
+                c.draw_circle(pos, 12., &p);
+            }
+            p.set_color(if lit { lamp } else { color(255, 73, 88, 105) });
+            c.draw_circle(pos, 7.5, &p);
+        }
+        if go {
+            readout(c, "GO!", (0., 10.), 2.88 * pulse, green);
+        } else {
+            number(c, digit, (0., 10.), 2.88 * pulse, color(255, 255, 206, 43));
+        }
+        c.restore();
+    }
+
     fn photo_finish(&self, cx: &mut drawnui::PaintCx) {
         let state = &self.0;
         let age = state.result_age.get() - drive::FINISH_HOLD;
@@ -326,10 +377,10 @@ impl Instruments {
         c.translate((cx.rect.left, cx.rect.top));
         c.scale((scale, scale));
         let stops = [0.98, 0.86, 0.54, 0.].map(|a| Color4f::new(0.01, 0.036, 0.078, a * reveal));
-        let pos = if wide { [0., 0.38, 0.67, 1.] } else { [0., 0.76, 0.88, 1.] };
+        let pos = if wide { [0., 0.42, 0.69, 1.] } else { [0., 0.76, 0.88, 1.] };
         let colors = gradient::Colors::new(&stops, Some(&pos), TileMode::Clamp, None);
         let g = Gradient::new(colors, Interpolation::default());
-        let end = if wide { Point::new(w * 0.64, h * 0.12) } else { Point::new(0., h * 0.58) };
+        let end = if wide { Point::new(w * 0.54, h * 0.23) } else { Point::new(0., h * 0.58) };
         let mut shade = Paint::default();
         shade.set_shader(gradient::shaders::linear_gradient((Point::new(0., 0.), end), &g, None));
         c.draw_rect(Rect::from_xywh(0., 0., w, h), &shade);
@@ -396,6 +447,9 @@ impl drawnui::Control for Instruments {
         if state.finish_ms.get() != 0 {
             self.photo_finish(cx);
             return;
+        }
+        if let Some(remaining) = state.start_signal.get() {
+            self.start_lights(cx, remaining);
         }
         if state.pedal_bounds.get().is_some() {
             // Convert points to canvas pixels once, independently of gauge and scene resolution.

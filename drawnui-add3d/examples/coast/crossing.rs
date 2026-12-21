@@ -7,7 +7,7 @@ pub(super) fn span(s: f32) -> bool {
     (s - MID).abs() <= 174.
 }
 
-pub(super) fn build(w: &mut World3D, cube: MeshId, steel: MaterialId) {
+pub(super) fn build(w: &mut World3D, cube: MeshId, steel: MaterialId, detail: &mut graphics::Scenery) {
     let concrete = w.material(Material3D {
         roughness: 0.86,
         reflected: true,
@@ -30,6 +30,7 @@ pub(super) fn build(w: &mut World3D, cube: MeshId, steel: MaterialId) {
     // Ends of stays bury into sockets and towers. Spend triangles on
     // machined shoulders and recessed throats visible from road level.
     let stay = w.mesh(Mesh3D::lathe(&[(0.5,-0.5),(0.5,0.5)], 24));
+    let far_stay = w.mesh(Mesh3D::lathe(&[(0.5,-0.5),(0.5,0.5)], 8));
     let sleeve = w.mesh(Mesh3D::lathe(&[(0.5,-0.5),(0.5,0.5)], 32));
     let collar = w.mesh(Mesh3D::lathe(&[
         (0.44,-0.5), (0.5,-0.43), (0.5,0.34), (0.47,0.43),
@@ -58,9 +59,11 @@ pub(super) fn build(w: &mut World3D, cube: MeshId, steel: MaterialId) {
             ),
             color,
         );
-        if width < 0.3 {
-            w.node(id).fade_start = 285.;
-            w.node(id).max_distance = 410.;
+        // Keep repeated spans opaque. Per-member alpha fade sorts each
+        // rail by depth and breaks instancing in both camera and sea mirror.
+        // Preserve full cable length and diameter even across the bay.
+        if mat == cable {
+            detail.stays.push((id, far_stay, cable));
         }
     };
     for side in [-1., 1.] {

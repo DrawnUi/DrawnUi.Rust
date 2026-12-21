@@ -361,6 +361,18 @@ fn services(w: &mut World3D, steel: MaterialId) {
     }
 }
 
+pub(super) fn low_beam(s: f32, night: bool) -> f32 {
+    if night { 1. } else { enclosure(s) }
+}
+
+#[test]
+fn low_beams_follow_each_car_through_portals() {
+    for (s, level) in [(ENTRY-2.,0.),(ENTRY+6.,0.5),(ENTRY+20.,1.),(EXIT-6.,0.5),(EXIT+2.,0.)] {
+        assert!((low_beam(s, false)-level).abs() < 0.001);
+        assert_eq!(low_beam(s, true), 1.);
+    }
+}
+
 pub(super) fn enclosure(s: f32) -> f32 {
     ((s - ENTRY).min(EXIT - s) / 12.).clamp(0., 1.)
 }
@@ -434,7 +446,7 @@ pub(super) fn headlights(
         let (center, forward) = poses[i];
         let id = shafts[i];
         w.node(id).visible = false;
-        if count >= budget || center.distance_squared(w.camera.eye) > 150. * 150. {
+        if w.node(id).tint.w <= 0. || count >= budget || center.distance_squared(w.camera.eye) > 150. * 150. {
             continue;
         }
         let origin = center + forward * 2.22;
@@ -452,9 +464,10 @@ pub(super) fn headlights(
             let length = (range - 2.1).clamp(0., 11.);
             shaft.visible = length > 0.3;
             let right = forward.cross(Vec3::Y);
-            let start = center + forward * 2.04;
+            // Place volume at projector plane. Match extent in coastShaft.
+            let start = center + forward * 2.24;
             shaft.local = Mat4::from_cols(
-                (right * (1.8 + length * 0.55)).extend(0.),
+                (right * (1.8 + length * 0.87)).extend(0.),
                 Vec3::Y.extend(0.),
                 (-forward * length).extend(0.),
                 (start + forward * (length * 0.5) + Vec3::Y * 0.5).extend(1.),
