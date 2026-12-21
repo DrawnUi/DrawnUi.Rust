@@ -119,6 +119,20 @@ Use physical 3D viewport dimensions before adaptation. Initial scale is min(1, t
 
 Hosted controls read rendering scale. Direct Rust callers use r.update_viewport(width, height, rendering_scale) before r.sample(ms). Direct C# uses world.SampleDensityResolution(hz, ms, width, height, renderingScale, policy, minimum, maximum) with matching dui_world_density_v1 bridge. Use 0 ms to restart and multiply dimensions by returned scale once. With global RenderScale below 1, pass already scaled dimensions and matching pixels per point. Automatic GPU budget calibration remains separate.
 
+### Min and Max resolution sliders
+
+Use these rules in app settings. Apps synchronize sliders and any Adaptive toggle. Keep one range and last non-pinned range per preset. Percentages refer to linear scene dimensions. HUD keeps native resolution.
+
+| Input | Result |
+| --- | --- |
+| Min reaches 100% or user switches Adaptive Off | Save previous adaptive range. Set Min and Max to 100% and render at native size. |
+| Lower Min from 100% | Keep Max at 100% and resume adaptation. |
+| Switch Adaptive On | Restore previous non-pinned range or configured adaptive defaults. Ultra starts at 100/100 and can unlock by lowering Min. |
+| Move either slider past its partner | Last edit wins. Move other bound to match and clamp current scale immediately. |
+| Equal bounds below 100%, e.g. 70/70 | Show **Fixed 70%**. Reopen range to resume previous Auto or manual FPS target. |
+
+For native Off in Rust, set both `target_ms = None` and `scale = 1.0`. Clearing target alone freezes current scale. Keep preset effects intact. In hosted C#, `AdaptiveResolution = false` bypasses slider bounds. Native output also requires global `Add3dSettings.RenderScale` at 1. For fixed percentages below 100%, keep controller enabled with equal bounds. Density and pixel budget guide open ranges. Explicit limits take priority. Verify both drag directions, touch scrolling, preset switching, toggle round trips and actual texture dimensions.
+
 ### Visibility distance (Add3D Alpha, development only)
 
 Use `world.visibility_distance = Some(300.0)` in Rust or `view.VisibilityDistance = 300f` on C# `SkiaWorld3D` (direct renderer `World3DGl.VisibilityDistance`). Restore with `None` or `null`. Match .NET and native or WASM bridge versions (`dui_world_visibility_v1`). Control overrides direct renderer while set. Unchanged visibility adds no interop. Apps choose distances per mode and device. Example values are not library defaults.
