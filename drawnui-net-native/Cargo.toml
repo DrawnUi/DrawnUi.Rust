@@ -1,0 +1,21 @@
+[package]
+name = "drawnui-net-native"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "One static library per .NET app: the 3D add-on's World3D bridge, its GLSL translator and the DrawnUi.Audio decoders share one Rust std"
+publish = false
+
+[lib]
+# Browser (.a) and Apple (xcframework) static builds. Two Rust static libraries cannot share one app,
+# because each carries its own std. Android and desktop keep their separate shared libraries.
+crate-type = ["staticlib"]
+test = false
+
+[dependencies]
+drawnui-add3d = { path = "../drawnui-add3d", features = ["net-world"] }
+drawnui-audio-decode = { path = "../../DrawnUi.Audio/native" }
+
+# The GLSL translator serves Metal: Apple builds only (the browser draws with WebGL).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+drawnui-add3d-glsl = { path = "../drawnui-add3d-glsl" }
