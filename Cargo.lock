@@ -939,6 +939,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "drawnui-audio-decode"
+version = "0.1.0"
+dependencies = [
+ "symphonia",
+]
+
+[[package]]
+name = "drawnui-net-native"
+version = "0.1.0"
+dependencies = [
+ "drawnui-add3d",
+ "drawnui-add3d-glsl",
+ "drawnui-audio-decode",
+]
+
+[[package]]
 name = "drawnui-skia-bindings"
 version = "0.153.8"
 dependencies = [
