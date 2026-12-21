@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (crates.io, 2026-12-21)
 
 - Up to 1024 channels (`MAX_CHANNELS`, was 64); 16 at first as before. Idle channels cost the mixer
   nothing: each buffer visits only the channels with a note.
