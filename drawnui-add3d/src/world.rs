@@ -602,6 +602,26 @@ impl Resolution {
         }
     }
 }
+#[test]
+fn parent_changes_preserve_order_and_local_pose() {
+    let mut w = World3D::new(Camera3D::perspective(45., 0.05, 500.));
+    let root = w.group(None, Mat4::IDENTITY);
+    let pose = Mat4::from_translation(Vec3::X);
+    let child = w.group(None, pose);
+    assert!(w.set_parent(child, Some(root)));
+    let epoch = w.motion_epoch;
+    assert!(!w.set_parent(root, Some(child)));
+    assert!(!w.set_parent(child, Some(child)));
+    assert!(!w.set_parent(NodeId(99), None));
+    assert!(w.set_parent(child, Some(root)));
+    assert_eq!(w.motion_epoch, epoch);
+    assert_eq!(w.node(child).parent, Some(root));
+    assert!(w.set_parent(child, None));
+    assert_ne!(w.motion_epoch, epoch);
+    assert_eq!(w.node(child).parent, None);
+    assert_eq!(w.node(child).local, pose);
+}
+
 #[cfg(test)]
 #[test]
 fn fullscreen_preserves_adaptive_budget_and_recovers() {
@@ -864,6 +884,18 @@ impl World3D {
         let id = self.group(parent, local);
         self.nodes[id.0].geometry = Some((mesh, material));
         id
+    }
+    /// Attach to an earlier node or detach with None, retaining local transform.
+    /// Invalid edges leave hierarchy unchanged. Forward traversal requires parent first.
+    pub fn set_parent(&mut self, child: NodeId, parent: Option<NodeId>) -> bool {
+        if child.0 >= self.nodes.len() || parent.is_some_and(|p| p.0 >= child.0) {
+            return false;
+        }
+        if self.nodes[child.0].parent != parent {
+            self.nodes[child.0].parent = parent;
+            self.reset_motion_history();
+        }
+        true
     }
     pub fn node(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[id.0]

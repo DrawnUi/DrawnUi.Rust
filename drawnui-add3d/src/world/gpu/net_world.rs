@@ -380,6 +380,21 @@ pub extern "C" fn dui_world_lod_v1(id: u64, index: u32, template: i32, near: f32
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn dui_world_parent_v1(id: u64, index: u32, parent: i32) -> u32 {
+    access(id, |h| {
+        let Some(&child) = h.nodes.get(index as usize) else { return 0 };
+        let target = match parent {
+            -1 => None,
+            i => match h.nodes.get(i as usize) {
+                Some(&node) => Some(node),
+                None => return 0,
+            },
+        };
+        h.w.set_parent(child, target) as u32
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn dui_world_visible_v1(id: u64, index: u32, enabled: u32) -> u32 {
     access(id, |h| {
         let Some(&node) = h.nodes.get(index as usize) else { return 0 };
