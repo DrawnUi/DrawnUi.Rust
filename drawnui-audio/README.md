@@ -36,7 +36,7 @@ recorded (cubic interpolation). Files with more than two channels keep the first
 ## Channels and notes
 
 ```rust
-audio.set_channels(16);                      // 1 to 64; 16 at first, like a new IT song
+audio.set_channels(16);                      // 1 to 1024; 16 at first, like a new IT song
 let lead = audio.channel(0);
 lead.set_volume(0.8);
 lead.set_pan(-0.3);                          // -1 left, 0 center, 1 right

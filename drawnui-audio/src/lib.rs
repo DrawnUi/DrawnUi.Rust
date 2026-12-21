@@ -40,8 +40,8 @@ use ring::Ring;
 pub use sample::{Loop, Sample};
 use sample::{Feed, Kind};
 
-/// Channels an output has at most (Impulse Tracker's 64).
-pub const MAX_CHANNELS: usize = 64;
+/// Channels an output has at most. Idle channels cost the mixer nothing.
+pub const MAX_CHANNELS: usize = 1024;
 
 /// Why an output could not be opened or a file read.
 #[derive(Debug, Clone)]
@@ -105,6 +105,8 @@ pub(crate) struct Output {
     pub(crate) paused: AtomicBool,
     pub(crate) master: Arc<F32>,
     pub(crate) channels: Arc<[ChannelShared]>,
+    /// How many channels are solo (the mixer reads one number instead of scanning them).
+    pub(crate) solos: Arc<AtomicUsize>,
     /// Channels `Audio::play` chooses from and `Audio::channel` reaches.
     active: AtomicUsize,
     notes: AtomicU64,
@@ -170,6 +172,7 @@ impl Audio {
         let (sender, receiver) = channel();
         let master = Arc::new(F32::new(1.0));
         let channels: Arc<[ChannelShared]> = (0..MAX_CHANNELS).map(|_| ChannelShared::new()).collect();
+        let solos = Arc::new(AtomicUsize::new(0));
         let output = Arc::new(Output {
             sample_rate: AtomicU32::new(sample_rate),
             speakers: AtomicU32::new(speakers as u32),
@@ -177,12 +180,13 @@ impl Audio {
             paused: AtomicBool::new(false),
             master: master.clone(),
             channels: channels.clone(),
+            solos: solos.clone(),
             active: AtomicUsize::new(16),
             notes: AtomicU64::new(0),
             messages: Mutex::new(sender),
             feeds: Mutex::new(Vec::new()),
         });
-        (output, Mixer::new(receiver, master, channels))
+        (output, Mixer::new(receiver, master, channels, solos))
     }
 
     /// Frames per second the output plays. Streams and generators produce at this rate; samples
@@ -204,7 +208,7 @@ impl Audio {
         self.output.running.load(Ordering::Acquire) && !self.output.paused.load(Ordering::Acquire)
     }
 
-    /// How many channels there are (1 to 64; 16 at first, like a new Impulse Tracker song's).
+    /// How many channels there are (1 to 1024; 16 at first, like a new Impulse Tracker song's).
     pub fn set_channels(&self, count: usize) {
         self.output.active.store(count.clamp(1, MAX_CHANNELS), Ordering::Release);
     }
@@ -410,7 +414,13 @@ impl Channel {
 
     /// While any channel is solo, only solo channels are heard.
     pub fn set_solo(&self, solo: bool) {
-        self.shared().solo.store(solo, Ordering::Release);
+        if self.shared().solo.swap(solo, Ordering::AcqRel) != solo {
+            if solo {
+                self.output.solos.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.output.solos.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 
     pub fn is_solo(&self) -> bool {

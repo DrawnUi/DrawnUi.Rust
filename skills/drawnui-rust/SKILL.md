@@ -1420,7 +1420,7 @@ ch.play(&brick, Note { speed: 1.5, ..Note::default() });   // a fifth up
 ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, note cut
 ```
 
-- Channels: `audio.set_channels(n)` (1 to 64, 16 at first); each plays one note, a new note cuts
+- Channels: `audio.set_channels(n)` (1 to 1024, 16 at first; idle channels cost nothing); each plays one note, a new note cuts
   it, `Note::keep_previous` lets it ring on in the background (IT's "continue"). `audio.play` takes
   the first free channel that is not reserved, else the one whose note started first.
 - Samples play at their own pitch on any output (any file rate, cubic interpolation); loops with

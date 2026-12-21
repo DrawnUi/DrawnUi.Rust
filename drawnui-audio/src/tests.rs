@@ -170,6 +170,51 @@ fn mute_and_solo() {
     assert!(close(&audio.render(1), &[0.25]));
 }
 
+#[test]
+fn solo_counts_each_channel_once_and_clears() {
+    let audio = Audio::null(1000, 1);
+    let s = Sample::from_frames(vec![0.25; 10], Layout::Mono, 1000);
+    audio.channel(0).play(&s, Note::default());
+    audio.channel(1).play(&s, Note::default());
+    audio.channel(1).set_solo(true);
+    audio.channel(1).set_solo(true);
+    assert!(close(&audio.render(1), &[0.25]));
+    audio.channel(1).set_solo(false);
+    assert!(close(&audio.render(1), &[0.5]), "one unsolo clears a solo set twice");
+}
+
+#[test]
+fn the_last_of_1024_channels_plays_and_ended_notes_leave() {
+    let audio = Audio::null(1000, 1);
+    audio.set_channels(5000);
+    assert_eq!(audio.channels(), MAX_CHANNELS);
+    assert_eq!(MAX_CHANNELS, 1024);
+    let s = Sample::from_frames(vec![0.25; 2], Layout::Mono, 1000);
+    audio.channel(1023).play(&s, Note::default());
+    assert!(close(&audio.render(2), &[0.25, 0.25]));
+    assert!(close(&audio.render(2), &[0.0, 0.0]));
+    assert!(!audio.channel(1023).is_playing());
+}
+
+/// Per-buffer cost with 1024 idle channels and one playing: run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn idle_channels_cost_per_buffer() {
+    let audio = Audio::null(48_000, 2);
+    audio.set_channels(MAX_CHANNELS);
+    let s = Sample::from_frames(vec![0.1; 48_000 * 60], Layout::Mono, 48_000);
+    audio.channel(7).play(&s, Note::default());
+    for _ in 0..50 {
+        audio.render(480);
+    }
+    let n = 20_000;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        audio.render(480);
+    }
+    println!("1024 channels, 1 playing: {:.2} us per 480-frame buffer", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+}
+
 /// A 16-bit PCM WAV file in memory.
 #[cfg(feature = "files")]
 fn wav(samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
