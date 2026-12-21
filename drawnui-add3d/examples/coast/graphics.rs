@@ -93,9 +93,6 @@ impl Graphics {
             if self == Self::Low {
                 w.msaa = false;
             }
-            // World3D reduces scale above 108% of target frame time.
-            // 38 / 1.08 = 35.2 FPS before trading detail for speed.
-            r.target_ms = Some(1000. / if quality == Quality3D::Mobile { 38. } else { 55. });
             // The 50% floor must refer to native width, not a smaller reference canvas.
             r.reference_pixels = if quality == Quality3D::Mobile { 0 } else { 900_000 };
             r.minimum_pixels = 225_000;
@@ -197,7 +194,7 @@ fn mobile_adaptation_steps_down_holds_and_recovers() {
             }
             assert!((w.resolution.scale - expected).abs() < 0.0001);
         };
-        run(36., 32, 0.65);
+        run(30., 32, 0.65);
         run(25., 16, 0.60);
         run(25., 16, 0.55);
         run(25., 16, 0.50);
@@ -213,7 +210,7 @@ fn mobile_presets_restore_rendering_and_detail() {
         assert_eq!(Graphics::level(i), preset);
         preset.configure(&mut w, preset.quality(Quality3D::Mobile, true));
         if i < 2 {
-            assert_eq!(w.resolution.target_ms, Some(1000. / 38.));
+            assert_eq!(w.resolution.target_ms, Some(2000. / drawnui::display_refresh_rate()));
             assert_eq!(w.resolution.reference_pixels, 0);
             assert_eq!(w.resolution.minimum_pixels, 225_000);
             assert_eq!(w.resolution.maximum, 0.80);

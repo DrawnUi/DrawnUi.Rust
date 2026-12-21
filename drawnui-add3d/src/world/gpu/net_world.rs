@@ -820,6 +820,27 @@ pub unsafe extern "C" fn dui_world_panorama_v1(
     })
 }
 
+// Return positive scale as IEEE bits, zero on invalid parameters or stale handles.
+// Hosted .NET uses caller dimensions, so scale is relative to the supplied render size.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_adaptive_v1(id: u64, hz: f32, dt_ms: f32, min: f32, max: f32) -> u32 {
+    if !hz.is_finite() || hz <= 0. || !(0.25..=1.).contains(&min) || !(min..=1.).contains(&max) {
+        return 0;
+    }
+    access(id, |h| {
+        let r = &mut h.w.resolution;
+        r.set_auto_refresh(hz);
+        if r.minimum != min || r.maximum != max || dt_ms == 0. {
+            r.minimum = min;
+            r.maximum = max;
+            r.scale = if dt_ms == 0. { max } else { r.scale.clamp(min, max) };
+            r.reset();
+        }
+        r.sample(dt_ms);
+        r.scale.to_bits()
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_visibility_v1(id: u64, distance: f32) -> u32 {
     if !distance.is_finite() || distance < 0. { return 0; }

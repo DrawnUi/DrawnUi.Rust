@@ -2379,7 +2379,7 @@ mod tests {
     #[test]
     fn quality_switch_resets_resolution_and_limits_mobile_recovery() {
         let (mut w, _, _) = setup();
-        assert_eq!(w.resolution.target_ms, Some(1000. / 60.));
+        assert_eq!(w.resolution.target_ms, Some(2000. / drawnui::display_refresh_rate()));
         w.shadow = Some(ShadowMap3D {
             resolution: 2048,
             span: 50.,
@@ -2391,7 +2391,7 @@ mod tests {
         assert!(!w.msaa);
         assert_eq!(w.shadow.unwrap().resolution, 1024);
         assert_eq!(w.resolution.scale, 0.65);
-        assert_eq!(w.resolution.target_ms, Some(1000. / 30.));
+        assert_eq!(w.resolution.target_ms, Some(2000. / drawnui::display_refresh_rate()));
         for _ in 0..600 {
             w.resolution.sample(14.);
         }
@@ -2415,6 +2415,7 @@ mod tests {
         let (mut w, _, _) = setup();
         w.set_quality(Quality3D::Desktop);
         let r = &mut w.resolution;
+        r.set_auto_refresh(120.);
         for _ in 0..64 {
             r.sample(30.);
         }

@@ -494,7 +494,7 @@ impl Default for Quality3D {
                 return Self::Mobile;
             }
         }
-        if cfg!(target_os = "android") { Self::Mobile } else { Self::Desktop }
+        if cfg!(any(target_os = "android", all(target_os = "ios", not(target_abi = "macabi")))) { Self::Mobile } else { Self::Desktop }
     }
 }
 
@@ -506,15 +506,13 @@ impl Quality3D {
 
     fn resolution(self) -> Resolution {
         let mobile = self == Self::Mobile;
+        let auto_ms = 1000. / Resolution::auto_target_fps(drawnui::display_refresh_rate());
         Resolution {
             scale: if mobile { 0.65 } else { 1. },
             minimum: if mobile { 0.55 } else { 0.6 },
             maximum: if mobile { 0.8 } else { 1. },
-            target_ms: match self {
-                Self::Desktop => Some(1000. / 60.),
-                Self::Mobile => Some(1000. / 30.),
-                Self::Full => None,
-            },
+            target_ms: (self != Self::Full).then_some(auto_ms),
+            auto_ms,
             minimum_pixels: if mobile { 520_000 } else { 0 },
             reference_pixels: if mobile { 1_800_000 } else { 0 },
             elapsed: 0.,
@@ -528,7 +526,9 @@ pub struct Resolution {
     pub scale: f32,
     pub minimum: f32,
     pub maximum: f32,
+    /// None disables adaptation. Use set_auto_refresh to resume following display refresh.
     pub target_ms: Option<f32>,
+    auto_ms: f32,
     /// Lower bound for adaptive detail on smaller displays. Never supersample.
     pub minimum_pixels: u32,
     /// Adaptive scale uses at most this many reference pixels before scaling.
@@ -539,6 +539,24 @@ pub struct Resolution {
     fast: u32,
 }
 impl Resolution {
+    /// Half of display refresh. Unknown rates use DrawnUI's 60 Hz fallback.
+    pub fn auto_target_fps(hz: f32) -> f32 {
+        if hz.is_finite() && hz > 0. { hz * 0.5 } else { 30. }
+    }
+    /// Supply current host refresh, retaining learned scale on a display change.
+    pub fn set_auto_refresh(&mut self, hz: f32) {
+        let ms = 1000. / Self::auto_target_fps(hz);
+        if self.target_ms != Some(ms) {
+            self.reset();
+            self.target_ms = Some(ms);
+        }
+        self.auto_ms = ms;
+    }
+    fn follow_display(&mut self, hz: f32) {
+        if self.target_ms == Some(self.auto_ms) {
+            self.set_auto_refresh(hz);
+        }
+    }
     fn reset(&mut self) {
         self.elapsed = 0.;
         self.samples = 0;
@@ -623,6 +641,30 @@ fn parent_changes_preserve_order_and_local_pose() {
 }
 
 #[cfg(test)]
+#[test]
+fn auto_budget_tracks_display_not_quality() {
+    for q in [Quality3D::Desktop, Quality3D::Mobile] {
+        let mut r = q.resolution();
+        for hz in [30., 59.94, 60., 90., 120., 144., 165., 240.] {
+            r.follow_display(hz);
+            assert_eq!(r.target_ms, Some(1000. / (hz * 0.5)));
+        }
+        r.follow_display(120.);
+        r.scale = 0.8;
+        for _ in 0..16 { r.sample(1000. / 45.); }
+        assert!(r.scale < 0.8);
+        for _ in 0..192 { r.sample(1000. / 70.); }
+        assert_eq!(r.scale, 0.8);
+        r.target_ms = Some(25.);
+        r.follow_display(60.);
+        assert_eq!(r.target_ms, Some(25.));
+        r.target_ms = None;
+        r.follow_display(120.);
+        assert_eq!(r.target_ms, None);
+    }
+    assert_eq!(Resolution::auto_target_fps(f32::NAN), 30.);
+}
+
 #[test]
 fn fullscreen_preserves_adaptive_budget_and_recovers() {
     let mut r = Quality3D::Desktop.resolution();
@@ -1010,6 +1052,7 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
             .last
             .replace(time)
             .map_or(0., |t| (time - t).max(0.) as f32);
+        s.world.resolution.follow_display(drawnui::display_refresh_rate());
         s.world.resolution.sample(ms);
         let dt = ms.min(80.) * 0.001;
         s.world.time += dt;

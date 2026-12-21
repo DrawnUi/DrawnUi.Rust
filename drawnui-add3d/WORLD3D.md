@@ -86,13 +86,15 @@ New worlds default to `Quality3D::Desktop` on Windows and desktop browsers, or `
 
 | Profile | Target | Linear scale | MSAA | Shadow size |
 | --- | --- | --- | --- | --- |
-| Desktop | 60 FPS | 60–100% | On | 2048 |
-| Mobile | 30 FPS | 55–80% | Off | 1024 |
+| Desktop | ½ refresh | 60–100% | On | 2048 |
+| Mobile | ½ refresh | 55–80% | Off | 1024 |
 | Full | Fixed | 100% | On | 2048 |
 
 Mobile starts at 65% of a viewport capped at 1.8 million pixels. Its 520,000-pixel floor never exceeds viewport size. Targets guide scaling and do not cap FPS.
 
-Animated Rust `SkiaWorld3D` carries recent pixel budget across viewport changes when ratio of larger to smaller reference area reaches 1.25. Scale rounds up to next 5% step within configured limits before target allocation. Normal timing feedback resumes after resize. Fixed resolution stays unchanged. C# hosts supply their own render size.
+Animated Rust `SkiaWorld3D` carries recent pixel budget across viewport changes when ratio of larger to smaller reference area reaches 1.25. Scale rounds up to next 5% step within configured limits before target allocation. Normal timing feedback resumes after resize. Fixed resolution stays unchanged.
+
+World3D adaptive resolution (add3d-alpha, matching bridge export `dui_world_adaptive_v1`). Auto targets 0.5 × host refresh across adaptive presets. 60/90/120 Hz give 30/45/60 FPS. Target guides internal 3D scaling without capping presentation. Keep app scale limits and fixed modes separate. Browser uses measured animation callbacks, so reported rate may differ from panel maximum. Unknown refresh defaults to 60 Hz. Rust `Resolution::auto_target_fps(hz)` gives target. Use `world.set_quality(Quality3D::default())` once for automatic quality, `Quality3D::Full` for fixed. Native iOS including iPad defaults to mobile, Mac Catalyst to desktop. C# hosted controls opt in with `view.AdaptiveResolution = true`, optional `view.DisplayRefreshHz` override (null restores host detection, WPF reads primary display at startup), `MinimumScale` / `MaximumScale` default 0.55 / 1. Read `CurrentScale` for diagnostics. Direct C# rendering calls `world.SampleResolution(refreshHz, frameMilliseconds, minimum, maximum)` once per rendered frame and multiplies both render dimensions by returned scale once. Pass 0 ms to reset to maximum. Bounds satisfy 0.25 ≤ minimum ≤ maximum ≤ 1. Avoid double scaling or sampling during shader preparation.
 
 ### Visibility distance (Add3D Alpha, development only)
 
