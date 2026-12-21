@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.15 (crates.io, 2026-12-21)
+
+### Changed
+
+- Taps react to the left mouse button, a finger and a pen. A right or middle click still sends
+  Down and Up and opens the context menu, without pressing buttons (7cb7789).
+- A right-to-left single-line label wider than its box starts at the right edge (7cb7789).
+
 ## 1.8.14 (crates.io, 2026-12-20)
 
 ### Added
