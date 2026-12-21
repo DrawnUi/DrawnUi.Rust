@@ -156,7 +156,7 @@ pub(crate) fn uniforms(
     fx: PostProcessing3D,
     mut set: impl FnMut(&'static str, Uniform),
 ) {
-    let cam = &w.camera;
+    let cam = w.render_camera();
     set("pixel", Uniform::Vec2([1. / x as f32, 1. / y as f32]));
     set("focus", Uniform::Vec2([fx.focus_distance, fx.focus_range]));
     set(

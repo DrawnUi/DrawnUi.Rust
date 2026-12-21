@@ -135,7 +135,7 @@ fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
 type Instance = [f32; 24];
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Buffers {
-    vao: gl::VertexArray,
+    unused_vao: Option<gl::VertexArray>,
     vbo: gl::Buffer,
     ibo: gl::Buffer,
     streams: HashMap<(MaterialId, bool), Stream>,
@@ -143,6 +143,7 @@ struct Buffers {
 // Separate retained streams for each mesh/material/pass. Only changed spans travel to GL.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Stream {
+    vao: gl::VertexArray,
     buffer: gl::Buffer,
     previous: Vec<Instance>,
     capacity: usize,
@@ -161,18 +162,43 @@ impl Buffers {
     unsafe fn draw_instances(&mut self, g: &Context, w: &World3D, mesh: MeshId,
         mat: MaterialId, depth: bool, data: &[Instance], s: &mut Stats) -> Result<(), String> {
         unsafe {
+            // VAOs capture buffer identities, not storage. Resizing a stream
+            // keeps its layout valid. Reuse mesh upload VAO for first stream.
             let stream = match self.streams.entry((mat, depth)) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(Stream {
-                    buffer: g.create_buffer()?,
-                    previous: Vec::new(),
-                    capacity: 0,
-                }),
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let stream = e.into_mut();
+                    g.bind_vertex_array(Some(stream.vao));
+                    stream
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let buffer = g.create_buffer()?;
+                    let vao = match self.unused_vao.take() {
+                        Some(vao) => vao,
+                        None => match g.create_vertex_array() {
+                            Ok(vao) => vao,
+                            Err(err) => {
+                                g.delete_buffer(buffer);
+                                return Err(err);
+                            }
+                        },
+                    };
+                    g.bind_vertex_array(Some(vao));
+                    g.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, Some(self.ibo));
+                    g.bind_buffer(gl::ARRAY_BUFFER, Some(self.vbo));
+                    let mut offset = 0;
+                    for (index, n) in [3, 3, 2, 4, 4, 4, 4, 4].into_iter().enumerate() {
+                        g.enable_vertex_attrib_array(index as u32);
+                        g.vertex_attrib_pointer_f32(index as u32, n, gl::FLOAT, false, 112, offset);
+                        offset += n * 4;
+                    }
+                    for i in 0..6 {
+                        g.enable_vertex_attrib_array(8 + i);
+                        g.vertex_attrib_divisor(8 + i, 1);
+                    }
+                    e.insert(Stream { vao, buffer, previous: Vec::new(), capacity: 0 })
+                }
             };
-            s.uploads += stream.sync(g, data);
-            for i in 0..6 {
-                g.vertex_attrib_pointer_f32(8 + i, 4, gl::FLOAT, false, 96, i as i32 * 16);
-            }
+            s.uploads += stream.sync(g, data)?;
             let r = &w.meshes[mesh.0].range;
             g.draw_elements_instanced(
                 gl::TRIANGLES,
@@ -187,30 +213,43 @@ impl Buffers {
 }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Stream {
-    unsafe fn sync(&mut self, g: &Context, data: &[Instance]) -> usize {
+    // Caller binds this stream's VAO. Re-specifying live storage can stall
+    // ANGLE for hundreds of ms. Grow into a fresh object and retire old
+    // storage only after all six instance attributes point at replacement.
+    unsafe fn sync(&mut self, g: &Context, data: &[Instance]) -> Result<usize, String> {
         unsafe {
-            g.bind_buffer(gl::ARRAY_BUFFER, Some(self.buffer));
-            if data.len() > self.capacity {
-                self.capacity = data.len().next_power_of_two();
-                g.buffer_data_size(
-                    gl::ARRAY_BUFFER,
-                    (self.capacity * 96)
-                        .try_into()
-                        .expect("instance buffer too large"),
-                    gl::DYNAMIC_DRAW,
-                );
+            let grow = data.len() > self.capacity;
+            if grow {
+                let capacity = data.len().checked_next_power_of_two()
+                    .ok_or("instance count overflow")?;
+                let size = capacity.checked_mul(size_of::<Instance>())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or("instance buffer too large")?;
+                let first = self.capacity == 0;
+                let buffer = if first { self.buffer } else { g.create_buffer()? };
+                g.bind_buffer(gl::ARRAY_BUFFER, Some(buffer));
+                g.buffer_data_size(gl::ARRAY_BUFFER, size, gl::DYNAMIC_DRAW);
+                for i in 0..6 {
+                    g.vertex_attrib_pointer_f32(8 + i, 4, gl::FLOAT, false, 96, i as i32 * 16);
+                }
+                if !first {
+                    g.delete_buffer(self.buffer);
+                }
+                self.buffer = buffer;
+                self.capacity = capacity;
                 self.previous.clear();
             }
             let range = changed(&self.previous, data);
             if range.is_empty() {
                 self.previous.truncate(data.len());
-                return 0;
+                return Ok(0);
             }
+            if !grow { g.bind_buffer(gl::ARRAY_BUFFER, Some(self.buffer)); }
             let upload = bytes(&data[range.clone()]);
             g.buffer_sub_data_u8_slice(gl::ARRAY_BUFFER, (range.start * 96) as i32, upload);
             self.previous.resize(data.len(), [0.; 24]);
             self.previous[range.clone()].copy_from_slice(&data[range]);
-            upload.len()
+            Ok(upload.len())
         }
     }
 }
@@ -343,10 +382,11 @@ impl Resources {
                 t.free(g)
             }
             for m in self.meshes {
-                g.delete_vertex_array(m.vao);
+                if let Some(vao) = m.unused_vao { g.delete_vertex_array(vao); }
                 g.delete_buffer(m.vbo);
                 g.delete_buffer(m.ibo);
                 for stream in m.streams.into_values() {
+                    g.delete_vertex_array(stream.vao);
                     g.delete_buffer(stream.buffer)
                 }
             }
@@ -456,23 +496,13 @@ impl Buffers {
             let vbo = g.create_buffer()?;
             g.bind_buffer(gl::ARRAY_BUFFER, Some(vbo));
             g.buffer_data_u8_slice(gl::ARRAY_BUFFER, bytes(&m.vertices), gl::DYNAMIC_DRAW);
-            let mut offset = 0;
-            for (index, n) in [3, 3, 2, 4, 4, 4, 4, 4].into_iter().enumerate() {
-                g.enable_vertex_attrib_array(index as u32);
-                g.vertex_attrib_pointer_f32(index as u32, n, gl::FLOAT, false, 112, offset);
-                offset += n * 4;
-            }
             let ibo = g.create_buffer()?;
             g.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, Some(ibo));
             g.buffer_data_u8_slice(gl::ELEMENT_ARRAY_BUFFER, bytes(&m.indices), gl::STATIC_DRAW);
 
-            for i in 0..6 {
-                g.enable_vertex_attrib_array(8 + i);
-                g.vertex_attrib_divisor(8 + i, 1);
-            }
             m.dirty.set(None);
             Ok(Self {
-                vao,
+                unused_vao: Some(vao),
                 vbo,
                 ibo,
                 streams: HashMap::new(),
@@ -804,6 +834,23 @@ pub(crate) fn collect(
     collect_with(world, view, light, stats, None, |_, _, _, _| true)
 }
 
+// Project transformed box onto each separating plane, including parent shear.
+// A plane containing the center on its inner side cannot reject this mesh.
+#[inline]
+fn box_visible(planes: &[Vec4; 6], center: Vec3, model: Mat4, half: Vec3) -> bool {
+    for plane in planes {
+        let d = plane.dot(center.extend(1.));
+        if d >= 0. { continue; }
+        let n = plane.truncate();
+        let reach = n.dot(model.x_axis.truncate()).abs() * half.x
+            + n.dot(model.y_axis.truncate()).abs() * half.y
+            + n.dot(model.z_axis.truncate()).abs() * half.z;
+        let slack = 1e-4 + 8. * f32::EPSILON * (center.abs().max_element() + reach + plane.w.abs());
+        if d + reach < -slack { return false; }
+    }
+    true
+}
+
 // Main view, directional shadows and horizontal mirror share world transforms and LOD.
 // Keep mirror visibility independent, including geometry outside main frustum.
 pub(crate) fn collect_scene(
@@ -840,6 +887,14 @@ fn collect_with(
         ExtraView::Mirror(vp, draws) => (planes(vp), draws, true),
         ExtraView::Mask(vp, draws) => (planes(vp), draws, false),
     });
+    // Oblique water clipping replaces original far plane. Keep that depth
+    // bound too, reflected around y=h. Mask and probe cameras stay independent.
+    let mirror_far = world.visibility_distance
+        .filter(|d| d.is_finite() && *d > world.camera.near)
+        .and(world.mirror_y).map(|h| {
+            let p = main_planes[5];
+            Vec4::new(p.x, -p.y, p.z, p.w + 2. * h * p.y)
+        });
     let shadow_planes = light.map(planes);
     let mut transforms: Vec<(Mat4, bool)> = Vec::with_capacity(world.nodes.len());
     let mut main = Vec::new();
@@ -888,26 +943,34 @@ fn collect_with(
             distance,
             opacity,
         };
+        // Preserve existing range and fade distances. Vertex displacement and billboards
+        // can move outside model-space bounds, so retain their original sphere test.
+        let visible_in = |planes: &[Vec4; 6]| {
+            if !n.cull { return true; }
+            if !inside(planes, center, radius) { return false; }
+            let material = &world.materials[mat.0];
+            if material.vertex.is_some() || material.billboard { return true; }
+            box_visible(planes, center, matrix, m.half_extents)
+        };
         // Selective mirror and its exclusion mask share transforms, not frusta.
         let in_range = !n.cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
         if let Some((v, list, mirror)) = &mut extra {
             let m = &world.materials[mat.0];
             if in_range && (!*mirror || (m.reflected && m.blend == Blend::Opaque))
-                && (!n.cull || inside(v, center, radius)) {
+                && (!*mirror || !n.cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
+                && visible_in(v) {
                 list.push(draw(opacity));
             }
         }
-        if in_range && (!n.cull || inside(&main_planes, center, radius)) {
+        if in_range && visible_in(&main_planes) {
             main.push(draw(opacity));
             stats.visible += 1
         } else {
             stats.culled += 1
         }
-        if n.casts_shadow
-            && shadow_planes
-                .as_ref()
-                .is_some_and(|p| !n.cull || inside(p, center, radius))
-        {
+        // Test against the light's own frustum, including off-camera casters.
+        // The sphere alone admits long, narrow meshes entirely outside the map.
+        if n.casts_shadow && shadow_planes.as_ref().is_some_and(visible_in) {
             shadow.push(draw(255))
         }
     }
@@ -1194,7 +1257,7 @@ pub(crate) fn motion(
     aspect: f32,
     mut set: impl FnMut(&str, &Uniform),
 ) {
-    let cam = w.camera;
+    let cam = w.render_camera();
     let (last, pos, stamp) = previous.unwrap_or((vp, cam.eye, w.time));
     let dt = w.time - stamp;
     let exposure = if dt > 0.0001 && dt < 0.1 && pos.distance(cam.eye) < 5. {
@@ -1257,7 +1320,6 @@ impl Resources {
         let mut bound_material = None;
         let mut textures = [None; 6];
         let mut raster = None;
-        let mut bound_mesh = None;
         unsafe {
             let mirror = plane.is_some();
             batches_at(w, draws, vp, light, depth, plane, s, |batch, s| {
@@ -1357,10 +1419,6 @@ impl Resources {
                     }
                 }
                 let b = &mut self.meshes[mesh.0];
-                if bound_mesh != Some(mesh) {
-                    g.bind_vertex_array(Some(b.vao));
-                    bound_mesh = Some(mesh);
-                }
                 b.draw_instances(g, w, mesh, mat, depth, data, s)?;
                 Ok(())
             })?;
@@ -1421,7 +1479,7 @@ impl Renderer {
             g.cull_face(gl::BACK);
             g.front_face(gl::CCW);
             r.upload(g, w, s)?;
-            let vp = w.camera.view_projection(aspect);
+            let vp = w.render_camera().view_projection(aspect);
             let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
             let probe = match &w.reflection_probe {
                 Some(p) if !p.roots.is_empty() && p.center.is_finite() => {
@@ -2024,6 +2082,71 @@ mod tests {
         let mat = w.material(Material3D::default());
         (w, mesh, mat)
     }
+    #[test]
+    fn box_bounds_reject_thin_offscreen_mesh_but_keep_sheared_edges() {
+        let clip = planes(Mat4::IDENTITY);
+        let half = Vec3::new(0.05, 5., 0.3);
+        let center = Vec3::new(1.2, 0., 0.);
+        assert!(inside(&clip, center, half.length()));
+        assert!(!box_visible(&clip, center, Mat4::IDENTITY, half));
+        let mut shear = Mat4::IDENTITY;
+        shear.y_axis.x = -0.25;
+        assert!(box_visible(&clip, center, shear, half));
+        assert!(box_visible(&clip, Vec3::X * 1.05, Mat4::IDENTITY, half));
+    }
+
+    #[test]
+    fn shadow_culling_keeps_off_camera_casters_and_displacement() {
+        let (mut w, _, mat) = setup();
+        let mesh = w.mesh(Mesh3D::cuboid(0.1, 10., 0.6));
+        let id = w.add(None, mesh, mat, Mat4::from_translation(Vec3::X * 1.2));
+        w.node(id).casts_shadow = true;
+        let count = |w: &World3D, light| {
+            let (view, shadow) = collect(w, Mat4::IDENTITY, Some(light), &mut Stats::default());
+            (view.len(), shadow.len())
+        };
+        assert_eq!(count(&w, Mat4::IDENTITY), (0, 0));
+        assert_eq!(count(&w, Mat4::from_translation(-Vec3::X)), (0, 1));
+        w.material_mut(mat).billboard = true;
+        assert_eq!(count(&w, Mat4::IDENTITY), (1, 1));
+        w.material_mut(mat).billboard = false;
+        w.node(id).cull = false;
+        assert_eq!(count(&w, Mat4::IDENTITY), (1, 1));
+    }
+
+    #[test]
+    fn edits_expand_box_until_rebound() {
+        let (mut w, mesh, _) = setup();
+        let g = w.geometry(mesh);
+        let old = g.vertices()[0].position;
+        g.edit(0..1, |v| v[0].position[0] = -500.);
+        assert!(g.center.x - g.half_extents.x <= -500.);
+        g.edit(0..1, |v| v[0].position = old);
+        g.rebound();
+        assert!(g.half_extents.x < 500.);
+    }
+
+    #[test]
+    fn visibility_cap_culls_both_views_and_restores_camera() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).reflected = true;
+        w.camera.eye = Vec3::new(0., 2., 0.);
+        w.camera.target = Vec3::new(0., 2., -1.);
+        w.mirror_y = Some(0.);
+        for z in [-15., -70.] {
+            w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 2., z)));
+        }
+        for (cap, far, count) in [(None,100.,2),(Some(30.),30.,1),(Some(200.),100.,2),
+            (Some(0.01),100.,2),(Some(f32::NAN),100.,2),(None,100.,2)] {
+            w.visibility_distance = cap;
+            let c = w.render_camera();
+            assert_eq!(c.far, far);
+            assert_eq!(w.camera.far, 100.);
+            let (main, _, mirror) = collect_scene(&w, c.view_projection(1.), None, &mut Stats::default(), None);
+            assert_eq!((main.len(),mirror.len()), (count,count));
+        }
+    }
+
     #[test]
     fn fused_mirror_matches_independent_sorted_view() {
         let (mut w, mesh, mat) = setup();

@@ -103,6 +103,11 @@ pub(super) static MASK: Key = (
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
 );
 
+#[cfg(any(test, not(target_vendor = "apple")))]
+fn keep_planar_target(w: &World3D) -> bool {
+    w.screen_reflections.is_some() && w.planar_reflection.is_some()
+}
+
 pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Option<&'a PlanarReflection>{
     w.planar_reflection.as_ref().filter(|p| {
                 enabled
@@ -186,8 +191,12 @@ impl Resources {
     ) -> Result<Option<PlanarPass>, String> {
         unsafe {
             let Some(plane) = selected_plane(w,draws,enabled) else {
-                if let Some(t) = self.planar.take() {
-                    t.free(g);
+                // Visibility can change every frame. Keep one target while both
+                // effects remain configured. Capture clears it before reuse.
+                if !keep_planar_target(w) {
+                    if let Some(t) = self.planar.take() {
+                        t.free(g);
+                    }
                 }
                 return Ok(None);
             };
@@ -298,7 +307,6 @@ impl Resources {
                             g.enable(gl::CULL_FACE)
                         }
                         let buffers = &mut self.meshes[mesh.0];
-                        g.bind_vertex_array(Some(buffers.vao));
                         data.clear();
                         data.extend(group.iter().map(|d| d.instance));
                         buffers.draw_instances(g, w, mesh, mat, false, &data, s)?;
@@ -337,7 +345,7 @@ impl Resources {
                 "trace",
                 &Uniform::Vec4(Vec4::new(
                     w.camera.near,
-                    w.camera.far,
+                    w.render_camera().far,
                     opts.distance,
                     opts.thickness,
                 )),
@@ -427,7 +435,6 @@ impl Resources {
                     &Uniform::Vec3(bump.map_or(Vec3::ZERO, |(_, v)| v)),
                 );
                 let buffers = &mut self.meshes[mesh.0];
-                g.bind_vertex_array(Some(buffers.vao));
                 instances.clear();
                 instances.extend(group.iter().map(|d| d.instance));
                 buffers.draw_instances(g, w, mesh, mat, false, &instances, s)?;
@@ -453,6 +460,21 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planar_cache_tracks_configuration_not_visibility() {
+        let mut w = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        w.screen_reflections = Some(ScreenReflections::default());
+        assert!(!keep_planar_target(&w));
+        w.set_planar_reflection(Some(PlanarReflection::new(0., 2).unwrap()));
+        assert!(selected_plane(&w, &[], false).is_none());
+        assert!(keep_planar_target(&w));
+        w.screen_reflections = None;
+        assert!(!keep_planar_target(&w));
+        w.screen_reflections = Some(ScreenReflections::default());
+        w.set_planar_reflection(None);
+        assert!(!keep_planar_target(&w));
+    }
+
     #[test]
     fn planar_roots_are_live_and_independent_of_sea() {
         assert!(PlanarReflection::new(0., 0).is_err());

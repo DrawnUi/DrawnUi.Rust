@@ -92,6 +92,14 @@ New worlds default to `Quality3D::Desktop` on Windows and desktop browsers, or `
 
 Mobile starts at 65% of a viewport capped at 1.8 million pixels. Its 520,000-pixel floor never exceeds viewport size. Targets guide scaling and do not cap FPS.
 
+Animated Rust `SkiaWorld3D` carries recent pixel budget across viewport changes when ratio of larger to smaller reference area reaches 1.25. Scale rounds up to next 5% step within configured limits before target allocation. Normal timing feedback resumes after resize. Fixed resolution stays unchanged. C# hosts supply their own render size.
+
+### Visibility distance (Add3D Alpha, development only)
+
+Use `world.visibility_distance = Some(300.0)` in Rust or `view.VisibilityDistance = 300f` on C# `SkiaWorld3D` (direct renderer `World3DGl.VisibilityDistance`). Restore with `None` or `null`. Match .NET and native or WASM bridge versions (`dui_world_visibility_v1`). Control overrides direct renderer while set. Unchanged visibility adds no interop. Apps choose distances per mode and device. Example values are not library defaults.
+
+Units measure camera depth along view direction. Use finite positive values above near. Effective far is smaller of cap and camera far. Rust `world.render_camera()` exposes projection settings without mutating configured camera. Main projection, depth reconstruction and sea mirror culling follow this limit. Oblique mirror rejects cullable objects wholly beyond range, so crossing meshes and uncullable backdrops may still draw. Shadows and local probes retain independent ranges. Tune distant fades and sky in app. Check both main and reflected scenery on camera cuts.
+
 Call `world.set_quality(Quality3D::Full)` for fixed full resolution or `world.set_quality(Quality3D::default())` to restore adaptive defaults. Switch only when settings change. Each call resets timing, scale bounds, MSAA and existing shadow map size. Use `quality.shadow_size()` when creating optional shadows later. Apply custom overrides after switching.
 
 
@@ -128,7 +136,7 @@ Use `SkiaWorld3D::fixed` for static scenes. Embed either control in normal Drawn
 - Right-handed units, Y up. Camera eye, target and up determine view. Set vertical FOV in degrees or set `ortho_height` in world units. Choose positive near plane, farther far plane and non-collinear up direction.
 - Create parents with `group` before children. Node matrices are local to parent. Visibility inherits through hierarchy. `tint` multiplies material color. `data` supplies custom per-instance values.
 - Share mesh and material IDs for automatic instancing. Draw order groups opaque objects by order, material and mesh. Transparent objects sort by order and descending center distance. Adjacent compatible instances share draws. Translucent intersecting objects can still need explicit ordering.
-- Bounding spheres support frustum and optional distance culling. Set `node.cull = false` for unbounded vertex shader displacement. Shadow pass culls independently. Set `node.casts_shadow` and `material.receives_shadow` separately.
+- Bounding spheres support frustum and optional distance culling. Set `node.cull = false` for unbounded vertex shader displacement. Shadow pass tests its own light frustum. Both camera and shadow passes refine sphere tests with transformed bounds for standard meshes. Billboards and custom vertex shaders retain sphere tests. Set `node.casts_shadow` and `material.receives_shadow` separately.
 - `Mesh3D::from_indexed` takes positions, normals, UVs and triangle indices. Use `geometry(id).edit(range, ...)` for vertex updates and `set_draw_range` for index ranges. Edits grow bounds conservatively. Call `rebound()` to tighten after deformation.
 - `Texture::rgba` takes tightly packed RGBA8. `texture_mut(id).update` uploads changed rectangle and regenerates mipmaps. Cubemap face order is +X, -X, +Y, -Y, +Z, -Z.
 - IDs belong to one world. Reuse hidden objects for pools. Call `clear()` to release all scene resources and discard IDs. GPU caches are retained per world until clear, drop or context replacement. No individual asset eviction.
@@ -310,6 +318,8 @@ Runs after decals, alpha test and normal mapping, before lighting. Inputs are wo
 ### Selective planar reflections (Rust World3D, web-seo development)
 
 GL/WebGL2 only. Enable perspective SSR, set receiver material screen_reflection above 0 and planar_receiver = true. Create PlanarReflection::new(world_y, divisor) with finite height and divisor 1..=4, call include(root) for each opaque subtree and world.set_planar_reflection(Some(plane)). Change selection via world.planar_reflection_mut(), clear() and include(). Disable with None. Independent of mirror_y and material.reflected. Keep camera above horizontal plane.
+
+GL and WebGL2 retain 1 planar color/depth target while both SSR and planar reflection remain configured, even when no receiver is visible. Capture clears it before reuse and replaces it if dimensions change. Disable either feature to release it on next render. At 1536 x 864 with divisor 2, RGBA8 and 24-bit depth stored in 32 bits use about 2.53 MiB together.
 
 Divisor 2 uses quarter pixel count for capture. Stats.planar_batches includes mirrored geometry and depth-tested exclusion redraw into copied alpha. Selected opaque meshes need depth writes and tests, no billboards, no receiver feedback. Exclusion uses standard vertex positions, so custom deformation and cutouts may leave edge errors. Unselected objects do not occlude capture. Unit 4 in SSR pass supplies mirror. Wetness, Fresnel, normal distortion and roughness affect composition. Screen rays skip mirror hits, reject selected silhouettes elsewhere and retain original shading on misses. Android Vulkan uses separate capture and exclusion targets.
 

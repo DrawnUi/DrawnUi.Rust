@@ -105,6 +105,7 @@ impl Ribbon {
             hi = hi.max(p);
         }
         geo.center = (lo + hi) * 0.5;
+        geo.half_extents = (hi - geo.center).max(geo.center - lo);
         geo.radius = hi.distance(geo.center);
     }
 }

@@ -814,7 +814,7 @@ impl Resources {
                 false
             }
         };
-        let vp = w.camera.view_projection(aspect);
+        let vp = w.render_camera().view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
         let probe = w.reflection_probe.as_ref().map(|p| (&mut self.selection, p));
         let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
@@ -1217,7 +1217,7 @@ impl Resources {
                                 "trace",
                                 Uniform::Vec4(Vec4::new(
                                     w.camera.near,
-                                    w.camera.far,
+                                    w.render_camera().far,
                                     opts.distance,
                                     opts.thickness,
                                 )),

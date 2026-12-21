@@ -215,7 +215,6 @@ impl Resources {
                         &Uniform::Matrix(self.objects.reprojection[root]),
                     );
                     let b = &mut self.meshes[d.mesh.0];
-                    g.bind_vertex_array(Some(b.vao));
                     b.draw_instances(
                         g,
                         w,

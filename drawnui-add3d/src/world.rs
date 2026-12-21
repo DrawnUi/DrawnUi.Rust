@@ -333,6 +333,7 @@ pub struct Geometry {
     pub(crate) range: Range<usize>,
     pub(crate) dirty: Cell<Option<(usize, usize)>>,
     center: Vec3,
+    half_extents: Vec3,
     radius: f32,
 }
 impl Geometry {
@@ -365,6 +366,7 @@ impl Geometry {
             indices: idx,
             dirty: Cell::new(None),
             center: Vec3::ZERO,
+            half_extents: Vec3::ZERO,
             radius: 0.,
         };
         mesh.rebound();
@@ -388,6 +390,7 @@ impl Geometry {
         self.dirty.set(Some((lo.min(r.start), hi.max(r.end))));
         // Conservatively grow bounds on partial edits. Rebound after a large deformation.
         for v in &self.vertices[r] {
+            self.half_extents = self.half_extents.max((Vec3::from(v.position) - self.center).abs());
             self.radius = self
                 .radius
                 .max(self.center.distance(Vec3::from(v.position)));
@@ -401,6 +404,7 @@ impl Geometry {
             hi = hi.max(p);
         }
         self.center = (lo + hi) * 0.5;
+        self.half_extents = (hi - self.center).max(self.center - lo);
         self.radius = hi.distance(self.center);
     }
 }
@@ -554,6 +558,19 @@ impl Resolution {
         let pixels = (reference * scale * scale).max(self.minimum_pixels as f32);
         (pixels / area).min(1.).sqrt()
     }
+    // Keep learned pixel budget on large viewport jumps. Do this before
+    // render target allocation, never override fixed resolution or the floor.
+    fn resize(&mut self, old: f32, new: f32) {
+        if self.target_ms.is_none() || old <= 0. || new <= 0. { return; }
+        let cap = if self.reference_pixels == 0 { f32::INFINITY } else { self.reference_pixels as f32 };
+        let (before, after) = (old.min(cap), new.min(cap));
+        if after < before * 1.25 && before < after * 1.25 { return; }
+        let floor = self.minimum.clamp(0.25, 1.);
+        let ceiling = self.maximum.clamp(floor, 1.);
+        let budget = (before * self.scale * self.scale).max(self.minimum_pixels as f32);
+        self.scale = (((budget / after).sqrt() * 20.).ceil() / 20.).clamp(floor, ceiling);
+        self.reset();
+    }
     pub fn sample(&mut self, ms: f32) {
         let Some(target) = self.target_ms.filter(|v| v.is_finite() && *v > 0.) else {
             self.reset();
@@ -584,6 +601,26 @@ impl Resolution {
             self.fast = 0;
         }
     }
+}
+#[cfg(test)]
+#[test]
+fn fullscreen_preserves_adaptive_budget_and_recovers() {
+    let mut r = Quality3D::Desktop.resolution();
+    r.scale = 0.8;
+    r.resize(0., 1260000.);
+    assert_eq!(r.scale, 0.8);
+    r.resize(1260000., 3686400.);
+    assert_eq!(r.scale, 0.6);
+    for _ in 0..96 { r.sample(16.); }
+    assert!(r.scale > 0.6);
+    r.resize(3686400., 1260000.);
+    assert_eq!(r.scale, 1.);
+    r.target_ms = None;
+    r.resize(1260000., 3686400.);
+    assert_eq!(r.scale, 1.);
+    let mut m = Quality3D::Mobile.resolution();
+    m.resize(2100000., 8000000.);
+    assert_eq!(m.scale, 0.65);
 }
 /// Local screen refraction along a world-space segment. Radius in metres at source.
 #[derive(Clone, Copy, Debug)]
@@ -617,6 +654,9 @@ impl World3D {
 pub struct World3D {
     pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
+    /// Optional view-depth cap in world units for main camera and sea mirror.
+    /// Ignored when nonfinite or at/below near. Does not extend camera.far.
+    pub visibility_distance: Option<f32>,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
     pub sky_light: Vec3,
@@ -685,10 +725,20 @@ impl World3D {
         }
     }
 
+    /// Effective camera used for projection, depth reconstruction and culling.
+    pub fn render_camera(&self) -> Camera3D {
+        let mut c = self.camera;
+        if let Some(d) = self.visibility_distance.filter(|d| d.is_finite() && *d > c.near) {
+            c.far = c.far.min(d);
+        }
+        c
+    }
+
     pub fn new(camera: Camera3D) -> Self {
         let quality = Quality3D::default();
         Self {
             camera,
+            visibility_distance: None,
             sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
             sun_color: Vec3::splat(1.),
             sky_light: Vec3::splat(0.52),
@@ -860,6 +910,7 @@ pub(crate) fn inside(p: &[Vec4; 6], center: Vec3, r: f32) -> bool {
 pub struct SkiaWorld3D {
     pub world: World3D,
     offscreen: bool,
+    viewport_area: f32,
     id: ControlId,
     last: Option<f64>,
     animate: Option<Box<dyn FnMut(&mut World3D, f32) -> bool>>,
@@ -894,6 +945,7 @@ impl SkiaWorld3D {
         let mut b = Build::new(Self {
             world,
             offscreen: false,
+            viewport_area: 0.,
             id: ControlId::from_bits(0),
             last: None,
             animate,
@@ -947,6 +999,14 @@ impl Control for SkiaWorld3D {
     }
     fn arrange(&mut self, cx: &mut drawnui::LayoutCx) {
         cx.track_viewport();
+        let rect = cx.base().rect;
+        let area = rect.width() * rect.height();
+        if area > 0. {
+            if self.animate.is_some() {
+                self.world.resolution.resize(self.viewport_area, area);
+            }
+            self.viewport_area = area;
+        }
         if self.offscreen && !cx.visible_rect().is_empty() {
             self.offscreen = false;
             cx.cx().start_frame_loop(self.id, tick);

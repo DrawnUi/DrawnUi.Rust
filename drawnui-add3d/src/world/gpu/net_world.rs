@@ -806,6 +806,15 @@ pub unsafe extern "C" fn dui_world_panorama_v1(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn dui_world_visibility_v1(id: u64, distance: f32) -> u32 {
+    if !distance.is_finite() || distance < 0. { return 0; }
+    access(id, |h| {
+        h.w.visibility_distance = (distance > 0.).then_some(distance);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn dui_world_surface_v1(
     id: u64,
     index: usize,

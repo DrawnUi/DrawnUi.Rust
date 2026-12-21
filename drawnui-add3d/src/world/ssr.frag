@@ -84,10 +84,11 @@ void main(){
         float t=float(i)/float(steps);
         vec3 hi=mix(start,endPoint,t*(0.4+0.6*t));
         if(any(lessThan(hi,vec3(0.)))||any(greaterThanEqual(hi,vec3(1.))))return;
-        if(gap(hi)<0.){lo=hi;continue;}
+        // Perspective depth is monotonic. Only the final residual needs world units.
+        if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;continue;}
         for(int j=0;j<5;j++){
             vec3 mid=0.5*(lo+hi);
-            if(gap(mid)<0.)lo=mid;else hi=mid;
+            if(mid.z<textureLod(sceneDepth,mid.xy,0.).r)lo=mid;else hi=mid;
         }
         float residual=gap(hi);
         if(residual>trace.w)return;
