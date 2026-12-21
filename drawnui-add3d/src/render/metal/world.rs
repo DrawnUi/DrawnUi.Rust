@@ -413,15 +413,21 @@ impl Renderer {
             &mut self.targets[0],
             size,
             if w.msaa {
-                (c.program.max as usize).clamp(1, 4)
+                match w.scene_uniforms.get("coastTuningSamples") {
+                Some(Uniform::Int(n @ (2 | 4))) if cfg!(all(target_os="ios",not(target_abi="macabi"))) && c.device().supportsTextureSampleCount(*n as usize) => *n as usize,
+                _ => (c.program.max as usize).clamp(1, 4),
+            }
             } else {
                 1
             },
         ))?;
         if w.mirror_y.is_some_and(|y| w.camera.eye.y > y) {
+            let divisor = match w.scene_uniforms.get("coastTuningMirrorDivisor") {
+                Some(Uniform::Int(n @ 1..=4)) if cfg!(all(target_os="ios",not(target_abi="macabi"))) => *n, _ => 3,
+            };
             alloc(c.target(
                 &mut self.targets[1],
-                ISize::new((size.width / 3).max(1), (size.height / 3).max(1)),
+                ISize::new((size.width / divisor).max(1), (size.height / divisor).max(1)),
                 1,
             ))?;
         } else {
@@ -1412,7 +1418,10 @@ impl Renderer {
     fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
         let mut programs = std::collections::HashSet::new();
         let samples = if w.msaa {
-            (c.program.max as usize).clamp(1, 4)
+            match w.scene_uniforms.get("coastTuningSamples") {
+                Some(Uniform::Int(n @ (2 | 4))) if cfg!(all(target_os="ios",not(target_abi="macabi"))) && c.device().supportsTextureSampleCount(*n as usize) => *n as usize,
+                _ => (c.program.max as usize).clamp(1, 4),
+            }
         } else {
             1
         };
