@@ -673,10 +673,12 @@ impl SkiaLabel {
                 (TextAlignment::End, true) => TextAlignment::Start,
                 (alignment, _) => alignment,
             };
-            // A line wider than the label starts at its left edge and is cut on the right,
-            // whatever the alignment (DrawnUi.Net, measured).
+            // A line wider than the label starts where its paragraph starts, whatever the alignment:
+            // the left edge, the right edge for a right-to-left paragraph; it is cut at its end
+            // (DrawnUi.Net d8f8ad11b).
             let x = inner.left + self.extra.2 / 2.0
                 + match alignment {
+                    _ if width > inner.width() && line.base_rtl => inner.width() - width,
                     _ if width > inner.width() => 0.0,
                     TextAlignment::Start => 0.0,
                     TextAlignment::Center => (inner.width() - width) / 2.0,

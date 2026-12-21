@@ -91,7 +91,7 @@ fn an_overflowing_centered_line_starts_at_the_left() {
 
 /// DrawnUi.Net (measured): right-to-left text that overflows starts at the left edge too.
 #[test]
-fn an_overflowing_right_to_left_line_starts_at_the_left() {
+fn an_overflowing_right_to_left_line_starts_at_the_right() {
     for alignment in [TextAlignment::Start, TextAlignment::Center, TextAlignment::End] {
         let ui = Ui::new(App::default(), move |app: &mut App| {
             SkiaLayout::new().width_request(62).children((SkiaLabel::new("שלום עולם שלום עולם שלום")
@@ -111,6 +111,6 @@ fn an_overflowing_right_to_left_line_starts_at_the_left() {
         let line = label.text_lines().next().unwrap();
         assert!(line.base_rtl, "{alignment:?}: the line reads right to left");
         assert!(line.rect.width() > rect.width(), "{alignment:?}: the text overflows");
-        assert!((line.rect.left - rect.left).abs() < 1.0, "{alignment:?}: line starts at {}, label at {}", line.rect.left, rect.left);
+        assert!((line.rect.right - rect.right).abs() < 1.0, "{alignment:?}: line ends at {}, label at {}", line.rect.right, rect.right);
     }
 }

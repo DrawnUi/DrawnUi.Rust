@@ -85,8 +85,9 @@ pub struct Gesture {
     /// Up only: the press did not end, it was taken away (the browser took the touch, the window
     /// lost the pointer). Nothing may be started from it: no tap came before, no fling follows.
     pub cancelled: bool,
-    /// The button of the press (Down, Panning, Tapped, Up, LongPressing). Every button taps: a
-    /// control that wants the left one only checks it (React `Pointer.Button`).
+    /// The button of the press (Down, Panning, Up, LongPressing). Taps come from a finger, a pen and
+    /// the left mouse button only: a right or middle click gives Down and Up (and the context menu)
+    /// but no Tapped, so Tapped always carries `Left`.
     pub button: MouseButton,
     /// ContextMenu only.
     pub source: ContextMenuSource,
@@ -528,7 +529,7 @@ impl Recognizer {
                 self.down = None;
                 let total = location - start;
                 let up = Some(gesture(GestureKind::Up, start, previous, velocity, button));
-                if !long_pressed && !multi && total.x.abs() < threshold && total.y.abs() < threshold {
+                if button == MouseButton::Left && !long_pressed && !multi && total.x.abs() < threshold && total.y.abs() < threshold {
                     [Some(gesture(GestureKind::Tapped, start, previous, velocity, button)), up]
                 } else {
                     [up, None]
