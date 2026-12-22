@@ -38,19 +38,27 @@ impl Capture {
                 last: p.center,
             };
             g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(cube));
-            for face in 0..6 {
-                g.tex_image_2d(
-                    gl::TEXTURE_CUBE_MAP_POSITIVE_X + face,
-                    0,
-                    gl::RGBA8 as i32,
-                    size,
-                    size,
-                    0,
-                    gl::RGBA,
-                    gl::UNSIGNED_BYTE,
-                    Slice(None),
-                );
+            // Every mip level of every face from the start: sampled with LINEAR_MIPMAP_LINEAR, a
+            // cube with level 0 alone is incomplete and reads as zero until its first mipmaps.
+            let levels = 32 - (size.max(1) as u32).leading_zeros() as i32;
+            for level in 0..levels {
+                let side = (size >> level).max(1);
+                for face in 0..6 {
+                    g.tex_image_2d(
+                        gl::TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                        level,
+                        gl::RGBA8 as i32,
+                        side,
+                        side,
+                        0,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        Slice(None),
+                    );
+                }
             }
+            g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_BASE_LEVEL, 0);
+            g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MAX_LEVEL, levels - 1);
             for axis in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T, gl::TEXTURE_WRAP_R] {
                 g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, axis, gl::CLAMP_TO_EDGE as i32);
             }
