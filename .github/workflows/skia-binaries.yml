@@ -44,6 +44,9 @@ jobs:
         run: |
           command -v rustup || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # The same current stable on every runner (some images bring an older one).
+          "$HOME/.cargo/bin/rustup" update stable --no-self-update && "$HOME/.cargo/bin/rustup" default stable
+          "$HOME/.cargo/bin/cargo" -V
       - name: Sibling checkouts (README "Building this repository")
         run: |
           version=$(sed -n 's/.*package = "drawnui-skia-safe", version = "=\([0-9.]*\)".*/\1/p' DrawnUi.Rust/Cargo.toml)
@@ -87,7 +90,9 @@ jobs:
           export SKIA_BINARIES_URL="file://$RUNNER_TEMP/out/skia-binaries-{key}.tar.gz"
           cargo test -p drawnui --release --no-fail-fast
           # Build-script output: build/<package>-<hash>/output, or build/<package>/<hash>/run/stdout (newer cargo).
-          find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name output -o -path "*/run/stdout" \) -exec grep -h "DOWNLOAD AND INSTALL SUCCEEDED" {} +
+          out=$(find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name output -o -path "*/run/stdout" \) -exec cat {} +)
+          echo "$out" | grep -E "DOWNLOAD|FULL BUILD|binaries" || true
+          echo "$out" | grep -q "DOWNLOAD AND INSTALL SUCCEEDED"
       - uses: actions/upload-artifact@v4
         with:
           name: skia-binaries-${{ runner.arch }}-unknown-linux-gnu
