@@ -872,7 +872,7 @@ version = "0.1.1"
 
 [[package]]
 name = "drawnui"
-version = "1.8.16"
+version = "1.8.15"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-add3d"
-version = "1.1.0-alpha.1"
+version = "1.0.1"
 dependencies = [
  "ash",
  "basisu",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-audio"
-version = "0.1.5"
+version = "0.1.4"
 dependencies = [
  "cpal",
  "symphonia",
@@ -963,9 +963,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-skia-bindings"
-version = "0.153.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa981faa3da53b8c69360376bd0c66c1c95c1edacb66411eddbc1b0dfb000f9"
+version = "0.153.8"
 dependencies = [
  "bindgen",
  "cc",
@@ -980,9 +978,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-skia-safe"
-version = "0.153.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c5ac7835cc3bc377a4188229c31118da418aefc02f75c7af7db7320bb3a815f"
+version = "0.153.8"
 dependencies = [
  "base64",
  "bitflags 2.13.2",
@@ -2944,9 +2940,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skia-svg-macros"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "161ac1ce4a89f5ea5c2946c169ec388fc6c1c314992c3a7cbcb1403683c06115"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4382,11 +4376,3 @@ dependencies = [
  "syn 3.0.6",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "drawnui-skia-bindings"
-version = "0.153.8"
-
-[[patch.unused]]
-name = "drawnui-skia-safe"
-version = "0.153.8"
