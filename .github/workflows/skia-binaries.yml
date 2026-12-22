@@ -64,6 +64,9 @@ jobs:
           FORCE_SKIA_BUILD: "1"
           RUSTFLAGS: -Awarnings
         run: |
+          # drawnui-net-native (the .NET bridge) needs the sibling DrawnUi.Audio checkout, which this
+          # job does not clone; the archive needs only drawnui.
+          sed -i 's/ "drawnui-net-native",//' Cargo.toml
           stage=$(mktemp -d)
           BUILD_ARTIFACTSTAGINGDIRECTORY="$stage" cargo build -p drawnui --release
           key=$(tr -d '[:space:]' < "$stage/skia-binaries/key.txt")
