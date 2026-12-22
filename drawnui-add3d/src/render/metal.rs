@@ -919,11 +919,11 @@ struct Program {
     /// The most samples a pixel this device has (1 = no multisampling).
     max: usize,
     pipelines: Pipelines,
-    /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count.
+    /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count, frame format, second target and shadow filter.
     ground: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
-    blob: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
-    env: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
-    env_under: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
+    blob: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
+    env: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
+    env_under: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
 }
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
@@ -2863,26 +2863,29 @@ mod tests {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
-        assert_eq!(pipelines.sets.borrow().len(), 1, "only the single-sampled set until another is asked for");
-        assert!(pipelines.pick(&device).is_some(), "a pick draws through the single-sampled set");
+        // The single-sampled set of the default filter and of the 4 and 9 taps built ahead.
+        let grid = super::shadow_grid(None);
+        let ahead = 1 + super::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
+        assert_eq!(pipelines.sets.borrow().len(), ahead, "only the single-sampled sets until another is asked for");
+        assert!(pipelines.pick(&device, grid).is_some(), "a pick draws through the single-sampled set");
         for samples in [2, 4] {
             if samples > max {
                 continue;
             }
             for blend in [false, true] {
-                assert!(pipelines.get(&device, blend, samples, false, 0, 4).is_some(), "{samples} samples, blend {blend}");
+                assert!(pipelines.get(&device, blend, samples, false, 0, grid).is_some(), "{samples} samples, blend {blend}");
             }
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
         assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
-        pipelines.get(&device, false, 2, false, 0, 4);
+        pipelines.get(&device, false, 2, false, 0, grid);
         assert_eq!(pipelines.sets.borrow().len(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.
-        assert!(pipelines.get(&device, false, 1, true, 0, 4).is_some(), "a half-float pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 0, grid).is_some(), "a half-float pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
-        assert!(pipelines.get(&device, false, 1, true, 1, 4).is_some(), "a velocity pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 1, grid).is_some(), "a velocity pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 2, "the velocity set is kept apart too");
     }
 
