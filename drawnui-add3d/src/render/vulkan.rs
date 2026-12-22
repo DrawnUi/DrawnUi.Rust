@@ -508,9 +508,10 @@ struct Context {
     blank_depth: Img,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     programs: HashMap<Slots, Result<Rc<Program>, String>>,
-    /// The plain program, the shadow floor's and the blob shadows'.
+    /// The plain program, the shadow floor's per filter (`grid` - 1; the platform's made with the
+    /// device, the others when a control asks) and the blob shadows'.
     plain: Rc<Program>,
-    ground: Rc<Program>,
+    ground: [Option<Rc<Program>>; 4],
     blob: Rc<Program>,
     /// Bloom's programs (down, up, last) once asked for; `Some(None)` = they cannot be built here.
     post: Option<Option<[Rc<Program>; 3]>>,
@@ -576,7 +577,11 @@ impl Context {
             blank_depth: null(),
             programs: HashMap::new(),
             plain: Rc::new(plain),
-            ground: Rc::new(ground),
+            ground: {
+                let mut g: [Option<Rc<Program>>; 4] = Default::default();
+                g[super::shadow_grid(None) as usize - 1] = Some(Rc::new(ground));
+                g
+            },
             blob: Rc::new(blob),
             post: None,
             motion: None,
@@ -1195,7 +1200,9 @@ impl Context {
                     self.plain.pipeline(dev, Pass::Depth(samples.as_raw(), 1), false, cull);
                 }
             }
-            self.ground.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
+            for g in self.ground.iter().flatten() {
+                g.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
+            }
             self.blob.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
         }
         save_pipelines(dev);
@@ -1764,7 +1771,7 @@ impl Prepared {
             let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
-            let ground = built(super::gl::GROUND_VS, &super::gl::ground_fs(), true)?;
+            let ground = built(super::gl::GROUND_VS, &super::gl::ground_fs(super::shadow_grid(None)), true)?;
             let blob = built(super::gl::BLOB_VS, super::gl::BLOB_FS, true)?;
             save_pipelines(&dev);
             Some(Self {
@@ -1909,7 +1916,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain([&self.plain, &self.ground, &self.blob]).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
+            for p in self.programs.values().flatten().chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -2280,7 +2287,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Per material: its program's slots and cut, when not every surface takes the control's.
         let own = super::material_programs(items, shaders.slots);
         // Each program in the variants drawn (plain, skinned), reading the shadow maps drawn.
-        let maps = style.shadows.as_ref().filter(|_| !super::debug_flag("noshadow")).map_or(0, |s| s.casters.len().min(MAX_CASTERS) as u8);
+        let maps = style.shadows.as_ref().filter(|_| !super::debug_flag("noshadow")).map_or(0, |s| super::shadow_variant(s.casters.len().min(MAX_CASTERS) as u8, s.grid));
         let any_skins = items.iter().any(|i| !i.scene.skins.is_empty());
         let base_keys = [shaders.slots.variant(false, maps), shaders.slots.variant(true, maps)];
         let own_keys: Vec<[Slots; 2]> = own.iter().flat_map(|(keys, _)| keys).map(|(k, _)| [k.variant(false, maps), k.variant(true, maps)]).collect();
@@ -2474,7 +2481,6 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 put(p, b, "u_shadow_light", &casters.iter().map(|c| c.light as f32).collect::<Vec<_>>());
                 put(p, b, "u_shadow_bias", &casters.iter().map(|c| c.bias).collect::<Vec<_>>());
                 put(p, b, "u_shadow_soft", &[s.soft]);
-                put(p, b, "u_shadow_grid", &[s.grid]);
             }
         };
         // What a program reads for one pass (GL's `use_program`), made once per program and pass.
@@ -2785,8 +2791,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             }
         }
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
-        if let Some(s) = shadows.filter(|s| s.ground > 0.0) {
-            let g = context.ground.clone();
+        // The floor's program for this filter, made the first time one asks for it.
+        let ground = shadows.filter(|s| s.ground > 0.0).and_then(|s| {
+            let slot = &mut context.ground[s.grid as usize - 1];
+            if slot.is_none() {
+                *slot = Program::build(&context.prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(s.grid), false, true).map(Rc::new).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
+            }
+            Some((s, slot.clone()?))
+        });
+        if let Some((s, g)) = ground {
             let mut b = blocks_of(&g);
             put(&g, &mut b, "u_view_proj", &view_proj.to_cols_array());
             put(&g, &mut b, "u_ground_to_world", &s.ground_to_world.to_cols_array());

@@ -1188,7 +1188,33 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { m.fragment.unwrap_or(fs) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { with_shadow_grid(m.fragment.unwrap_or(fs), world_shadow_grid(w)) })
+}
+
+/// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
+pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
+    (crate::shadow_samples_of(w.shadow_samples) as f32).sqrt() as u8
+}
+
+/// `fs` with `grid` taps per side of the shadow filter built in (`standard.frag`'s
+/// `WORLD_SHADOW_GRID`): its own text, so each value is its own program in every backend's cache
+/// and its loop unrolls. The default (2 x 2) and texts without the filter are `fs` itself.
+pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
+    const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
+    if grid == 2 {
+        return fs;
+    }
+    thread_local! {
+        static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
+    }
+    MADE.with_borrow_mut(|made| {
+        *made.entry((fs.as_ptr() as usize, fs.len(), grid)).or_insert_with(|| {
+            if !fs.contains(MARK) {
+                return fs;
+            }
+            Box::leak(fs.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1).into_boxed_str())
+        })
+    })
 }
 pub(crate) fn batches_at(
     w: &World3D,
@@ -1309,10 +1335,6 @@ pub(crate) fn batches_at(
                         sh.normal_bias,
                         1. / sh.resolution as f32,
                     )),
-                );
-                set(
-                    "shadowGrid",
-                    Uniform::Float((crate::shadow_samples_of(w.shadow_samples) as f32).sqrt()),
                 );
             }
             let (fog, a, b) = w.fog.unwrap_or((Vec3::ZERO, 0., 0.));
