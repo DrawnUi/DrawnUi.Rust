@@ -22,6 +22,10 @@ on:
         description: DrawnUi/rust-skia branch or tag to build (default the pinned crate version's tag)
         type: string
         default: ""
+      tests:
+        description: Run the engine tests on the archive before uploading it
+        type: boolean
+        default: true
       linux_runner:
         # The oldest supported Ubuntu LTS: an archive built there links against its libstdc++, so apps
         # on it run on that release and every newer one (24.04's gcc 13 headers need GLIBCXX_3.4.32).
@@ -89,6 +93,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/out/skia-binaries-$key.tar.gz" -C "$stage" skia-binaries
           ls -l "$RUNNER_TEMP/out"
       - name: Engine tests on the archive (a fresh target dir unpacks it)
+        if: inputs.tests
         working-directory: DrawnUi.Rust
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/t2
