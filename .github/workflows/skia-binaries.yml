@@ -23,9 +23,11 @@ on:
         type: string
         default: ""
       linux_runner:
-        description: Runner of the Linux archive (ubuntu-24.04-arm for ARM64, ubuntu-24.04 for x64)
+        # The oldest supported Ubuntu LTS: an archive built there links against its libstdc++, so apps
+        # on it run on that release and every newer one (24.04's gcc 13 headers need GLIBCXX_3.4.32).
+        description: Runner of the Linux archive (ubuntu-22.04-arm for ARM64, ubuntu-22.04 for x64)
         type: string
-        default: ubuntu-24.04-arm
+        default: ubuntu-22.04-arm
 
 jobs:
   linux-arm64-archive:
@@ -38,8 +40,16 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang libclang-dev ninja-build python3 libfontconfig1-dev \
+          sudo apt-get install -y -q ninja-build python3 libfontconfig1-dev \
             libgl1-mesa-dev libegl1-mesa-dev libx11-dev libxkbcommon-dev libwayland-dev
+          # Skia needs clang 16+; 22.04 ships 15, so clang 18 from apt.llvm.org, first on PATH.
+          wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 18
+          sudo apt-get install -y -q libclang-18-dev
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          echo LIBCLANG_PATH=/usr/lib/llvm-18/lib >> "$GITHUB_ENV"
+          # Skia's C++ takes the newest GCC's libstdc++ headers clang finds: drop any newer than 22.04's.
+          for v in 13 14; do sudo apt-get remove -y -q "libstdc++-$v-dev" "g++-$v" "gcc-$v" 2>/dev/null || true; done
+          /usr/lib/llvm-18/bin/clang++ -v -x c++ /dev/null -fsyntax-only 2>&1 | grep -E "clang version|Selected GCC"
       - name: Rust
         run: |
           command -v rustup || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -88,6 +98,10 @@ jobs:
           cargo test -p drawnui --release --no-fail-fast
           # Build-script output: build/<package>-<hash>/output, or build/<package>/<hash>/run/stdout (newer cargo).
           find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name output -o -path "*/run/stdout" \) -exec grep -h "DOWNLOAD AND INSTALL SUCCEEDED" {} +
+          # Nothing linked may need a libstdc++ newer than Ubuntu 22.04's (GLIBCXX_3.4.30).
+          too_new=$(find "$CARGO_TARGET_DIR"/release/deps -maxdepth 1 -type f -executable -exec objdump -T {} + 2>/dev/null | grep -oE "GLIBCXX_3\.4\.(3[1-9]|[4-9][0-9])" | sort -u)
+          echo "GLIBCXX above 3.4.30: ${too_new:-none}"
+          test -z "$too_new"
       - uses: actions/upload-artifact@v4
         with:
           name: skia-binaries-${{ runner.arch }}-unknown-linux-gnu
