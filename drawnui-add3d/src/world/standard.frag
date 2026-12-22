@@ -62,10 +62,12 @@ float visibility(vec3 n) {
     if(!hasShadow) return 1.;
     vec3 q=(lightVP*vec4(P+n*shadowSettings.y,1.)).xyz*.5+.5;
     if(any(lessThan(q,vec3(0)))||any(greaterThan(q,vec3(1)))) return 1.;
-    float v=0.;
-    for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++)
-        v+=texture(shadowMap,vec3(q.xy+vec2(x,y)*shadowSettings.z,q.z-shadowSettings.x));
-    return mix(1.,v/9.,worldShadowCoverage(q.x,q.y,q.z));
+    // Four filtered comparisons between the taps of a 3 x 3 kernel: the same soft edge at less
+    // than half the texture reads (phone GPUs shade every pixel of the scene through this).
+    float z=q.z-shadowSettings.x,o=.75*shadowSettings.z;
+    float v=texture(shadowMap,vec3(q.xy+vec2(-o,-o),z))+texture(shadowMap,vec3(q.xy+vec2(o,-o),z))
+           +texture(shadowMap,vec3(q.xy+vec2(-o,o),z))+texture(shadowMap,vec3(q.xy+vec2(o,o),z));
+    return mix(1.,v*.25,worldShadowCoverage(q.x,q.y,q.z));
 }
 // Integrate along texture motion with overlapping filtered footprints.
 // Keep projected shadows, geometry and unrelated material maps sharp.
