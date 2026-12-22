@@ -529,7 +529,11 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
     }
     let env = Environment {
         image: EnvironmentImage::from_hdr_with_panels(
-            include_bytes!("../../examples/shaders3d/assets/studio.hdr").to_vec(),
+            // Fetched on demand (not in git), so read at run time: a fresh clone still builds.
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/shaders3d/assets/studio.hdr")).unwrap_or_else(|_| {
+                eprintln!("atelier: missing studio.hdr; fetch it with dev/fetch-assets.sh shaders3d (Windows: dev\\fetch-assets.ps1 -Example shaders3d)");
+                std::process::exit(1)
+            }),
             1024,
             &[
                 StudioPanel {
