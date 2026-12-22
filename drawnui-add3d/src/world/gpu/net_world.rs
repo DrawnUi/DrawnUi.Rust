@@ -1199,6 +1199,15 @@ pub unsafe extern "C" fn dui_world_particle_state_v1(
     })
 }
 
+/// Taps of the soft shadow filter per pixel: 1, 4 (default), 9 or 16; other numbers take the nearest.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_shadow_samples_v1(id: u64, samples: u32) -> u32 {
+    access(id, |h| {
+        h.w.shadow_samples = crate::shadow_samples_of(samples.min(255) as u8);
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_ambient_v1(id: u64, params: *const [f32; 7]) -> u32 {
     access(id, |h| {
