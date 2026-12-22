@@ -7,7 +7,7 @@ description: Building apps with DrawnUI for Rust (the `drawnui` crate, Skia via 
 
 # DrawnUI for Rust: building an app
 
-Works with: DrawnUI for Rust 1.8.4 (crate `drawnui`).
+Works with: DrawnUI for Rust 1.8.8 (crate `drawnui`).
 
 Load `drawnui` too for engine semantics (layouts, caching, gestures): the Rust engine keeps the
 same public contract as DrawnUI for .NET and React. Porting an existing DrawnUI .NET app or control
@@ -154,6 +154,12 @@ crate's folder) and your assets over http (fonts and images are fetched as bytes
 </script>
 ```
 
+**Resize flicker.** Test shrinking both axes with desktop scrollbars enabled. If scrollbars
+flash or ResizeObserver reports a loop, check whether `.drawnui-a11y-overlay` still spans
+the previous canvas size before the next resize callback. Check which host script shipped
+with the page. For older hosts, `overflow: clip` on a dedicated, non-scrolling canvas
+wrapper can prevent feedback. Keep document scrolling and accessibility nodes intact.
+
 **Version stamps on publish.** Browsers may keep `.js` files cached for hours while the page and
 the wasm are fetched fresh: new wasm with old glue / host JavaScript breaks. Give each code file an
 address that changes with its content: in the emscripten glue replace `"<app>.wasm"` (its one
@@ -182,7 +188,8 @@ frame; the old app, its wasm memory and its listeners go with the old frame.
 to show panics and engine warnings. Canvas CSS: `width: 100vw; height: 100vh; height: 100dvh`
 (dvh: the height Safari's toolbars leave free; with 100vh alone the bottom of the canvas sits under
 them on an iPhone), `display: block`,
-`touch-action: none`. Load large fallback fonts (emoji) through the font fallback so they never
+`touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+-webkit-tap-highlight-color: transparent` (without the last four a long press in iPhone Safari selects the canvas). Load large fallback fonts (emoji) through the font fallback so they never
 delay the first frame (see Emoji and symbols).
 
 **Saving a file the app made (export) on the web.** Desktop and Android browsers download a
@@ -194,21 +201,27 @@ the visitor picks Save to Files or Save Image. A tap on a drawn button runs the 
 the browser's `touchend`, so the share call counts as started by the tap. Show no "downloaded"
 toast of your own after the share sheet: the sheet is the acknowledgement.
 
-## Search engines: a page per screen (static pre-render, drawnui 1.8.6+)
+## Search engines: a page per screen (SEO Pre-render)
 
-A drawn app's text lives in the canvas, so crawlers see an empty page. The pre-render writes each
-screen's text as plain HTML that the browser shows behind the canvas until the app is up:
+A drawn app's text lives in the canvas, so crawlers see an empty page. SEO Pre-render writes each
+screen's text as plain HTML that the browser shows behind the canvas until the app is up. DrawnUI
+for .NET (Blazor, pure WebAssembly) has the same feature with the same output and rules
+(`PageMeta`, `ShellPrerender`). Use drawnui 1.8.8 or newer.
 
+- The app needs browser history on (the default; `history: false` pages get no clean addresses).
 - Run the app's DESKTOP build once after the web build, from the app's folder (assets load from
   there), with `DRAWNUI_PRERENDER=<web output folder>` and optionally
-  `DRAWNUI_SITE_URL=https://your.site/`. Instead of opening a window it draws the app headless at its
-  `run_sized` size, once per `SkiaShell` route, and exits.
+  `DRAWNUI_SITE_URL=https://your.site/app/`. Instead of opening a window it draws the app headless at
+  its `run_sized` size, once per route of its first `SkiaShell`, and exits. Each route is drawn once
+  the shell shows it, then 60 more frames.
 - Windows: a DrawnUI desktop app is a GUI program, so PowerShell's `& app.exe` returns at once while
-  it still writes the pages. In a build script wait for it: `Start-Process app.exe -Wait -NoNewWindow`.
-- Output: `index.html` and `<page>/index.html` per route with the screen's whole text (headings,
-  paragraphs, buttons; also labels without an accessibility role and parts below the fold), its own
-  `<title>`, description, links to every page; with a site URL also canonical links, `sitemap.xml`
-  and `robots.txt`. Each page is only its own screen's text (a few KB): first loads stay as fast.
+  it still writes the pages. In a build script wait for it: `Start-Process app.exe -Wait -NoNewWindow`,
+  and check its exit code: a page it cannot write correctly stops the run with exit code 1 and a
+  message naming the route.
+- Output: `index.html` and `<address>/index.html` per route with the screen's whole text (headings,
+  paragraphs, buttons; also parts below the fold), its own `<title>`, description and links to every
+  page; with a site URL also canonical links and a sitemap. One line per page is printed (route,
+  address, URL, text size, warnings such as "no heading" or "same text as home").
 - Address, title, description and link preview picture per screen:
 
   ```rust
@@ -217,34 +230,41 @@ screen's text as plain HTML that the browser shows behind the canvas until the a
       ("pong", PageMeta::new("rust-pong-game")
           .title("Pong game in Rust GUI")
           .description("Pong written in Rust with DrawnUI, plays on desktop, phone and in the browser")
-          .image("assets/og/pong.jpg")),
+          .image("assets/og/pong.jpg")
+          .image_alt("Pong game on a phone")),
+      ("details", PageMeta::default().export(false)),
   ])
   ```
 
   Route `""` is the home page. Each part is optional: the address defaults to one made from the nav
   bar title ("Tooltips & Menus": `tooltips-menus/`), the title to the nav bar title (both followed by
-  the app's title), the description to the screen's first long text (the home page keeps the site's
-  own), the picture to the page's own `og:image`. A relative picture becomes absolute with the site
-  URL (1200 x 630 suits every preview). Each page gets `og:title`, `og:description`, `og:url`,
-  `og:image` and the `twitter:` ones, replacing the site's copies, so a shared link to a screen shows
-  that screen's card.
-- A visitor from a search result lands on that screen: the page loads the same wasm, the app starts
-  on its route, the static copy is removed at the first live accessibility snapshot, and the address
-  becomes the app's own `/#/route`. Nothing runs per frame for it.
-- **Crawlers must skip the wasm.** Rendering megabytes of wasm makes Google's renderer give up
-  ("Something went wrong", "URL is not available to Google"). The pre-render writes
-  `robots.txt` with `Disallow: /*.wasm` (and the sitemap line); crawlers then read the HTML text,
-  which is the whole page for them. A site that ships its own `robots.txt` must add that line itself:
-  the pre-render never replaces a site's own robots.txt or sitemap.xml (its list then goes to
-  `sitemap-pages.xml`).
-- Run it on every publish (the web build overwrites `index.html`); a second run on its own output
-  replaces the first one's content.
-- Limits: recycled lists hold only the rows on screen; routes that need arguments give a near-empty
-  page; an app whose web UI differs from its desktop UI gets the desktop's text.
-- Check after publishing: Search Console URL Inspection, "Test live URL" (the real Googlebot), and
-  Google's Rich Results Test (no account, "View tested page" shows the HTML Google got); a link
-  crawler such as xml-sitemaps.com started at the home page reaches every screen page; a share
-  preview checker such as opengraph.xyz shows each screen's card.
+  the app's title), the description to the screen's first text over 40 characters (the home page
+  keeps the site's own), the picture to the page's own `og:image`, its alt text (`image_alt`) to the title.
+  Addresses use a-z and 0-9 only: a title such as "東京" gives none, so set an ASCII address. Two
+  routes with the same address, or an address whose folder already holds a page of the site's own,
+  stop the run. `.export(false)` leaves a route out (routes that need an argument, private screens).
+  A route given meta twice uses the last one.
+- Each page gets `og:title`, `og:description`, `og:url`, `og:image`, `og:image:alt` and the
+  `twitter:` ones, replacing the site's copies, so a shared link to a screen shows that screen's card.
+- A visitor from a search result lands on that screen at its clean address (`/app/rust-pong-game/`):
+  the page loads the same wasm, the app starts on its route and the static copy is removed at the
+  first live accessibility snapshot. Moving between screens keeps clean addresses for screens with a
+  page; old `#/route` links still open.
+- **Crawlers must skip the wasm.** Rendering megabytes of wasm can make Google's renderer give up.
+  When the folder has no `robots.txt` of the site's own, the pre-render writes one with
+  `Disallow: /*.wasm` (the site's path when it lives under one) and its sitemap lines. A site's own
+  `robots.txt` and `sitemap.xml` are never replaced: the run prints the lines to add, and the pages'
+  list goes to `sitemap-pages.xml`. Crawlers read `robots.txt` only at the origin's root: a site under
+  a path puts those lines there.
+- Run it on every publish (the web build overwrites `index.html`); a second run gives the same pages
+  and removes pages of routes that no longer exist. Precompressed `.br` / `.gz` copies of rewritten
+  files are deleted.
+- Limits: recycled lists hold only the rows on screen; a screen that loads its content later has only
+  what it shows after its first frames; huge catalogs get every page linked from every page; an app
+  whose web UI differs from its desktop UI gets the desktop's text.
+- Check after publishing: SiteCheck (https://sitecheck.drawnui.net) for the pages, links and tags;
+  Search Console URL Inspection, "Test live URL"; Google's Rich Results Test ("View tested page"
+  shows the HTML Google got); a share preview checker such as opengraph.xyz for each screen's card.
 
 ## Hot reload in the browser (feature `hot-reload`)
 
@@ -598,6 +618,14 @@ negative margin on the far side: `.width_request(2000).margin((0.0, 0.0, -1000.0
 continuous strip that slides and starts over is seamless; two copies side by side meet in a visible
 line wherever their edges overlap.
 
+## One-line titles in a fixed width
+
+`SkiaLabel::auto_size(AutoSizeType::FitHorizontal)` with `max_lines(1)` and
+`line_break_mode(LineBreakMode::NoWrap)`: the font shrinks until the text fits the label's width,
+never above `font_size`, character spacing included; a shorter text gets the full size back. Use it
+for tile and button titles. Without it, a line wider than the label shows its beginning and is cut
+on the right, whatever the text alignment.
+
 ## Masonry (Pinterest-style columns)
 
 `SkiaMasonry::new()` (a `SkiaLayout` with `LayoutType::Masonry`, `split(2)`, filling the width):
@@ -792,6 +820,18 @@ a ticker, an animation of the app), call `cx.scroll_by(scroll, dx, dy)`: points 
 content is, positive toward the end (down, right), kept inside the content. Calls frame after frame
 count as scrolling, as a fling does: `SkiaScroll::is_scrolling()` stays true and hover waits until a
 frame passes without a call.
+
+## Images that fail to load
+
+- `SkiaImage::retry_loading(n)` (default 1): after a failed load the image tries again, waiting 1 s, 4 s,
+  15 s, then 15 s between tries. 0 = no retry, -1 = until the source changes. Every control showing the
+  same source shares one timer and one request. A new source (a recycled cell) ends the old one's
+  retries at once, so a late picture never lands on new data. A control waiting for its retry shows the picture as soon
+  as another control loads the same source.
+- In the browser, failed images also load again when the page is back online (the `online` event),
+  whatever `retry_loading` says.
+- `has_error()` is true while the image shows nothing because of a failure; `on_error` runs once per
+  failed load.
 
 ## Images: one full copy per source
 
@@ -1001,6 +1041,40 @@ no page scroll, rubber band, iPhone Safari pull-down or text selection starts on
 still reach the soft keyboard and the accessibility overlay. Use it for full-screen apps and games.
 `Enabled` (the default) leaves the page what the app does not use (the wheel) and the page's CSS
 decides touch panning. Native hosts ignore it.
+
+## Talking to the page and the outside (Fiddle API)
+
+`drawnui::Fiddle` (in the prelude) is the same API as DrawnUI for .NET `Fiddle` and DrawnUi.React, with the
+same names and the same messages, so one embedding page serves every engine.
+
+- **Query:** `Fiddle::query()` gives a `FiddleQuery`: `get`, `has`, `keys`, `count`, `text(key, fallback)`,
+  `int`, `double`, `bool` (`1`, `true`, `yes`, `on`), `csv` (numbers, bad items skipped), `list`. Keys match
+  in any case, `+` is a space, `%XX` decoded, keys 1-64 and values up to 2048 characters kept.
+  Browser: the page's `location.search` (or `window.fiddleSearch`). Desktop and phones: a launch argument
+  `"?a=1&b=2"` or `--query=a=1&b=2`, else the `DRAWNUI_QUERY` variable. Read it while building the tree.
+- **Events out:** `Fiddle::emit(name, data)` (`data`: anything that becomes a `serde_json::Value`, at most
+  4 KB as JSON; name 1-64 characters, else `Err`). Browser: `{ fiddle: name, app, data }` by `postMessage`
+  to the embedding page, and a `fiddle` event on the page itself. Desktop and phones: the handler set with
+  `Fiddle::on_emit(|name, json| ...)`.
+- **Messages in:** `Fiddle::on_message(|app: &mut App, cx, name, data| ...)` runs on the UI thread with the
+  app's state at the next frame; change controls through `cx` as in any handler. The embedding page sends
+  `iframe.contentWindow.postMessage({ fiddle: name, data }, '*')`; `ready` and `open` are the host's own
+  names and never arrive. From Rust (a desktop host, a socket thread, a test): `Fiddle::post_message`.
+  Keep the iframe in view while it takes messages: WebKit runs an off-screen iframe at about 1 frame a
+  second, so a change sent from a control below it draws late. After each `postMessage`, scroll the
+  iframe back into view when it is not fully visible (drawnui-web-tweaks, section 3).
+- **JSON in:** `Fiddle::load(url, on_json, on_error)`: https only, URL up to 2048 characters, 32 loads at a
+  time, answers up to 256 KB, both callbacks with the app's state. Browser: the page fetches it, so the
+  server must allow the page's origin (CORS). Desktop and phones: fetched directly, feature `http`, 5 s.
+  Errors read `HTTP 404`, `bad JSON: ...`, `response too large (> 256 KB)`.
+- **Links:** `Fiddle::open(url)` (http and https). Embedded: `{ fiddle: 'open', url }` to the page, which
+  decides; a page of its own goes there; desktop and phones open the browser.
+- **Ready:** the page announces "ready" after the first frame. `Fiddle::hold_ready()` while building
+  holds it (a picture still downloading), `Fiddle::ready()` releases it after the next frame. Pages ask
+  `isHoldingReady()` from the object `DrawnUi.start` resolves to and wait for the
+  `drawnui-ready-released` window event.
+- `Fiddle::mode()`: `"wasm"` in the browser (or the page's `DrawnUi.start({ fiddleMode })`), `"native"`
+  elsewhere.
 
 ## Pinch and turn (two fingers)
 
@@ -1348,7 +1422,7 @@ ch.play(&brick, Note { speed: 1.5, ..Note::default() });   // a fifth up
 ch.set_speed(1.2); ch.set_note_volume(0.5); ch.stop();      // slides, fades, note cut
 ```
 
-- Channels: `audio.set_channels(n)` (1 to 64, 16 at first); each plays one note, a new note cuts
+- Channels: `audio.set_channels(n)` (1 to 1024, 16 at first; idle channels cost nothing); each plays one note, a new note cuts
   it, `Note::keep_previous` lets it ring on in the background (IT's "continue"). `audio.play` takes
   the first free channel that is not reserved, else the one whose note started first.
 - Samples play at their own pitch on any output (any file rate, cubic interpolation); loops with
@@ -1702,3 +1776,50 @@ VoiceOver.
 A field the soft keyboard would cover moves above it only inside a scroll that asks for it:
 `SkiaScroll::new().adapt_to_keyboard_auto(true).adapt_to_keyboard_gap(16)` (off by default, as C#
 `AdaptToKeyboardAuto`). Give it to the page scroll of every screen with text fields.
+
+## Maps (drawnui-maps add-on)
+
+`SkiaMap` draws OpenStreetMap (or any slippy-map) tiles on the canvas: drag pans, pinch, wheel and
+double tap zoom, pins with labels and taps.
+
+```rust
+use drawnui_maps::prelude::*;
+
+SkiaMap::new(TileSource::open_street_map("MyApp/1.2 (+https://myapp.com)"))
+    .map_center(44.8125, 20.4612)        // latitude, longitude
+    .map_zoom(12.0)                      // 0 = whole world, each level doubles
+    .pins(vec![MapPin::new(44.8125, 20.4612).label("Belgrade")])
+    .on_moved(|_me, app: &mut App, _cx, lat, lon, zoom| { /* center + zoom changed */ })
+    .layers(vec![MapLayer::polyline(vec![(44.81, 20.46), (48.86, 2.35)], Color::BLUE, 4.0)])
+    .on_pin_tapped(|me, _app: &mut App, _cx, index| me.fly_to(44.8125, 20.4612, 14.0))
+    .accessibility_can_interact(true)    // Tab reaches it: arrows pan, + / - zoom
+    .fill()
+```
+
+- Pins: `MapPin::new(lat, lon).label(..).icon(PinIcon::new("assets/pin.png", 32.0, 40.0))` with
+  `z_index`, `visible`; the icon's anchor defaults to its bottom middle. Any control as a pin: make
+  it a child of the map (`.children(..)`) and give the pin `.view(handle)`; it follows the map by
+  translation, without new layouts.
+- Lines and areas take the short way across the date line.
+- Layers: `MapLayer::polyline(points, color, width)`, `MapLayer::polygon(points, fill, stroke, width)`.
+- A drag let go flings (`.fling(false)` turns it off); `fly_to` glides 700 ms, `set_center` /
+  `set_zoom` jump.
+- Dense screens load the tile level matching their pixels (sharp at 3x).
+
+- **User-Agent is required** for OpenStreetMap: name your app and a contact URL. Without it OSM
+  answers "Access blocked" tiles. `SkiaMap::new` sends it with downloads from the tile server only
+  (`Images::set_user_agent_for`); the browser always sends its own.
+- Tiles come from the single host `tile.openstreetmap.org`, levels 0 to 19 (the view zooms 2 levels
+  further by enlarging level 19). Never use the old a/b/c subdomains.
+- Tiles load through the engine's image pipeline: worker threads, never the UI thread; the disk
+  cache keeps them for the server's Cache-Control max-age, a week without one (desktop, phones), the
+  browser's HTTP cache on the web. A failed tile is asked for again after 1, 2, 4... seconds, up to
+  a minute; a loaded parent tile stands in meanwhile.
+- "© OpenStreetMap contributors" is drawn in the bottom-right corner; keep it visible.
+- Other servers: `TileSource::custom("https://host/{z}/{x}/{y}.png", user_agent, attribution)`.
+- Tinted or filtered tiles: `.render_tile(|canvas, image, rect| ...)` on the source draws each tile
+  your way.
+- From a handler: `cx.get_mut(map)` then `fly_to`, `set_center`, `set_zoom`, `set_pins`, `set_layers` (`MapSet`, in the prelude).
+- Builder names are `map_center` / `map_zoom`: `center()` is the layout alignment every control has.
+- Heavy use (many users, offline packs, bulk download) needs your own tile server or a paid provider:
+  OSM's servers are for light interactive use.

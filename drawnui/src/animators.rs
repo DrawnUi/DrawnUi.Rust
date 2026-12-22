@@ -583,6 +583,17 @@ impl Cx<'_> {
         animation
     }
 
+    /// Marks a control dirty `ms` from now (a timer that needs no app state, for add-on controls:
+    /// `Dirty::DRAW_APPLY` runs its `on_props_changed`). No frames are drawn while it waits.
+    pub fn invalidate_after(&mut self, id: impl Into<ControlId>, ms: f32, dirty: Dirty) -> AnimationId {
+        let id = id.into();
+        let animation = start(self.tree, id, None, ValueAnimator::new(0.0, 0.0, 0.0, easing::linear), None, None);
+        let last = self.tree.animators.last_mut().expect("just pushed");
+        last.wake_ms = self.tree.time_ms + ms as f64;
+        last.finished = Some(Box::new(move |_state, cx| cx.tree.invalidate(id, dirty)));
+        animation
+    }
+
     /// Runs `finished` once when the animation reaches its end by itself: not when it is stopped,
     /// replaced by one of the same kind, or its control is removed. Observers run after it.
     pub fn on_finished<S: Any>(

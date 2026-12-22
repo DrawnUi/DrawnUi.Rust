@@ -157,19 +157,19 @@ fn hover_moves_are_one_route_per_frame_and_allocate_nothing() {
 }
 
 #[test]
-fn every_button_taps_and_the_handler_can_tell_which() {
+fn only_the_left_button_taps() {
     let mut host = host();
     host.tap(50.0, 50.0);
     assert_eq!(take(&host), ["outer tapped Some(Left)"]);
-    // A right click is a tap of the right button, and a context menu nobody took.
+    // A right click presses nothing: no tap, and a context menu nobody took.
     assert!(!host.right_click(50.0, 50.0));
-    assert_eq!(take(&host), ["outer tapped Some(Right)"]);
-    // Middle click.
+    assert!(take(&host).is_empty());
+    // Middle click: no tap either.
     host.ui.pointer_button(PointerKind::Down, MouseButton::Middle, 50.0, 50.0, host.time_ms());
     host.frame();
     host.ui.pointer_button(PointerKind::Up, MouseButton::Middle, 50.0, 50.0, host.time_ms());
     host.settle();
-    assert_eq!(take(&host), ["outer tapped Some(Middle)"]);
+    assert!(take(&host).is_empty());
     // Another button while one is held is ignored: one press at a time.
     host.ui.pointer_button(PointerKind::Down, MouseButton::Left, 50.0, 50.0, host.time_ms());
     host.ui.pointer_button(PointerKind::Down, MouseButton::Right, 50.0, 50.0, host.time_ms());

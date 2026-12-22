@@ -236,8 +236,15 @@ fn rate(friction: f32) -> f64 {
     1.0 - friction.max(0.1) as f64 / 100.0
 }
 
-/// React / DrawnUI ScrollFlingAnimator. React has no pixel-aware finish (C# eases the tail onto a
-/// whole pixel below scale 1.5): the curve runs out as it is.
+/// DrawnUI ScrollFlingAnimator: on low-density displays, ease the slow tail onto a whole pixel.
+#[derive(Clone, Copy)]
+struct FlingFinish {
+    start: f32,
+    from: f32,
+    to: f32,
+    velocity: f32,
+}
+
 #[derive(Clone, Copy)]
 struct Fling {
     curve: Deceleration,
@@ -250,11 +257,27 @@ struct Fling {
     last_value: f64,
     last_secs: f32,
     slow_frames: u8,
+    finish: Option<FlingFinish>,
 }
 
 impl Fling {
+    const FINISH_SECS: f32 = 0.25;
+
+    fn end_value(&self) -> f32 {
+        self.finish.map_or_else(|| self.curve.value_at(self.secs), |finish| finish.to)
+    }
+
     /// The value at `secs` from the start, and whether the fling is over. `dt` = seconds since the last frame.
-    fn update(&mut self, dt: f32, secs: f32) -> (f32, bool) {
+    fn update(&mut self, dt: f32, secs: f32, scale: f32) -> (f32, bool) {
+        if let Some(finish) = self.finish {
+            let t = (secs - finish.start) / Self::FINISH_SECS;
+            if t >= 1.0 {
+                self.velocity = 0.0;
+                return (finish.to, true);
+            }
+            self.velocity = finish.velocity * (1.0 - t);
+            return (finish.from + (finish.to - finish.from) * (t * (2.0 - t)), false);
+        }
         // Past its time it lands where the planned time ends: the edge, or the end of the curve.
         if secs > self.secs {
             self.velocity = self.curve.velocity_at(self.secs);
@@ -262,6 +285,16 @@ impl Fling {
         }
         let value = self.curve.value_at64(secs);
         self.velocity = self.curve.velocity_at(secs);
+        // One physical pixel per frame at the C# 60 Hz baseline. Leave edge hits to the bounce.
+        if self.edge.is_none() && scale > 0.0 && scale < 1.5
+            && self.velocity.abs() > 0.01 && self.velocity.abs() * scale <= 60.0
+        {
+            let from = value as f32;
+            let target = from + self.velocity * Self::FINISH_SECS * 0.5;
+            let to = (target * scale).round_ties_even() / scale;
+            self.finish = Some(FlingFinish { start: secs, from, to, velocity: self.velocity });
+            return (from, false);
+        }
         // Not before the third frame, as upstream.
         if self.last_secs > 0.0 {
             let rate = if dt > 0.0 { (value - self.last_value).abs() / dt as f64 } else { 0.0 };
@@ -276,6 +309,54 @@ impl Fling {
         }
         (self.last_value, self.last_secs) = (value, secs);
         (value as f32, false)
+    }
+}
+
+#[cfg(test)]
+mod fling_finish_tests {
+    use super::*;
+
+    fn fling(velocity: f32) -> Fling {
+        let curve = Deceleration::new(-200.0, velocity, rate(0.27));
+        Fling {
+            curve, secs: curve.duration_secs(), edge: None, velocity, last_value: -200.0,
+            last_secs: 0.0, slow_frames: 0, finish: None,
+        }
+    }
+
+    #[test]
+    fn low_density_eases_to_a_pixel_in_both_directions() {
+        for velocity in [-48.0, 48.0] {
+            let mut f = fling(velocity);
+            assert_eq!(f.update(0.0, 0.0, 1.25), (-200.0, false));
+            let end = (-250.0 + velocity.signum() * 8.0) / 1.25;
+            assert_eq!(f.end_value(), end);
+            assert_eq!(f.update(0.125, 0.125, 1.25), (-200.0 + (end + 200.0) * 0.75, false));
+            assert_eq!(f.update(0.125, 0.25, 1.25), (end, true));
+            assert_eq!(f.velocity, 0.0);
+        }
+    }
+
+    #[test]
+    fn fast_motion_high_density_and_edge_hits_keep_the_curve() {
+        let mut f = fling(-600.0);
+        f.update(0.0, 0.0, 1.0);
+        assert!(f.finish.is_none());
+        f.update(1.0, 1.0, 1.0);
+        assert!(f.finish.is_some());
+        for scale in [1.5, 2.0, 3.0] {
+            let mut f = fling(-15.0);
+            f.update(0.0, 0.0, scale);
+            assert_eq!(f.update(0.3, 0.3, scale), (f.curve.value_at(0.3), false));
+            assert!(f.finish.is_none());
+        }
+        let mut f = fling(-30.0);
+        f.edge = Some(-202.0);
+        f.secs = f.curve.duration_to_value(-202.0);
+        f.update(0.0, 0.0, 1.0);
+        assert!(f.finish.is_none());
+        assert_eq!(f.update(0.2, 0.2, 1.0), (-202.0, true));
+        assert!(f.velocity < 0.0);
     }
 }
 
@@ -951,7 +1032,7 @@ impl SkiaScroll {
         [&self.x, &self.y]
             .into_iter()
             .filter_map(|axis| match &axis.motion {
-                Some(Motion::Fling(fling)) => Some(fling.curve.velocity_at(axis.last_secs).abs()),
+                Some(Motion::Fling(fling)) => Some(fling.velocity.abs()),
                 _ => None,
             })
             .fold(0.0, f32::max)
@@ -999,7 +1080,7 @@ impl SkiaScroll {
             return false;
         }
         let (last_value, last_secs, slow_frames) = (from as f64, 0.0, 0);
-        let fling = Fling { curve, secs, edge, velocity, last_value, last_secs, slow_frames };
+        let fling = Fling { curve, secs, edge, velocity, last_value, last_secs, slow_frames, finish: None };
         self.axis(horizontal).start(Motion::Fling(fling));
         true
     }
@@ -1015,13 +1096,14 @@ impl SkiaScroll {
 
     /// One frame of the motion of one axis.
     fn animate(&mut self, horizontal: bool, time_ms: f64) {
+        let scale = self.scale;
         let axis = self.axis(horizontal);
         let Some(mut motion) = axis.motion.take() else { return };
         let start = *axis.start_ms.get_or_insert(time_ms);
         let secs = ((time_ms - start) / 1000.0) as f32;
         let dt = secs - std::mem::replace(&mut axis.last_secs, secs);
         let (value, done) = match &mut motion {
-            Motion::Fling(fling) => fling.update(dt, secs),
+            Motion::Fling(fling) => fling.update(dt, secs, scale),
             Motion::Bounce(bounce) => bounce.update(secs),
             Motion::Range(range) => range.update(dt, secs),
             Motion::Step(step) => step.update(secs),
@@ -1052,6 +1134,10 @@ impl SkiaScroll {
             Some(Motion::Fling(fling)) => {
                 fling.curve.value -= points as f64;
                 fling.last_value -= points as f64;
+                if let Some(finish) = &mut fling.finish {
+                    finish.from -= points;
+                    finish.to -= points;
+                }
             }
             Some(Motion::Bounce(bounce)) => bounce.origin -= points,
             Some(Motion::Range(range)) => {
@@ -1161,9 +1247,9 @@ impl SkiaScroll {
         // be there when the viewport gets to the end, not after it.
         let latency = if self.p.load_more_latency_ms > 0.0 { self.p.load_more_latency_ms } else { self.load_more_trip_ms };
         let reach = match motion {
-            Some(Motion::Fling(fling)) if fling.curve.value_at(fling.secs) < offset => {
+            Some(Motion::Fling(fling)) if fling.end_value() < offset => {
                 let ahead = Deceleration { value: 0.0, ..fling.curve }.value_at(latency / 1000.0).abs();
-                fling.curve.value_at(fling.secs) - ahead
+                fling.end_value() - ahead
             }
             _ => offset,
         };

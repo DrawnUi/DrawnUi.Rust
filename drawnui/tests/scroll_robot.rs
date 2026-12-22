@@ -81,15 +81,14 @@ fn fling_travels_further_than_slow_pan_and_settles() {
     let travelled = offset_y(&fast).abs();
     assert!(travelled > slow + 100.0, "fling {travelled} should pass the slow pan {slow} by a margin");
     assert!(frames > 1, "a fling needs several frames to settle");
-    // Where React is when the robot calls it settled: under 0.05 points a frame for three frames.
-    assert!((slow - 272.01).abs() < 0.01 && (travelled - 1521.231).abs() < 0.01, "{slow} {travelled}");
-    // React has no pixel-aware finish: the tail still creeps (to 1521.421 five frames later), on
-    // the same pixel.
+    // At rest on a whole pixel: below scale 1.5 the tail eases onto the pixel grid (C#).
+    assert!(slow == 261.0 && travelled == 1510.0, "{slow} {travelled}");
+    // Nothing creeps after it.
     let pixel = fast.ui.tree.base(fast.ui.state.scroll).unwrap().content_offset;
     for _ in 0..5 {
         fast.frame_after(16.0);
     }
-    assert!((offset_y(&fast) + 1521.421).abs() < 0.01, "{}", offset_y(&fast));
+    assert_eq!(offset_y(&fast), -1510.0);
     assert_eq!(fast.ui.tree.base(fast.ui.state.scroll).unwrap().content_offset, pixel);
 }
 
@@ -110,8 +109,8 @@ fn pan_is_deterministic() {
         offset_y(&host)
     };
     assert_eq!(run(), run());
-    // And the same place as React.
-    assert!((run() + 1278.538).abs() < 0.01, "{}", run());
+    // At rest on a whole pixel.
+    assert_eq!(run(), -1267.0);
 }
 
 #[test]

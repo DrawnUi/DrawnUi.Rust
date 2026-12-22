@@ -385,7 +385,7 @@ fn inside_a_scroll_the_carousel_takes_its_axis_and_leaves_the_other() {
     host.pan((200.0, 150.0), (200.0, 50.0), 320.0, 8);
     assert!(close(scroll_y(&host), -97.794) && state(&host).0 == 0.0, "{} {:?}", scroll_y(&host), state(&host));
     host.settle();
-    assert!(close(scroll_y(&host), -235.604) && state(&host).0 == 0.0, "{}", scroll_y(&host));
+    assert!(scroll_y(&host) == -224.0 && state(&host).0 == 0.0, "{}", scroll_y(&host));
     // Along it: the carousel's, the page stays.
     let mut host = scene();
     flick(&mut host, 1.0);

@@ -2,12 +2,18 @@
 
 ![DrawnUI for Rust: the Hello app on a desktop window, in a browser and on phones, and Dungeon Run](.github/images/banner.png)
 
-**Build rich, fluid UI by drawing it, from one Rust source, on every screen.** Every control is painted by Skia on
-one hardware-accelerated canvas: layouts, smooth lists, animations, shaders, 3D transforms, gestures, keyboard and
-screen readers, on Windows, macOS, Linux, iOS, Android and in the browser. No garbage collector, no native widgets
-to fight: the same pixels everywhere, from a few lines of fluent Rust.
+**High-performance cross-platform GUI framework for Rust.**
 
-**Try in browser:**
+Build desktop, mobile and web apps from one Rust codebase. DrawnUI uses GPU-accelerated Skia to draw
+controls, animations and custom shaders on Windows, macOS, Linux, Android, iOS and WebAssembly.
+Keyboard navigation and screen reader support are built in. MIT licensed.
+
+Choose how each control paints. Draw directly every frame by default, replay recorded drawing commands
+or reuse cached GPU textures. Mix all three on one screen.
+
+[Try in browser](https://hellorust.drawnui.net) · [Get started](#getting-started) · [API reference](https://docs.rs/drawnui)
+
+**Live demos**
 
 <table>
 <tr>
@@ -19,6 +25,12 @@ to fight: the same pixels everywhere, from a few lines of fluent Rust.
 <td align="center"><a href="https://add3d.drawnui.net"><img src=".github/images/try-add3d.jpg" width="380" alt="3D gallery: globe with pins"></a><br><a href="https://add3d.drawnui.net"><b>3D gallery</b></a><br><sub>Real 3D models inside app screens</sub></td>
 </tr>
 </table>
+
+## Built with DrawnUI for Rust
+
+- [Net Connect (DrawnVpnClient)](https://github.com/taublast/DrawnVpnClient) shares one VPN interface across Android, iOS, macOS and Windows. DrawnUI draws the controls and Xray-core handles the tunnel.
+- [DrawnCut](https://drawncut.com/) lets you trim video in your browser or record part of your screen on Mac and Windows.
+- [DrawnUI Designer](https://github.com/DrawnUi/DrawnUi.Designer) uses DrawnUI for its own desktop interface. Pick a control in a running app and edit its properties live.
 
 - **Build with AI:** ready AI skill teaches your coding agent DrawnUI for Rust, see [AI skills](#ai-skills)
 - Crate: [`drawnui`](https://crates.io/crates/drawnui) · API docs: https://docs.rs/drawnui
@@ -65,8 +77,7 @@ DrawnUI is MIT licensed in every language and on every platform: desktop, mobile
   scroll or an animation. Caches keep finished parts of the screen as pictures or GPU textures and
   draw them again instead of repainting them.
 - **Fast on the web.** Your code and Skia live in one WebAssembly module and talk directly, with no
-  JavaScript in between: up to 1.6 times less CPU per frame than CanvasKit driven from JavaScript
-  (see [Benchmarks](#benchmarks)).
+  JavaScript in between.
 - **Fluent and familiar.** Builders in the style of DrawnUI's C# fluent API: compose, `observe` your
   state, handle a tap in one line.
 - **Accessible.** Screen readers on every platform, keyboard navigation with a focus ring, values a
@@ -99,9 +110,11 @@ DrawnUI is MIT licensed in every language and on every platform: desktop, mobile
   fragment programs.
 - **Gestures:** tap, pan, fling, long press, hover, context menu, mouse wheel and touchpad.
 - **Keyboard:** Tab, arrows, Enter and Escape move through every control, list, menu and dialog.
+- **Talks to its page:** `Fiddle` reads the URL query, sends events to the embedding page, takes messages from it,
+  loads JSON and opens links, the same API as DrawnUI for .NET and React.
 - **Accessibility:** UI Automation on Windows, VoiceOver on macOS and iOS, TalkBack on Android, Orca on Linux,
   an ARIA layer in the browser.
-- **Fast:** every DrawnUI cache type, images decoded off the frame thread, bitmaps made on background threads, a
+- **Fast:** every DrawnUI cache type, images decoded off the frame thread and loaded again after a failure, bitmaps made on background threads, a
   lost GPU context that comes back on its own.
 - **Tested:** about 900 headless tests, many of them ports of DrawnUI for .NET's tests with the same numbers.
 
@@ -111,9 +124,10 @@ Please star ⭐ if you like it!
 
 | Crate | What it is | Version |
 |---|---|---|
-| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.4 |
+| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.15 |
 | [`drawnui-add3d`](https://crates.io/crates/drawnui-add3d) | 3D add-on: real 3D models in DrawnUI screens (glTF scenes with skeleton animations, many objects on one game field, shapes made in code); demo at [add3d.drawnui.net](https://add3d.drawnui.net) | 1.0.1 |
-| [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.3 |
+| [`drawnui-maps`](https://crates.io/crates/drawnui-maps) | maps add-on: OpenStreetMap maps with pins, routes and areas, pan, pinch, fling and fly-to, on desktop, phones and browser | 0.1.0 |
+| [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.4 |
 | [`drawnui-skia-safe`](https://crates.io/crates/drawnui-skia-safe) | Skia for Rust: rust-skia's skia-safe plus SkMesh; drawnui re-exports it as `drawnui::skia` | 0.153.7 |
 | [`drawnui-skia-bindings`](https://crates.io/crates/drawnui-skia-bindings) | native Skia under drawnui-skia-safe, downloaded prebuilt from [DrawnUi/rust-skia](https://github.com/DrawnUi/rust-skia/releases) | 0.153.7 |
 
@@ -214,6 +228,26 @@ Per platform:
   and swapped into the running engine with its state. Link that module with `-Bsymbolic`, so it runs
   its own code and not the previous module's; see [`hotreload.md`](hotreload.md).
 
+## Talking to the page (Fiddle API)
+
+The same `Fiddle` API as DrawnUI for .NET and React, so one embedding page works with every engine.
+
+```rust
+let q = Fiddle::query();                         // ?city=Paris&zoom=6
+let zoom = q.double("zoom", 5.0);                // text, int, double, bool, csv, list, has, keys
+Fiddle::emit("pin", drawnui::serde_json::json!({ "lat": 48.85 }))?;   // { fiddle: "pin", app, data } to the page
+Fiddle::on_message(|app: &mut App, cx, name, data| { /* page: postMessage({ fiddle: name, data }) */ });
+Fiddle::load("https://example.com/data.json", |app: &mut App, cx, json| {}, |app: &mut App, cx, error| {})?;
+Fiddle::open("https://example.com/checkout")?;   // embedded: { fiddle: "open", url } to the page
+Fiddle::hold_ready(); /* ... */ Fiddle::ready();  // "ready" waits for your first complete frame
+```
+
+In the browser the query is the page's, events and links go to the embedding page by `postMessage` and a
+`fiddle` DOM event, and loads are fetched by the page. On desktop and phones the query comes from a launch
+argument (`"?city=Paris"` or `--query=city=Paris`, else `DRAWNUI_QUERY`), events go to `Fiddle::on_emit`, links
+open in the browser and loads are fetched directly (feature `http`). Limits: event and message data up to 4 KB,
+names 1-64 characters, https loads up to 256 KB, 32 at a time.
+
 ## AI skills
 
 ### Quick start
@@ -254,19 +288,7 @@ build with its link flags and web page, Android, icons, accessibility.
 - **DrawnUI framework skill** (controls, layouts, caching across all DrawnUI engines):
   https://drawnui.net/llms.txt
 
-## Benchmarks
-
-The same draw list, N rounded rectangles per frame, 1609x1163 canvas, Chrome on Windows, WebGL2:
-
-| Draw calls | DrawnUI for Rust (Rust + Skia in one wasm module) | CanvasKit 0.42 driven from JS |
-|---|---|---|
-| 2,000 | 59.9 FPS, 2.8 ms CPU | 60.0 FPS, 3.7 ms CPU |
-| 5,000 | 60.0 FPS, 5.1 ms CPU | 59.8 FPS, 7.4 ms CPU |
-| 20,000 | 59.7 FPS, 12.5 ms CPU | 47.8 FPS, 20.6 ms CPU |
-
-Windows desktop (OpenGL): 20,000 draw calls at 60 FPS, 10 to 12 ms CPU. MacBook Air M1 (Metal):
-20,000 draw calls at a steady 60 FPS, 10.3 ms CPU. SkMesh: 2,000 animated waves (a vertex program
-each, one draw call each) in 6.1 ms CPU on the M1, and at 60 FPS in 6.4 ms on a Windows desktop.
+## Web build size
 
 The web build links only the Skia code it uses:
 
@@ -276,7 +298,7 @@ The web build links only the Skia code it uses:
 | `gl` + text layout (ICU, HarfBuzz) + SVG | 7.39 MB | 2.27 MB |
 | CanvasKit 0.42 wasm, for scale | 7.32 MB | 2.28 MB |
 
-### Android: Vulkan by default
+## Android: Vulkan by default
 
 A phone with a Mali-G57 MC2, 1080x2408, a 90 Hz panel, the same release build on each API. **On
 heavy scenes Vulkan draws 21 to 35 % more frames; where both keep up with the panel, it needs 26 to

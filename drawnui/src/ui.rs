@@ -479,6 +479,8 @@ pub struct Ui<S: 'static> {
     /// The host shows popup windows in windows of their own (`Host::popup_windows_on`); else
     /// they are drawn on the canvas.
     popup_windows_on: bool,
+    /// The screen the first shell showed at the last frame (`Some("")`: its root), for the tab title.
+    shown_route: Option<String>,
     /// The newest popup that had its chance to take the keyboard (`focus_opened_popup`).
     popups_focused: u32,
     /// The tooltip under the mouse (`tooltip.rs`).
@@ -653,6 +655,7 @@ impl<S: 'static> Ui<S> {
             accessibility_roles: Vec::new(),
             by_z: Vec::new(),
             popup_windows_on: false,
+            shown_route: None,
             popups_focused: 0,
             tip: Default::default(),
             input_popup: None,
@@ -986,6 +989,21 @@ impl<S: 'static> Ui<S> {
 
     /// Tells the app whether its host keeps a browser history (`Cx::has_history`); the web host
     /// turns it on, a test plays the browser with it and `Headless::take_history`.
+    /// The browser tab's title when the first shell shows another screen than at the last call
+    /// (C# SkiaShell.PageTitle): `(true, app title)` for a home screen without a title of its own
+    /// (the page keeps the site's title), else `(false, "page - app")`.
+    pub(crate) fn page_title_change(&mut self, app_title: &str) -> Option<(bool, String)> {
+        let tree = &self.tree;
+        let shell = tree.nodes.iter().flatten().find_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id))?;
+        let route = shell.navigation_stack().last().unwrap_or_default().to_owned();
+        if self.shown_route.as_deref() == Some(route.as_str()) {
+            return None;
+        }
+        let title = shell.page_title(&route, app_title);
+        self.shown_route = Some(route);
+        Some((title.is_none(), title.unwrap_or_else(|| app_title.to_owned())))
+    }
+
     pub fn set_history_enabled(&mut self, on: bool) {
         self.tree.history_enabled = on;
     }
@@ -1025,7 +1043,7 @@ impl<S: 'static> Ui<S> {
         // React OnFrameEnd: a frame inside the interval brings one more frame when it has passed.
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
-        [animators::next_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+        [animators::next_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due(), self.tree.images.next_retry()]
             .into_iter()
             .flatten()
             .filter(|t| *t > self.tree.time_ms)
@@ -1037,7 +1055,7 @@ impl<S: 'static> Ui<S> {
     pub(crate) fn busy_wake_at(&self) -> Option<f64> {
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
-        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due()]
+        [animators::next_busy_wake(&self.tree), self.recognizer.long_press_due(), accessibility, leave.map(|at| at + crate::popups::LEAVE_GRACE_MS), self.tooltip_due(), self.tree.images.next_retry()]
             .into_iter()
             .flatten()
             .filter(|t| *t > self.tree.time_ms)
@@ -1061,6 +1079,10 @@ impl<S: 'static> Ui<S> {
 
     /// The marks other threads made through the waker since the last frame.
     fn apply_woken(&mut self) {
+        let waker = self.tree.waker.clone();
+        if crate::fiddle::run(&mut self.state, &mut Cx { tree: &mut self.tree }, &waker) {
+            self.state_dirty = true;
+        }
         let mut woken = std::mem::take(&mut self.tree.woken);
         self.tree.waker.take(&mut woken);
         for (id, dirty) in woken.drain(..) {
@@ -2718,6 +2740,7 @@ impl<S: 'static> Ui<S> {
         }
         // Pictures that arrived go to their controls under the frame's upload budget; what they
         // mark is laid out and drawn in this frame.
+        images::run_retries(&mut self.tree);
         images::hand_over(&mut self.tree, scale);
         layout::commit(&mut self.tree);
         if self.hover_popup.is_some_and(|id| !self.tree.popups.iter().any(|p| p.id == id)) {
@@ -4336,9 +4359,17 @@ impl<S: 'static> App for Ui<S> {
     }
 
     fn page_routes(&self) -> Vec<crate::PageRoute> {
+        // The first shell's routes: an app with more shells pre-renders its first one.
         let tree = &self.tree;
-        let shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
-        shells.flat_map(|s| s.route_titles()).collect()
+        let mut shells = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id));
+        shells.next().map(|s| s.route_titles().collect()).unwrap_or_default()
+    }
+
+    fn page_shell(&self) -> (usize, Option<String>) {
+        let tree = &self.tree;
+        let shells: Vec<_> = tree.nodes.iter().flatten().filter_map(|n| tree.find::<crate::controls::shell::SkiaShell>(n.id)).collect();
+        let current = shells.first().and_then(|s| s.navigation_stack().last().map(str::to_owned));
+        (shells.len(), current)
     }
 
     fn asset(&mut self, id: u32, bytes: Vec<u8>) {
@@ -4515,6 +4546,11 @@ impl<S: 'static> App for Ui<S> {
         Ui::accessibility_scroll(self, id, x, y)
     }
 
+    fn network_restored(&mut self) {
+        crate::images::reload_failed(&mut self.tree);
+        self.tree.needs_frame = true;
+    }
+
     fn visibility(&mut self, visible: bool) {
         let tree = &mut self.tree;
         tree.app_visibility_listeners.retain(|id| tree.nodes.get(id.index as usize).is_some_and(|n| n.as_ref().is_some_and(|n| n.id == *id)));
@@ -4633,6 +4669,11 @@ impl<S: 'static> App for Ui<S> {
             frame.host.fullscreen = Some(on);
         }
         frame.host.history.append(&mut self.tree.history_ops);
+        if frame.host.history_on {
+            if let Some(title) = self.page_title_change(&frame.host.app_title) {
+                frame.host.page_title = Some(title);
+            }
+        }
         if std::mem::take(&mut self.tree.paste_requested) {
             frame.host.request_paste();
         }

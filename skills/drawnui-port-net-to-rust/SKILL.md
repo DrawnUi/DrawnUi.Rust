@@ -7,7 +7,7 @@ description: Porting an existing DrawnUI for .NET app, screen or control (DrawnU
 
 # Porting DrawnUI .NET code to DrawnUI for Rust
 
-Works with: DrawnUI for .NET 1.11.0.6 (.NET 11) and 1.10.9.14 (.NET 9 and 10) as the source, DrawnUI for Rust 1.8.4 (crate `drawnui`) as the target.
+Works with: DrawnUI for .NET 1.11.0.8 (.NET 11) and 1.10.9.14 (.NET 9 and 10) as the source, DrawnUI for Rust 1.8.8 (crate `drawnui`) as the target.
 
 DrawnUI for Rust keeps the public contract of DrawnUI for .NET: the same controls, property names
 (in snake_case), defaults, layout rules, cache types and gesture order. Most of a port is mechanical

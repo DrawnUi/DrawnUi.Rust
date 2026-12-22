@@ -14,6 +14,7 @@ mod control;
 pub mod effects;
 pub mod controls;
 pub mod lights;
+mod fiddle;
 mod fonts;
 mod gestures;
 mod gpu;
@@ -36,7 +37,9 @@ pub use animated_frames::{FramePlayer, FramesBuild, FramesSet};
 pub use animators::{AnimationId, Easing, FrameFn, FrameTick, ValueAnimator, easing};
 pub use bakes::BakeRequest;
 pub use control::{Control, FRAME_BUDGET_MS, GestureCx, Handled, Has, IdleGpu, IdleGpuCx, LayoutCx, PaintCx};
+pub use fiddle::{EMIT_MAX_BYTES, Fiddle, FiddleError, FiddleQuery, LOAD_MAX_BYTES, LOADS_MAX};
 pub use fonts::Fonts;
+pub use serde_json;
 pub use gestures::{ContextMenuSource, Gesture, GestureKind, LONG_PRESS_MS, Manipulation, MouseButton, TouchEffect, VelocityAccumulator};
 pub use gpu::{GlLoad, GlTarget, GlTicket, GlWorker, Gpu, GpuApi, VulkanHandles};
 pub use images::{Frames, ImageRequest, Images};
@@ -79,7 +82,7 @@ pub mod prelude {
         TilesSet, TransformAspect,
     };
     pub use crate::controls::label::{
-        FontAttributes, LabelBuild, LabelSet, LineBreakMode, SkiaLabel, TextAlignment, TextTransform,
+        AutoSizeType, FontAttributes, LabelBuild, LabelSet, LineBreakMode, SkiaLabel, TextAlignment, TextTransform,
     };
     pub use crate::controls::label_fps::SkiaLabelFps;
     pub use crate::controls::rich_label::{RichLabelBuild, RichLabelSet, SkiaRichLabel};
@@ -107,7 +110,7 @@ pub mod prelude {
     pub use crate::controls::svg::{SkiaSvg, SvgBuild, SvgSet};
     pub use crate::skia::{BlendMode, Color, PaintCap, Point, Rect, Size, TileMode};
     pub use crate::{
-        AccessibilityNode, AnimationId, Aria, Build, CacheType, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, PageMeta, Screenshot,
+        AccessibilityNode, AnimationId, Aria, Build, CacheType, Fiddle, FiddleQuery, FramesBuild, FramesSet, Container, ContextMenu, ContextMenuSource, Control, PageMeta, Screenshot,
         ControlId, CornerRadius, Cursor, Cx, Dirty, Easing, Gesture, GestureCx, GestureKind, GradientType, Handle, Handled,
         Has, InputKey, IntoChildren, KeyEvent, KeyKind, Keyboard, LayoutCx, LayoutOptions, LockTouch, Modifiers,
         MouseButton, Mut, PaintCx, PopupAnchor, PopupId, PopupWindowOptions, SystemTheme, TooltipStyle, GesturesMode, GpuBackend, RenderingModeType, SkiaGradient, SkiaShadow, Thickness, Ui, ValueAnimator, Waker, easing, props,
@@ -158,7 +161,7 @@ pub mod designer;
 
 /// What a pre-rendered web page (`DRAWNUI_PRERENDER`) tells search engines and link previews
 /// (`SkiaShell::page_meta`). Every part is optional; an empty one takes its default.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PageMeta {
     /// The page's folder; default: made from the nav bar title ("Tooltips & Menus": `tooltips-menus`).
     pub address: String,
@@ -169,6 +172,17 @@ pub struct PageMeta {
     /// The link preview picture (og:image), absolute or relative to the site; default: the web
     /// page's own og:image.
     pub image: String,
+    /// The picture's text for screen readers (og:image:alt, twitter:image:alt); default: the title.
+    pub image_alt: String,
+    /// Whether the route gets a page at all; `false` leaves it out of the pages, links and sitemap
+    /// (routes that need an argument, private or transient screens).
+    pub export: bool,
+}
+
+impl Default for PageMeta {
+    fn default() -> Self {
+        Self { address: String::new(), title: String::new(), description: String::new(), image: String::new(), image_alt: String::new(), export: true }
+    }
 }
 
 impl PageMeta {
@@ -185,6 +199,15 @@ impl PageMeta {
     }
     pub fn image(mut self, image: &str) -> Self {
         image.clone_into(&mut self.image);
+        self
+    }
+    pub fn image_alt(mut self, alt: &str) -> Self {
+        alt.clone_into(&mut self.image_alt);
+        self
+    }
+    /// `false`: no page for this route.
+    pub fn export(mut self, export: bool) -> Self {
+        self.export = export;
         self
     }
 }
@@ -272,6 +295,11 @@ pub struct Host {
     pub(crate) drawn: bool,
     /// Set by a host with a browser history (the web).
     pub(crate) history_on: bool,
+    /// The app's title (`run`'s), for page titles: "page - app".
+    pub(crate) app_title: String,
+    /// The screen changed: the browser tab's title, and whether it is the home screen (which keeps
+    /// the site's own title unless the app gave it one).
+    pub(crate) page_title: Option<(bool, String)>,
     /// Set by a host that draws ImageDoubleBuffered caches on worker threads (the desktop).
     pub(crate) bake_workers: bool,
     /// Pictures of ImageDoubleBuffered caches for the workers; the bitmaps come back through
@@ -523,6 +551,8 @@ pub trait App {
     /// The page or window became hidden (`false`: a background tab, a minimized or covered
     /// window) or visible again (browser `visibilitychange`, winit `Occluded`).
     fn visibility(&mut self, _visible: bool) {}
+    /// The network is back (browser `online` event): images whose load failed load again.
+    fn network_restored(&mut self) {}
     /// The safe area of the screen in points (browser `env(safe-area-inset-*)`), at start and
     /// when it changes. The desktop never calls it.
     fn safe_insets(&mut self, _insets: Thickness) {}
@@ -554,6 +584,12 @@ pub trait App {
     /// writes (`DRAWNUI_PRERENDER`).
     fn page_routes(&self) -> Vec<PageRoute> {
         Vec::new()
+    }
+    /// For a static pre-render: how many shells are mounted, and the route the first one shows
+    /// (`None`: its root page).
+    #[doc(hidden)]
+    fn page_shell(&self) -> (usize, Option<String>) {
+        (0, None)
     }
     /// The bytes of a fetched asset; empty when it could not be loaded.
     fn asset(&mut self, _id: u32, _bytes: Vec<u8>) {}
@@ -745,7 +781,11 @@ pub fn run(title: &str, make: fn() -> Box<dyn App>) {
 pub fn run_sized(title: &str, width: f64, height: f64, make: fn() -> Box<dyn App>) {
     #[cfg(not(any(target_os = "emscripten", target_os = "android", target_os = "ios")))]
     if let Some(out) = std::env::var_os("DRAWNUI_PRERENDER") {
-        prerender::run(title, (width, height), make, out.into());
+        // A page the run cannot write correctly stops it with an error that names the route.
+        if let Err(e) = prerender::run(title, (width, height), make, out.into()) {
+            eprintln!("drawnui prerender: error: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     #[cfg(not(target_os = "emscripten"))]

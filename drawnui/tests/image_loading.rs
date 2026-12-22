@@ -249,7 +249,9 @@ fn a_new_source_clears_the_picture_at_once() {
 #[test]
 fn a_failed_load_is_reported_once_and_tried_again_only_when_asked() {
     fn logged(image: Build<SkiaImage>) -> Build<SkiaImage> {
+        // No timed retries here (`retry_loading` has its own tests).
         image
+            .retry_loading(0)
             .on_success(|_me, app: &mut App, _cx, source| app.log.push(format!("ok {source}")))
             .on_error(|_me, app: &mut App, _cx, source| app.log.push(format!("error {source}")))
     }
@@ -540,4 +542,249 @@ fn a_waiting_preload_a_control_asks_for_takes_the_next_free_slot() {
         with_host.extend(next);
     }
     assert_eq!(order, ["8.png", "7.png"], "the controls' sources go before the preloads queued earlier");
+}
+
+#[test]
+fn failed_images_load_again_when_the_network_is_back() {
+    // Even with no timed retries.
+    let mut host = gallery(&["1.png", "2.png"], |image| image.retry_loading(0));
+    // Both loads fail (the network is down).
+    assert_eq!(deliver(&mut host, |_| None), ["1.png", "2.png"]);
+    host.settle();
+    assert!(image(&host, 0).has_error() && image(&host, 1).has_error());
+    // The browser's `online` event (DrawnUi.Net CanReload): both ask again and show.
+    host.ui.network_restored();
+    host.settle();
+    deliver_all(&mut host, numbered);
+    host.settle();
+    assert!(!image(&host, 0).has_error() && !image(&host, 1).has_error());
+    assert_eq!((shows(&mut host, 0), shows(&mut host, 1)), (color(1), color(2)));
+}
+
+/// One image of `source` with `retry_loading(n)` whose loads keep failing: the times (ms) of
+/// every request over two minutes.
+fn retry_times(n: i32) -> Vec<f64> {
+    let ui = Ui::new(App::default(), move |app: &mut App| {
+        app.images = vec![Handle::default()];
+        SkiaLayout::row().children((SkiaImage::new("down.png").retry_loading(n).width_request(20).height_request(20).assign(&mut app.images[0]),))
+    });
+    let mut host = Headless::new(ui, 100, 100, 1.0);
+    host.frame();
+    let mut times = Vec::new();
+    for _ in 0..1200 {
+        for _ in deliver(&mut host, |_| None) {
+            times.push(host.time_ms());
+        }
+        host.frame_after(100.0);
+    }
+    let start = times[0];
+    times.iter().map(|t| ((t - start) / 100.0).round() * 100.0).collect()
+}
+
+#[test]
+fn retry_loading_counts_and_backoff() {
+    assert_eq!(retry_times(0), [0.0]);
+    assert_eq!(retry_times(1), [0.0, 1000.0], "the default: one retry after 1 s");
+    // Waits 1 s, 4 s, 15 s, then 15 s, each counted from the failure.
+    assert_eq!(retry_times(4), [0.0, 1000.0, 5000.0, 20000.0, 35000.0]);
+    let forever = retry_times(-1);
+    assert!(forever.len() > 8 && forever.windows(2).skip(3).all(|w| (w[1] - w[0] - 15000.0).abs() < 1.0), "{forever:?}");
+}
+
+#[test]
+fn a_source_change_cancels_the_retry() {
+    let mut host = gallery(&["down.png"], plain);
+    assert_eq!(deliver(&mut host, |_| None), ["down.png"]);
+    host.frame_after(100.0);
+    // A recycled cell gets new data before the retry is due.
+    set_source(&mut host, 0, "1.png");
+    host.frame();
+    assert_eq!(deliver(&mut host, numbered), ["1.png"]);
+    for _ in 0..30 {
+        host.frame_after(100.0);
+        assert!(host.ui.tree.images.take_requests().is_empty(), "no retry of the old source");
+    }
+    assert_eq!(shows(&mut host, 0), color(1));
+}
+
+#[test]
+fn controls_of_one_source_share_one_retry() {
+    let mut host = gallery(&["down.png"; 10], plain);
+    assert_eq!(deliver(&mut host, |_| None), ["down.png"]);
+    host.frame_after(1100.0);
+    host.frame();
+    // One request for the ten controls, and they all show it.
+    assert_eq!(deliver(&mut host, numbered_down), ["down.png"]);
+    host.settle();
+    for i in 0..10 {
+        assert_eq!(shows(&mut host, i), color(7));
+    }
+}
+
+fn numbered_down(source: &str) -> Option<Vec<u8>> {
+    if source == "down.png" { numbered("7.png") } else { numbered(source) }
+}
+
+#[test]
+fn a_recycled_list_swapped_fast_never_shows_a_wrong_picture() {
+    let sources: Vec<String> = (0..8).map(|i| format!("down{i}.png")).collect();
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let mut host = gallery(&refs, |image| image.retry_loading(-1));
+    // Every load fails, retries pile up; the cells are rebound to new data again and again.
+    for round in 1..=20usize {
+        deliver(&mut host, |s| if s.starts_with("down") { None } else { numbered(s) });
+        for i in 0..8 {
+            let n = round * 10 + i;
+            // Odd rounds bind sources that fail, even ones sources that load.
+            let source = if round % 2 == 1 { format!("down{n}.png") } else { format!("{n}.png") };
+            set_source(&mut host, i, &source);
+        }
+        host.frame_after(700.0);
+    }
+    // Last round bound working sources: each cell shows its own picture, none is stuck.
+    deliver_all(&mut host, numbered);
+    host.frame_after(16.0);
+    for i in 0..8 {
+        assert!(!image(&host, i).has_error());
+        assert_eq!(shows(&mut host, i), color(200 + i));
+    }
+    // The dropped failing sources left no timers behind.
+    for _ in 0..40 {
+        host.frame_after(500.0);
+        assert!(host.ui.tree.images.take_requests().is_empty());
+    }
+}
+
+#[test]
+fn recycled_failing_cells_leave_no_growing_lists() {
+    let sources: Vec<String> = (0..8).map(|i| format!("down{i}.png")).collect();
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let mut host = gallery(&refs, |image| image.retry_loading(-1));
+    for round in 1..=200usize {
+        deliver(&mut host, |_| None);
+        for i in 0..8 {
+            set_source(&mut host, i, &format!("down{}.png", round * 10 + i));
+        }
+        host.frame_after(300.0);
+    }
+    deliver(&mut host, |_| None);
+    host.frame();
+    let (failed, retrying) = host.ui.tree.images.failed_and_retrying();
+    assert!(failed <= 8 && retrying <= 8, "failed {failed}, retrying {retrying}");
+}
+
+#[test]
+fn a_control_that_fails_again_is_listed_once() {
+    let mut host = gallery(&["down.png"], |image| image.retry_loading(-1));
+    for _ in 0..10 {
+        deliver(&mut host, |_| None);
+        host.frame_after(16000.0);
+    }
+    // Right after the last failure: once in each list.
+    assert_eq!(deliver(&mut host, |_| None), ["down.png"]);
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (1, 1));
+}
+
+/// A small deterministic random source (xorshift), so a failing run can be replayed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[test]
+fn random_rebinds_while_loads_fail_and_recover_never_show_a_wrong_picture() {
+    for seed in 1..=20u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let first: Vec<String> = (0..12).map(|i| format!("{}.png", i % 6 + 1)).collect();
+        let refs: Vec<&str> = first.iter().map(String::as_str).collect();
+        let mut host = gallery(&refs, |image| image.retry_loading(-1));
+        let mut flying: Vec<drawnui::ImageRequest> = Vec::new();
+        let mut current: Vec<usize> = (0..12).map(|i| i % 6 + 1).collect();
+        for _ in 0..400 {
+            // The network goes down and up again.
+            let down = rng.next(3) == 0;
+            flying.extend(host.ui.tree.images.take_requests());
+            // Random latency: a random part of the loads in flight is answered now.
+            let mut keep = Vec::new();
+            for request in flying.drain(..) {
+                if rng.next(3) == 0 {
+                    let answer = if down { None } else { decode(&request, numbered) };
+                    host.ui.image(request.id, answer);
+                } else {
+                    keep.push(request);
+                }
+            }
+            flying = keep;
+            // Random rebinds of recycled cells, often back to a source that is retrying.
+            if rng.next(2) == 0 {
+                let cell = rng.next(12) as usize;
+                let n = rng.next(6) as usize + 1;
+                current[cell] = n;
+                set_source(&mut host, cell, &format!("{n}.png"));
+            }
+            host.frame_after(rng.next(600) as f64);
+        }
+        // Every cell shows its current source's picture or nothing, never another one.
+        for (i, n) in current.iter().enumerate() {
+            let shown = shows(&mut host, i);
+            assert!(shown == color(*n) || shown == Color::BLACK, "seed {seed} cell {i}: shows {shown:?}, source {n}.png");
+            if let Some(source) = image(&host, i).p.source.strip_suffix(".png") {
+                assert_eq!(source, n.to_string());
+            }
+        }
+        // The network is back for good: answer everything, wait out the retries; all show.
+        for request in flying.drain(..) {
+            host.ui.image(request.id, decode(&request, numbered));
+        }
+        for _ in 0..60 {
+            deliver(&mut host, numbered);
+            host.frame_after(500.0);
+        }
+        for (i, n) in current.iter().enumerate() {
+            assert_eq!(shows(&mut host, i), color(*n), "seed {seed} cell {i} after recovery");
+        }
+    }
+}
+
+#[test]
+fn a_removed_image_asks_for_nothing_after() {
+    let mut host = gallery(&["down.png", "1.png"], |image| image.retry_loading(-1));
+    assert_eq!(deliver(&mut host, |s| if s == "down.png" { None } else { numbered(s) }), ["down.png", "1.png"]);
+    host.frame_after(100.0);
+    let gone = host.ui.state.images[0];
+    host.ui.tree.remove(gone);
+    host.frame();
+    for _ in 0..200 {
+        host.frame_after(1000.0);
+        assert!(host.ui.tree.images.take_requests().is_empty(), "a request after the control was removed");
+    }
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
+}
+
+/// A control waiting for its retry takes the picture as soon as another control loads the same
+/// source, without waiting for its own timer.
+#[test]
+fn a_retrying_control_takes_the_picture_another_control_loaded() {
+    let mut host = gallery(&["down.png", "1.png"], |image| image.retry_loading(-1));
+    assert_eq!(deliver(&mut host, |s| if s == "down.png" { None } else { numbered(s) }), ["down.png", "1.png"]);
+    host.frame_after(100.0);
+    // A recycled cell shows the same source while A's retry waits (due at 1 s).
+    set_source(&mut host, 1, "down.png");
+    host.frame();
+    assert_eq!(deliver(&mut host, numbered_down), ["down.png"]);
+    host.frame_after(16.0);
+    host.frame_after(16.0);
+    assert_eq!(shows(&mut host, 1), color(7));
+    assert_eq!(shows(&mut host, 0), color(7), "the retrying control still waits for its timer");
+    // Nothing more is asked for, and nothing is left listed.
+    for _ in 0..30 {
+        host.frame_after(500.0);
+        assert!(host.ui.tree.images.take_requests().is_empty());
+    }
+    assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
 }

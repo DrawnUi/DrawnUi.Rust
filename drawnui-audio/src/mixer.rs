@@ -3,7 +3,7 @@
 //! desktop and phones, the page's timer in the browser, `Audio::render` for the null output) and
 //! never waits on the app.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -97,13 +97,17 @@ pub(crate) struct Mixer {
     master: Arc<F32>,
     channels: Arc<[ChannelShared]>,
     playing: Vec<Option<Playing>>,
+    /// Channels with a note in `playing` (some may have ended since): the only ones a buffer visits.
+    live: Vec<usize>,
+    solos: Arc<AtomicUsize>,
     background: Vec<(usize, Playing)>,
 }
 
 impl Mixer {
-    pub(crate) fn new(incoming: Receiver<Message>, master: Arc<F32>, channels: Arc<[ChannelShared]>) -> Mixer {
+    pub(crate) fn new(incoming: Receiver<Message>, master: Arc<F32>, channels: Arc<[ChannelShared]>, solos: Arc<AtomicUsize>) -> Mixer {
         let playing = (0..channels.len()).map(|_| None).collect();
-        Mixer { incoming, sources: Vec::new(), scratch: vec![0.0; 8192], master, channels, playing, background: Vec::with_capacity(BACKGROUND) }
+        let live = Vec::with_capacity(channels.len());
+        Mixer { incoming, sources: Vec::new(), scratch: vec![0.0; 8192], master, channels, playing, live, solos, background: Vec::with_capacity(BACKGROUND) }
     }
 
     /// Mixes into `out` (interleaved, `speakers` per frame, `rate` frames per second): silence
@@ -170,6 +174,9 @@ impl Mixer {
                 }
                 *slot = Playing::new(sample, note, stream, rate);
                 shared.playing.store(slot.is_some(), Ordering::Release);
+                if slot.is_some() && !self.live.contains(&channel) {
+                    self.live.push(channel);
+                }
                 shared.pending.store(false, Ordering::Release);
             }
             Message::Stop(channel) => {
@@ -182,19 +189,27 @@ impl Mixer {
     }
 
     fn render_channels(&mut self, out: &mut [f32], speakers: usize) {
-        let solo = self.channels.iter().any(|c| c.solo.load(Ordering::Relaxed));
+        let solo = self.solos.load(Ordering::Relaxed) > 0;
         let gains = |c: &ChannelShared| -> f32 {
             let silent = c.muted.load(Ordering::Relaxed) || (solo && !c.solo.load(Ordering::Relaxed));
             if silent { 0.0 } else { c.volume.get() }
         };
-        for (index, slot) in self.playing.iter_mut().enumerate() {
-            let Some(playing) = slot else { continue };
+        let mut i = 0;
+        while i < self.live.len() {
+            let index = self.live[i];
+            let slot = &mut self.playing[index];
+            let Some(playing) = slot else {
+                self.live.swap_remove(i);
+                continue;
+            };
             let c = &self.channels[index];
-            let ended = playing.mix(out, speakers, gains(c) * c.note_volume.get(), c.pan.get(), c.speed.get());
-            if ended {
+            if playing.mix(out, speakers, gains(c) * c.note_volume.get(), c.pan.get(), c.speed.get()) {
                 *slot = None;
                 c.playing.store(false, Ordering::Release);
+                self.live.swap_remove(i);
+                continue;
             }
+            i += 1;
         }
         let channels = &self.channels;
         self.background.retain_mut(|(index, playing)| {

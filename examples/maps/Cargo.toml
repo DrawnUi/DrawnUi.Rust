@@ -1,0 +1,12 @@
+[package]
+name = "maps"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+drawnui = { path = "../../drawnui", features = ["http"] }
+drawnui-maps = { path = "../../drawnui-maps" }
+
+[build-dependencies]
+embed-resource = "3"

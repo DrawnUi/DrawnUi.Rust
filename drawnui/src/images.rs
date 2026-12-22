@@ -26,6 +26,9 @@ pub(crate) type Want = (u32, u32);
 
 pub(crate) const FULL: Want = (0, 0);
 
+static USER_AGENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static USER_AGENTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
 /// A bitmap decoded for `have` is good for `want`.
 pub(crate) fn within(want: Want, have: Want) -> bool {
     have == FULL || (want != FULL && want.0 <= have.0 && want.1 <= have.1)
@@ -119,9 +122,28 @@ const UPLOAD_BYTES_PER_MS: f32 = 400.0 * 1024.0;
 /// `handler(app state, cx)` of a preload that is over.
 type Done = Box<dyn FnOnce(&mut dyn Any, &mut Cx<'_>)>;
 
+/// A source's retry timer after a failed load, shared by every control waiting for it.
+#[derive(Default)]
+struct Retry {
+    /// Tries made so far.
+    done: u32,
+    /// When the next try starts; `None` while it is out.
+    due_ms: Option<f64>,
+    controls: Vec<ControlId>,
+}
+
+/// The wait before try `done + 1`: 1 s, 4 s, 15 s, then 15 s.
+fn retry_delay_ms(done: u32) -> f64 {
+    [1000.0, 4000.0][..].get(done as usize).copied().unwrap_or(15000.0)
+}
+
 /// The image manager of a tree: `Tree::images`.
 pub struct Images {
     entries: HashMap<String, Entry>,
+    /// Controls whose load failed: loaded again when the network is back (`reload_failed`).
+    failed: Vec<ControlId>,
+    /// One timer per source whose load failed (`SkiaImage::retry_loading`), shared by its controls.
+    retries: HashMap<String, Retry>,
     /// Sources waiting for a free slot. The first `normal` ones are wanted by controls, in the
     /// order they asked; preloads follow (upstream LoadPriority Normal and Low).
     queue: VecDeque<String>,
@@ -157,6 +179,8 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            failed: Vec::new(),
+            retries: HashMap::new(),
             queue: VecDeque::new(),
             normal: 0,
             flying: HashMap::new(),
@@ -221,6 +245,59 @@ impl Images {
         return crate::image_disk_cache::enabled();
         #[cfg(not(all(feature = "http", not(target_os = "emscripten"))))]
         false
+    }
+
+    /// Downloaded files whose address starts with `prefix` are loaded again once older than `age`
+    /// (map tiles: a week). Other addresses never expire.
+    pub fn set_disk_cache_max_age_for(prefix: &str, age: Duration) {
+        #[cfg(all(feature = "http", not(target_os = "emscripten")))]
+        crate::image_disk_cache::set_max_age_for(prefix, age);
+        let _ = (prefix, age);
+    }
+
+    /// The User-Agent sent with every download on the desktop and phones (feature `http`), such as
+    /// "MyApp/1.2 (+https://myapp.com)"; tile servers ask apps to name themselves. Unset: the HTTP
+    /// client's own. The browser always sends its own.
+    pub fn set_user_agent(agent: &str) {
+        *USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()) = (!agent.is_empty()).then(|| agent.to_owned());
+    }
+
+    pub fn user_agent() -> Option<String> {
+        USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The User-Agent for downloads whose address starts with `prefix` (a tile server), over the
+    /// app's own (`set_user_agent`) for those only. An empty agent removes the prefix.
+    pub fn set_user_agent_for(prefix: &str, agent: &str) {
+        let mut list = USER_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(p, _)| p != prefix);
+        if !agent.is_empty() {
+            list.push((prefix.to_owned(), agent.to_owned()));
+        }
+    }
+
+    /// The User-Agent a download of `url` sends: the longest matching prefix's, else the app's.
+    pub fn user_agent_for(url: &str) -> Option<String> {
+        let list = USER_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let best = list.iter().filter(|(p, _)| url.starts_with(p.as_str())).max_by_key(|(p, _)| p.len());
+        best.map(|(_, a)| a.clone()).or_else(Self::user_agent)
+    }
+
+    /// A control of an add-on wants a source whole: the bitmap when one is loaded; else the load
+    /// is queued and the control gets `on_props_changed` (Dirty::DRAW_APPLY) when it arrives,
+    /// where `get` returns it. Pair with `unwant` when the control shows it no longer.
+    pub fn want(&mut self, source: &str, control: ControlId) -> Option<Image> {
+        self.request(source, control, FULL).map(|(image, _)| image)
+    }
+
+    /// A load of `source` is queued or out with the host.
+    pub fn is_loading(&self, source: &str) -> bool {
+        self.entries.get(source).is_some_and(|entry| entry.loading.is_some())
+    }
+
+    /// The control no longer waits for `source`: its load is dropped if nobody else waits.
+    pub fn unwant(&mut self, source: &str, control: ControlId) {
+        self.release(source, control);
     }
 
     pub fn set_use_disk_cache(on: bool) {
@@ -357,6 +434,16 @@ impl Images {
     /// The holds of scrolls that are gone (removed mid-fling) are released.
     pub(crate) fn release_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
         self.holds.retain(|s| alive(*s));
+    }
+
+    /// Failed and retrying images that are gone are forgotten.
+    fn forget_gone(&mut self, alive: impl Fn(crate::tree::ControlId) -> bool) {
+        self.failed.retain(|c| alive(*c));
+        self.retries.retain(|_, r| {
+            r.controls.retain(|c| alive(*c));
+            // A retry whose request is out keeps its count until the answer.
+            !r.controls.is_empty() || r.due_ms.is_none()
+        });
     }
 
     /// Requests the host should drop: no control waits for them anymore. `Ui` sends them with the
@@ -499,6 +586,29 @@ impl Images {
     /// The control shows something else now (DrawnUI CancelLoading): a load nobody waits for
     /// leaves the queue, unless it is a preload. One the host has already is dropped there
     /// (`take_cancels`): its slot is free at once for the next source, and a late answer is ignored.
+    /// The control moved on from `source` (or went): its share of the source's retry ends; the
+    /// timer goes with its last control.
+    pub(crate) fn cancel_retry(&mut self, source: &str, control: ControlId) {
+        self.failed.retain(|c| *c != control);
+        let Some(r) = self.retries.get_mut(source) else { return };
+        r.controls.retain(|c| *c != control);
+        if r.controls.is_empty() {
+            self.retries.remove(source);
+        }
+    }
+
+    /// Failed images remembered for the network-back reload, and controls waiting in retry timers
+    /// (tests: neither grows past the controls that exist).
+    #[doc(hidden)]
+    pub fn failed_and_retrying(&self) -> (usize, usize) {
+        (self.failed.len(), self.retries.values().map(|r| r.controls.len()).sum())
+    }
+
+    /// When the next retry timer is due.
+    pub(crate) fn next_retry(&self) -> Option<f64> {
+        self.retries.values().filter_map(|r| r.due_ms).min_by(f64::total_cmp)
+    }
+
     pub(crate) fn release(&mut self, source: &str, control: ControlId) {
         let Some(entry) = self.entries.get_mut(source) else { return };
         let Some(loading) = &mut entry.loading else { return };
@@ -660,9 +770,18 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     });
     let mut again: Vec<(ControlId, Want)> = Vec::new();
     let mut events = Vec::new();
+    let mut failed: Vec<ControlId> = Vec::new();
+    let mut retry: Vec<(ControlId, i32)> = Vec::new();
     for (control, want) in loading.waiting {
         if tree.find::<SkiaGif>(control).is_some_and(|gif| gif.resolved == source) {
             events.extend(SkiaGif::arrived(tree, control, &source, played.clone()));
+            continue;
+        }
+        // An add-on's control (`Images::want`): it picks the bitmap up in `on_props_changed`.
+        if tree.find::<SkiaImage>(control).is_none() {
+            if tree.node(control).is_some() {
+                tree.invalidate(control, Dirty::DRAW_APPLY);
+            }
             continue;
         }
         // A control removed meanwhile left a stale id behind.
@@ -682,6 +801,8 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
             }
             None if first => {
                 (it.loading, it.error) = (false, true);
+                failed.push(control);
+                retry.push((control, it.p.retry_loading));
                 if it.on_error.is_some() {
                     events.push((control, source.clone(), false));
                 }
@@ -693,8 +814,38 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     if decoded.is_none() && !events.iter().any(|(_, _, ok)| !ok) {
         eprintln!("drawnui: image {source} did not load");
     }
+    let mut take_now = None;
     let images = &mut tree.images;
     images.events.append(&mut events);
+    for control in failed {
+        if !images.failed.contains(&control) {
+            images.failed.push(control);
+        }
+    }
+    match &decoded {
+        Some(_) => {
+            // Controls waiting for their retry take the picture now (C# 77e09f4ea).
+            if let Some(r) = images.retries.remove(&source) {
+                take_now = Some((r.controls, source.clone()));
+            }
+        }
+        None => {
+            let now = images.now_ms;
+            let r = images.retries.entry(source.clone()).or_default();
+            let done = r.done;
+            for (control, n) in retry {
+                if (n < 0 || done < n as u32) && !r.controls.contains(&control) {
+                    r.controls.push(control);
+                }
+            }
+            if r.controls.is_empty() {
+                images.retries.remove(&source);
+            } else if r.due_ms.is_none() {
+                r.due_ms = Some(now + retry_delay_ms(done));
+            }
+        }
+    }
+
     // Preloads waiting for this source: over when nothing else of theirs loads (a failure too,
     // as React's PreloadImages ignores failures).
     for (sources, _) in &mut images.preloads {
@@ -716,6 +867,11 @@ pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     // the handlers.
     if !images.queue.is_empty() || !images.events.is_empty() || !images.done.is_empty() || !images.handover.is_empty() {
         tree.needs_frame = true;
+    }
+    if let Some((controls, loaded)) = take_now {
+        for control in controls {
+            ask_again(tree, control, &loaded);
+        }
     }
 }
 
@@ -862,5 +1018,57 @@ impl Cx<'_> {
     /// the frame that hands the loads to the host.
     pub fn images(&mut self) -> &mut Images {
         &mut self.tree.images
+    }
+}
+
+/// The network is back (DrawnUi.Net `SkiaImageManager.CanReload`, the browser's `online` event):
+/// every image whose load failed asks for its source again.
+pub(crate) fn reload_failed(tree: &mut Tree) {
+    for control in std::mem::take(&mut tree.images.failed) {
+        let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { continue };
+        let it = me.control_mut();
+        if it.error && it.resolved == it.p.source {
+            // `resolve` asks again for a source it has not resolved yet.
+            it.resolved.clear();
+            drop(me);
+            tree.invalidate(control, Dirty::MEASURE);
+        }
+    }
+}
+
+/// At the start of a frame: retry timers that are due ask for their source again, once for all the
+/// controls still showing it with an error. Controls that went or moved on are left out.
+/// A control still showing a failed `source` resolves it again (`resolve` asks again for a source
+/// it has not resolved yet). Whether it did.
+fn ask_again(tree: &mut Tree, control: ControlId, source: &str) -> bool {
+    let Some(mut me) = tree.find_mut::<SkiaImage>(control) else { return false };
+    let it = me.control_mut();
+    if !(it.error && it.resolved == source && it.p.source == source) {
+        return false;
+    }
+    it.resolved.clear();
+    drop(me);
+    tree.invalidate(control, Dirty::MEASURE);
+    true
+}
+
+pub(crate) fn run_retries(tree: &mut Tree) {
+    if !tree.images.failed.is_empty() || !tree.images.retries.is_empty() {
+        let (images, nodes) = (&mut tree.images, &tree.nodes);
+        images.forget_gone(|id| nodes.get(id.index as usize).and_then(|n| n.as_ref()).is_some_and(|n| n.id == id));
+    }
+    let now = tree.images.now_ms;
+    let due: Vec<String> = tree.images.retries.iter().filter(|(_, r)| r.due_ms.is_some_and(|t| t <= now)).map(|(s, _)| s.clone()).collect();
+    for source in due {
+        let Some(r) = tree.images.retries.get_mut(&source) else { continue };
+        r.due_ms = None;
+        r.done += 1;
+        let mut asked = false;
+        for control in std::mem::take(&mut r.controls) {
+            asked |= ask_again(tree, control, &source);
+        }
+        if !asked {
+            tree.images.retries.remove(&source);
+        }
     }
 }

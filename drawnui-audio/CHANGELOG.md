@@ -5,6 +5,11 @@
 - Optional `spatial` feature adds `Audio::spatial_generator`, `SpatialGenerator` and `Spatializer` for moving mono sources.
 - Optional `web-long-buffer` feature increases browser scheduling headroom for render-heavy games.
 
+## 0.1.4 (crates.io, 2026-12-21)
+
+- Up to 1024 channels (`MAX_CHANNELS`, was 64); 16 at first as before. Idle channels cost the mixer
+  nothing: each buffer visits only the channels with a note.
+
 ## 0.1.1 (crates.io, 2026-12-09)
 
 - Browser: on iPhone and iPad, the sound comes back with the first tap after the user returns from

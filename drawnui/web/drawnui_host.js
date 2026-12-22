@@ -34,7 +34,9 @@ async function drawnUiDecodeImage(url, width, height, frames, signal) {
   // (browsers without OffscreenCanvas, such as Safari before 16.4, decode on the page).
   const canvas2d = (w, h) =>
     (typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h })).getContext("2d", { willReadFrequently: true });
-  const response = await fetch(url, { signal });
+  // A worker made from a blob sends no Referer; tile servers (OpenStreetMap) refuse such requests.
+  const referrer = typeof drawnUiReferrer === "string" ? drawnUiReferrer : undefined;
+  const response = await fetch(url, referrer ? { signal, referrer } : { signal });
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const blob = await response.blob();
   if (signal?.aborted) throw new DOMException("dropped", "AbortError");
@@ -169,7 +171,7 @@ function drawnUiVersioned(url) {
 }
 
 window.DrawnUi = {
-  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [], maxCanvasPixels = 0 }) {
+  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [], fiddleMode, maxCanvasPixels = 0 }) {
     // The page's loading screen (dev/build.ps1 puts one in every page): it shows how much of the
     // app's wasm arrived, and goes with the app's first drawn frame.
     let loader = document.querySelector(".drawnui-loader");
@@ -177,6 +179,27 @@ window.DrawnUi = {
     const module = await create();
     if (untrack) untrack();
     if (configure) configure(module);
+    // Fiddle API (drawnui::Fiddle): the page's mode and query reach the app before it is made,
+    // as the .NET player gives them.
+    const fiddleApp = (() => {
+      const m = location.pathname.match(/\/(?:a|p)\/([^/]+)/) || location.hash.match(/[#&]play=([^&]+)/);
+      return m ? decodeURIComponent(m[1]) : null;
+    })();
+    const embedded = window.parent !== window;
+    const fiddleSend = (msg) => {
+      if (embedded) window.parent.postMessage(msg, "*");
+      window.dispatchEvent(new CustomEvent("fiddle", { detail: msg }));
+    };
+    if (module._dui_fiddle_start) {
+      const enc = new TextEncoder();
+      const mode = enc.encode(fiddleMode || "");
+      const search = enc.encode(window.fiddleSearch ?? location.search);
+      const ptr = module._dui_alloc(mode.length + search.length + 1);
+      module.HEAPU8.set(mode, ptr);
+      module.HEAPU8.set(search, ptr + mode.length);
+      module._dui_fiddle_start(ptr, mode.length, ptr + mode.length, search.length);
+      module._dui_free(ptr, mode.length + search.length + 1);
+    }
     const app = module._dui_create();
     // Fonts of the page: registered before anything is laid out (an engine without it skips them).
     const utf8 = new TextEncoder();
@@ -202,7 +225,8 @@ window.DrawnUi = {
     // alone leaves the page's own gestures (Safari's rubber band and its pull-down) free to start on
     // it; a touchmove that is not passive and cancelled stops them. Taps stay untouched: they focus
     // the hidden textarea (soft keyboard) and the accessibility overlay.
-    Object.assign(canvas.style, { userSelect: "none", webkitUserSelect: "none", webkitTouchCallout: "none", webkitTapHighlightColor: "transparent" });
+    // Every mode: a long press never selects the canvas or opens the system callout.
+    Object.assign(canvas.style, { userSelect: "none", webkitUserSelect: "none", webkitTouchCallout: "none" });
     if (module._dui_gestures_lock?.(app)) {
       canvas.style.touchAction = "none";
       document.documentElement.style.overscrollBehavior = "none";
@@ -247,7 +271,8 @@ window.DrawnUi = {
     const dropLoad = new Map();
     if (imageWorker && window.Worker && window.OffscreenCanvas) {
       // A load no control waits for anymore is aborted ([key] alone): its download stops.
-      const source = `${drawnUiDecodeImage}
+      const source = `const drawnUiReferrer = ${JSON.stringify(location.href)};
+${drawnUiDecodeImage}
         const loads = new Map();
         onmessage = ({ data: [key, url, width, height, frames] }) => {
           if (url === undefined) return loads.get(key)?.abort();
@@ -1084,9 +1109,37 @@ window.DrawnUi = {
 
     // The browser's history and URL hash (React SkiaShell UseBrowserHistory): the hash at start,
     // then every back / forward with the depth its entry was pushed with.
+    // Pre-rendered pages (DRAWNUI_PRERENDER): routes with a page of their own get its clean address
+    // ("<app>/pong/" instead of "#/pong"); the app's folder is where "./" leads from the page's base.
+    const pageOf = (() => {
+      try {
+        return JSON.parse(document.getElementById("dui-pages")?.textContent || "{}");
+      } catch {
+        return {};
+      }
+    })();
+    const routeOf = Object.fromEntries(Object.entries(pageOf).map(([route, slug]) => [slug, route]));
+    const appFolder = new URL("./", document.baseURI).href;
+    const routeHere = () => {
+      if (window.location.hash) return window.location.hash;
+      const here = window.location.origin + window.location.pathname;
+      if (!here.startsWith(appFolder)) return "";
+      const slug = here.slice(appFolder.length).replace(/(^|\/)index\.html$/, "").replace(/\/$/, "");
+      if (slug in routeOf) return "#/" + routeOf[slug];
+      // A page the map does not know (an older build) still names its route.
+      const named = slug && document.querySelector('meta[name="dui-route"]')?.content;
+      return named ? "#/" + named : "";
+    };
+    const addressOf = (hash) => {
+      if (hash === "#") return appFolder + window.location.search;
+      const route = hash.startsWith("#/") ? hash.slice(2) : null;
+      if (route !== null && route in pageOf) return appFolder + pageOf[route] + "/";
+      return Object.keys(pageOf).length ? appFolder + hash : hash;
+    };
+    // The page's own title, kept for the home screen when the page opened there.
+    const siteTitle = routeHere() ? null : document.title;
     const sendLocation = (popped) => {
-      // A pre-rendered page (DRAWNUI_PRERENDER) names the route it shows when the URL has no hash.
-      const bytes = encoder.encode(window.location.hash || (popped < 0 && window.duiRoute) || "");
+      const bytes = encoder.encode(routeHere());
       const ptr = bytes.length ? module._dui_alloc(bytes.length) : 0;
       if (ptr) module.HEAPU8.set(bytes, ptr);
       module._dui_location(app, ptr, bytes.length, popped);
@@ -1149,6 +1202,44 @@ window.DrawnUi = {
           case "u":
             window.open(rest, "_blank", "noopener");
             break;
+          case "E": {
+            // Fiddle::emit: the .NET player's message, so one embed-page listener serves every engine.
+            const tab = rest.indexOf("\t");
+            let data = null;
+            try { data = JSON.parse(rest.slice(tab + 1)); } catch {}
+            fiddleSend({ fiddle: rest.slice(0, tab), app: fiddleApp, data });
+            break;
+          }
+          case "O":
+            if (embedded) window.parent.postMessage({ fiddle: "open", url: rest }, "*");
+            else location.href = rest;
+            break;
+          case "L": {
+            const space = rest.indexOf(" ");
+            const id = Number(rest.slice(0, space));
+            const answer = (ok, text) => {
+              const bytes = new TextEncoder().encode(text);
+              const ptr = module._dui_alloc(bytes.length + 1);
+              module.HEAPU8.set(bytes, ptr);
+              module._dui_fiddle_loaded(id, ok, ptr, bytes.length);
+              module._dui_free(ptr, bytes.length + 1);
+              requestFrame();
+            };
+            fetch(rest.slice(space + 1), { headers: { Accept: "application/json" } })
+              .then(async (r) => {
+                if (!r.ok) return answer(0, "HTTP " + r.status);
+                const text = await r.text();
+                if (text.length > 256 * 1024) return answer(0, "response too large (> 256 KB)");
+                answer(1, text);
+              })
+              .catch((e) => answer(0, String((e && e.message) || e)));
+            break;
+          }
+          case "R":
+            // Fiddle::ready: the held "ready" may go out after the next frame.
+            requestFrame();
+            requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("drawnui-ready-released")));
+            break;
           case "F": {
             // Cx::set_fullscreen. The output is applied in the animation frame right after the
             // tap or key, still inside the browser's user-activation window. A refusal (no user
@@ -1170,13 +1261,20 @@ window.DrawnUi = {
             }
             break;
           }
+          case "T": {
+            // The screen changed: "T 1 <app title>" home without a title of its own (the site's
+            // title when the page opened on home), "T 0 <title>" any other screen.
+            const own = rest.startsWith("1 ");
+            document.title = (own && siteTitle) || rest.slice(2);
+            break;
+          }
           case "h": {
             if (!useHistory) break;
             // "push D HASH", "replace D HASH", "back"; no hash keeps the URL (React SkiaShell).
             const [op, depth, ...hash] = rest.split(" ");
             // "#" alone: the URL without a hash (React: pathname + search when the stack is empty).
             const joined = hash.join(" ");
-            const url = joined === "#" ? window.location.pathname + window.location.search : joined || undefined;
+            const url = !joined ? undefined : Object.keys(pageOf).length ? addressOf(joined) : joined === "#" ? window.location.pathname + window.location.search : joined;
             if (op === "back") history.back();
             else history[op === "push" ? "pushState" : "replaceState"]({ drawnui: Number(depth) }, "", url);
             break;
@@ -1255,6 +1353,34 @@ window.DrawnUi = {
 
     pumpAssets();
     requestFrame();
-    return { module, app, requestFrame, snapshot, setMaxCanvasPixels, ...(module._dui_hot_swap ? { hotSwap } : {}) };
+    // Fiddle::on_message: the embedding page talks to the running app with
+    // iframe.contentWindow.postMessage({ fiddle: name, data }, '*'); the host's own names stay out.
+    if (module._dui_fiddle_message) {
+      window.addEventListener("message", (e) => {
+        const m = e.data;
+        if (!m || typeof m.fiddle !== "string" || m.fiddle === "ready" || m.fiddle === "open") return;
+        let json;
+        try { json = JSON.stringify(m.data ?? null); } catch { return; }
+        const enc = new TextEncoder();
+        const [n, j] = [enc.encode(m.fiddle), enc.encode(json)];
+        const ptr = module._dui_alloc(n.length + j.length + 1);
+        module.HEAPU8.set(n, ptr);
+        module.HEAPU8.set(j, ptr + n.length);
+        module._dui_fiddle_message(ptr, n.length, ptr + n.length, j.length);
+        module._dui_free(ptr, n.length + j.length + 1);
+        requestFrame();
+      });
+    }
+    // Images whose load failed load again when the network is back (DrawnUi.Net CanReload).
+    if (module._dui_online) {
+      window.addEventListener("online", () => {
+        module._dui_online(app);
+        requestFrame();
+      });
+    }
+    // Fiddle::hold_ready: the page that sends "ready" asks this first and, while it is true,
+    // waits for the "drawnui-ready-released" event.
+    const isHoldingReady = () => !!(module._dui_fiddle_holding && module._dui_fiddle_holding());
+    return { module, app, requestFrame, snapshot, setMaxCanvasPixels, isHoldingReady, ...(module._dui_hot_swap ? { hotSwap } : {}) };
   },
 };

@@ -4,6 +4,129 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.15 (crates.io, 2026-12-21)
+
+### Changed
+
+- Taps react to the left mouse button, a finger and a pen. A right or middle click still sends
+  Down and Up and opens the context menu, without pressing buttons (7cb7789).
+- A right-to-left single-line label wider than its box starts at the right edge (7cb7789).
+
+## 1.8.14 (crates.io, 2026-12-20)
+
+### Added
+
+- `SkiaLabel::auto_size(AutoSizeType::FitHorizontal)`: one-line text shrinks its font to fit the
+  width, never above `font_size`, character spacing included, as in DrawnUI for .NET.
+
+### Changed
+
+- A one-line label whose text is wider than the label shows the beginning of the text, as in
+  DrawnUI for .NET.
+- An image waiting for its retry shows the picture as soon as another control loads the same
+  source.
+
+### Internal
+
+- Failed images of removed controls are forgotten in the shared draw path; retry tests and the
+  `retrybench` example (frame time of recycled image cells, Android).
+
+## 1.8.13 (crates.io, 2026-12-20)
+
+### Added
+
+- `SkiaImage::retry_loading(n)`: tries again after a failed load, waiting 1 s, 4 s, 15 s, then
+  15 s between tries. Default 1; 0 = no retry, -1 = until the source changes. Controls showing the
+  same source share one timer, and a new source ends the retries of the old one at once.
+
+### Fixed
+
+- A long session with recycled images that fail to load keeps its memory use steady.
+
+## 1.8.12 (crates.io, 2026-12-20)
+
+### Changed
+
+- Images whose load failed load again when the browser is back online (the `online` event), as in
+  DrawnUI for .NET.
+
+## 1.8.11 (crates.io, 2026-12-20)
+
+### Added
+
+- `Fiddle` API, the same as DrawnUI for .NET and React: `Fiddle::query()` with typed helpers (`text`, `int`,
+  `double`, `bool`, `csv`, `list`), `emit` events to the embedding page, `on_message` for messages the page
+  sends to the running app, `load` JSON from https, `open` links, `hold_ready` / `ready` for the first
+  complete frame, `mode`. Desktop and phones read the query from launch arguments and fetch directly.
+- Maps sample: the page URL picks the start city and zoom, an embedding page flies the map and hears
+  the pins tapped.
+
+## 1.8.10 (crates.io, 2026-12-19)
+
+### Added
+
+- New `drawnui-maps` add-on 0.1.0: OpenStreetMap maps in your app, on desktop, Android, iOS and web.
+  Pan, pinch and wheel zoom, double tap, fling, smooth fly-to. Pins with labels, pictures or any
+  control as their icon. Route lines and areas, also across the date line. Keyboard pan and zoom
+  with screen reader support. Map tiles cached on disk and sharp on every screen density.
+- `Images::set_user_agent_for` / `user_agent_for`: a User-Agent for downloads from one address
+  prefix, the app's own kept for the rest.
+- `Images::is_loading`, `Cx::invalidate_after`.
+- The disk image cache keeps the server's Cache-Control max-age for addresses registered with
+  `set_disk_cache_max_age_for`.
+
+### Changed
+
+- Web: long press on the canvas keeps the app's own gestures, in every gestures mode (0e47b09).
+
+## 1.8.9 (crates.io, 2026-12-18)
+
+### Changed
+
+- Android: steady frame rate in landscape with Vulkan (f593b6e).
+
+## 1.8.8 (crates.io, 2026-12-17)
+
+### Added
+
+- Static search-engine pages: each screen gets its own page with its own title, description and
+  share picture; `PageMeta::export(false)` leaves a screen out, `PageMeta::image_alt` names the picture.
+- Clean addresses for every screen with a page, like `/rust-pong-game/`, that reload and share with
+  that screen's card; `#/route` links open them too.
+- Sites in a folder (`example.org/app/`) work as well as sites at the root.
+- The browser tab shows the title of the screen on display (`SkiaShell::page_title`).
+
+### Changed
+
+- The pre-render stops with an error that names the route, before writing anything, when a page
+  cannot be written correctly (an address that is empty or taken, a template without head or body,
+  a base that is not the site's folder, a route that does not open).
+
+## 1.8.7 (crates.io, 2026-12-17)
+
+### Changed
+
+- Pre-render: the home page keeps the site's own title and link preview title unless the app sets
+  one with `page_meta`, so apps without a `SkiaShell` keep their page's title.
+
+## 1.8.6 (crates.io, 2026-12-17)
+
+### Added
+
+- Search engines can read web apps: run the desktop build once with `DRAWNUI_PRERENDER=<web output
+  folder>` (and `DRAWNUI_SITE_URL`) and every `SkiaShell` screen gets its own HTML page with its text,
+  title, description, links to the other screens, canonical link, `sitemap.xml` and a `robots.txt`
+  that keeps crawlers on the text. Visitors from a search result land on that screen.
+- `SkiaShell::page_meta` with `PageMeta`: page address, search title, description and link preview
+  picture per screen, so a shared link shows that screen's own card.
+
+## 1.8.5 (crates.io, 2026-12-15)
+
+### Changed
+
+- Smoother fling endings on standard-density screens: the last slow part of a fling eases onto a
+  whole pixel in a quarter second, as DrawnUI for .NET does.
+
 ## 1.8.4 (crates.io, 2026-12-12)
 
 ### Changed
