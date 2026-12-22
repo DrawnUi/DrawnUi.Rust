@@ -243,6 +243,8 @@ pub(super) struct Shadows {
     pub(super) map: i32,
     /// Edge softness: the depth map read at 4 x 4 points this many texels apart.
     pub(super) soft: f32,
+    /// Compared taps per side of the filter (`shadow_grid`): 1 to 4.
+    pub(super) grid: f32,
     /// The floor's darkness under a full shadow (0 = no floor), its corners in field space, and
     /// field space to the world the camera sees, for points of the floor.
     pub(super) ground: f32,
@@ -294,7 +296,7 @@ pub(super) struct Caster {
 /// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none. `reach`:
 /// the camera (`view_proj`) and how far from it the sun's shadows go (`shadow_reach`), None = the
 /// sun's map covers the whole model.
-pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, ground: f32, ground_to_world: Mat4, size: ISize, reach: Option<(Mat4, f32)>) -> Shadows {
+pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, bounds: (glam::Vec3, glam::Vec3), soft: f32, samples: Option<u8>, ground: f32, ground_to_world: Mat4, size: ISize, reach: Option<(Mat4, f32)>) -> Shadows {
     use drawnui::lights::Light;
     use glam::Vec3;
     let (lo, hi) = bounds;
@@ -356,9 +358,22 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
         map,
         // Reads up to 3 texels apart stay smooth (each is itself a 2 x 2 comparison); farther, steps show.
         soft: 0.5 + 2.5 * soft.clamp(0.0, 1.0),
+        grid: shadow_grid(samples) as f32,
         ground,
         ground_quad: [Vec3::new(x - r, y - r, z), Vec3::new(x + r, y - r, z), Vec3::new(x + r, y + r, z), Vec3::new(x - r, y + r, z)],
         ground_to_world,
+    }
+}
+
+/// Compared taps per side of the shadow filter for `samples` (`shadow_samples`), `None` = the
+/// platform's: 2 x 2 on Android, as phone engines do (City on a Mali-G57: +27%), 4 x 4 elsewhere;
+/// the `taps16` / `taps4` debug flags pick one (measurement).
+pub(super) fn shadow_grid(samples: Option<u8>) -> u8 {
+    match samples {
+        Some(n) => (super::shadow_samples_of(n) as f32).sqrt() as u8,
+        None if debug_flag("taps4") => 2,
+        None if cfg!(target_os = "android") && !debug_flag("taps16") => 2,
+        None => 4,
     }
 }
 
@@ -2397,6 +2412,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         shadow_light: i32,
         shadow_bias: i32,
         shadow_soft: i32,
+        shadow_grid: i32,
         shadow0: i32,
         shadow1: i32,
         /// The material's maps (`scene::Maps`), on units `MAP_UNIT` and after.
@@ -2685,7 +2701,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
         // SAFETY: as `compile`; creating, compiling and linking change no binding.
         unsafe {
-            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(&shadow_taps(FS))));
+            let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(FS)));
             let program = glCreateProgram();
             glAttachShader(program, vs);
             glAttachShader(program, fs);
@@ -2698,7 +2714,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // SAFETY: as `compile`.
         unsafe {
             let (program, vs, fs) = STARTED.take().unwrap_or_else(|| {
-                let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(&shadow_taps(FS))));
+                let (vs, fs) = (compile(0x8B31, VS), compile(0x8B30, &without_mirror(FS)));
                 let program = glCreateProgram();
                 glAttachShader(program, vs);
                 glAttachShader(program, fs);
@@ -2777,6 +2793,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 shadow_light: loc("u_shadow_light"),
                 shadow_bias: loc("u_shadow_bias"),
                 shadow_soft: loc("u_shadow_soft"),
+                shadow_grid: loc("u_shadow_grid"),
                 shadow0: loc("u_shadow0"),
                 shadow1: loc("u_shadow1"),
                 maps: loc("u_maps"),
@@ -2825,19 +2842,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             0 => fs,
             n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
         };
-        (vs, shadow_taps(&fs), decls)
+        (vs, fs, decls)
     }
 
-    /// The shadow floor's fragment text (`GROUND_FS`), with the `taps4` flag's define.
+    /// The shadow floor's fragment text (`GROUND_FS`).
     pub(super) fn ground_fs() -> String {
-        shadow_taps(GROUND_FS)
-    }
-
-    /// `fs` reading 4 compared shadow taps (each a hardware 2 x 2 filter) over the 16-tap footprint on
-    /// Android, as phone engines do (City on a Mali-G57: +27%); the `taps16` flag reads all 16
-    /// (measurement), `taps4` reads 4 on any platform.
-    fn shadow_taps(fs: &str) -> String {
-        if (cfg!(target_os = "android") && !super::debug_flag("taps16")) || super::debug_flag("taps4") { fs.replacen("#version 300 es\n", "#version 300 es\n#define DUI_SHADOW_TAPS4\n", 1) } else { fs.to_string() }
+        GROUND_FS.to_string()
     }
 
     /// The program of these slots, built on the frame's context now.
@@ -3589,6 +3599,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glUniform1iv(u.shadow_light, n, light.as_ptr());
                 glUniform1fv(u.shadow_bias, n, bias.as_ptr());
                 glUniform1f(u.shadow_soft, s.soft);
+                glUniform1f(u.shadow_grid, s.grid);
             }
         }
     }
@@ -4936,7 +4947,7 @@ mod shadow_tests {
         let spot = Light::Spot { position: [0.0, 0.0, 5.0], direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0, range: 0.0, inner: 20.0, outer: 30.0 };
         let sun = Light::Directional { direction: [0.3, 0.2, -1.0], color: Color::WHITE, intensity: 1.0 };
         let lights = [Light::Sky { top: Color::WHITE, bottom: Color::BLACK }, Light::Point { position: [0.0; 3], color: Color::WHITE, intensity: 1.0, range: 0.0 }, spot, sun, sun, spot];
-        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, 0.35, Mat4::IDENTITY, ISize::new(300, 200), None);
+        let s = shadows(&lights, Vec3::Z, bounds(), 0.5, None, 0.35, Mat4::IDENTITY, ISize::new(300, 200), None);
         // Sky is not counted: point 0, spot 1, sun 2; the second sun and spot cast nothing.
         assert_eq!(s.casters.iter().map(|c| c.light).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(s.map, 512);
@@ -5050,7 +5061,7 @@ mod shadow_tests {
 
     #[test]
     fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
-        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, 0.0, Mat4::IDENTITY, ISize::new(1200, 900), None);
+        let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, None, 0.0, Mat4::IDENTITY, ISize::new(1200, 900), None);
         assert_eq!(s.casters.len(), 1);
         assert_eq!(s.casters[0].light, -1);
         assert_eq!(s.map, 2048);
@@ -5062,7 +5073,7 @@ mod shadow_tests {
     fn a_shadow_reach_puts_the_sun_map_around_what_the_camera_sees() {
         let world = (Vec3::new(-100.0, -100.0, 0.0), Vec3::new(100.0, 100.0, 10.0));
         let camera = Mat4::perspective_rh_gl(60f32.to_radians(), 1.5, 0.1, 1000.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::Z);
-        let sun = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, 0.0, Mat4::IDENTITY, ISize::new(800, 600), reach).casters[0].view_proj;
+        let sun = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, None, 0.0, Mat4::IDENTITY, ISize::new(800, 600), reach).casters[0].view_proj;
         let inside = |vp: Mat4, p: Vec3| {
             let c = vp.project_point3(p);
             c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && c.z.abs() <= 1.0
@@ -5073,7 +5084,7 @@ mod shadow_tests {
         assert!(!inside(near, Vec3::new(90.0, 90.0, 0.0)) && !inside(near, Vec3::new(-60.0, 0.0, 0.0)), "far parts and behind the camera are left out");
         assert!(inside(near, Vec3::new(20.0, 0.0, 10.0)), "the tallest caster toward the sun stays in the map's depth");
         assert_eq!(sun(Some((camera, 5000.0))), whole, "a reach past the model: the whole model, as without");
-        let map = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, 0.0, Mat4::IDENTITY, ISize::new(1600, 900), reach).map;
+        let map = |reach| shadows(&[], Vec3::new(0.3, 0.2, 1.0), world, 0.5, None, 0.0, Mat4::IDENTITY, ISize::new(1600, 900), reach).map;
         assert_eq!((map(None), map(Some((camera, 30.0)))), (2048, 1024), "a reach's smaller map");
     }
 }

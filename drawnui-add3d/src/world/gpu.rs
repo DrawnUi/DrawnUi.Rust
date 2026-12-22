@@ -1310,6 +1310,10 @@ pub(crate) fn batches_at(
                         1. / sh.resolution as f32,
                     )),
                 );
+                set(
+                    "shadowGrid",
+                    Uniform::Float((crate::shadow_samples_of(w.shadow_samples) as f32).sqrt()),
+                );
             }
             let (fog, a, b) = w.fog.unwrap_or((Vec3::ZERO, 0., 0.));
             set("fogRange", Uniform::Vec2([a, b]));
