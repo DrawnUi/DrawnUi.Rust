@@ -30,6 +30,7 @@ use probe_capture::Capture;
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
 #[path="finish.rs"] pub(crate) mod finish;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[path="smaa.rs"] mod smaa;
 
 static VS: &str = include_str!("standard.vert");
@@ -118,10 +119,11 @@ impl std::hash::Hash for ProgramId {
 }
 // Uniform state belongs to a linked program, unlike texture units and raster state.
 // The cache dies with its GL program, including on context loss.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 /// Uniform names are looked up for every draw: FNV-1a instead of SipHash keeps that lookup cheap.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[derive(Default)]
 struct Fnv(u64);
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl std::hash::Hasher for Fnv {
     fn finish(&self) -> u64 { self.0 }
     fn write(&mut self, bytes: &[u8]) {
@@ -130,7 +132,9 @@ impl std::hash::Hasher for Fnv {
         self.0 = h;
     }
 }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 type Uniforms = HashMap<String, (gl::UniformLocation, Option<Uniform>), std::hash::BuildHasherDefault<Fnv>>;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 type Program = (gl::Program, Uniforms);
 
 fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
