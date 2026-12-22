@@ -872,7 +872,7 @@ version = "0.1.1"
 
 [[package]]
 name = "drawnui"
-version = "1.8.15"
+version = "1.8.16"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-add3d"
-version = "1.0.1"
+version = "1.1.0-alpha.1"
 dependencies = [
  "ash",
  "basisu",
@@ -932,16 +932,9 @@ dependencies = [
 
 [[package]]
 name = "drawnui-audio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cpal",
- "symphonia",
-]
-
-[[package]]
-name = "drawnui-audio-decode"
-version = "0.1.0"
-dependencies = [
  "symphonia",
 ]
 
@@ -950,15 +943,6 @@ name = "drawnui-maps"
 version = "0.1.0"
 dependencies = [
  "drawnui",
-]
-
-[[package]]
-name = "drawnui-net-native"
-version = "0.1.0"
-dependencies = [
- "drawnui-add3d",
- "drawnui-add3d-glsl",
- "drawnui-audio-decode",
 ]
 
 [[package]]

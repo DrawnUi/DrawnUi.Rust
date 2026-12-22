@@ -1,8 +1,8 @@
 [package]
 name = "drawnui-net-native"
 version = "0.1.0"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "One static library per .NET app: the 3D add-on's World3D bridge, its GLSL translator and the DrawnUi.Audio decoders share one Rust std"
 publish = false
 
@@ -19,3 +19,19 @@ drawnui-audio-decode = { path = "../../DrawnUi.Audio/native" }
 # The GLSL translator serves Metal: Apple builds only (the browser draws with WebGL).
 [target.'cfg(target_vendor = "apple")'.dependencies]
 drawnui-add3d-glsl = { path = "../drawnui-add3d-glsl" }
+
+# A workspace of its own, so a clone of the repository builds without the private DrawnUi.Audio
+# sibling. Build from this folder (or with --manifest-path drawnui-net-native/Cargo.toml); the
+# profile and patches below mirror the repository root.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+
+[patch.crates-io]
+drawnui-skia-safe = { path = "../../rust-skia/skia-safe" }
+drawnui-skia-bindings = { path = "../../rust-skia/skia-bindings" }
+android-activity = { path = "../../android-activity/android-activity" }
+winit = { path = "../../winit" }

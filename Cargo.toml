@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["drawnui", "drawnui-add3d", "drawnui-add3d-glsl", "drawnui-net-native", "drawnui-audio", "drawnui-maps", "examples/audio", "examples/bench", "examples/coast/android", "examples/dungeon", "examples/dungeon/android", "examples/gallery3d", "examples/gallery3d/android", "examples/hello", "examples/hellorust", "examples/hellorust/android", "examples/images", "examples/maps", "examples/maps/android", "examples/model3d", "examples/popups", "examples/retrybench", "examples/retrybench/android", "examples/shaders3d", "examples/shaders3d/android", "examples/worldcheck/android"]
+# drawnui-net-native is a workspace of its own: it needs the private DrawnUi.Audio sibling.
+exclude = ["drawnui-net-native"]
+members = ["drawnui", "drawnui-add3d", "drawnui-add3d-glsl", "drawnui-audio", "drawnui-maps", "examples/audio", "examples/bench", "examples/coast/android", "examples/dungeon", "examples/dungeon/android", "examples/gallery3d", "examples/gallery3d/android", "examples/hello", "examples/hellorust", "examples/hellorust/android", "examples/images", "examples/maps", "examples/maps/android", "examples/model3d", "examples/popups", "examples/retrybench", "examples/retrybench/android", "examples/shaders3d", "examples/shaders3d/android", "examples/worldcheck/android"]
 
 [workspace.package]
 edition = "2024"
