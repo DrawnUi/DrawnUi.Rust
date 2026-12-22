@@ -311,6 +311,10 @@ struct Resources {
     mirror: Option<Target>,
     planar: Option<Target>,
     shadow: Option<Shadow>,
+    /// What `shadow` shows (`sun_shadow_key`); `None` = draw it.
+    shadow_key: Option<u64>,
+    /// Meshes whose vertices this frame's upload changed.
+    changed_meshes: Vec<usize>,
     previous: Option<(Mat4, Vec3, f32)>,
 }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -741,11 +745,13 @@ impl Resources {
             g.active_texture(gl::TEXTURE0);
             g.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1);
             g.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
+            self.changed_meshes.clear();
             for (i, m) in w.meshes.iter().enumerate() {
                 if i == self.meshes.len() {
                     self.meshes.push(Buffers::new(g, m)?);
                 }
                 if let Some((a, b)) = m.dirty.take() {
+                    self.changed_meshes.push(i);
                     g.bind_buffer(gl::ARRAY_BUFFER, Some(self.meshes[i].vbo));
                     let data = bytes(&m.vertices[a..b]);
                     g.buffer_sub_data_u8_slice(gl::ARRAY_BUFFER, (a * 112) as i32, data);
@@ -887,6 +893,24 @@ pub(crate) fn collect_scene(
     };
     sort_view(w, &mut reflected);
     (main, shadow, reflected)
+}
+
+/// What the sun's shadow map shows, as one number: the same number means the same map, so the
+/// renderer can keep last frame's map. `None` = draw it: a caster whose shape moves without its
+/// node moving (own vertex stage, billboard, vertices changed this frame).
+// ponytail: alpha-tested casters whose texture changes keep the old map until something else moves.
+pub(crate) fn sun_shadow_key(w: &World3D, light: Mat4, casters: &[Draw], changed: impl Fn(usize) -> bool) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    w.shadow.map(|s| s.resolution).hash(&mut h);
+    for v in light.to_cols_array() { v.to_bits().hash(&mut h) }
+    for d in casters {
+        let m = &w.materials[d.mat.0];
+        if m.vertex.is_some() || m.billboard || changed(d.mesh.0) { return None; }
+        (d.mesh.0, d.mat.0, d.opacity).hash(&mut h);
+        for v in d.instance { v.to_bits().hash(&mut h) }
+    }
+    Some(h.finish())
 }
 
 enum ExtraView<'a> {
@@ -1555,6 +1579,7 @@ impl Renderer {
                     return Err("invalid shadow map size".into());
                 }
                 r.shadow = Some(Shadow::new(g, shadow_size)?);
+                r.shadow_key = None;
                 if w.shadow.is_none() {
                     g.clear(gl::DEPTH_BUFFER_BIT);
                 }
@@ -1598,7 +1623,11 @@ impl Renderer {
                 }
             }
             g.bind_texture(gl::TEXTURE_2D, None);
-            if let (Some(t), Some(light_vp)) = (&r.shadow, light) {
+            // A still sun over still casters: last frame's map is this frame's.
+            let sun_key = light.and_then(|l| sun_shadow_key(w, l, &casters, |m| r.changed_meshes.contains(&m)));
+            let keep_sun = !w.warming_shaders() && sun_key.is_some() && sun_key == r.shadow_key;
+            r.shadow_key = sun_key;
+            if let (Some(t), Some(light_vp), false) = (&r.shadow, light, keep_sun) {
                 g.active_texture(gl::TEXTURE7);
                 g.bind_texture(gl::TEXTURE_2D, None);
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.fbo));
