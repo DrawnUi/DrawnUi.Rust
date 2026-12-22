@@ -198,9 +198,23 @@ struct FsOut {
     float4 velocity [[color(1), function_constant(dui_velocity)]];
 };
 
+/// The mean of N x N comparisons (each a hardware 2 x 2 filter) over the 4 x 4 footprint of points
+/// `step` apart, as the GL path. A template, so each N's loops unroll.
+template <int N>
+static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 step) {
+    const float k = N == 2 ? 2.0 : 1.0;
+    float sum = 0.0;
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            sum += map.sample_compare(ss, p.xy + (float2(float(x), float(y)) - 0.5 * float(N - 1)) * k * step, p.z);
+        }
+    }
+    return sum / float(N * N);
+}
+
 /// How lit field point `fp` with normal `fn` is in caster `s`'s depth map (0 = in its shadow):
-/// n x n points (`shadow.w`: 1 to 4) over the 4 x 4 footprint of points `shadow.z` texels apart,
-/// each a 2 x 2 comparison, as the GL path.
+/// `shadow.w` (1 to 4) x itself points over the 4 x 4 footprint of points `shadow.z` texels apart.
+/// The count is the frame's (one branch taken by every pixel), each one's loops unrolled.
 static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, int s, float3 fp, float3 fn) {
     float4 c = f.shadow_vp[s] * float4(fp + fn * f.shadow[s], 1.0);
     if (c.w <= 0.0) return 1.0;
@@ -209,15 +223,12 @@ static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, i
     // A texture's rows run down from the top of its clip space.
     p.y = 1.0 - p.y;
     float2 step = f.shadow.z / float2(map.get_width(), map.get_height());
-    float sum = 0.0;
-    int n = int(f.shadow.w + 0.5);
-    float k = n == 2 ? 2.0 : 1.0;
-    for (int y = 0; y < n; y++) {
-        for (int x = 0; x < n; x++) {
-            sum += map.sample_compare(ss, p.xy + (float2(float(x), float(y)) - 0.5 * float(n - 1)) * k * step, p.z);
-        }
+    switch (int(f.shadow.w + 0.5)) {
+        case 1: return dui_shadow_taps<1>(map, ss, p, step);
+        case 2: return dui_shadow_taps<2>(map, ss, p, step);
+        case 3: return dui_shadow_taps<3>(map, ss, p, step);
+        default: return dui_shadow_taps<4>(map, ss, p, step);
     }
-    return sum / float(n * n);
 }
 
 /// How much of light `light` (-1 = the look's own) reaches field point `fp` with normal `fn`.
@@ -2556,7 +2567,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             light: light.extend(0.0).to_array(),
             outline_color: style.outline_color,
             fog_color: [fog_color[0], fog_color[1], fog_color[2], 1.0],
-            shadow: [caster(0).map_or(0.0, |c| c.bias), caster(1).map_or(0.0, |c| c.bias), shadows.map_or(0.0, |s| s.soft), shadows.map_or(4.0, |s| s.grid)],
+            shadow: [caster(0).map_or(0.0, |c| c.bias), caster(1).map_or(0.0, |c| c.bias), shadows.map_or(0.0, |s| s.soft), shadows.map_or(4.0, |s| s.grid as f32)],
             shadow_light: [caster(0).map_or(-2, |c| c.light), caster(1).map_or(-2, |c| c.light), casting as i32, 0],
             viewport: [size.width as f32, size.height as f32],
             shader_size: style.shaders.size,

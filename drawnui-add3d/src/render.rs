@@ -243,8 +243,8 @@ pub(super) struct Shadows {
     pub(super) map: i32,
     /// Edge softness: the depth map read at 4 x 4 points this many texels apart.
     pub(super) soft: f32,
-    /// Compared taps per side of the filter (`shadow_grid`): 1 to 4.
-    pub(super) grid: f32,
+    /// Compared taps per side of the filter (`shadow_grid`): 1 to 4, built into the programs.
+    pub(super) grid: u8,
     /// The floor's darkness under a full shadow (0 = no floor), its corners in field space, and
     /// field space to the world the camera sees, for points of the floor.
     pub(super) ground: f32,
@@ -358,7 +358,7 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
         map,
         // Reads up to 3 texels apart stay smooth (each is itself a 2 x 2 comparison); farther, steps show.
         soft: 0.5 + 2.5 * soft.clamp(0.0, 1.0),
-        grid: shadow_grid(samples) as f32,
+        grid: shadow_grid(samples),
         ground,
         ground_quad: [Vec3::new(x - r, y - r, z), Vec3::new(x + r, y - r, z), Vec3::new(x + r, y + r, z), Vec3::new(x - r, y + r, z)],
         ground_to_world,
@@ -375,6 +375,21 @@ pub(super) fn shadow_grid(samples: Option<u8>) -> u8 {
         None if cfg!(target_os = "android") && !debug_flag("taps16") => 2,
         None => 4,
     }
+}
+
+/// The bits of `Slots`' shadow count holding the filter's taps per side minus one
+/// (`shadow_variant`): one program per value, so its loops unroll.
+pub(super) const SHADOW_GRID_BITS: u8 = 0x30;
+
+/// A program variant reading `maps` shadow maps with `grid` taps per side (`shadow_grid`); no maps,
+/// no grid.
+pub(super) fn shadow_variant(maps: u8, grid: u8) -> u8 {
+    if maps == 0 { 0 } else { maps | ((grid.clamp(1, 4) - 1) << 4) }
+}
+
+/// The defines of a shadow filter with `grid` taps per side (`shaders/shadow.glsl`).
+pub(super) fn shadow_grid_defines(grid: u8) -> String {
+    format!("#define DUI_SHADOW_GRID {grid}\n#define DUI_SHADOW_GRID_{grid}\n")
 }
 
 /// The sphere (field space, `field` from the camera's world) around what `view_proj` sees up to
@@ -2412,7 +2427,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         shadow_light: i32,
         shadow_bias: i32,
         shadow_soft: i32,
-        shadow_grid: i32,
         shadow0: i32,
         shadow1: i32,
         /// The material's maps (`scene::Maps`), on units `MAP_UNIT` and after.
@@ -2563,8 +2577,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         epoch: u32,
         program: u32,
         uniforms: Uniforms,
-        /// The shadow floor's program, made the first time a control asks for one.
-        ground: Option<Ground>,
+        /// The shadow floor's program per filter (`grid` - 1), made the first time a control asks for one.
+        ground: [Option<Ground>; 4],
         /// Blob shadows' program (`Blobs`), made the first time a frame has blobs.
         blob: Option<Ground>,
         /// A 1 x 1 compared depth texture on the shadow units when no map is there: a shadow sampler
@@ -2793,7 +2807,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 shadow_light: loc("u_shadow_light"),
                 shadow_bias: loc("u_shadow_bias"),
                 shadow_soft: loc("u_shadow_soft"),
-                shadow_grid: loc("u_shadow_grid"),
                 shadow0: loc("u_shadow0"),
                 shadow1: loc("u_shadow1"),
                 maps: loc("u_maps"),
@@ -2838,16 +2851,19 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let fs = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT) {
+        let fs = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::SHADOW_GRID_BITS) {
             0 => fs,
-            n => fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n"), 1),
+            n => {
+                let grid = ((slots.4 & super::SHADOW_GRID_BITS) >> 4) + 1;
+                fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n{}", super::shadow_grid_defines(grid)), 1)
+            }
         };
         (vs, fs, decls)
     }
 
-    /// The shadow floor's fragment text (`GROUND_FS`).
-    pub(super) fn ground_fs() -> String {
-        GROUND_FS.to_string()
+    /// The shadow floor's fragment text (`GROUND_FS`) with `grid` taps per side.
+    pub(super) fn ground_fs(grid: u8) -> String {
+        GROUND_FS.replacen("#version 300 es\n", &format!("#version 300 es\n{}", super::shadow_grid_defines(grid)), 1)
     }
 
     /// The program of these slots, built on the frame's context now.
@@ -3519,8 +3535,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         }
     }
 
-    fn ground_program() -> Ground {
-        floor_program(GROUND_VS, &ground_fs(), "u_ground")
+    fn ground_program(grid: u8) -> Ground {
+        floor_program(GROUND_VS, &ground_fs(grid), "u_ground")
     }
 
     /// A program drawing points of the ground (`a_pos`, 3 floats): the shadow floor's, the blobs'
@@ -3599,7 +3615,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 glUniform1iv(u.shadow_light, n, light.as_ptr());
                 glUniform1fv(u.shadow_bias, n, bias.as_ptr());
                 glUniform1f(u.shadow_soft, s.soft);
-                glUniform1f(u.shadow_grid, s.grid);
             }
         }
     }
@@ -3615,7 +3630,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: None, blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
+            Context { epoch, program, uniforms, ground: Default::default(), blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
         })
     }
 
@@ -4006,7 +4021,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         // Per material: its program's slots and cut, when not every surface takes the control's.
         let own = super::material_programs(items, style.shaders.slots);
         // The shadow maps surfaces read: their programs' variant (`shaders/shadow.glsl`).
-        let maps = style.shadows.as_ref().map_or(0, |s| s.casters.len().min(2) as u8);
+        let maps = style.shadows.as_ref().map_or(0, |s| super::shadow_variant(s.casters.len().min(2) as u8, s.grid));
         // A program reads `iMaterialImage` (its own unit, after the children's).
         let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
         let reads_material = reads_image(style.shaders.slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders)));
@@ -4049,8 +4064,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             if style.blobs.is_some() && context.blob.is_none() {
                 context.blob = Some(floor_program(BLOB_VS, BLOB_FS, "u_blob_z"));
             }
-            if style.shadows.as_ref().is_some_and(|s| s.ground > 0.0) && context.ground.is_none() {
-                context.ground = Some(ground_program());
+            if let Some(s) = style.shadows.as_ref().filter(|s| s.ground > 0.0) {
+                context.ground[s.grid as usize - 1].get_or_insert_with(|| ground_program(s.grid));
             }
             if let Some(e) = &style.environment {
                 context.envs.entry(e.data.id).or_insert_with(|| env_texture(&e.data));
@@ -4647,7 +4662,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 run(view_proj, 0, &mut Vec::new(), None);
                 // The floor showing the shadows, over what is drawn, under nothing that stands on it.
-                if let (Some(s), Some(g)) = (style.shadows.as_ref().filter(|s| s.ground > 0.0 && !s.casters.is_empty()), context.ground.as_ref()) {
+                if let (Some(s), Some(g)) = (style.shadows.as_ref().filter(|s| s.ground > 0.0 && !s.casters.is_empty()), style.shadows.as_ref().and_then(|s| context.ground[s.grid as usize - 1].as_ref())) {
                     glUseProgram(g.program);
                     glUniformMatrix4fv(g.uniforms.view_proj, 1, 0, view_proj.to_cols_array().as_ptr());
                     glUniformMatrix4fv(g.to_world, 1, 0, s.ground_to_world.to_cols_array().as_ptr());
@@ -5059,6 +5074,19 @@ mod shadow_tests {
         assert!(kept_draws > 200 && culled > 200, "drawn {kept_draws}, culled {culled}");
     }
 
+    /// Each filter is its own program (the grid a define, so the loops unroll): the slots' texts
+    /// and the floor's carry it.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn each_shadow_filter_is_built_into_its_programs() {
+        for g in 1..=4u8 {
+            let slots = crate::shaders::Slots::default().variant(false, shadow_variant(2, g));
+            let (_, fs, _) = super::gl::slot_texts(&slots);
+            assert!(fs.contains("#define DUI_SHADOWS 2\n") && fs.contains(&format!("#define DUI_SHADOW_GRID_{g}\n")), "grid {g}");
+            assert!(super::gl::ground_fs(g).contains(&format!("#define DUI_SHADOW_GRID_{g}\n")));
+        }
+    }
+
     #[test]
     fn without_app_lights_the_looks_own_light_casts_and_big_controls_get_bigger_maps() {
         let s = shadows(&[], Vec3::new(0.4, 0.8, 0.6), bounds(), 0.0, None, 0.0, Mat4::IDENTITY, ISize::new(1200, 900), None);
@@ -5129,6 +5157,12 @@ mod vk_tests {
         let frag = crate::world::gpu::fragment_variant(include_str!("world/standard.frag"), true);
         let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
         assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
+        // Every shadow filter of World3D translates too.
+        for g in 1..=4 {
+            let fs = crate::world::gpu::with_shadow_grid(include_str!("world/standard.frag"), g);
+            translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
+            translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));
+        }
     }
 
     fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {
@@ -5181,6 +5215,10 @@ mod vk_tests {
             slots(&[(Slot::Normal, normal), (Slot::Movement, movement)], true).variant(true, 0),
             slots(&[], false).variant(false, 1),
             slots(&[(Slot::Glow, glow)], true).variant(true, 2),
+            // Every shadow filter (`shadow_variant`).
+            slots(&[], false).variant(false, super::shadow_variant(1, 2)),
+            slots(&[], true).variant(false, super::shadow_variant(2, 3)),
+            slots(&[(Slot::Glow, glow)], true).variant(true, super::shadow_variant(1, 4)),
         ];
         for s in &sets {
             let (vs, fs, _) = super::gl::slot_texts(s);
@@ -5208,6 +5246,10 @@ mod vk_tests {
         }
         let t = translate(super::gl::ENV_BACKGROUND_VS, super::gl::ENV_BACKGROUND_FS).expect("the environment behind the scene");
         assert!(!t.textures.is_empty());
+        for g in 1..=4 {
+            translate(super::gl::GROUND_VS, &super::gl::ground_fs(g)).unwrap_or_else(|e| panic!("the shadow floor, grid {g}: {e}"));
+            translate_msl(super::gl::GROUND_VS, &super::gl::ground_fs(g)).unwrap_or_else(|e| panic!("the shadow floor on Metal, grid {g}: {e}"));
+        }
         let t = translate(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor");
         assert!(t.blocks[FS_BLOCK].get("u_ground").is_some() && t.blocks[VS_BLOCK].get("u_ground_to_world").is_some());
         translate_msl(super::gl::GROUND_VS, super::gl::GROUND_FS).expect("the shadow floor on Metal");

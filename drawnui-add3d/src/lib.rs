@@ -1533,7 +1533,7 @@ impl Control for SkiaModel3D {
         }
         // Laid out and not drawn yet: it renders ahead once it is near the screen.
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
-        let maps = if self.shadows.on { render::shadow_maps(&self.shaders.lights) } else { 0 };
+        let maps = if self.shadows.on { render::shadow_variant(render::shadow_maps(&self.shaders.lights), render::shadow_grid(self.shadows.samples)) } else { 0 };
         self.shaders.set_variants(self.scene.as_ref().is_some_and(|s| !s.skins.is_empty()), maps, false, self.mirror_floor.is_some());
         if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.materials.iter()) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.scene.as_ref().is_some_and(|s| s.lods.stepping())) {
             self.prefetch_queued = true;
@@ -3079,8 +3079,20 @@ mod shadow_samples_tests {
         assert_eq!(super::render::shadow_grid(None), if cfg!(target_os = "android") { 2 } else { 4 });
         // World3D's default stays the 2 x 2 filter.
         assert_eq!(super::shadow_samples_of(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples), 4);
-        // Every shader reads the grid from its uniform, none from a define.
-        assert!(include_str!("../shaders/shadow.glsl").contains("uniform float u_shadow_grid;"));
-        assert!(include_str!("world/standard.frag").contains("uniform float shadowGrid;"));
+        // The grid is built into the programs (a define, its loops unrolled), never a uniform.
+        assert!(!include_str!("../shaders/shadow.glsl").contains("u_shadow_grid"));
+        assert!(!include_str!("world/standard.frag").contains("shadowGrid"));
+        // Model and Scene: each grid its own program variant; no shadow maps, no grid.
+        assert_eq!(super::render::shadow_variant(0, 3), 0);
+        let variants = [1, 2, 3, 4].map(|g| super::render::shadow_variant(1, g));
+        assert_eq!(variants, [0x01, 0x11, 0x21, 0x31]);
+        // World3D: the default 2 x 2 is the standard text itself; the others their own texts.
+        let fs: &'static str = include_str!("world/standard.frag");
+        assert!(std::ptr::eq(super::world::gpu::with_shadow_grid(fs, 2), fs));
+        for g in [1u8, 3, 4] {
+            let t = super::world::gpu::with_shadow_grid(fs, g);
+            assert!(t.contains(&format!("#define WORLD_SHADOW_GRID_{g}\n")), "grid {g}");
+            assert!(std::ptr::eq(t, super::world::gpu::with_shadow_grid(fs, g)), "made once");
+        }
     }
 }
