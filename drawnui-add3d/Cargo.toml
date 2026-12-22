@@ -1,6 +1,6 @@
 [package]
 name = "drawnui-add3d"
-version = "1.0.1"
+version = "1.1.0-alpha.1"
 edition.workspace = true
 license.workspace = true
 description = "An add-on for DrawnUI for Rust: 3D models in a DrawnUI screen. glTF scenes with skeleton animations, many objects on one game field, shapes made in code, shaded, cartoon or flat looks."
@@ -17,7 +17,7 @@ include = ["build.rs", "shaders/**/*", "src/**/*", "README.md", "CHANGELOG.md"]
 basisu = { version = "=0.1.1", optional = true }
 # The add-on API (Cx::start_frame_loop, Cx::with_control, downcast_state) and the engine.
 # On release: the drawnui version that has it.
-drawnui = { path = "../drawnui", version = "1.0.1" }
+drawnui = { path = "../drawnui", version = "1.8.16" }
 # The glTF reader without its image decoders (Skia decodes), and the vector math for poses and cameras.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength", "KHR_materials_unlit", "extensions"] }
 glam = "0.30"

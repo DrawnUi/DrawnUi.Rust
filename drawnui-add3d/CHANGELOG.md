@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0-alpha.1 (not yet released)
+
+World3D alpha, with `drawnui` 1.8.16: large lit 3D worlds inside a DrawnUI screen.
+
+### Added
+
+- World3D: shadows, reflections, wet surfaces, fog, glows, particles and rain.
+- Distant detail levels, `Scatter2D` terrain scatter and cutout foliage (`Texture::decode_with_alpha`,
+  `with_alpha_coverage`) that keeps its leaves at any distance.
+- Material hooks (`MATERIAL_DECAL`, `MATERIAL_SURFACE`) with UV decals.
+- Ribbons, selection outlines, groups and local zones.
+- Windows and Linux on OpenGL, the browser on WebGL2, Android on Vulkan, Apple on Metal.
+
 ## 1.0.1 (crates.io, 2026-11-16)
 
 The first stable release, with `drawnui` 1.0.1: real 3D models in a DrawnUI screen on every platform, the same as

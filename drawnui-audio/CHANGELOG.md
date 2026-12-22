@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 (not yet released)
 
 - Optional `spatial` feature adds `Audio::spatial_generator`, `SpatialGenerator` and `Spatializer` for moving mono sources.
 - Optional `web-long-buffer` feature increases browser scheduling headroom for render-heavy games.

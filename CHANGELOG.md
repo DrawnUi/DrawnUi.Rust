@@ -4,6 +4,20 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.16 (not yet released)
+
+### Added
+
+- `Cx::shader_time`: one shader clock for the whole app, so 2D effects and add-ons run in step.
+- `filter_touches`: an app can claim single touches for on-screen game controls while gestures keep working.
+- Web: local time comes from the page's time zone; `DrawnUi.start({ maxCanvasPixels })` and
+  `setMaxCanvasPixels(n)` give the canvas a pixel budget for heavy scenes, layout unchanged.
+- A one-time log names a control whose GPU cache passes 8192 px, with the cache type to use instead.
+
+### Changed
+
+- SVG radial gradients on ellipses draw as designed.
+
 ## 1.8.15 (crates.io, 2026-12-21)
 
 ### Changed
