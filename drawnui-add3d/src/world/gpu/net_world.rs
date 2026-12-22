@@ -38,6 +38,7 @@ struct Host {
     glows: Vec<NodeId>,
     particles: Vec<NodeId>,
     rain: Vec<NodeId>,
+    ribbons: Vec<(usize, Ribbon)>,
 }
 thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -81,6 +82,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     glows: vec![],
                     particles: vec![],
                     rain: vec![],
+                    ribbons: vec![],
                 },
             );
         });
@@ -203,6 +205,7 @@ fn create(_angle:bool) -> u64 {
                     glows: Vec::new(),
                     particles: Vec::new(),
                     rain: Vec::new(),
+                    ribbons: Vec::new(),
                 },
             )
         });
@@ -689,6 +692,7 @@ pub unsafe extern "C" fn dui_world_map_v1(
             "aoMap",
             "emissiveMap",
             "wearMap",
+            "decalMap",
         ]
         .get(slot as usize) else {
             return 0;
@@ -1314,6 +1318,209 @@ pub unsafe extern "C" fn dui_world_rain_state_v1(
             return 0;
         }
         h.w.set_rain_state(n, Vec3::from_slice(&a), a[3], a[4], a[5], a[6]);
+        1
+    })
+}
+
+// Hook sources are few and live as long as the process: programs are keyed by &'static str.
+// ponytail: one leak per distinct source; an app generating sources per frame would grow memory.
+fn intern(src: String) -> &'static str {
+    static SEEN: std::sync::Mutex<Option<HashMap<String, &'static str>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if let Some(&s) = seen.get(&src) {
+        return s;
+    }
+    let s: &'static str = Box::leak(src.clone().into_boxed_str());
+    seen.insert(src, s);
+    s
+}
+
+// SAFETY: utf8 points to length bytes pinned for this call. Length 0 restores the built-in stage.
+// The GLSL is placed before the standard fragment stage: define MATERIAL_DECAL with
+// vec4 materialDecal(vec2 uv, vec4 filtered) and/or MATERIAL_SURFACE with
+// void materialSurface(vec3 pos, vec2 uv, vec4 attr, vec4 instance, inout vec3 albedo, inout vec3 n, inout vec3 coat).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_hooks_v1(id: u64, index: u32, utf8: *const u8, length: u32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        let fragment = if length == 0 {
+            None
+        } else {
+            if utf8.is_null() || length > 1 << 20 {
+                return 0;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(utf8, length as usize) };
+            let Ok(hooks) = std::str::from_utf8(bytes) else {
+                return 0;
+            };
+            Some(intern(FS.replacen("#version 330 core\n", &format!("#version 330 core\n{hooks}\n"), 1)))
+        };
+        h.w.material_mut(mat).fragment = fragment;
+        1
+    })
+}
+
+// SAFETY: name points to name_length UTF-8 bytes, values to count floats (1..=4), pinned for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_uniform_v1(
+    id: u64,
+    index: u32,
+    name: *const u8,
+    name_length: u32,
+    values: *const f32,
+    count: u32,
+) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        if name.is_null() || values.is_null() || !(1..=256).contains(&name_length) || !(1..=4).contains(&count) {
+            return 0;
+        }
+        let (name, v) = unsafe {
+            (
+                std::slice::from_raw_parts(name, name_length as usize),
+                std::slice::from_raw_parts(values, count as usize),
+            )
+        };
+        let Ok(name) = std::str::from_utf8(name) else {
+            return 0;
+        };
+        if !v.iter().all(|x| x.is_finite()) {
+            return 0;
+        }
+        let u = match v {
+            [x] => Uniform::Float(*x),
+            [x, y] => Uniform::Vec2([*x, *y]),
+            [x, y, z] => Uniform::Vec3(Vec3::new(*x, *y, *z)),
+            [x, y, z, w] => Uniform::Vec4(Vec4::new(*x, *y, *z, *w)),
+            _ => return 0,
+        };
+        h.w.material_mut(mat).uniforms.insert(name.into(), u);
+        1
+    })
+}
+
+/// Transform-only node. Takes one transform slot and parents others through dui_world_parent_v1.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_group_v1(id: u64) -> u32 {
+    access(id, |h| {
+        h.nodes.push(h.w.group(None, Mat4::IDENTITY));
+        1
+    })
+}
+
+// SAFETY: params points to the 8 material floats of dui_world_mesh_v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_ribbon_v1(id: u64, capacity: u32, params: *const [f32; 8]) -> u32 {
+    access(id, |h| {
+        if !(2..=1_000_000).contains(&capacity) || params.is_null() {
+            return 0;
+        }
+        let p = unsafe { *params };
+        if !p.iter().all(|x| x.is_finite()) {
+            return 0;
+        }
+        let mut m = Material3D::default();
+        m.shading = Shading::MetallicRoughness;
+        m.color = Vec4::new(p[0], p[1], p[2], 1.);
+        m.metallic = p[3].clamp(0., 1.);
+        m.roughness = p[4].clamp(0., 1.);
+        m.set_clearcoat(Some((p[5], p[6])));
+        m.screen_reflection = p[7].clamp(0., 1.);
+        m.double_sided = true;
+        let mat = h.w.material(m);
+        let ribbon = h.w.ribbon(capacity as usize);
+        h.ribbons.push((h.nodes.len(), ribbon));
+        let mesh = h.ribbons.last().unwrap().1.mesh();
+        h.nodes.push(h.w.add(None, mesh, mat, Mat4::IDENTITY));
+        1
+    })
+}
+
+// SAFETY: points holds count mesh-local positions, args = normal xyz, tail width, head width.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_ribbon_update_v1(
+    id: u64,
+    index: u32,
+    points: *const [f32; 3],
+    count: u32,
+    args: *const [f32; 5],
+) -> u32 {
+    access(id, |h| {
+        if args.is_null() || (count > 0 && points.is_null()) {
+            return 0;
+        }
+        let a = unsafe { *args };
+        let normal = Vec3::new(a[0], a[1], a[2]);
+        if !a.iter().all(|x| x.is_finite()) || a[3] < 0. || a[4] < 0. || normal.try_normalize().is_none() {
+            return 0;
+        }
+        let pts: Vec<Vec3> = if count == 0 {
+            vec![]
+        } else {
+            unsafe { std::slice::from_raw_parts(points, count as usize) }
+                .iter()
+                .map(|&p| Vec3::from(p))
+                .collect()
+        };
+        if !pts.iter().all(|p| p.is_finite()) {
+            return 0;
+        }
+        let Some((_, ribbon)) = h.ribbons.iter_mut().find(|(i, _)| *i == index as usize) else {
+            return 0;
+        };
+        ribbon.update(&mut h.w, &pts, normal, [a[3], a[4]]);
+        1
+    })
+}
+
+// SAFETY: zone = center xyz, half size xyz, fade, ground rgb, sky rgb. strips = two groups of
+// center xyz, half U xyz, half V xyz, radiance rgb; bit i of mask enables strip i.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_local_environment_v1(
+    id: u64,
+    zone: *const [f32; 13],
+    strips: *const [f32; 24],
+    mask: u32,
+) -> u32 {
+    access(id, |h| {
+        if zone.is_null() {
+            h.w.set_local_environment(None);
+            return 1;
+        }
+        let z = unsafe { *zone };
+        let v = |i: usize| Vec3::new(z[i], z[i + 1], z[i + 2]);
+        let Ok(mut env) = LocalEnvironment::new(v(0), v(3), z[6], v(7), v(10)) else {
+            return 0;
+        };
+        if mask & 3 != 0 {
+            if strips.is_null() {
+                return 0;
+            }
+            let s = unsafe { *strips };
+            for i in 0..2 {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let o = i * 12;
+                let v = |j: usize| Vec3::new(s[o + j], s[o + j + 1], s[o + j + 2]);
+                let Ok(strip) = ReflectedStrip::new(v(0), v(3), v(6), v(9)) else {
+                    return 0;
+                };
+                let _ = env.set_strip(i, Some(strip));
+            }
+        }
+        h.w.set_local_environment(Some(env));
         1
     })
 }

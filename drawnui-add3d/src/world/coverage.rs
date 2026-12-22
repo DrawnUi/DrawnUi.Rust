@@ -121,6 +121,9 @@ fn preserve(pixels: &mut [u8], limit: u8, target: usize) {
         hist[a as usize] += 1;
     }
     if hist[limit as usize..].iter().sum::<usize>() == target {
+        for a in pixels.iter_mut().skip(3).step_by(4).filter(|a| **a >= limit) {
+            *a = 255;
+        }
         return;
     }
     let mut above = 0;
@@ -151,8 +154,10 @@ fn preserve(pixels: &mut [u8], limit: u8, target: usize) {
         } else {
             value > pivot
         };
-        if pass && *a < limit {
-            *a = limit;
+        // Passing texels become opaque: a value just at the limit would fall under it
+        // once bilinear and trilinear filtering blend it with its transparent neighbours.
+        if pass {
+            *a = 255;
         }
         if !pass && *a >= limit {
             *a = limit - 1;
