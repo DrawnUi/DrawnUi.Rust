@@ -17,6 +17,8 @@ written for the version before it. Commits in parentheses.
 ### Changed
 
 - SVG radial gradients on ellipses draw as designed.
+- Meshes (SkMesh) draw on CPU surfaces too: ImageDoubleBuffered bakes, CPU canvases and the headless host.
+- Skia 0.153.8 (drawnui-skia-safe / drawnui-skia-bindings).
 
 ## 1.8.15 (crates.io, 2026-12-21)
 
