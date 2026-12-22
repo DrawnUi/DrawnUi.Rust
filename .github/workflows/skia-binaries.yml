@@ -92,7 +92,7 @@ jobs:
           git -C ../rust-skia rev-parse --short=20 HEAD
           cargo test -p drawnui --release --no-fail-fast
           # Build-script output: build/<package>-<hash>/output, or build/<package>/<hash>/run/stdout (newer cargo).
-          find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name stderr -o -path "*/run/stderr" \) -exec cat {} + | head -20
+          find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name stderr -o -path "*/run/stderr" \) -exec cat {} + | grep -avE "^(ignoring|Found|Selected|Candidate| /)" | grep -aiE "fatal|git|error|dubious" | head -20
           out=$(find "$CARGO_TARGET_DIR"/release/build -path "*drawnui-skia-bindings*" \( -name output -o -path "*/run/stdout" \) -exec cat {} +)
           echo "$out" | grep -E "DOWNLOAD|FULL BUILD|binaries" || true
           echo "$out" | grep -q "DOWNLOAD AND INSTALL SUCCEEDED"
