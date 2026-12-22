@@ -11,6 +11,9 @@ World3D alpha, with `drawnui` 1.8.16: large lit 3D worlds inside a DrawnUI scree
   `with_alpha_coverage`) that keeps its leaves at any distance.
 - Material hooks (`MATERIAL_DECAL`, `MATERIAL_SURFACE`) with UV decals.
 - SMAA edge smoothing for World3D on OpenGL and WebGL2 (`world.smaa`), with or without MSAA.
+- Depth of field, fog and screen reflections on Android Vulkan cost one scene draw.
+- Shadows kept between frames while the scene is still.
+- Softer shadow filtering at less than half the texture reads.
 - Ribbons, selection outlines, groups and local zones.
 - Windows and Linux on OpenGL, the browser on WebGL2, Android on Vulkan, Apple on Metal.
 
