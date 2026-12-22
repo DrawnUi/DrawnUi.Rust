@@ -2,35 +2,35 @@
 //! GL calls run on DrawnUI paint thread while host context is current.
 //! All handles are local to that context. Skia borrows resolved color until frame submission.
 use super::*;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(world_metal)]
 pub(super) use crate::render::metal::world::Renderer;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(world_metal, mac_gl))]
 use drawnui::{Gpu, skia::{self, ISize}};
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(target_vendor = "apple"))]
 use drawnui::{
     GlTarget, Gpu,
     skia::{self, ColorType, ISize, gpu::SurfaceOrigin},
 };
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
 use std::collections::HashMap;
 
-#[cfg(all(feature="net-world",any(windows,target_vendor="apple",target_os="emscripten",target_os="android")))]
+#[cfg(all(feature="net-world",any(windows,world_metal,mac_gl,target_os="emscripten",target_os="android")))]
 mod net_world;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 mod probe_capture;
 pub(crate) mod probe_selection;
 pub(crate) mod object_motion;
 pub(crate) mod volume_pass;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 mod warmup;
 use probe_selection::Selection;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 use probe_capture::Capture;
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
 #[path="finish.rs"] pub(crate) mod finish;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 #[path="smaa.rs"] mod smaa;
 
 static VS: &str = include_str!("standard.vert");
@@ -120,10 +120,10 @@ impl std::hash::Hash for ProgramId {
 // Uniform state belongs to a linked program, unlike texture units and raster state.
 // The cache dies with its GL program, including on context loss.
 /// Uniform names are looked up for every draw: FNV-1a instead of SipHash keeps that lookup cheap.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 #[derive(Default)]
 struct Fnv(u64);
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl std::hash::Hasher for Fnv {
     fn finish(&self) -> u64 { self.0 }
     fn write(&mut self, bytes: &[u8]) {
@@ -132,9 +132,9 @@ impl std::hash::Hasher for Fnv {
         self.0 = h;
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 type Uniforms = HashMap<String, (gl::UniformLocation, Option<Uniform>), std::hash::BuildHasherDefault<Fnv>>;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 type Program = (gl::Program, Uniforms);
 
 fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
@@ -150,7 +150,7 @@ fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
     }
 }
 type Instance = [f32; 24];
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 struct Buffers {
     unused_vao: Option<gl::VertexArray>,
     vbo: gl::Buffer,
@@ -158,7 +158,7 @@ struct Buffers {
     streams: HashMap<(MaterialId, bool), Stream>,
 }
 // Separate retained streams for each mesh/material/pass. Only changed spans travel to GL.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 struct Stream {
     vao: gl::VertexArray,
     buffer: gl::Buffer,
@@ -174,7 +174,7 @@ fn changed(old: &[Instance], new: &[Instance]) -> Range<usize> {
     }
     first..end
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Buffers {
     unsafe fn draw_instances(&mut self, g: &Context, w: &World3D, mesh: MeshId,
         mat: MaterialId, depth: bool, data: &[Instance], s: &mut Stats) -> Result<(), String> {
@@ -228,7 +228,7 @@ impl Buffers {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Stream {
     // Caller binds this stream's VAO. Re-specifying live storage can stall
     // ANGLE for hundreds of ms. Grow into a fresh object and retire old
@@ -270,13 +270,13 @@ impl Stream {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 struct Post {
     fbo: gl::Framebuffer,
     texture: gl::Texture,
     vao: gl::VertexArray,
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 struct Target {
     scene_copy: Option<ssr::SceneCopy>,
     smaa: Option<smaa::Buffers>,
@@ -288,13 +288,13 @@ struct Target {
     ms: Option<(gl::Framebuffer, gl::Renderbuffer)>,
     size: (i32, i32, i32),
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 struct Shadow {
     fbo: gl::Framebuffer,
     depth: gl::Texture,
     size: i32,
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 #[derive(Default)]
 struct Resources {
     warm: Option<warmup::Queue>,
@@ -317,7 +317,7 @@ struct Resources {
     changed_meshes: Vec<usize>,
     previous: Option<(Mat4, Vec3, f32)>,
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 pub(super) struct Renderer {
     ctx: Context,
     #[cfg(all(windows,feature="net-world"))]
@@ -357,11 +357,37 @@ fn current() -> usize {
 fn current() -> usize {
     unsafe { wglGetCurrentContext() as usize }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(mac_gl)]
+#[link(name = "OpenGL", kind = "framework")]
+unsafe extern "C" {
+    fn CGLGetCurrentContext() -> *mut std::ffi::c_void;
+}
+#[cfg(mac_gl)]
+fn current() -> usize {
+    unsafe { CGLGetCurrentContext() as usize }
+}
+/// A GL function of the current context on macOS, from the OpenGL framework.
+#[cfg(mac_gl)]
+pub(super) fn mac_gl_proc(name: &str) -> *const std::ffi::c_void {
+    use std::sync::OnceLock;
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut std::ffi::c_void;
+        fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+    static LIB: OnceLock<usize> = OnceLock::new();
+    // RTLD_LAZY | RTLD_GLOBAL on macOS.
+    let lib = *LIB.get_or_init(|| unsafe { dlopen(c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(), 0x1 | 0x8) as usize });
+    if lib == 0 {
+        return std::ptr::null();
+    }
+    let Ok(n) = std::ffi::CString::new(name) else { return std::ptr::null() };
+    unsafe { dlsym(lib as *mut _, n.as_ptr()) as *const _ }
+}
+#[cfg(not(world_metal))]
 thread_local! {
     static RETIRED:RefCell<Vec<(usize,u32,Resources)>>=const{RefCell::new(Vec::new())};
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Renderer {
     fn is_current(&self) -> bool {
         #[cfg(all(windows,feature="net-world"))]
@@ -371,7 +397,7 @@ impl Renderer {
         self.handle != 0 && self.handle == current()
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Drop for Renderer {
     fn drop(&mut self) {
         // Controls can be removed outside paint. Never issue GL calls on an unrelated context.
@@ -383,7 +409,7 @@ impl Drop for Renderer {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Resources {
     unsafe fn free(self, g: &Context) {
         unsafe {
@@ -425,7 +451,7 @@ impl Resources {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
     unsafe {
         let Some((loc, last)) = p.1.get_mut(k) else { return };
@@ -444,11 +470,11 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
     unsafe { program_variant(g, key, false) }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
     unsafe {
         let p = submit_program(g,key,receive)?;
@@ -463,7 +489,7 @@ pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<
     } else { fragment }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,String>{
     unsafe {
         let p = g.create_program()?;
@@ -485,7 +511,7 @@ unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,St
         Ok(p)
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn finish_program(g:&Context,p:gl::Program)->Result<Program,String>{
     unsafe {
         if !g.get_program_link_status(p) {
@@ -505,12 +531,12 @@ unsafe fn finish_program(g:&Context,p:gl::Program)->Result<Program,String>{
     }
 }
 // Only used for packed arrays of numbers and repr(C) Vertex (28 f32, no padding).
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn bytes<T>(s: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
 }
 const _: () = assert!(size_of::<Vertex>() == 112);
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Buffers {
     unsafe fn new(g: &Context, m: &Geometry) -> Result<Self, String> {
         unsafe {
@@ -533,13 +559,13 @@ impl Buffers {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn texture(g: &Context, w:i32, h:i32, internal:u32, repeat:bool, data:Option<&[u8]>) -> Result<gl::Texture,String> {
     unsafe { texture_with_mips(g, w, h, internal, repeat, data, None) }
 }
 
 /// Caller binds texture and resets UNPACK_ROW_LENGTH before supplying tightly packed levels.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn upload_coverage(g: &Context, t: &Texture) -> usize {
     let mut bytes = 0;
     t.coverage_levels(|level, w, h, rgba| {
@@ -551,7 +577,7 @@ unsafe fn upload_coverage(g: &Context, t: &Texture) -> usize {
     bytes
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn texture_with_mips(
     g: &Context,
     w: i32,
@@ -614,7 +640,7 @@ unsafe fn texture_with_mips(
         Ok(t)
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn complete(g: &Context) -> Result<(), String> {
     unsafe {
         let code = g.check_framebuffer_status(gl::FRAMEBUFFER);
@@ -624,7 +650,7 @@ unsafe fn complete(g: &Context) -> Result<(), String> {
         Ok(())
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Target {
     unsafe fn new(g: &Context, size: (i32, i32, i32)) -> Result<Self, String> {
         unsafe {
@@ -705,7 +731,7 @@ impl Target {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Shadow {
     unsafe fn new(g: &Context, size: i32) -> Result<Self, String> {
         unsafe {
@@ -738,7 +764,7 @@ impl Shadow {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Resources {
     unsafe fn upload(&mut self, g: &Context, w: &World3D, s: &mut Stats) -> Result<(), String> {
         unsafe {
@@ -1072,7 +1098,7 @@ pub(crate) fn batches(
 }
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
-#[cfg(any(target_os = "android", target_vendor = "apple", test))]
+#[cfg(any(target_os = "android", world_metal, test))]
 pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
     let mut seen = vec![false; w.materials.len()];
     let mut ids = Vec::new();
@@ -1288,7 +1314,7 @@ pub(crate) fn batches_at(
 }
 // Camera motion restores opaque alpha after main pass packs depth into it.
 // Finish can do that job when projection is unchanged. Object blur runs earlier.
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(any(not(world_metal), test))]
 fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bool {
     if w.camera.ortho_height.is_some() { return false; }
     if w.heat_haze.iter().any(Option::is_some) { return true; }
@@ -1348,7 +1374,7 @@ pub(crate) fn motion(
 }
 pub(crate) static MOTION: Key = (include_str!("motion.vert"), include_str!("motion.frag"));
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Resources {
     unsafe fn pass(
         &mut self,
@@ -1473,7 +1499,7 @@ impl Resources {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 unsafe fn reset_after_frame(g: &Context) {
     unsafe {
         g.bind_vertex_array(None);
@@ -1492,7 +1518,7 @@ unsafe fn reset_after_frame(g: &Context) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 fn supports_two(g: &Context) -> bool {
     // GL may round 2 up to 4. Probe both target formats once per context.
     unsafe {
@@ -1508,7 +1534,7 @@ fn supports_two(g: &Context) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(world_metal))]
 impl Renderer {
     unsafe fn frame(
         &mut self,
@@ -1527,7 +1553,7 @@ impl Renderer {
             }
             g.disable(gl::SCISSOR_TEST);
             g.disable(gl::STENCIL_TEST);
-            #[cfg(windows)]
+            #[cfg(any(windows, mac_gl))]
             if !g.version().is_embedded {
                 g.disable(gl::FRAMEBUFFER_SRGB);
                 g.enable(gl::MULTISAMPLE);
@@ -1765,7 +1791,7 @@ impl Renderer {
                     .copied()
                     .collect();
                 let info =
-                    skia::ImageInfo::new(size, ColorType::RGBA8888, skia::AlphaType::Opaque, None);
+                    skia::ImageInfo::new(size, skia::ColorType::RGBA8888, skia::AlphaType::Opaque, None);
                 let image =
                     skia::images::raster_from_data(&info, skia::Data::new_copy(&top), stride)
                         .ok_or("capture failed")?;
@@ -1799,18 +1825,25 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(world_metal)]
         {
             let result = crate::render::metal::world::draw(self, gpu, size, width / height, &mut stats);
             stats.cpu_ms = start.elapsed().as_secs_f32() * 1000.;
             self.stats.set(stats);
             result
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        self.render_gl(gpu, size, width / height, stats, start)
+        #[cfg(not(target_vendor = "apple"))]
+        return self.render_gl(gpu, size, width / height, stats, start);
+        // macOS with OpenGL serves the .NET OpenTK head only (net_world); a Rust app on macOS
+        // draws with Metal, so this build has no Skia-GPU path of its own.
+        #[cfg(mac_gl)]
+        {
+            let _ = (gpu, size, stats, start);
+            None
+        }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_vendor = "apple"))]
     fn render_gl(&self, gpu: &mut Gpu, size: ISize, aspect: f32, mut stats: Stats, start: std::time::Instant) -> Option<skia::Image> {
         let mut slot = self.renderer.borrow_mut();
         let epoch = gpu.epoch();

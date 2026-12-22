@@ -45,6 +45,17 @@ fn compose(dir: &Path, name: &str) -> String {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(drawnui_maui_bridge)");
+    // World3D GPU backend. Apple targets draw with Metal, except the macOS library built for the
+    // .NET OpenTK head (feature net-world-gl), which draws on that window's OpenGL context.
+    println!("cargo:rustc-check-cfg=cfg(world_metal)");
+    println!("cargo:rustc-check-cfg=cfg(mac_gl)");
+    let apple = std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
+    let mac_gl = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") && std::env::var_os("CARGO_FEATURE_NET_WORLD_GL").is_some();
+    if mac_gl {
+        println!("cargo:rustc-cfg=mac_gl");
+    } else if apple {
+        println!("cargo:rustc-cfg=world_metal");
+    }
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir")).join("shaders");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("out dir"));
     // Naming any path turns off cargo's default "rerun when a source changes", so the script's

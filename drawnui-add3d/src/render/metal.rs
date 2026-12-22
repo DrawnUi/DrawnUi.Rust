@@ -3265,6 +3265,7 @@ impl Context {
     }
 }
 
+#[cfg(world_metal)]
 pub(crate) mod world;
 
 fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> Option<T>) -> Option<T> {

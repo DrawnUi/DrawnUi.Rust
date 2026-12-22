@@ -43,7 +43,7 @@ naga = { version = "=27.0.3", default-features = false, features = ["glsl-in", "
 ash = "0.38"
 naga = { version = "=27.0.3", default-features = false, features = ["glsl-in", "spv-out"] }
 
-[target.'cfg(any(windows, target_os = "android", target_os = "emscripten"))'.dependencies]
+[target.'cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos"))'.dependencies]
 glow = "0.17"
 
 [target.'cfg(all(unix, not(target_os = "emscripten")))'.dev-dependencies]
@@ -66,6 +66,8 @@ drawnui-audio = { path = "../drawnui-audio", default-features = false, features 
 [features]
 ktx2 = ["dep:basisu"]
 net-world = []
+# macOS library for the .NET OpenTK head: World3D on the window's OpenGL 4.1 core context.
+net-world-gl = ["net-world"]
 metal-bench = ["net-world", "objc2-metal/objc2-core-foundation"]
 coast-sksl = []
 coast-tuned = ["coast-sksl"]

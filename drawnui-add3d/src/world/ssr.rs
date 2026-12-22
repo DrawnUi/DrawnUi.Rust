@@ -53,13 +53,13 @@ pub(crate) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
     Some(opts)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 pub(super) struct SceneCopy {
     pub(super) fb: gl::Framebuffer,
     pub(super) color: gl::Texture,
     pub(super) depth: gl::Texture,
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 impl SceneCopy {
     pub(super) unsafe fn new(g: &Context, x: i32, y: i32) -> Result<Self, String> {
         unsafe {
@@ -97,13 +97,13 @@ impl SceneCopy {
     }
 }
 // Only copied alpha is scratch. Original alpha carries motion depth.
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 pub(super) static MASK: Key = (
     VS,
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
 );
 
-#[cfg(any(test, not(target_vendor = "apple")))]
+#[cfg(any(test, not(world_metal)))]
 fn keep_planar_target(w: &World3D) -> bool {
     w.feature_enabled(WorldFeatures3D::SSR | WorldFeatures3D::PLANAR) && w.screen_reflections.is_some() && w.planar_reflection.is_some()
 }
@@ -121,7 +121,7 @@ pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Opti
             })
 }
 
-#[cfg(any(test,target_os="android",target_vendor="apple"))]
+#[cfg(any(test,target_os="android",world_metal))]
 pub(crate) static DEPTH_MASK: Key = (VS, "#version 330 core
 uniform sampler2D opaqueDepth;
 out vec4 frag;
@@ -172,14 +172,14 @@ pub(crate) fn subjects(
     (objects, mask)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 pub(super) struct PlanarPass {
     objects: Vec<Draw>,
     mask: Vec<Draw>,
     reflected: Mat4,
     height: f32,
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 impl Resources {
     pub(super) unsafe fn prepare_planar(
         &mut self,

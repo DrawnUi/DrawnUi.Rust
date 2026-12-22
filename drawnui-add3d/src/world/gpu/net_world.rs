@@ -2,10 +2,12 @@
 //! Managed data is copied. Metal retains its device and queue. The host borrows the
 //! resolved RGBA8 texture until the next render or disposal.
 use super::*;
-#[cfg(target_vendor="apple")]
+#[cfg(world_metal)]
 use std::ffi::c_void;
-#[cfg(not(any(target_vendor="apple",target_os="android")))]
-use std::ffi::{CString, c_char, c_void};
+#[cfg(not(any(world_metal,target_os="android")))]
+use std::ffi::c_void;
+#[cfg(any(windows,target_os="emscripten"))]
+use std::ffi::{CString, c_char};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // android-activity references this Rust entry even in a library. Only provide it
@@ -28,9 +30,9 @@ unsafe extern "system" {
 
 struct Host {
     w: World3D,
-#[cfg(not(any(target_vendor="apple",target_os="android")))]
+#[cfg(not(any(world_metal,target_os="android")))]
     r: Renderer,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(world_metal)]
     r: crate::render::metal::world::MetalHost,
     #[cfg(target_os="android")]
     r: crate::render::vulkan::world::External,
@@ -59,7 +61,7 @@ fn access(id: u64, f: impl FnOnce(&mut Host) -> u32) -> u32 {
 }
 
 /// SAFETY: device and queue must be the live Metal handles used by the Skia canvas.
-#[cfg(target_vendor = "apple")]
+#[cfg(world_metal)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_create_metal_v1(
     device: *const c_void,
@@ -91,7 +93,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
     .unwrap_or(0)
 }
 
-#[cfg(not(any(target_vendor="apple",target_os="android")))]
+#[cfg(not(any(world_metal,target_os="android")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_create_v1() -> u64 {
     create(false)
@@ -148,7 +150,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
     }).unwrap_or(0)
 }
 
-#[cfg(not(any(target_vendor="apple",target_os="android")))]
+#[cfg(not(any(world_metal,target_os="android")))]
 fn create(_angle:bool) -> u64 {
     std::panic::catch_unwind(|| {
         #[cfg(windows)]
@@ -166,6 +168,8 @@ fn create(_angle:bool) -> u64 {
                 emscripten_webgl_get_proc_address(CString::new(name).unwrap().as_ptr())
             })
         };
+        #[cfg(mac_gl)]
+        let ctx = unsafe { Context::from_loader_function(super::mac_gl_proc) };
         #[cfg(windows)]
         let egl_current=angle.as_ref().map(|x|x.2);
         #[cfg(windows)]
@@ -232,7 +236,7 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
-        #[cfg(target_vendor="apple")]
+        #[cfg(world_metal)]
         { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
         match h.r.poll_queue(&h.w){
             Ok(s)=>{
@@ -267,13 +271,13 @@ pub extern "C" fn dui_world_abandon_v1(id: u64) -> u32 {
         let Some(host) = all.remove(&id) else {
             return 0;
         };
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(world_metal))]
         {
             let mut host = host;
             host.r.res = Resources::default();
             host.r.handle = 0;
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(world_metal)]
         drop(host);
         1
     })
@@ -347,7 +351,7 @@ pub unsafe extern "C" fn dui_world_mesh_v1(
 // SAFETY: transforms points to count consecutive System.Numerics matrices, args to 12 floats.
 // Metal returns the borrowed resolve pointer at its native width. It remains valid
 // until the next render or disposal. GL continues to return a 32-bit texture name.
-#[cfg(target_vendor = "apple")]
+#[cfg(world_metal)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_frame_metal_v1(
     id: u64,
@@ -409,7 +413,7 @@ pub extern "C" fn dui_world_visible_v1(id: u64, index: u32, enabled: u32) -> u32
 
 // Caller pins matrices and camera args until return. Vulkan also supplies writable
 // storage for four u64 values (image, memory, allocation bytes and usage flags).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(world_metal))]
 #[cfg_attr(not(target_os="android"), unsafe(no_mangle))]
 #[cfg_attr(target_os="android", unsafe(export_name = "dui_world_frame_vulkan_v1"))]
 pub unsafe extern "C" fn dui_world_frame_v1(
@@ -425,7 +429,7 @@ unsafe fn frame(
     id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
     #[cfg(target_os="android")] mode:u32,
     #[cfg(target_os="android")] out:*mut [u64;4],
-    #[cfg(target_vendor = "apple")] texture: &mut *const c_void,
+    #[cfg(world_metal)] texture: &mut *const c_void,
 ) -> u32 {
     access(id, |h| {
         if !(1..=16384).contains(&width)
@@ -498,21 +502,21 @@ unsafe fn frame(
         }
         #[cfg(not(target_os="android"))]
         {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(world_metal)]
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(world_metal))]
         let result = unsafe {
             h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats)
         };
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(world_metal))]
         unsafe {
             reset_after_frame(&h.r.ctx);
         }
         h.w.stats.set(stats);
         match result {
-            #[cfg(not(target_vendor = "apple"))]
+            #[cfg(not(world_metal))]
             Ok(tex) => tex,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(world_metal)]
             Ok(tex) => {
                 *texture = tex;
                 1
