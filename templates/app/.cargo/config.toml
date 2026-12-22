@@ -2,6 +2,16 @@
 # FORCE_SKIA_BINARIES_DOWNLOAD (inside a crate it makes skia-bindings compile Skia from source).
 
 # The browser (wasm32-unknown-emscripten): emsdk's tools on PATH (emsdk_env), em++ links.
+# macOS: link with chained fixups. Rust's default deployment target makes Apple's ld use classic
+# lazy binding, whose LINKEDIT string pool macOS 27's dyld refuses to load ("mis-aligned LINKEDIT
+# string pool"); chained fixups load on every macOS from 11. Acts on final links only. Never set
+# MACOSX_DEPLOYMENT_TARGET for this: it also reaches proc-macros and build scripts.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
+
 [target.wasm32-unknown-emscripten]
 linker = "em++"
 rustflags = [
