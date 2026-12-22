@@ -14,10 +14,6 @@ written for the version before it. Commits in parentheses.
   `setMaxCanvasPixels(n)` give the canvas a pixel budget for heavy scenes, layout unchanged.
 - A one-time log names a control whose GPU cache passes 8192 px, with the cache type to use instead.
 
-### Changed
-
-- SVG radial gradients on ellipses draw as designed.
-
 ## 1.8.15 (crates.io, 2026-12-21)
 
 ### Changed
