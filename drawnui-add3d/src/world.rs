@@ -875,6 +875,8 @@ pub struct World3D {
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
     pub scene_uniforms: BTreeMap<String, Uniform>,
+    /// SMAA edge antialiasing on the finished image (OpenGL / WebGL2). Combines with MSAA; off by default.
+    pub smaa: bool,
     /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
     pub mirror_y: Option<f32>,
     pub time: f32,
@@ -962,6 +964,7 @@ impl World3D {
             post_processing: None,
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
+            smaa: false,
             mirror_y: None,
             time: 0.,
             stats: Cell::default(),

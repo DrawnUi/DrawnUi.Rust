@@ -30,6 +30,7 @@ use probe_capture::Capture;
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
 #[path="finish.rs"] pub(crate) mod finish;
+#[path="smaa.rs"] mod smaa;
 
 static VS: &str = include_str!("standard.vert");
 static FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
@@ -274,6 +275,7 @@ struct Post {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 struct Target {
     scene_copy: Option<ssr::SceneCopy>,
+    smaa: Option<smaa::Buffers>,
     finish: finish::Finish,
     post: Option<Post>,
     fbo: gl::Framebuffer,
@@ -664,6 +666,7 @@ impl Target {
             complete(g)?;
             Ok(Self {
                 scene_copy: None,
+                smaa: None,
                 finish: Default::default(),
                 post: None,
                 fbo,
@@ -677,6 +680,7 @@ impl Target {
     unsafe fn free(self, g: &Context) {
         unsafe {
             if let Some(copy) = self.scene_copy { copy.free(g); }
+            if let Some(aa) = self.smaa { aa.free(g); }
             self.finish.free(g);
             if let Some(post) = self.post {
                 g.delete_texture(post.texture);
@@ -1568,6 +1572,9 @@ impl Renderer {
             if let Some(fog) = volume {
                 volume_pass::prepare(g, target, fog)?;
             }
+            if w.smaa && w.feature_enabled(WorldFeatures3D::SMAA) {
+                if target.smaa.is_none() { target.smaa = Some(smaa::Buffers::new(g, x, y)?); }
+            } else if let Some(aa) = target.smaa.take() { aa.free(g); }
             if fx.is_some() || volume.is_some() {
                 target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
             }
@@ -1696,6 +1703,10 @@ impl Renderer {
                 original
             };
             let (output,read)=r.finish_scene(g,w,vp,ssr_settings.is_some()||r.objects.enabled(),(output,read),s)?;
+            // SMAA runs on the finished image, after post-processing, as the last pass.
+            let (output,read)=if let Some(aa)=r.target.as_ref().unwrap().smaa.as_ref(){
+                aa.draw(g,&mut r.programs,output,x,y,s)?
+            }else{(output,read)};
             r.previous = Some((vp, w.camera.eye, w.time));
             #[cfg(not(all(feature="net-world",target_os="emscripten")))]
             if let Some(path) = w.capture.take() {

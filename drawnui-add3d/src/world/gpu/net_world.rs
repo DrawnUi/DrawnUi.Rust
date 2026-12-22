@@ -924,6 +924,14 @@ pub extern "C" fn dui_world_disabled_features_v1(id: u64, bits: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
+    access(id, |h| {
+        h.w.smaa = on != 0;
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn dui_world_visibility_v1(id: u64, distance: f32) -> u32 {
     if !distance.is_finite() || distance < 0. { return 0; }
     access(id, |h| {
