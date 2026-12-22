@@ -114,6 +114,21 @@ world.msaa_samples = 2;
 
 Default ceiling is 4. C# accepts 2 or 4. Turning MSAA off forces single sampling and preserves configured ceiling. If exact 2× is unavailable, use 1×. Never round 2× up to 4×. Requested count does not report actual hardware sample count. Applies only to main pass. BV8800 Vulkan reports color and depth mask 13 (1×, 4×, 8×), so 2× falls back to 1×.
 
+### World3D SMAA
+
+SMAA smooths edges on the finished image, after post-processing, as the last pass: it catches what MSAA does not (shader aliasing, alpha-tested foliage, thin lines) and also works with MSAA off. Off by default. Runs on OpenGL and WebGL2 (Windows, Linux, browser); Vulkan and Metal draw without it.
+
+```csharp
+scene.Smaa = true; // SkiaWorld3D
+world.Smaa = true; // World3DGl, render thread
+```
+
+```rust
+world.smaa = true;
+```
+
+`DisabledFeatures = WorldFeatures3D.Smaa` turns it off as the other features do. Uses the SMAA reference shaders (MIT, `src/world/smaa/LICENSE.txt`).
+
 ### World3D material emission
 
 **Local test packages 1.11.0.10-pre3.msaa.2** bundle both MSAA and emission bridges for Windows x64/ARM64, Android ARM64, iOS device and simulator ARM64, Mac Catalyst ARM64, and .NET 10/11 browser targets. Use matching Add3d package on every head. Keep base packages at pre3. No manual native copy. WPF x64 and Blazor .NET 10 passed runtime checks. Other targets verified at package level only.
@@ -597,7 +612,7 @@ world.set_disabled_features(F::NONE);
 | `PARTICLES` | `Particles` | Built-in particle emitters, excluding Rain3D. |
 | `RAIN` | `Rain` | Rain3D drops and impacts. |
 | `WETNESS` | `Wetness` | Built-in wear alpha response in standard and reflection passes. Does not remove surface textures. |
-| `SMAA` | `Smaa` | Reserved on Alpha. Only active in renderers with preview SMAA. MSAA unchanged. |
+| `SMAA` | `Smaa` | SMAA edge antialiasing pass (when `world.smaa` / `Smaa` is on). MSAA unchanged. |
 | `SEA_MIRROR` | `SeaMirror` | Horizontal mirror only. Selective planar, probes and screen reflections remain independent. |
 
 Mask filters renderer work. App simulation, custom shader logic, handmade precipitation, LOD, visibility, shadows, camera settings and resolution remain app-controlled. Turning off wetness alone can still leave reflective receivers. For comparable measurements lock camera, traffic, time, internal dimensions and AA. Record frame times and pass counts. Enabling previously excluded effects may require shader compilation on first use.
