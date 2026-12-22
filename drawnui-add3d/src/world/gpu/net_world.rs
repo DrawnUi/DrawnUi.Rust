@@ -689,6 +689,7 @@ pub unsafe extern "C" fn dui_world_map_v1(
             "aoMap",
             "emissiveMap",
             "wearMap",
+            "decalMap",
         ]
         .get(slot as usize) else {
             return 0;
@@ -1314,6 +1315,94 @@ pub unsafe extern "C" fn dui_world_rain_state_v1(
             return 0;
         }
         h.w.set_rain_state(n, Vec3::from_slice(&a), a[3], a[4], a[5], a[6]);
+        1
+    })
+}
+
+// Hook sources are few and live as long as the process: programs are keyed by &'static str.
+// ponytail: one leak per distinct source; an app generating sources per frame would grow memory.
+fn intern(src: String) -> &'static str {
+    static SEEN: std::sync::Mutex<Option<HashMap<String, &'static str>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if let Some(&s) = seen.get(&src) {
+        return s;
+    }
+    let s: &'static str = Box::leak(src.clone().into_boxed_str());
+    seen.insert(src, s);
+    s
+}
+
+// SAFETY: utf8 points to length bytes pinned for this call. Length 0 restores the built-in stage.
+// The GLSL is placed before the standard fragment stage: define MATERIAL_DECAL with
+// vec4 materialDecal(vec2 uv, vec4 filtered) and/or MATERIAL_SURFACE with
+// void materialSurface(vec3 pos, vec2 uv, vec4 attr, vec4 instance, inout vec3 albedo, inout vec3 n, inout vec3 coat).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_hooks_v1(id: u64, index: u32, utf8: *const u8, length: u32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        let fragment = if length == 0 {
+            None
+        } else {
+            if utf8.is_null() || length > 1 << 20 {
+                return 0;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(utf8, length as usize) };
+            let Ok(hooks) = std::str::from_utf8(bytes) else {
+                return 0;
+            };
+            Some(intern(FS.replacen("#version 330 core\n", &format!("#version 330 core\n{hooks}\n"), 1)))
+        };
+        h.w.material_mut(mat).fragment = fragment;
+        1
+    })
+}
+
+// SAFETY: name points to name_length UTF-8 bytes, values to count floats (1..=4), pinned for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_uniform_v1(
+    id: u64,
+    index: u32,
+    name: *const u8,
+    name_length: u32,
+    values: *const f32,
+    count: u32,
+) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        if name.is_null() || values.is_null() || !(1..=256).contains(&name_length) || !(1..=4).contains(&count) {
+            return 0;
+        }
+        let (name, v) = unsafe {
+            (
+                std::slice::from_raw_parts(name, name_length as usize),
+                std::slice::from_raw_parts(values, count as usize),
+            )
+        };
+        let Ok(name) = std::str::from_utf8(name) else {
+            return 0;
+        };
+        if !v.iter().all(|x| x.is_finite()) {
+            return 0;
+        }
+        let u = match v {
+            [x] => Uniform::Float(*x),
+            [x, y] => Uniform::Vec2([*x, *y]),
+            [x, y, z] => Uniform::Vec3(Vec3::new(*x, *y, *z)),
+            [x, y, z, w] => Uniform::Vec4(Vec4::new(*x, *y, *z, *w)),
+            _ => return 0,
+        };
+        h.w.material_mut(mat).uniforms.insert(name.into(), u);
         1
     })
 }
