@@ -558,7 +558,19 @@ impl Context {
 
     fn from_handles(handles: drawnui::VulkanHandles, epoch: u32) -> Option<Self> {
         let mut prep = prepared(handles)?;
-        let (plain, ground, blob) = prep.programs.take()?;
+        let (plain, (grid, ground), blob) = prep.programs.take()?;
+        let ground = {
+            // The platform's filter, and the 4 and 9 taps ahead (`SHADOW_GRIDS_AHEAD`).
+            let mut g: [Option<Rc<Program>>; 4] = Default::default();
+            g[grid as usize - 1] = Some(Rc::new(ground));
+            for grid in super::SHADOW_GRIDS_AHEAD {
+                let slot = &mut g[grid as usize - 1];
+                if slot.is_none() {
+                    *slot = Program::build(&prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(grid), false, true).map(Rc::new).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
+                }
+            }
+            g
+        };
         let pool = unsafe {
             prep.dev
                 .device
@@ -577,11 +589,7 @@ impl Context {
             blank_depth: null(),
             programs: HashMap::new(),
             plain: Rc::new(plain),
-            ground: {
-                let mut g: [Option<Rc<Program>>; 4] = Default::default();
-                g[super::shadow_grid(None) as usize - 1] = Some(Rc::new(ground));
-                g
-            },
+            ground,
             blob: Rc::new(blob),
             post: None,
             motion: None,
@@ -1404,7 +1412,7 @@ struct Prepared {
     child_sampler: vk::Sampler,
     shadow_sampler: vk::Sampler,
     /// The plain program, the shadow floor's and the blob shadows', taken by the context.
-    programs: Option<(Program, Program, Program)>,
+    programs: Option<(Program, (u8, Program), Program)>,
 }
 
 /// A render pass that clears color and depth and leaves the color ready to sample; multisampled,
@@ -1771,7 +1779,8 @@ impl Prepared {
             let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
             let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
-            let ground = built(super::gl::GROUND_VS, &super::gl::ground_fs(super::shadow_grid(None)), true)?;
+            let grid = super::shadow_grid(None);
+            let ground = (grid, built(super::gl::GROUND_VS, &super::gl::ground_fs(grid), true)?);
             let blob = built(super::gl::BLOB_VS, super::gl::BLOB_FS, true)?;
             save_pipelines(&dev);
             Some(Self {

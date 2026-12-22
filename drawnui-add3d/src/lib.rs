@@ -398,6 +398,36 @@ pub fn set_shadow_quality(level: ShadowQuality3D) {
     });
 }
 
+/// 0 = none set: each view's platform default.
+static SHADOW_SAMPLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Taps of the soft shadow filter per pixel of every 3D view that does not set its own
+/// (`shadow_samples(n)`, `World3D::shadow_samples`); `None` until the app sets one: the views'
+/// defaults (SkiaModel3D / SkiaScene3D 16, 4 on Android; World3D 4).
+pub fn shadow_samples() -> Option<u32> {
+    match SHADOW_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n as u32),
+    }
+}
+
+/// Sets the taps of the soft shadow filter of every 3D view that does not set its own: 1 (hard
+/// edge), 4 (fast), 9 (smoother edge at more GPU cost) or 16 (softest); other numbers take the
+/// nearest; `None` = the views' defaults again. The views redraw; the same value again does
+/// nothing, so a slider can call it every frame. The 4 and 9 shaders are built ahead with the
+/// default ones, so switching between them never builds a shader in a frame.
+pub fn set_shadow_samples(samples: Option<u32>) {
+    let n = samples.map_or(0, |s| shadow_samples_of(s.min(255) as u8));
+    if SHADOW_SAMPLES.swap(n, std::sync::atomic::Ordering::Relaxed) == n {
+        return;
+    }
+    SMOOTHED.with_borrow(|controls| {
+        for (id, waker) in controls {
+            waker.invalidate(*id, Dirty::DRAW_APPLY);
+        }
+    });
+}
+
 /// A 3D control follows the level from its first props on (`set_antialias` redraws it).
 fn follow_antialias(id: ControlId, waker: &drawnui::Waker) {
     SMOOTHED.with_borrow_mut(|controls| controls.push((id, waker.clone())));
@@ -3076,9 +3106,20 @@ mod shadow_samples_tests {
         let got: Vec<u8> = [0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 16, 255].map(super::shadow_samples_of).to_vec();
         assert_eq!(got, [1, 1, 1, 4, 4, 4, 9, 9, 9, 16, 16, 16]);
         assert_eq!([1, 4, 9, 16].map(|n| super::render::shadow_grid(Some(n))), [1, 2, 3, 4]);
-        assert_eq!(super::render::shadow_grid(None), if cfg!(target_os = "android") { 2 } else { 4 });
-        // World3D's default stays the 2 x 2 filter.
-        assert_eq!(super::shadow_samples_of(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples), 4);
+        // None set: the released defaults (Model / Scene 16, 4 on Android). Views without their own
+        // follow `set_shadow_samples`; the same value again changes nothing (one test: the value is
+        // app-wide).
+        let platform = if cfg!(target_os = "android") { 2 } else { 4 };
+        assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (None, platform));
+        super::set_shadow_samples(Some(9));
+        super::set_shadow_samples(Some(9));
+        assert_eq!((super::shadow_samples(), super::render::shadow_grid(None), super::render::shadow_grid(Some(16))), (Some(9), 3, 4));
+        super::set_shadow_samples(Some(5));
+        assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (Some(4), 2));
+        super::set_shadow_samples(None);
+        assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (None, platform));
+        // World3D follows the app-wide value until it sets its own.
+        assert_eq!(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples, None);
         // The grid is built into the programs (a define, its loops unrolled), never a uniform.
         assert!(!include_str!("../shaders/shadow.glsl").contains("u_shadow_grid"));
         assert!(!include_str!("world/standard.frag").contains("shadowGrid"));

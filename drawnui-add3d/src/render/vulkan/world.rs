@@ -856,8 +856,12 @@ impl Resources {
             .then(|| (std::collections::HashSet::new(), Vec::new()));
         let mut request = |source: Key, state: State| {
             if let Some((seen, list)) = &mut pending {
-                if seen.insert((ProgramId::from(source), state)) {
-                    list.push((source, state));
+                // The program asked for, then its 4 and 9 tap shadow filters ahead (`shadow_grids_ahead`).
+                for fs in std::iter::once(source.1).chain(gpu::shadow_grids_ahead(w, source.1)) {
+                    let key = (source.0, fs);
+                    if seen.insert((ProgramId::from(key), state)) {
+                        list.push((key, state));
+                    }
                 }
                 true
             } else {

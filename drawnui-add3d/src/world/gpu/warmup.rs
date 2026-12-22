@@ -19,12 +19,16 @@ fn variants(w: &World3D) -> Vec<Variant> {
     };
     for (m, casts_shadow) in material_uses(w) {
         let key = material_key(w, m, false);
-        add(key, false);
-        if w.active_probe().is_some()
-            && m.probe_strength > 0.
-            && m.shading == Shading::MetallicRoughness
-        {
-            add(key, true)
+        // The view's own shadow filter, then the 4 and 9 taps ahead.
+        let keys = std::iter::once(key).chain(super::shadow_grids_ahead(w, key.1).map(|fs| (key.0, fs)));
+        for key in keys {
+            add(key, false);
+            if w.active_probe().is_some()
+                && m.probe_strength > 0.
+                && m.shading == Shading::MetallicRoughness
+            {
+                add(key, true)
+            }
         }
         if casts_shadow {
             add(material_key(w, m, true), false)
@@ -190,5 +194,17 @@ mod tests {
         w.screen_reflections = Some(Default::default());
         w.post_processing = Some(Default::default());
         assert_eq!(variants(&w).len(), 5);
+    }
+    #[test]
+    fn worlds_with_shadows_build_the_4_and_9_tap_filters_ahead() {
+        let mut w = World3D::new(Camera3D::perspective(55., 0.1, 120.));
+        w.shutter = 0.;
+        let mat = w.material(Material3D::default());
+        w.add(None, MeshId(0), mat, Mat4::IDENTITY);
+        w.shadow = Some(crate::world::ShadowMap3D { resolution: 1024, span: 20., center: glam::Vec3::ZERO, bias: 0.001, normal_bias: 0.02 });
+        let fs: Vec<&str> = variants(&w).iter().filter(|(_, probe)| !probe).map(|(k, _)| k.1).filter(|fs| fs.contains("WORLD_SHADOW_GRID")).collect();
+        // The default (2 x 2) is one of the two ahead: two programs, 2 x 2 and 3 x 3.
+        assert!(fs.iter().any(|t| t.contains("#define WORLD_SHADOW_GRID_3\n")), "9 taps ahead");
+        assert_eq!(fs.len(), 2, "the default once");
     }
 }

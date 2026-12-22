@@ -1441,13 +1441,16 @@ impl Renderer {
                 && m.shading == crate::world::Shading::MetallicRoughness
         };
         for (mat, casts_shadow) in gpu::material_uses(w) {
-            let key = gpu::material_key(w, mat, false);
-            build(key, mat.blend.into(), samples, false)?;
-            if receives(mat) {
-                build(key, mat.blend.into(), samples, true)?;
-            }
-            if secondary && samples > 1 {
-                build(key, mat.blend.into(), 1, false)?;
+            let own = gpu::material_key(w, mat, false);
+            // The view's own shadow filter, then the 4 and 9 taps ahead.
+            for key in std::iter::once(own).chain(gpu::shadow_grids_ahead(w, own.1).map(|fs| (own.0, fs))) {
+                build(key, mat.blend.into(), samples, false)?;
+                if receives(mat) {
+                    build(key, mat.blend.into(), samples, true)?;
+                }
+                if secondary && samples > 1 {
+                    build(key, mat.blend.into(), 1, false)?;
+                }
             }
             let shadow = gpu::material_key(w, mat, true);
             if casts_shadow {

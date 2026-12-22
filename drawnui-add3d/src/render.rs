@@ -366,16 +366,21 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
 }
 
 /// Compared taps per side of the shadow filter for `samples` (`shadow_samples`), `None` = the
-/// platform's: 2 x 2 on Android, as phone engines do (City on a Mali-G57: +27%), 4 x 4 elsewhere;
-/// the `taps16` / `taps4` debug flags pick one (measurement).
+/// app-wide value (`set_shadow_samples`), else the platform's: 2 x 2 on Android, as phone engines
+/// do (City on a Mali-G57: +27%), 4 x 4 elsewhere; the `taps16` / `taps4` debug flags pick one
+/// (measurement).
 pub(super) fn shadow_grid(samples: Option<u8>) -> u8 {
-    match samples {
+    match samples.or_else(|| super::shadow_samples().map(|n| n as u8)) {
         Some(n) => (super::shadow_samples_of(n) as f32).sqrt() as u8,
         None if debug_flag("taps4") => 2,
         None if cfg!(target_os = "android") && !debug_flag("taps16") => 2,
         None => 4,
     }
 }
+
+/// The shadow filters built ahead besides a view's own (`shadow_grid`): 4 and 9 taps, so an app
+/// switching between them never builds a shader in a frame.
+pub(super) const SHADOW_GRIDS_AHEAD: [u8; 2] = [2, 3];
 
 /// The bits of `Slots`' shadow count holding the filter's taps per side minus one
 /// (`shadow_variant`): one program per value, so its loops unroll.
@@ -4064,8 +4069,11 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             if style.blobs.is_some() && context.blob.is_none() {
                 context.blob = Some(floor_program(BLOB_VS, BLOB_FS, "u_blob_z"));
             }
+            // The floor's program for this filter, with the 4 and 9 taps ahead (`SHADOW_GRIDS_AHEAD`).
             if let Some(s) = style.shadows.as_ref().filter(|s| s.ground > 0.0) {
-                context.ground[s.grid as usize - 1].get_or_insert_with(|| ground_program(s.grid));
+                for g in std::iter::once(s.grid).chain(super::SHADOW_GRIDS_AHEAD) {
+                    context.ground[g as usize - 1].get_or_insert_with(|| ground_program(g));
+                }
             }
             if let Some(e) = &style.environment {
                 context.envs.entry(e.data.id).or_insert_with(|| env_texture(&e.data));

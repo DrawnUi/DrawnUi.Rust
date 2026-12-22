@@ -877,9 +877,9 @@ pub struct World3D {
     pub scene_uniforms: BTreeMap<String, Uniform>,
     /// SMAA edge antialiasing on the finished image (OpenGL / WebGL2). Combines with MSAA; off by default.
     pub smaa: bool,
-    /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4 (the default), 9 or 16
-    /// (softest); other numbers take the nearest.
-    pub shadow_samples: u8,
+    /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other
+    /// numbers take the nearest. `None` (the default) follows the app-wide `set_shadow_samples`.
+    pub shadow_samples: Option<u8>,
     /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
     pub mirror_y: Option<f32>,
     pub time: f32,
@@ -968,7 +968,7 @@ impl World3D {
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             smaa: false,
-            shadow_samples: 4,
+            shadow_samples: None,
             mirror_y: None,
             time: 0.,
             stats: Cell::default(),
@@ -1141,6 +1141,8 @@ pub struct SkiaWorld3D {
     id: ControlId,
     last: Option<f64>,
     animate: Option<Box<dyn FnMut(&mut World3D, f32) -> bool>>,
+    /// Set once it follows the app-wide settings (`set_shadow_samples` redraws it).
+    waker: Option<drawnui::Waker>,
 }
 impl SkiaWorld3D {
     pub fn fixed(world: World3D) -> Build<Self> {
@@ -1177,6 +1179,7 @@ impl SkiaWorld3D {
             id: ControlId::from_bits(0),
             last: None,
             animate,
+            waker: None,
         });
         b.control_mut().id = b.id();
         b
@@ -1221,8 +1224,20 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
         state_touched: touched,
     }
 }
+impl Drop for SkiaWorld3D {
+    fn drop(&mut self) {
+        if self.waker.is_some() {
+            crate::unfollow_antialias(self.id);
+        }
+    }
+}
 impl Control for SkiaWorld3D {
     fn on_props_changed(&mut self, cx: &mut Cx) {
+        if self.waker.is_none() {
+            let waker = cx.waker();
+            crate::follow_antialias(self.id, &waker);
+            self.waker = Some(waker);
+        }
         if self.animate.is_some() || self.world.warming_shaders() {
             cx.start_frame_loop(self.id, tick);
         }

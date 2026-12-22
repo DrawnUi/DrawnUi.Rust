@@ -197,7 +197,12 @@ impl ShaderState {
         let mut variants: Vec<(Slots, Option<String>)> = Vec::new();
         for (s, label) in std::iter::once((Slots::default(), None)).chain(all) {
             for &skinned in skins {
-                for maps in if self.blobs && self.shadow_maps > 0 { vec![self.shadow_maps, 0] } else { vec![self.shadow_maps] } {
+                // The view's own shadow filter, then the 4 and 9 taps ahead (`SHADOW_GRIDS_AHEAD`).
+                let own = self.shadow_maps;
+                let count = own & !super::render::SHADOW_GRID_BITS;
+                let mut shadowed = vec![own];
+                shadowed.extend(super::render::SHADOW_GRIDS_AHEAD.map(|g| super::render::shadow_variant(count, g)).into_iter().filter(|v| *v != own));
+                for maps in if self.blobs && own > 0 { shadowed.iter().copied().chain([0]).collect() } else { shadowed.clone() } {
                     for maps in if self.mirror { vec![maps, maps | super::render::MIRROR_VARIANT] } else { vec![maps] } {
                         let v = s.variant(skinned, maps);
                         if !v.is_empty() && !variants.iter().any(|(o, _)| *o == v) {
@@ -564,6 +569,18 @@ pub(super) fn kind(ty: &str) -> Option<(i32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_4_and_9_tap_shadow_filters_are_built_ahead() {
+        use crate::render::shadow_variant;
+        let mut s = ShaderState::default();
+        s.set_variants(false, shadow_variant(1, 4), false, false);
+        let built: Vec<u8> = s.programs(std::iter::empty()).iter().map(|(v, _)| v.4).collect();
+        assert_eq!(built, [shadow_variant(1, 4), shadow_variant(1, 2), shadow_variant(1, 3)]);
+        // Already one of them: built once.
+        s.set_variants(false, shadow_variant(1, 2), false, false);
+        assert_eq!(s.programs(std::iter::empty()).len(), 2);
+    }
 
     #[test]
     fn hoists_uniforms_and_renames_top_level_names() {

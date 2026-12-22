@@ -1205,11 +1205,12 @@ pub unsafe extern "C" fn dui_world_particle_state_v1(
     })
 }
 
-/// Taps of the soft shadow filter per pixel: 1, 4 (default), 9 or 16; other numbers take the nearest.
+/// Taps of the soft shadow filter per pixel of this world: 1, 4, 9 or 16, other numbers take the
+/// nearest; 0 = follow the app-wide value (`set_shadow_samples`, 4 by default).
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_shadow_samples_v1(id: u64, samples: u32) -> u32 {
     access(id, |h| {
-        h.w.shadow_samples = crate::shadow_samples_of(samples.min(255) as u8);
+        h.w.shadow_samples = (samples != 0).then(|| crate::shadow_samples_of(samples.min(255) as u8));
         1
     })
 }

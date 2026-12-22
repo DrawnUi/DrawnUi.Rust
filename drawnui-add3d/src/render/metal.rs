@@ -190,6 +190,9 @@ constant bool dui_velocity [[function_constant(0)]];
 /// Set in the blended pipelines: their second target blends, and they write nothing into it, so
 /// what is under a blended surface stays (as GL and Vulkan draw it).
 constant bool dui_blend [[function_constant(1)]];
+/// The shadow filter's taps per side (`render::shadow_grid`: 1 to 4): one pipeline per value, so
+/// `dui_shadow_map` takes one filter, its loops unrolled.
+constant int dui_shadow_grid [[function_constant(2)]];
 
 struct FsOut {
     float4 color [[color(0)]];
@@ -214,7 +217,7 @@ static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 st
 
 /// How lit field point `fp` with normal `fn` is in caster `s`'s depth map (0 = in its shadow):
 /// `shadow.w` (1 to 4) x itself points over the 4 x 4 footprint of points `shadow.z` texels apart.
-/// The count is the frame's (one branch taken by every pixel), each one's loops unrolled.
+/// The count is a function constant: the compiler keeps only its filter.
 static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, int s, float3 fp, float3 fn) {
     float4 c = f.shadow_vp[s] * float4(fp + fn * f.shadow[s], 1.0);
     if (c.w <= 0.0) return 1.0;
@@ -223,7 +226,7 @@ static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, i
     // A texture's rows run down from the top of its clip space.
     p.y = 1.0 - p.y;
     float2 step = f.shadow.z / float2(map.get_width(), map.get_height());
-    switch (int(f.shadow.w + 0.5)) {
+    switch (dui_shadow_grid) {
         case 1: return dui_shadow_taps<1>(map, ss, p, step);
         case 2: return dui_shadow_taps<2>(map, ss, p, step);
         case 3: return dui_shadow_taps<3>(map, ss, p, step);
@@ -917,7 +920,7 @@ struct Program {
     max: usize,
     pipelines: Pipelines,
     /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count.
-    ground: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
+    ground: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
     blob: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
     env: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
     env_under: RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>,
@@ -928,9 +931,9 @@ struct Program {
 struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
-    /// Per sample count, half-float frame and second target (`second_format`): [opaque, blended,
-    /// pick, shadow map].
-    sets: RefCell<HashMap<(usize, bool, u8), [Option<Pipeline>; 4]>>,
+    /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
+    /// (`render::shadow_grid`): [opaque, blended, pick, shadow map].
+    sets: RefCell<HashMap<(usize, bool, u8, u8), [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -961,12 +964,14 @@ fn second_format(second: u8) -> MTLPixelFormat {
 }
 
 /// The fragment function with its constants: a second target, blended.
-fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
-    // SAFETY: two bools at indices 0 and 1, as the shader declares them.
+    let grid = grid.clamp(1, 4) as i32;
+    // SAFETY: two bools at indices 0 and 1 and an int at 2, as the shader declares them.
     unsafe {
         constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
         constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
+        constants.setConstantValue_type_atIndex(NonNull::from(&grid).cast(), MTLDataType::Int, 2);
     }
     library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
@@ -1000,22 +1005,28 @@ impl Pipelines {
             return Err("the shaders have no vs".to_string());
         };
         let me = Pipelines { library, vs, sets: RefCell::new(HashMap::new()) };
-        match me.make(device, 1, false, 0) {
-            Some(set) if set[0].is_some() => Ok(me),
+        match me.make(device, 1, false, 0, super::shadow_grid(None)) {
+            // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
+            Some(set) if set[0].is_some() => {
+                for g in super::SHADOW_GRIDS_AHEAD {
+                    me.make(device, 1, false, 0, g);
+                }
+                Ok(me)
+            }
             _ => Err("the shaders made no pipeline".to_string()),
         }
     }
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
-    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8) -> Option<[Option<Pipeline>; 4]> {
-        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second)) {
+    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<[Option<Pipeline>; 4]> {
+        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second, grid)) {
             return Some(set.clone());
         }
         // `dui_velocity` decides whether the fragment declares its second output at all and
         // `dui_blend` whether it writes it, so the function is specialised rather than the source
         // compiled again.
         let on = second != 0;
-        let (fs, fs_blend) = (specialised(&self.library, "fs", on, false)?, specialised(&self.library, "fs", on, true)?);
+        let (fs, fs_blend) = (specialised(&self.library, "fs", on, false, grid)?, specialised(&self.library, "fs", on, true, grid)?);
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&self.vs));
@@ -1055,21 +1066,21 @@ impl Pipelines {
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
         let set = [one(false, false, false), one(true, false, false), (samples == 1).then(|| one(false, true, false)).flatten(), (samples == 1).then(|| one(false, false, true)).flatten()];
-        self.sets.borrow_mut().insert((samples, hdr, second), set.clone());
+        self.sets.borrow_mut().insert((samples, hdr, second, grid), set.clone());
         Some(set)
     }
 
     /// The pipeline for this pass, at this sample count.
-    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.make(device, samples, hdr, second)?[pipeline_index(blend)].clone()
+    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<Pipeline> {
+        self.make(device, samples, hdr, second, grid)?[pipeline_index(blend)].clone()
     }
 
-    fn pick(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1, false, 0)?[PICK_PIPELINE].clone()
+    fn pick(&self, device: &Device, grid: u8) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid)?[PICK_PIPELINE].clone()
     }
 
-    fn shadow(&self, device: &Device) -> Option<Pipeline> {
-        self.make(device, 1, false, 0)?[SHADOW_PIPELINE].clone()
+    fn shadow(&self, device: &Device, grid: u8) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -1081,34 +1092,34 @@ impl Program {
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
-    fn ground(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.ground, "ground", samples, hdr, second, false)
+    fn ground(&self, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<Pipeline> {
+        self.floor(&self.ground, "ground", samples, hdr, second, false, grid)
     }
 
     /// The blob shadows' pipeline, as the floor's.
     fn blob(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.blob, "blob", samples, hdr, second, false)
+        self.floor(&self.blob, "blob", samples, hdr, second, false, 4)
     }
 
     /// The environment behind the scene, as the floor's (it covers what is there).
     fn env(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.env, "env", samples, hdr, second, false)
+        self.floor(&self.env, "env", samples, hdr, second, false, 4)
     }
 
     /// The environment under a mirror floor's reflection: only what it leaves uncovered.
     fn env_under(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.env_under, "env", samples, hdr, second, true)
+        self.floor(&self.env_under, "env", samples, hdr, second, true, 4)
     }
 
     /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
-    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8, under: bool) -> Option<Pipeline> {
-        if let Some(p) = made_ones.borrow().get(&(samples, hdr, second)) {
+    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8, under: bool, grid: u8) -> Option<Pipeline> {
+        if let Some(p) = made_ones.borrow().get(&(samples, hdr, second, grid)) {
             return p.clone();
         }
         let library = &self.pipelines.library;
         let made = (|| {
             let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
-            let fs = specialised(library, &format!("{name}_fs"), second != 0, true)?;
+            let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid)?;
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             d.setFragmentFunction(Some(&fs));
@@ -1126,7 +1137,7 @@ impl Program {
             d.setRasterSampleCount(samples);
             self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
         })();
-        made_ones.borrow_mut().insert((samples, hdr, second), made.clone());
+        made_ones.borrow_mut().insert((samples, hdr, second, grid), made.clone());
         made
     }
 }
@@ -2111,10 +2122,12 @@ impl<'a> Pass<'a> {
             (0, true) => &[(true, false), (false, false), (false, true)],
             _ => &[(false, false), (false, true)],
         };
+        // The shadow filter of this frame (`Frame::shadow.w`): its function constant.
+        let grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
         let pipeline_of = |set: &Pipelines, blend: bool| match pick {
-            3 => set.shadow(device),
-            1 | 2 => set.pick(device),
-            _ => set.get(device, blend, samples, self.hdr, self.second),
+            3 => set.shadow(device, grid),
+            1 | 2 => set.pick(device, grid),
+            _ => set.get(device, blend, samples, self.hdr, self.second, grid),
         };
         for &(outline_pass, pass_blend) in passes {
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
@@ -2645,7 +2658,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], false);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
-            && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second)
+            && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second, shadows.map_or(4, |s| s.grid))
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -2857,19 +2870,19 @@ mod tests {
                 continue;
             }
             for blend in [false, true] {
-                assert!(pipelines.get(&device, blend, samples, false, 0).is_some(), "{samples} samples, blend {blend}");
+                assert!(pipelines.get(&device, blend, samples, false, 0, 4).is_some(), "{samples} samples, blend {blend}");
             }
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
         assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
-        pipelines.get(&device, false, 2, false, 0);
+        pipelines.get(&device, false, 2, false, 0, 4);
         assert_eq!(pipelines.sets.borrow().len(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.
-        assert!(pipelines.get(&device, false, 1, true, 0).is_some(), "a half-float pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 0, 4).is_some(), "a half-float pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
-        assert!(pipelines.get(&device, false, 1, true, 1).is_some(), "a velocity pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 1, 4).is_some(), "a velocity pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 2, "the velocity set is kept apart too");
     }
 

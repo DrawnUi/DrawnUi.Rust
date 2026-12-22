@@ -1193,7 +1193,7 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
-    (crate::shadow_samples_of(w.shadow_samples) as f32).sqrt() as u8
+    (w.shadow_samples.map(crate::shadow_samples_of).or_else(|| crate::shadow_samples().map(|n| n as u8)).unwrap_or(4) as f32).sqrt() as u8
 }
 
 /// `fs` with `grid` taps per side of the shadow filter built in (`standard.frag`'s
@@ -1204,17 +1204,32 @@ pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
     if grid == 2 {
         return fs;
     }
-    thread_local! {
-        static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
-    }
     MADE.with_borrow_mut(|made| {
         *made.entry((fs.as_ptr() as usize, fs.len(), grid)).or_insert_with(|| {
             if !fs.contains(MARK) {
                 return fs;
             }
-            Box::leak(fs.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1).into_boxed_str())
+            let t: &'static str = Box::leak(fs.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1).into_boxed_str());
+            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, fs));
+            t
         })
     })
+}
+
+thread_local! {
+    /// `with_shadow_grid`'s texts, by their source text and grid.
+    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
+    /// The source text of each text `with_shadow_grid` made.
+    static BASE: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default();
+}
+
+/// The texts of `fs` (a material's fragment key) with the filters built ahead, 4 and 9 taps
+/// (`render::SHADOW_GRIDS_AHEAD`), so warmups build them with the view's own: an app switching
+/// between them never builds a shader in a frame. None for a world without shadows; texts without
+/// the filter give themselves.
+pub(crate) fn shadow_grids_ahead(w: &World3D, fs: &'static str) -> impl Iterator<Item = &'static str> {
+    let base = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or(fs);
+    w.shadow.is_some().then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| with_shadow_grid(base, g))).into_iter().flatten()
 }
 pub(crate) fn batches_at(
     w: &World3D,
