@@ -28,5 +28,5 @@ rustflags = [
 # only when forced. A Skia commit that is not released yet: build its archives with
 # dev/skia-binaries.ps1 and set SKIA_BINARIES_URL to file://<this repo>/target/skia-bin/skia-binaries-{key}.tar.gz.
 [env]
-FORCE_SKIA_BINARIES_DOWNLOAD = "1"
+# FORCE_SKIA_BINARIES_DOWNLOAD = "1"
 
