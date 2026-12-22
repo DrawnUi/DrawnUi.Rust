@@ -136,7 +136,7 @@ impl Renderer {
                     } else {
                         &mut r.programs
                     };
-                    match finish_program(g, p) {
+                    match finish_program(g, p, key, probe) {
                         Ok(program) => {
                             cache.insert(key.into(), program);
                             q.progress.ready += 1;

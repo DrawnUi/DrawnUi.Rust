@@ -77,14 +77,14 @@ float visibility(vec3 n) {
            +texture(shadowMap,vec3(q.xy+vec2(-o,o),z))+texture(shadowMap,vec3(q.xy+vec2(o,o),z));
     return mix(1.,v*.25,worldShadowCoverage(q.x,q.y,q.z));
 #else
-    // n x n filtered comparisons over the same 3 x 3 texel kernel: 1 at the centre, 3 x 3 on its
+    // g x g filtered comparisons over the same 3 x 3 texel kernel: 1 at the centre, 3 x 3 on its
     // texels, 4 x 4 at thirds.
     float z=q.z-shadowSettings.x,v=0.;
-    const int n=WORLD_SHADOW_GRID;
-    float k=(n==4?2./3.:1.)*shadowSettings.z;
-    for(int y=0;y<n;y++) for(int x=0;x<n;x++)
-        v+=texture(shadowMap,vec3(q.xy+(vec2(x,y)-.5*float(n-1))*k,z));
-    return mix(1.,v/float(n*n),worldShadowCoverage(q.x,q.y,q.z));
+    const int g=WORLD_SHADOW_GRID;
+    float k=(g==4?2./3.:1.)*shadowSettings.z;
+    for(int y=0;y<g;y++) for(int x=0;x<g;x++)
+        v+=texture(shadowMap,vec3(q.xy+(vec2(x,y)-.5*float(g-1))*k,z));
+    return mix(1.,v/float(g*g),worldShadowCoverage(q.x,q.y,q.z));
 #endif
 }
 // Integrate along texture motion with overlapping filtered footprints.

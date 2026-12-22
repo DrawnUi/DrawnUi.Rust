@@ -539,7 +539,7 @@ unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
 unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
     unsafe {
         let p = submit_program(g,key,receive)?;
-        finish_program(g,p)
+        finish_program(g,p,key,receive)
     }
 }
 pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<'_,str> {
@@ -554,16 +554,9 @@ pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<
 unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,String>{
     unsafe {
         let p = g.create_program()?;
-        let fragment = fragment_variant(key.1,receive);
-        let vertex=world_fragment(key.0);
-        for (stage, src) in [(gl::VERTEX_SHADER, vertex.as_ref()), (gl::FRAGMENT_SHADER, fragment.as_ref())] {
+        for (stage, src) in program_sources(g, key, receive) {
             let s = g.create_shader(stage).inspect_err(|_|g.delete_program(p))?;
-            let web;
-            let src = if g.version().is_embedded {
-                web = src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1);
-                web.as_str()
-            } else { src };
-            g.shader_source(s, src);
+            g.shader_source(s, &src);
             g.compile_shader(s);
             g.attach_shader(p, s);
             g.delete_shader(s);
@@ -572,11 +565,38 @@ unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,St
         Ok(p)
     }
 }
+/// The vertex and fragment texts of `key` as this context compiles them.
 #[cfg(not(world_metal))]
-unsafe fn finish_program(g:&Context,p:gl::Program)->Result<Program,String>{
+unsafe fn program_sources(g:&Context,key:Key,receive:bool)->[(u32,String);2]{
+    let web = |src: &str| if g.version().is_embedded {
+        src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1)
+    } else { src.to_string() };
+    [(gl::VERTEX_SHADER, web(&world_fragment(key.0))), (gl::FRAGMENT_SHADER, web(&fragment_variant(key.1,receive)))]
+}
+/// Why `key` does not link: each stage's compile log, compiled again (a failure path only, so
+/// programs keep compiling in parallel).
+#[cfg(not(world_metal))]
+unsafe fn compile_logs(g:&Context,key:Key,receive:bool)->String{
+    unsafe {
+        let mut logs = String::new();
+        for (stage, src) in program_sources(g, key, receive) {
+            let Ok(s) = g.create_shader(stage) else { continue };
+            g.shader_source(s, &src);
+            g.compile_shader(s);
+            if !g.get_shader_compile_status(s) {
+                let first = src.lines().find(|l| l.starts_with("#define WORLD_") || l.starts_with("// ")).unwrap_or("");
+                logs += &format!(" {} shader ({first}): {}", if stage == gl::VERTEX_SHADER { "vertex" } else { "fragment" }, g.get_shader_info_log(s).trim());
+            }
+            g.delete_shader(s);
+        }
+        logs
+    }
+}
+#[cfg(not(world_metal))]
+unsafe fn finish_program(g:&Context,p:gl::Program,key:Key,receive:bool)->Result<Program,String>{
     unsafe {
         if !g.get_program_link_status(p) {
-            let e = g.get_program_info_log(p);
+            let e = format!("{}{}", g.get_program_info_log(p).trim(), compile_logs(g, key, receive));
             g.delete_program(p);
             return Err(e);
         }
