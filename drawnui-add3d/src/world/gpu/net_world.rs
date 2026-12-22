@@ -143,7 +143,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![] }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![] }));
         id
     }).unwrap_or(0)
 }
