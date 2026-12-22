@@ -10,6 +10,7 @@ World3D alpha, with `drawnui` 1.8.16: large lit 3D worlds inside a DrawnUI scree
 - Distant detail levels, `Scatter2D` terrain scatter and cutout foliage (`Texture::decode_with_alpha`,
   `with_alpha_coverage`) that keeps its leaves at any distance.
 - Material hooks (`MATERIAL_DECAL`, `MATERIAL_SURFACE`) with UV decals.
+- SMAA edge smoothing for World3D on OpenGL and WebGL2 (`world.smaa`), with or without MSAA.
 - Ribbons, selection outlines, groups and local zones.
 - Windows and Linux on OpenGL, the browser on WebGL2, Android on Vulkan, Apple on Metal.
 
