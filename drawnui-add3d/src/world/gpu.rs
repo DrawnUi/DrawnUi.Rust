@@ -118,7 +118,19 @@ impl std::hash::Hash for ProgramId {
 // Uniform state belongs to a linked program, unlike texture units and raster state.
 // The cache dies with its GL program, including on context loss.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-type Program = (gl::Program, HashMap<String, (gl::UniformLocation, Option<Uniform>)>);
+/// Uniform names are looked up for every draw: FNV-1a instead of SipHash keeps that lookup cheap.
+#[derive(Default)]
+struct Fnv(u64);
+impl std::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for b in bytes { h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3); }
+        self.0 = h;
+    }
+}
+type Uniforms = HashMap<String, (gl::UniformLocation, Option<Uniform>), std::hash::BuildHasherDefault<Fnv>>;
+type Program = (gl::Program, Uniforms);
 
 fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
     // Preserve signed zero and exact NaN payloads for custom shaders.
@@ -471,7 +483,7 @@ unsafe fn finish_program(g:&Context,p:gl::Program)->Result<Program,String>{
             g.delete_program(p);
             return Err(e);
         }
-        let mut u = HashMap::new();
+        let mut u = Uniforms::default();
         for i in 0..g.get_active_uniforms(p) {
             if let Some(a) = g.get_active_uniform(p, i) {
                 if let Some(l) = g.get_uniform_location(p, &a.name) {
