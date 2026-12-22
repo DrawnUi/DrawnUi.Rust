@@ -15,7 +15,7 @@ use drawnui::{
 use glow::{self as gl, Context, HasContext, PixelUnpackData::Slice};
 use std::collections::HashMap;
 
-#[cfg(all(feature="net-world",any(windows,world_metal,mac_gl,target_os="emscripten",target_os="android")))]
+#[cfg(all(feature="net-world",any(windows,world_metal,mac_gl,target_os="linux",target_os="emscripten",target_os="android")))]
 mod net_world;
 #[cfg(not(world_metal))]
 mod probe_capture;
@@ -382,6 +382,67 @@ pub(super) fn mac_gl_proc(name: &str) -> *const std::ffi::c_void {
     }
     let Ok(n) = std::ffi::CString::new(name) else { return std::ptr::null() };
     unsafe { dlsym(lib as *mut _, n.as_ptr()) as *const _ }
+}
+/// The current GL context on Linux: GLX (X11, the default of GLFW / OpenTK) or EGL (Wayland),
+/// with the matching function loader. Both libraries are opened at run time, so neither is a
+/// link dependency.
+#[cfg(target_os = "linux")]
+mod linux_gl {
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    struct Api {
+        current: Option<unsafe extern "C" fn() -> *mut c_void>,
+        proc: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+    }
+    fn api(lib: &'static [u8], current: &'static [u8], proc: &'static [u8]) -> Api {
+        // RTLD_LAZY | RTLD_GLOBAL
+        let h = unsafe { dlopen(lib.as_ptr() as *const c_char, 0x1 | 0x100) };
+        if h.is_null() {
+            return Api { current: None, proc: None };
+        }
+        let sym = |n: &[u8]| unsafe { dlsym(h, n.as_ptr() as *const c_char) };
+        let (c, p) = (sym(current), sym(proc));
+        Api {
+            current: (!c.is_null()).then(|| unsafe { std::mem::transmute(c) }),
+            proc: (!p.is_null()).then(|| unsafe { std::mem::transmute(p) }),
+        }
+    }
+    fn glx() -> &'static Api {
+        static A: OnceLock<Api> = OnceLock::new();
+        A.get_or_init(|| api(b"libGL.so.1\0", b"glXGetCurrentContext\0", b"glXGetProcAddressARB\0"))
+    }
+    fn egl() -> &'static Api {
+        static A: OnceLock<Api> = OnceLock::new();
+        A.get_or_init(|| api(b"libEGL.so.1\0", b"eglGetCurrentContext\0", b"eglGetProcAddress\0"))
+    }
+    fn get(a: &Api) -> usize {
+        a.current.map_or(0, |f| unsafe { f() } as usize)
+    }
+    /// GLX first, then EGL: the API whose context is current on this thread.
+    fn active() -> Option<&'static Api> {
+        [glx(), egl()].into_iter().find(|a| get(a) != 0)
+    }
+    pub(crate) fn current() -> usize {
+        active().map_or(0, get)
+    }
+    pub(crate) fn proc(name: &str) -> *const c_void {
+        let Some(f) = active().and_then(|a| a.proc) else { return std::ptr::null() };
+        let Ok(n) = std::ffi::CString::new(name) else { return std::ptr::null() };
+        unsafe { f(n.as_ptr()) }
+    }
+}
+#[cfg(target_os = "linux")]
+fn current() -> usize {
+    linux_gl::current()
+}
+#[cfg(all(target_os = "linux", feature = "net-world"))]
+pub(super) fn linux_gl_proc(name: &str) -> *const std::ffi::c_void {
+    linux_gl::proc(name)
 }
 #[cfg(not(world_metal))]
 thread_local! {
@@ -1553,7 +1614,7 @@ impl Renderer {
             }
             g.disable(gl::SCISSOR_TEST);
             g.disable(gl::STENCIL_TEST);
-            #[cfg(any(windows, mac_gl))]
+            #[cfg(any(windows, mac_gl, target_os = "linux"))]
             if !g.version().is_embedded {
                 g.disable(gl::FRAMEBUFFER_SRGB);
                 g.enable(gl::MULTISAMPLE);
@@ -1852,7 +1913,7 @@ impl World3D {
             .as_ref()
             .is_none_or(|r| r.epoch != epoch || r.handle != handle)
         {
-            #[cfg(any(windows, target_os = "android"))]
+            #[cfg(any(windows, target_os = "android", target_os = "linux"))]
             if gpu.gl_proc_address("glGetString").is_null() {
                 return None;
             }
@@ -1871,9 +1932,9 @@ impl World3D {
                     )
                 })
             };
-            #[cfg(any(windows, target_os = "android"))]
+            #[cfg(any(windows, target_os = "android", target_os = "linux"))]
             let ctx = unsafe { Context::from_loader_function(|name| gpu.gl_proc_address(name)) };
-            #[cfg(any(windows, target_os = "android"))]
+            #[cfg(any(windows, target_os = "android", target_os = "linux"))]
             eprintln!(
                 "World3D GL: {} / {}",
                 unsafe { ctx.get_parameter_string(gl::RENDERER) },

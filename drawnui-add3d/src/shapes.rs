@@ -30,7 +30,7 @@ pub(super) fn particle_grid(count: u32) -> u32 {
 }
 
 impl Mesh3D {
-    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
     pub(super) fn into_world(self) -> crate::world::Geometry {
         crate::world::Geometry::from_parts(self.positions,self.normals,self.uvs,self.indices)
     }

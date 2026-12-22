@@ -1,4 +1,4 @@
-//! Apple Metal, Android Vulkan, Windows OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
+//! Apple Metal, Android Vulkan, Windows / macOS / Linux OpenGL and Blazor WebGL2 ABI. Caller owns current context and render thread.
 //! Managed data is copied. Metal retains its device and queue. The host borrows the
 //! resolved RGBA8 texture until the next render or disposal.
 use super::*;
@@ -170,6 +170,8 @@ fn create(_angle:bool) -> u64 {
         };
         #[cfg(mac_gl)]
         let ctx = unsafe { Context::from_loader_function(super::mac_gl_proc) };
+        #[cfg(target_os = "linux")]
+        let ctx = unsafe { Context::from_loader_function(super::linux_gl_proc) };
         #[cfg(windows)]
         let egl_current=angle.as_ref().map(|x|x.2);
         #[cfg(windows)]
