@@ -488,7 +488,7 @@ impl SkiaScene3D {
         // (x, -y, y); height goes along an object's tilted up.
         let ground_to_world = self.ground_to_world();
         let reach = (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach));
-        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.ground, ground_to_world, size, reach))
+        Some(render::shadows(&self.shaders.lights, own, (lo, hi), self.shadows.soft, self.shadows.samples, self.shadows.ground, ground_to_world, size, reach))
     }
 
     /// The box around these objects on the layer's ground (x across, y down the field, z height);
@@ -997,6 +997,10 @@ pub trait Scene3DBuild: Sized {
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
 
+    /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other numbers
+    /// take the nearest. By default the platform's: 4 on Android, 16 elsewhere.
+    fn shadow_samples(self, samples: u8) -> Self;
+
     /// How far from the camera the sun's shadows go, in points (0, the default = every object):
     /// for a big field seen from close, the sun's shadow map covers only what the camera sees up
     /// to `distance`, so those shadows are sharper and objects past it cast none (see
@@ -1142,6 +1146,11 @@ impl Scene3DBuild for Build<SkiaScene3D> {
 
     fn shadow_softness(mut self, softness: f32) -> Self {
         self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_samples(mut self, samples: u8) -> Self {
+        self.control_mut().shadows.samples = Some(super::shadow_samples_of(samples));
         self
     }
 

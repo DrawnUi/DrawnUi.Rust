@@ -29,6 +29,8 @@ uniform samplerCube environmentMap;
 uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
+// Compared taps per side of the shadow filter (`shadow_samples`): 1 to 4.
+uniform float shadowGrid;
 #define WORLD_AIR_SHADOW_INPUTS
 //!include world/atmosphere.glsl
 out vec4 outputColor;
@@ -62,12 +64,14 @@ float visibility(vec3 n) {
     if(!hasShadow) return 1.;
     vec3 q=(lightVP*vec4(P+n*shadowSettings.y,1.)).xyz*.5+.5;
     if(any(lessThan(q,vec3(0)))||any(greaterThan(q,vec3(1)))) return 1.;
-    // Four filtered comparisons between the taps of a 3 x 3 kernel: the same soft edge at less
-    // than half the texture reads (phone GPUs shade every pixel of the scene through this).
-    float z=q.z-shadowSettings.x,o=.75*shadowSettings.z;
-    float v=texture(shadowMap,vec3(q.xy+vec2(-o,-o),z))+texture(shadowMap,vec3(q.xy+vec2(o,-o),z))
-           +texture(shadowMap,vec3(q.xy+vec2(-o,o),z))+texture(shadowMap,vec3(q.xy+vec2(o,o),z));
-    return mix(1.,v*.25,worldShadowCoverage(q.x,q.y,q.z));
+    // n x n filtered comparisons over a 3 x 3 texel kernel: 2 x 2 (the default) at +-0.75 texel
+    // between its taps, the same soft edge at less than half the reads of 3 x 3; 4 x 4 at thirds.
+    float z=q.z-shadowSettings.x,v=0.;
+    int n=int(shadowGrid+.5);
+    float k=(n==2?1.5:n==4?2./3.:1.)*shadowSettings.z;
+    for(int y=0;y<n;y++) for(int x=0;x<n;x++)
+        v+=texture(shadowMap,vec3(q.xy+(vec2(x,y)-.5*float(n-1))*k,z));
+    return mix(1.,v/float(n*n),worldShadowCoverage(q.x,q.y,q.z));
 }
 // Integrate along texture motion with overlapping filtered footprints.
 // Keep projected shadows, geometry and unrelated material maps sharp.

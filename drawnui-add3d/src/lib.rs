@@ -561,7 +561,18 @@ impl Camera3D {
     }
 }
 
-/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`, `shadow_reach`).
+/// The soft shadow filter's taps (`shadow_samples`) nearest to `n`: 1, 4, 9 or 16.
+pub(crate) fn shadow_samples_of(n: u8) -> u8 {
+    match n {
+        0..=2 => 1,
+        3..=6 => 4,
+        7..=12 => 9,
+        _ => 16,
+    }
+}
+
+/// A control's shadows (`shadows`, `ground_shadow`, `shadow_softness`, `shadow_reach`,
+/// `shadow_samples`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShadowSettings {
     pub(crate) on: bool,
@@ -571,11 +582,13 @@ pub(crate) struct ShadowSettings {
     pub(crate) soft: f32,
     /// How far from the camera the sun's shadows go, model units; 0 = the whole model.
     pub(crate) reach: f32,
+    /// Taps of the soft shadow filter (`shadow_samples`), `None` = the platform's.
+    pub(crate) samples: Option<u8>,
 }
 
 impl Default for ShadowSettings {
     fn default() -> Self {
-        ShadowSettings { on: false, ground: 0.35, soft: 0.5, reach: 0.0 }
+        ShadowSettings { on: false, ground: 0.35, soft: 0.5, reach: 0.0, samples: None }
     }
 }
 
@@ -1427,7 +1440,7 @@ impl SkiaModel3D {
         let field = self.light_space();
         let shadows = (self.shadows.on && !render::debug_flag("noshadow")).then(|| {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
-            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.ground, field.inverse(), size, (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach)))
+            render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.samples, self.shadows.ground, field.inverse(), size, (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach)))
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
@@ -1811,6 +1824,10 @@ pub trait Model3DBuild: Sized {
     /// Shadow edges, 0 (hard) to 1 (very soft); 0.5 by default.
     fn shadow_softness(self, softness: f32) -> Self;
 
+    /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other numbers
+    /// take the nearest. By default the platform's: 4 on Android, 16 elsewhere.
+    fn shadow_samples(self, samples: u8) -> Self;
+
     /// How far from the camera the sun's shadows go, in the model's units (0, the default = the
     /// whole model). For a big world seen from inside (a town, a landscape): the sun's shadow map
     /// covers only what the camera sees up to `distance`, so those shadows are sharper and the
@@ -2096,6 +2113,11 @@ impl Model3DBuild for Build<SkiaModel3D> {
 
     fn shadow_softness(mut self, softness: f32) -> Self {
         self.control_mut().shadows.soft = softness.clamp(0.0, 1.0);
+        self
+    }
+
+    fn shadow_samples(mut self, samples: u8) -> Self {
+        self.control_mut().shadows.samples = Some(shadow_samples_of(samples));
         self
     }
 
@@ -3044,5 +3066,21 @@ mod tests {
     fn the_same_bytes_are_read_once() {
         let (a, b) = (scene::shared(DRAGON).unwrap(), scene::shared(DRAGON).unwrap());
         assert!(Rc::ptr_eq(&a, &b));
+    }
+}
+
+#[cfg(test)]
+mod shadow_samples_tests {
+    #[test]
+    fn samples_take_the_nearest_filter_and_the_platform_default() {
+        let got: Vec<u8> = [0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 16, 255].map(super::shadow_samples_of).to_vec();
+        assert_eq!(got, [1, 1, 1, 4, 4, 4, 9, 9, 9, 16, 16, 16]);
+        assert_eq!([1, 4, 9, 16].map(|n| super::render::shadow_grid(Some(n))), [1, 2, 3, 4]);
+        assert_eq!(super::render::shadow_grid(None), if cfg!(target_os = "android") { 2 } else { 4 });
+        // World3D's default stays the 2 x 2 filter.
+        assert_eq!(super::shadow_samples_of(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples), 4);
+        // Every shader reads the grid from its uniform, none from a define.
+        assert!(include_str!("../shaders/shadow.glsl").contains("uniform float u_shadow_grid;"));
+        assert!(include_str!("world/standard.frag").contains("uniform float shadowGrid;"));
     }
 }

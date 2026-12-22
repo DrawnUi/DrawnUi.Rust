@@ -2474,6 +2474,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 put(p, b, "u_shadow_light", &casters.iter().map(|c| c.light as f32).collect::<Vec<_>>());
                 put(p, b, "u_shadow_bias", &casters.iter().map(|c| c.bias).collect::<Vec<_>>());
                 put(p, b, "u_shadow_soft", &[s.soft]);
+                put(p, b, "u_shadow_grid", &[s.grid]);
             }
         };
         // What a program reads for one pass (GL's `use_program`), made once per program and pass.

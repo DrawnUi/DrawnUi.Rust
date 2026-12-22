@@ -877,6 +877,9 @@ pub struct World3D {
     pub scene_uniforms: BTreeMap<String, Uniform>,
     /// SMAA edge antialiasing on the finished image (OpenGL / WebGL2). Combines with MSAA; off by default.
     pub smaa: bool,
+    /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4 (the default), 9 or 16
+    /// (softest); other numbers take the nearest.
+    pub shadow_samples: u8,
     /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
     pub mirror_y: Option<f32>,
     pub time: f32,
@@ -965,6 +968,7 @@ impl World3D {
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             smaa: false,
+            shadow_samples: 4,
             mirror_y: None,
             time: 0.,
             stats: Cell::default(),
