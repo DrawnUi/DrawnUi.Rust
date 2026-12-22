@@ -564,7 +564,7 @@ impl Resources {
             })?;
             *slot = Some(Shadow { size: dim, img, fb });
         }
-        probe::Probe::prepare(&mut self.probe, c, w.reflection_probe.as_ref())?;
+        probe::Probe::prepare(&mut self.probe, c, w.active_probe())?;
         for (i, enabled) in [
             true,
             mirror,
@@ -581,6 +581,8 @@ impl Resources {
         .enumerate()
         {
             if !enabled {
+                // Retain last capture allocation across temporary occlusion, never sample it.
+                if i == MIRROR && w.mirror_y.is_some() { continue; }
                 self.targets[i] = None;
                 continue;
             }
@@ -611,7 +613,7 @@ impl Resources {
             ok(c.target(
                 &mut self.targets[i],
                 dim,
-                (if w.msaa && i == 0 { 4 } else { 1 }, true),
+                (if i == 0 { w.requested_samples() } else { 1 }, true),
                 serial,
                 false,
                 false,
@@ -816,9 +818,9 @@ impl Resources {
         };
         let vp = w.render_camera().view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let probe = w.reflection_probe.as_ref().map(|p| (&mut self.selection, p));
+        let probe = w.active_probe().map(|p| (&mut self.selection, p));
         let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
-        let mirror = w.mirror_y.filter(|h| w.camera.eye.y > *h);
+        let mirror = w.active_mirror();
         let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
             && w.camera.ortho_height.is_none();
         let fog = w.volume_settings();
@@ -827,7 +829,7 @@ impl Resources {
             ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
         });
         let fx = w
-            .post_processing
+            .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
         let fx = fx.unwrap_or_default();
@@ -874,7 +876,7 @@ impl Resources {
         )?;
         let mut fresh = false;
         let mut first = 0;
-        let capture = if let (Some(p), Some(cap)) = (&w.reflection_probe, &mut self.probe) {
+        let capture = if let (Some(p), Some(cap)) = (w.active_probe(), &mut self.probe) {
             if self.selection.objects.is_empty() {
                 cap.valid = false;
                 None
@@ -925,7 +927,8 @@ impl Resources {
         {
             let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
             let camera = face.map(|f| capture.unwrap().camera(f));
-            if (id == CAMERA_DEPTH && !depth_needed)
+            if (id == MIRROR && mirror.is_none())
+                || (id == CAMERA_DEPTH && !depth_needed)
                 || (id == OVERLAY && !overlay)
                 || (id == MOTION_PASS && skip_reprojection)
             {
@@ -1091,7 +1094,7 @@ impl Resources {
                             "dynamicCube" => (self.probe.as_ref().unwrap().image.view, 0),
                             "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
                             "shadowMap" => (shadow.img.view, 2),
-                            "planarMap" if !reflected => (view(MIRROR), 0),
+                            "planarMap" if !reflected && mirror.is_some() => (view(MIRROR), 0),
                             "sourceImage" if id == MOTION_PASS => (view(input), 0),
                             "sourceImage" if id == OVERLAY || id == MASK => (view(MAIN), 0),
                             "sceneColor" if id == OVERLAY => {
@@ -1199,7 +1202,7 @@ impl Resources {
                         }
                         let bump = gpu::ssr::surface_normal(m).map_or(Vec3::ZERO, |(_, v)| v);
                         let wet = if m.textures.contains_key("wearMap") {
-                            m.wetness
+                            w.active_wetness(m)
                         } else {
                             Vec4::ZERO
                         };

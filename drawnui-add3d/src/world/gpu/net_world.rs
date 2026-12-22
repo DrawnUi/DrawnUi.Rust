@@ -185,6 +185,7 @@ fn create(_angle:bool) -> u64 {
             egl_current,
             handle,
             samples,
+            exact_two: None,
             res: Resources::default(),
             epoch: 0,
             failed: false,
@@ -229,7 +230,7 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
         if out.is_null(){return 0}
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         #[cfg(target_vendor="apple")]
-        { h.w.msaa = flags & 4 == 0; }
+        { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
         match h.r.poll_queue(&h.w){
             Ok(s)=>{
                 unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
@@ -461,7 +462,9 @@ unsafe fn frame(
         }
         h.w.camera = cam;
         h.w.time = a[9];
+        // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
         h.w.msaa = a[10] > 0.;
+        h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
         h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
         let size = ISize::new(width, height);
         let mut stats = Stats {
@@ -820,6 +823,13 @@ pub unsafe extern "C" fn dui_world_panorama_v1(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_adaptive_timing_v1(id: u64, downshift_ms: f32, upshift_ms: f32) -> u32 {
+    access(id, |h| {
+        h.w.resolution.set_adaptive_timing(AdaptiveTiming3D { downshift_ms, upshift_ms }).is_ok() as u32
+    })
+}
+
 // Return positive scale as IEEE bits, zero on invalid parameters or stale handles.
 // Hosted .NET uses caller dimensions, so scale is relative to the supplied render size.
 #[unsafe(no_mangle)]
@@ -861,6 +871,51 @@ pub extern "C" fn dui_world_density_v1(id: u64, hz: f32, dt: f32, min: f32, max:
         r.update_viewport(width as f32, height as f32, scale);
         r.sample(dt);
         r.scale.to_bits()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_mirror_batches_v1(id: u64) -> u32 {
+    access(id, |h| h.w.stats.get().reflection_batches as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_mirror_v1(id: u64, enabled: u32, height: f32) -> u32 {
+    if enabled > 1 || !height.is_finite() { return 0; }
+    access(id, |h| {
+        h.w.mirror_y = (enabled != 0).then_some(height);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_emissive_v1(
+    id: u64, index: usize, r: f32, g: f32, b: f32, strength: f32,
+) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index) else { return 0; };
+        let Some((_, mat)) = h.w.node(node).geometry else { return 0; };
+        h.w.material_mut(mat).set_emissive(Vec3::new(r, g, b), strength).is_ok() as u32
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_reflected_v1(id: u64, index: usize, reflected: u32) -> u32 {
+    if reflected > 1 { return 0; }
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index) else { return 0; };
+        let Some((_, mat)) = h.w.node(node).geometry else { return 0; };
+        h.w.material_mut(mat).reflected = reflected != 0;
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_disabled_features_v1(id: u64, bits: u32) -> u32 {
+    let Some(mask) = WorldFeatures3D::from_bits(bits) else { return 0; };
+    access(id, |h| {
+        h.w.set_disabled_features(mask);
+        1
     })
 }
 

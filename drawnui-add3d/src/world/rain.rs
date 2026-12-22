@@ -65,6 +65,7 @@ impl World3D {
             },
         )?;
         let mat = self.node(n).geometry.unwrap().1;
+        self.node(n).effect = WorldFeatures3D::RAIN;
         let m = self.material_mut(mat);
         m.vertex = Some(include_str!("rain.vert"));
         m.fragment = Some(include_str!("rain.frag"));

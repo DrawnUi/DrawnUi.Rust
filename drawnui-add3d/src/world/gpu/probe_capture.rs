@@ -112,8 +112,7 @@ impl Resources {
     ) -> Result<(), String> {
         unsafe {
             let Some(p) = w
-                .reflection_probe
-                .as_ref()
+                .active_probe()
                 .filter(|p| p.center.is_finite() && !p.roots.is_empty())
             else {
                 if let Some(old) = self.capture.take() {

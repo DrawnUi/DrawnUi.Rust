@@ -22,6 +22,8 @@ mod particles;
 pub use particles::ParticleSystem3D;
 mod post_processing;
 pub use post_processing::PostProcessing3D;
+mod features;
+pub use features::WorldFeatures3D;
 mod lights;
 pub use lights::{PointLight3D,Glow3D};
 mod coverage;
@@ -189,6 +191,19 @@ pub struct Material3D {
     pub textures: BTreeMap<String, TextureId>,
 }
 impl Material3D {
+    /// Replace linear RGB emission, multiplied by emissiveMap when present.
+    /// Zero strength turns emission off. Invalid inputs preserve previous value.
+    pub fn set_emissive(&mut self, color: Vec3, strength: f32) -> Result<(), &'static str> {
+        let emission = color * strength;
+        if !color.is_finite() || color.min_element() < 0. || !strength.is_finite()
+            || strength < 0. || !emission.is_finite()
+        {
+            return Err("Emission requires finite nonnegative RGB, strength and product");
+        }
+        self.emissive = emission;
+        Ok(())
+    }
+
     /// Wear alpha drives (strength, target roughness, darkening, normal flattening).
     /// None or nonfinite inputs disable wetness. Set wearRepeat on wearMap materials.
     pub fn set_wetness(&mut self, wet: Option<(f32, f32, f32, f32)>) {
@@ -262,6 +277,7 @@ id!(NodeId);
 
 #[derive(Clone, Debug)]
 pub struct Node {
+    effect: WorldFeatures3D,
     parent: Option<NodeId>,
     geometry: Option<(MeshId, MaterialId)>,
     distant: Option<Box<DistanceLod>>,
@@ -517,9 +533,8 @@ impl Quality3D {
             density_state: None,
             minimum_pixels: if mobile { 520_000 } else { 0 },
             reference_pixels: if mobile { 1_800_000 } else { 0 },
-            elapsed: 0.,
-            samples: 0,
-            fast: 0,
+            timing: AdaptiveTiming3D::default(),
+            feedback: AdaptiveFeedback::default(),
         }
     }
 }
@@ -530,6 +545,28 @@ impl Quality3D {
 pub struct Density3D {
     pub pixels_per_point: f32,
     pub pixel_budget: u32,
+}
+
+/// Continuous pressure and recovery delays, in milliseconds. Both must be finite and positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveTiming3D {
+    pub downshift_ms: f32,
+    pub upshift_ms: f32,
+}
+
+impl Default for AdaptiveTiming3D {
+    fn default() -> Self {
+        Self { downshift_ms: 250., upshift_ms: 6000. }
+    }
+}
+
+#[derive(Default)]
+struct AdaptiveFeedback {
+    elapsed_ms: f64,
+    cost_ms: f64,
+    budget_ms: f64,
+    slow_ms: f64,
+    fast_ms: f64,
 }
 
 pub struct Resolution {
@@ -546,9 +583,8 @@ pub struct Resolution {
     /// Adaptive scale uses at most this many reference pixels before scaling.
     /// Zero uses full viewport. HUD and fixed-resolution draws are unaffected.
     pub reference_pixels: u32,
-    elapsed: f32,
-    samples: u32,
-    fast: u32,
+    timing: AdaptiveTiming3D,
+    feedback: AdaptiveFeedback,
 }
 impl Resolution {
     /// Half of display refresh. Unknown rates use DrawnUI's 60 Hz fallback.
@@ -570,9 +606,21 @@ impl Resolution {
         }
     }
     fn reset(&mut self) {
-        self.elapsed = 0.;
-        self.samples = 0;
-        self.fast = 0;
+        self.feedback = AdaptiveFeedback::default();
+    }
+    pub fn adaptive_timing(&self) -> AdaptiveTiming3D {
+        self.timing
+    }
+    /// Changing delays clears accumulated timing but preserves current scale.
+    pub fn set_adaptive_timing(&mut self, timing: AdaptiveTiming3D) -> Result<(), &'static str> {
+        if ![timing.downshift_ms, timing.upshift_ms].iter().all(|x| x.is_finite() && *x > 0.) {
+            return Err("Adaptive delays must be finite positive milliseconds");
+        }
+        if self.timing != timing {
+            self.timing = timing;
+            self.reset();
+        }
+        Ok(())
     }
     /// Hosted controls supply viewport automatically. Direct callers pass physical
     /// dimensions and actual canvas pixels per logical point before sampling.
@@ -642,25 +690,34 @@ impl Resolution {
             self.reset();
             return;
         }
-        // Measure throughput across mixed refresh intervals. Limit influence of a
-        // single compilation or scheduling stall. Change targets only in steps.
-        self.elapsed += ms.min(target * 2.);
-        self.samples += 1;
-        if self.samples < 16 { return; }
-        let ratio = self.elapsed / (self.samples as f32 * target);
-        self.samples = 0;
-        self.elapsed = 0.;
-        // At 60 Hz, vsync can hide spare capacity even at full speed.
-        let recovery = if target <= 17. { 1.01 } else { 0.97 };
-        self.fast = if ratio < recovery { self.fast + 1 } else { 0 };
+        // Use actual elapsed time for both delays. Cap only cost attributed to a single stall.
+        let down = f64::from(self.timing.downshift_ms);
+        let up = f64::from(self.timing.upshift_ms);
         let ceiling = self.ceiling();
-        if ratio > 1.08 {
-            // Pixel area scales quadratically with linear resolution.
+        let f = &mut self.feedback;
+        f.elapsed_ms += f64::from(ms);
+        f.cost_ms += f64::from(ms.min(target * 2.));
+        f.budget_ms += f64::from(target);
+        // Average mixed refresh intervals. Shorten final window to respect custom delays.
+        let window = 250_f64.min(down - f.slow_ms).min(up - f.fast_ms);
+        const EPS_MS: f64 = 0.001;
+        if f.elapsed_ms + EPS_MS < window { return; }
+        let ratio = (f.cost_ms / f.budget_ms) as f32;
+        let elapsed = f.elapsed_ms;
+        f.elapsed_ms = 0.;
+        f.cost_ms = 0.;
+        f.budget_ms = 0.;
+        // Vsync can hide spare capacity at full speed.
+        let recovery = if target <= 17. { 1.01 } else { 0.97 };
+        f.slow_ms = if ratio > 1.08 { f.slow_ms + elapsed } else { 0. };
+        f.fast_ms = if ratio < recovery { f.fast_ms + elapsed } else { 0. };
+        if ratio > 1.08 && f.slow_ms + EPS_MS >= down {
             let step = (self.scale * (1. - ratio.sqrt().recip()) * 20.).round().clamp(1., 2.);
             self.scale = (self.scale - step * 0.05).clamp(self.minimum.clamp(0.25, 1.), ceiling);
-        } else if self.fast >= 6 {
+            f.slow_ms = 0.;
+        } else if ratio < recovery && f.fast_ms + EPS_MS >= up {
             self.scale = (self.scale + 0.05).min(ceiling);
-            self.fast = 0;
+            f.fast_ms = 0.;
         }
     }
 }
@@ -699,7 +756,7 @@ fn density_budget_preserves_feedback_and_manual_limits() {
     let ms = r.target_ms.unwrap();
     for _ in 0..16 { r.update_viewport(2800.,1260.,3.5); r.sample(ms * 1.5); }
     assert!(r.scale < 0.47);
-    for _ in 0..960 { r.sample(ms * 0.5); }
+    for _ in 0..((60000. / (ms * 0.5)).ceil() as usize) { r.sample(ms * 0.5); }
     assert!((r.scale - (1_300_000f32 / (2800.*1260.)).sqrt()).abs() < 0.0001);
     r.update_viewport(1280.,720.,3.);
     assert!((r.scale - 0.55).abs() < 0.001);
@@ -727,7 +784,7 @@ fn auto_budget_tracks_display_not_quality() {
         r.scale = 0.8;
         for _ in 0..16 { r.sample(1000. / 45.); }
         assert!(r.scale < 0.8);
-        for _ in 0..192 { r.sample(1000. / 70.); }
+        for _ in 0..875 { r.sample(1000. / 70.); }
         assert_eq!(r.scale, 0.8);
         r.target_ms = Some(25.);
         r.follow_display(60.);
@@ -747,7 +804,7 @@ fn fullscreen_preserves_adaptive_budget_and_recovers() {
     assert_eq!(r.scale, 0.8);
     r.resize(1260000., 3686400.);
     assert_eq!(r.scale, 0.6);
-    for _ in 0..96 { r.sample(16.); }
+    for _ in 0..375 { r.sample(16.); }
     assert!(r.scale > 0.6);
     r.resize(3686400., 1260000.);
     assert_eq!(r.scale, 1.);
@@ -788,6 +845,7 @@ impl World3D {
     pub fn cancel_shader_warmup(&mut self){ self.warmup.take(); }
 }
 pub struct World3D {
+    disabled_features: WorldFeatures3D,
     pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     /// Optional view-depth cap in world units for main camera and sea mirror.
@@ -805,6 +863,9 @@ pub struct World3D {
     pub shadow: Option<ShadowMap3D>,
     pub resolution: Resolution,
     pub msaa: bool,
+    /// Main pass sample ceiling. 4 by default, 2 requests exact 2x or single sampling.
+    /// Values below 2 disable MSAA. The msaa switch always takes priority.
+    pub msaa_samples: u32,
     /// Seconds of camera exposure for fully opaque perspective worlds. Zero disables motion blur.
     pub shutter: f32,
     motion_roots: std::collections::BTreeSet<NodeId>,
@@ -840,6 +901,11 @@ pub struct World3D {
     pub(crate) renderer: RefCell<Option<gpu::Renderer>>,
 }
 impl World3D {
+    pub(crate) fn requested_samples(&self) -> u32 {
+        if !self.msaa || self.msaa_samples < 2 { 1 }
+        else if self.msaa_samples < 4 { 2 } else { 4 }
+    }
+
     /// Supply precompiled Vulkan stages before first draw. Missing stages use Naga.
     ///
     /// # Safety
@@ -854,7 +920,9 @@ impl World3D {
     /// Reset sampling history and apply rendering defaults when switching modes.
     /// Configure custom scale bounds after calling this method.
     pub fn set_quality(&mut self, quality: Quality3D) {
+        let timing = self.resolution.timing;
         self.resolution = quality.resolution();
+        self.resolution.timing = timing;
         self.msaa = quality != Quality3D::Mobile;
         if let Some(shadow) = &mut self.shadow {
             shadow.resolution = quality.shadow_size();
@@ -874,6 +942,7 @@ impl World3D {
         let quality = Quality3D::default();
         Self {
             camera,
+            disabled_features: WorldFeatures3D::NONE,
             visibility_distance: None,
             sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
             sun_color: Vec3::splat(1.),
@@ -886,6 +955,7 @@ impl World3D {
             shadow: None,
             resolution: quality.resolution(),
             msaa: quality != Quality3D::Mobile,
+            msaa_samples: 4,
             shutter: 0.,
             motion_roots: Default::default(),
             motion_epoch: 0,
@@ -978,6 +1048,7 @@ impl World3D {
         self.nodes.push(Node {
             parent,
             local,
+            effect: WorldFeatures3D::NONE,
             geometry: None,
             distant: None,
             tint: Vec4::ONE,

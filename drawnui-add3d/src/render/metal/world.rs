@@ -412,19 +412,15 @@ impl Renderer {
         alloc(c.target(
             &mut self.targets[0],
             size,
-            if w.msaa {
-                (c.program.max as usize).clamp(1, 4)
-            } else {
-                1
-            },
+            world_samples(c, w),
         ))?;
-        if w.mirror_y.is_some_and(|y| w.camera.eye.y > y) {
+        if w.active_mirror().is_some() {
             alloc(c.target(
                 &mut self.targets[1],
                 ISize::new((size.width / 3).max(1), (size.height / 3).max(1)),
                 1,
             ))?;
-        } else {
+        } else if w.mirror_y.is_none() {
             self.targets[1] = None;
         }
         Ok(())
@@ -444,16 +440,16 @@ impl Renderer {
         }
         let vp = w.render_camera().view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let probe = w.reflection_probe.as_ref().map(|p| (&mut self.selection, p));
+        let probe = w.active_probe().map(|p| (&mut self.selection, p));
         let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
-        let plane = w.mirror_y.filter(|h| w.camera.eye.y > *h);
+        let plane = w.active_mirror();
         let fog = w.volume_settings();
         let fog_size = fog.map(|f| {
             let d = f.divisor as i32;
             ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
         });
         let fx = w
-            .post_processing
+            .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
         // Motion also replaces packed depth in alpha with 1. Only skip the
@@ -522,8 +518,7 @@ impl Renderer {
         let mut passes = vec![Shadow];
         let cmd = alloc(c.queue.commandBuffer())?;
         let capture = w
-            .reflection_probe
-            .as_ref()
+            .active_probe()
             .filter(|_| !self.selection.objects.is_empty());
         if let Some(p) = capture {
             let n = p.size as usize;
@@ -614,7 +609,7 @@ impl Renderer {
             add(Finish, size)?;
         }
         let scene = self.targets[0].as_ref().unwrap();
-        let mirror = self.targets[1].as_ref();
+        let mirror = self.targets[1].as_ref().filter(|_| plane.is_some());
         let shadow = self.shadow.as_ref().unwrap();
         let input = if overlay {
             &self.post[&Overlay]
@@ -965,7 +960,7 @@ impl Renderer {
                             }
                             let bump = gpu::ssr::surface_normal(m).map_or(Vec3::ZERO, |(_, v)| v);
                             let wet = if m.textures.contains_key("wearMap") {
-                                m.wetness
+                                w.active_wetness(m)
                             } else {
                                 Vec4::ZERO
                             };
@@ -1408,14 +1403,18 @@ impl MetalHost {
         Ok(ptr)
     }
 }
+fn world_samples(c: &Context, w: &World3D) -> usize {
+    match w.requested_samples() {
+        4 => (c.program.max as usize).clamp(1, 4),
+        2 if c.device().supportsTextureSampleCount(2) => 2,
+        _ => 1,
+    }
+}
+
 impl Renderer {
     fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
         let mut programs = std::collections::HashSet::new();
-        let samples = if w.msaa {
-            (c.program.max as usize).clamp(1, 4)
-        } else {
-            1
-        };
+        let samples = world_samples(c, w);
         let mut build = |key: Key, mode: Mode, samples: usize, receive: bool| -> Result<()> {
             let id = (ProgramId::from(key), receive);
             programs.insert(id);
@@ -1428,16 +1427,16 @@ impl Renderer {
             shader.pipeline(c.device(), mode, samples)?;
             Ok(())
         };
-        let ssr = w.screen_reflections.is_some();
+        let ssr = w.feature_enabled(crate::world::WorldFeatures3D::SSR) && w.screen_reflections.is_some();
         let moving = gpu::object_motion::History::requested(w);
         let fog = w.volume_settings().is_some();
         let fx = w
-            .post_processing
+            .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
         let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.);
-        let secondary = w.mirror_y.is_some() || ssr || w.reflection_probe.is_some();
+        let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
         let receives = |m: &crate::world::Material3D| {
-            w.reflection_probe.is_some()
+            w.active_probe().is_some()
                 && m.probe_strength > 0.
                 && m.shading == crate::world::Shading::MetallicRoughness
         };

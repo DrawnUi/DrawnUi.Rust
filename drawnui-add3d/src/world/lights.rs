@@ -118,6 +118,7 @@ impl World3D {
         );
         let n = self.node(id);
         n.casts_shadow = false;
+        n.effect = WorldFeatures3D::GLOW;
         n.max_distance = g.max_distance.max(0.);
         n.fade_start = g.fade_start.clamp(0., n.max_distance);
         n.tint = g.color.max(Vec3::ZERO).extend(g.intensity.max(0.));

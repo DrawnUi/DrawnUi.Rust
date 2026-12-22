@@ -104,6 +104,7 @@ impl World3D {
         );
         let mat = self.material(m);
         let id = self.add(parent, mesh, mat, Mat4::from_translation(origin));
+        self.node(id).effect = WorldFeatures3D::PARTICLES;
         let n = self.node(id);
         n.casts_shadow = false;
         n.cull = false;

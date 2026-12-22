@@ -102,7 +102,7 @@ impl super::World3D {
         if self.camera.ortho_height.is_some() {
             return None;
         }
-        self.volumetric_fog.and_then(VolumetricFog3D::active)
+        self.volumetric_fog.filter(|_|self.feature_enabled(super::WorldFeatures3D::VOLUMETRIC_FOG)).and_then(VolumetricFog3D::active)
     }
 }
 #[test]

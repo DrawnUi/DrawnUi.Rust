@@ -20,7 +20,7 @@ fn variants(w: &World3D) -> Vec<Variant> {
     for (m, casts_shadow) in material_uses(w) {
         let key = material_key(w, m, false);
         add(key, false);
-        if w.reflection_probe.is_some()
+        if w.active_probe().is_some()
             && m.probe_strength > 0.
             && m.shading == Shading::MetallicRoughness
         {
@@ -30,20 +30,20 @@ fn variants(w: &World3D) -> Vec<Variant> {
             add(material_key(w, m, true), false)
         }
     }
-    if w.screen_reflections.is_some() {
+    if w.feature_enabled(WorldFeatures3D::SSR) && w.screen_reflections.is_some() {
         add(ssr::MASK, false);
         add(ssr::KEY, false)
     }
     if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
         add(MOTION, false)
     }
-    if w.shutter > 0. && !w.motion_roots.is_empty() {
+    if w.shutter > 0. && w.has_object_motion() {
         add(object_motion::KEY, false)
     }
-    if w.volumetric_fog.is_some() {
+    if w.volume_settings().is_some() {
         add(volume_pass::RAY, false)
     }
-    if w.volumetric_fog.is_some() || w.post_processing.is_some() {
+    if w.volume_settings().is_some() || w.enabled_post().is_some() {
         add(finish::FINISH, false)
     }
     all

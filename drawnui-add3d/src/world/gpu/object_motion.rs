@@ -61,7 +61,7 @@ impl History {
             self.roots.clear();
             *previous = None;
         }
-        if w.motion_roots.is_empty()
+        if !w.has_object_motion()
             || w.shutter <= 0.
             || !w.shutter.is_finite()
             || w.camera.ortho_height.is_some()
@@ -124,7 +124,7 @@ impl History {
     }
     #[cfg(any(target_os = "android",target_vendor="apple"))]
     pub(crate) fn requested(w: &World3D) -> bool {
-        !w.motion_roots.is_empty() && w.shutter > 0. && w.camera.ortho_height.is_none()
+        w.has_object_motion() && w.shutter > 0. && w.camera.ortho_height.is_none()
     }
     #[cfg(any(target_os = "android",target_vendor="apple"))]
     pub(crate) fn projected(&self) -> impl Iterator<Item = (&Draw, Mat4, f32)> {

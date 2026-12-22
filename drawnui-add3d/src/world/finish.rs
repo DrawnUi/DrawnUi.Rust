@@ -72,7 +72,7 @@ impl Resources {
         unsafe {
             let target = self.target.as_mut().unwrap();
             let volume = w.volume_settings();
-            let effect = w.post_processing.and_then(PostProcessing3D::active);
+            let effect = w.enabled_post().and_then(PostProcessing3D::active);
             if volume.is_none() && effect.is_none() {
                 std::mem::take(&mut target.finish).free(g);
                 return Ok(input);

@@ -69,7 +69,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
     #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios"))]
-    pub use crate::world::{World3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D};
+    pub use crate::world::{World3D,WorldFeatures3D,AdaptiveTiming3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D};
     pub use crate::{PostChain3D, PostPass3D};
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
     pub use crate::{GltfAsset3D, Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, DepthOfField, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, StudioPanel, prepare_shaders, ParticleKind};

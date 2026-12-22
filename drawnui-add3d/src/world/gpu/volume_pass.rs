@@ -139,8 +139,8 @@ pub(crate) fn uniforms(
         Uniform::Vec4(Vec4::new(f.start, f.distance, f.steps as f32, f.strength)),
     );
     set("scatterGain", Uniform::Float(f.light_scatter));
-    set("lightCount", Uniform::Int(w.lighting.count as i32));
+    set("lightCount", Uniform::Int(w.active_lights().count as i32));
     if f.light_scatter > 0. {
-        w.lighting.uniforms(|k, v| set(k, v));
+        w.active_lights().uniforms(|k, v| set(k, v));
     }
 }

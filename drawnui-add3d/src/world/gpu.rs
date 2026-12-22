@@ -306,6 +306,7 @@ pub(super) struct Renderer {
     failed: bool,
     check: bool,
     samples: i32,
+    exact_two: Option<bool>,
 }
 #[cfg(windows)]
 #[link(name = "opengl32")]
@@ -858,7 +859,7 @@ pub(crate) fn collect_scene(
     probe: Option<(&mut Selection, &ReflectionProbe)>,
 ) -> (Vec<Draw>, Vec<Draw>, Vec<Draw>) {
     let mut reflected = Vec::new();
-    let extra = w.mirror_y.filter(|h| w.camera.eye.y > *h)
+    let extra = w.active_mirror()
         .map(|h| ExtraView::Mirror(mirror_projection(vp, h), &mut reflected));
     let (main, shadow) = match probe {
         Some((selection, p)) => selection.gather(w, p, vp, light, stats, extra),
@@ -891,7 +892,7 @@ fn collect_with(
     // bound too, reflected around y=h. Mask and probe cameras stay independent.
     let mirror_far = world.visibility_distance
         .filter(|d| d.is_finite() && *d > world.camera.near)
-        .and(world.mirror_y).map(|h| {
+        .and(world.active_mirror()).map(|h| {
             let p = main_planes[5];
             Vec4::new(p.x, -p.y, p.z, p.w + 2. * h * p.y)
         });
@@ -903,7 +904,8 @@ fn collect_with(
         let (parent, visible) = n.parent.map_or((Mat4::IDENTITY, true), |p| transforms[p.0]);
         let matrix = parent * n.local;
         transforms.push((matrix, visible && n.visible));
-        if !observe(index, n, matrix, visible && n.visible) { continue; }
+        let enabled = world.feature_enabled(n.effect);
+        if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled { continue; }
         let Some((mesh, mat)) = n.geometry_at(matrix, eye) else {
             continue;
         };
@@ -1022,7 +1024,7 @@ pub(crate) fn batches(
     s: &mut Stats,
     emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
 ) -> Result<(), String> {
-    batches_at(w, draws, vp, light, depth, if mirror { w.mirror_y } else { None }, s, emit)
+    batches_at(w, draws, vp, light, depth, if mirror { w.active_mirror() } else { None }, s, emit)
 }
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
@@ -1046,7 +1048,7 @@ pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
 /// Include distant LODs but never pair a non-caster's custom vertex shader
 /// with the shadow fragment shader during pipeline preparation.
 pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, bool)> {
-    w.nodes.iter().flat_map(move |node| {
+    w.nodes.iter().filter(move |n| w.feature_enabled(n.effect)).flat_map(move |node| {
         node.geometry.into_iter()
             .chain(node.distant.as_ref().map(|lod| lod.geometry))
             .map(move |(_, id)| (&w.materials[id.0], w.shadow.is_some() && node.casts_shadow))
@@ -1068,7 +1070,7 @@ pub(crate) fn batches_at(
     mut emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
 ) -> Result<(), String> {
     let mirror = plane.is_some();
-    let air = w.atmosphere.map(|a| a.uniforms(w.shadow.is_some()));
+    let air = w.active_air().map(|a| a.uniforms(w.shadow.is_some()));
     let mut values = Vec::with_capacity(56);
     let mut data = Vec::new();
     let mut cam = w.camera;
@@ -1141,7 +1143,7 @@ pub(crate) fn batches_at(
             int!("planarMap", 8);
             int!(
                 "hasPlanar",
-                (!mirror && w.mirror_y.is_some_and(|h| w.camera.eye.y > h)) as i32
+                (!mirror && w.active_mirror().is_some()) as i32
             );
             int!("shading", m.shading as i32);
             set("uvMotion", Uniform::Vec2(m.uv_motion));
@@ -1198,12 +1200,12 @@ pub(crate) fn batches_at(
                 "shadowAmbient",
                 Uniform::Float(m.shadow_ambient.clamp(0., 1.)),
             );
-            w.lighting.uniforms(|name, value| set(name, value));
+            w.active_lights().uniforms(|name, value| set(name, value));
             set("gloss", Uniform::Float(m.gloss));
             set("reflection", Uniform::Float(m.reflectivity));
             // Upload zero too: adjacent draws may share a program with coated paint.
-            set("clearcoatParams", Uniform::Vec2(m.clearcoat));
-            set("wetParams", Uniform::Vec4(m.wetness));
+            set("clearcoatParams", Uniform::Vec2(if w.feature_enabled(WorldFeatures3D::CLEARCOAT) { m.clearcoat } else { [0.;2] }));
+            set("wetParams", Uniform::Vec4(w.active_wetness(m)));
             if let Some(zone) = zone {
                 zone.uniforms(|name, value| set(name, Uniform::Vec4(value)));
             }
@@ -1247,7 +1249,7 @@ fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bo
     if w.camera.ortho_height.is_some() { return false; }
     if w.heat_haze.iter().any(Option::is_some) { return true; }
     w.shutter > 0. && (previous.is_none_or(|(last, _, _)| last != vp)
-        || (w.volume_settings().is_none() && w.post_processing.and_then(PostProcessing3D::active).is_none()))
+        || (w.volume_settings().is_none() && w.enabled_post().and_then(PostProcessing3D::active).is_none()))
 }
 
 pub(crate) fn motion(
@@ -1334,7 +1336,7 @@ impl Resources {
                 let m = &w.materials[mat.0];
                 if bound_material != Some(mat) {
                     // Capture is temporarily removed during face passes, avoiding feedback.
-                    let receiver = w.reflection_probe.as_ref().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
+                    let receiver = w.active_probe().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
                         && !depth && !mirror && m.probe_strength > 0.
                         && m.shading == Shading::MetallicRoughness);
                     let programs = if receiver.is_some() { &mut self.probe_programs } else { &mut self.programs };
@@ -1363,7 +1365,7 @@ impl Resources {
                         uniform(g, p, "cameraUp", &Uniform::Vec3(cam.up));
                         uniform(g, p, "hasPlanar", &Uniform::Int(0));
                         uniform(g, p, "scenery", &Uniform::Int(0));
-                        if let Some(air) = w.atmosphere {
+                        if let Some(air) = w.active_air() {
                             uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
                         }
                     }
@@ -1447,6 +1449,22 @@ unsafe fn reset_after_frame(g: &Context) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn supports_two(g: &Context) -> bool {
+    // GL may round 2 up to 4. Probe both target formats once per context.
+    unsafe {
+        let Ok(rb) = g.create_renderbuffer() else { return false };
+        g.bind_renderbuffer(gl::RENDERBUFFER, Some(rb));
+        let exact = [gl::RGBA8, gl::DEPTH_COMPONENT24].into_iter().all(|format| {
+            g.renderbuffer_storage_multisample(gl::RENDERBUFFER, 2, format, 1, 1);
+            g.get_renderbuffer_parameter_i32(gl::RENDERBUFFER, gl::RENDERBUFFER_SAMPLES) == 2
+        });
+        g.bind_renderbuffer(gl::RENDERBUFFER, None);
+        g.delete_renderbuffer(rb);
+        exact
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Renderer {
     unsafe fn frame(
         &mut self,
@@ -1481,7 +1499,7 @@ impl Renderer {
             r.upload(g, w, s)?;
             let vp = w.render_camera().view_projection(aspect);
             let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-            let probe = match &w.reflection_probe {
+            let probe = match w.active_probe() {
                 Some(p) if !p.roots.is_empty() && p.center.is_finite() => {
                     Some((&mut r.selection, p))
                 }
@@ -1494,7 +1512,11 @@ impl Renderer {
             };
             let (draws, casters, objects) = collect_scene(w, vp, light, s, probe);
             let (x, y) = (size.width, size.height);
-            let samples = if w.msaa { self.samples } else { 1 };
+            let samples = match w.requested_samples() {
+                4 => self.samples,
+                2 if self.samples >= 2 && *self.exact_two.get_or_insert_with(|| supports_two(g)) => 2,
+                _ => 1,
+            };
             if r.target.as_ref().is_none_or(|t| t.size != (x, y, samples)) {
                 if let Some(old) = r.target.take() {
                     old.free(g)
@@ -1529,7 +1551,7 @@ impl Renderer {
             if needs_motion && target.post.is_none() {
                 target.post = Some(finish::surface(g, x, y)?);
             }
-            let fx = w.post_processing.and_then(PostProcessing3D::active);
+            let fx = w.enabled_post().and_then(PostProcessing3D::active);
             let volume = w.volume_settings();
             if let Some(fog) = volume {
                 volume_pass::prepare(g, target, fog)?;
@@ -1542,7 +1564,7 @@ impl Renderer {
                 target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
             }
             let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
-            if w.mirror_y.is_some_and(|h| w.camera.eye.y > h) {
+            if w.active_mirror().is_some() {
                 let dims = ((x / 3).max(1), (y / 3).max(1), 1);
                 if r.mirror.as_ref().is_none_or(|t| t.size != dims) {
                     if let Some(old) = r.mirror.take() {
@@ -1574,14 +1596,14 @@ impl Renderer {
             g.bind_texture(gl::TEXTURE_CUBE_MAP, r.cube.map(|c| c.0));
             g.active_texture(gl::TEXTURE7);
             g.bind_texture(gl::TEXTURE_2D, r.shadow.as_ref().map(|t| t.depth));
-            if w.reflection_probe.is_some() || r.capture.is_some() {
+            if w.active_probe().is_some() || r.capture.is_some() {
                 r.capture_probe(g, w, light.unwrap_or_default(), s)?;
             }
             g.active_texture(gl::TEXTURE8);
             g.bind_texture(gl::TEXTURE_2D, None);
             let subjects = r.capture_planar(g, w, planar, light.unwrap_or_default(), s)?;
             g.active_texture(gl::TEXTURE8);
-            if let Some(h) = w.mirror_y.filter(|h| w.camera.eye.y > *h) {
+            if let Some(h) = w.active_mirror() {
                 let dims = ((x / 3).max(1), (y / 3).max(1), 1);
                 let reflected = mirror_projection(vp, h);
                 let t = r.mirror.as_ref().unwrap();
@@ -1605,8 +1627,8 @@ impl Renderer {
                 result?;
                 g.active_texture(gl::TEXTURE8);
                 g.bind_texture(gl::TEXTURE_2D, Some(r.mirror.as_ref().unwrap().color));
-            } else if let Some(old) = r.mirror.take() {
-                old.free(g)
+            } else if w.mirror_y.is_none() {
+                if let Some(old) = r.mirror.take() { old.free(g); }
             }
             let target = r.target.as_ref().unwrap();
             let fb = target.ms.map_or(target.fbo, |ms| ms.0);
@@ -1623,7 +1645,7 @@ impl Renderer {
                 r.blur_objects(g,w,vp,ssr_settings.is_some(),s)?;
                 end
             } else {
-                if !w.post_processing.and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
+                if !w.enabled_post().and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
                     if let Some(copy) = r.target.as_mut().unwrap().scene_copy.take() { copy.free(g); }
                 }
                 0
@@ -1778,6 +1800,7 @@ impl World3D {
                 res: Resources::default(),
                 failed: false,
                 samples,
+                exact_two: None,
                 check: cfg!(debug_assertions) || std::env::var_os("WORLD_GL_CHECK").is_some(),
             });
         }
@@ -2182,6 +2205,20 @@ mod tests {
         assert_eq!(keys(&p_main), keys(&a));
         assert_eq!(keys(&p_shadow), keys(&b));
         assert_eq!(keys(&p_mirror), keys(&expected));
+        w.set_disabled_features(WorldFeatures3D::SEA_MIRROR);
+        let (main_off, shadows_off, mirror_off) =
+            collect_scene(&w, vp, Some(vp), &mut Stats::default(), None);
+        assert!(mirror_off.is_empty());
+        assert_eq!(keys(&main_off), keys(&a));
+        assert_eq!(keys(&shadows_off), keys(&b));
+        assert_eq!(w.mirror_y, Some(-1.));
+        assert_eq!(w.active_mirror(), None);
+        w.set_disabled_features(WorldFeatures3D::from_bits(262143).unwrap());
+        assert_eq!(keys(&collect_scene(&w, vp, None, &mut Stats::default(), None).2), keys(&expected));
+        w.set_disabled_features(WorldFeatures3D::ALL);
+        assert_eq!(w.active_mirror(), None);
+        w.set_disabled_features(WorldFeatures3D::NONE);
+        assert_eq!(w.active_mirror(), Some(-1.));
         w.mirror_y = Some(w.camera.eye.y);
         assert!(collect_scene(&w, vp, None, &mut Stats::default(), None).2.is_empty());
     }
@@ -2377,6 +2414,19 @@ mod tests {
         assert_eq!(r.effective_scale(2186., 996.), 1.);
     }
     #[test]
+    fn world_msaa_ceiling_and_switch() {
+        let mut w = World3D::new(Camera3D::perspective(45., 0.05, 500.));
+        w.msaa = true;
+        assert_eq!(w.requested_samples(), 4);
+        w.msaa_samples = 2;
+        assert_eq!(w.requested_samples(), 2);
+        w.msaa = false;
+        assert_eq!(w.requested_samples(), 1);
+        w.msaa = true;
+        assert_eq!(w.requested_samples(), 2);
+    }
+
+    #[test]
     fn quality_switch_resets_resolution_and_limits_mobile_recovery() {
         let (mut w, _, _) = setup();
         assert_eq!(w.resolution.target_ms, Some(2000. / drawnui::display_refresh_rate()));
@@ -2392,7 +2442,7 @@ mod tests {
         assert_eq!(w.shadow.unwrap().resolution, 1024);
         assert_eq!(w.resolution.scale, 0.65);
         assert_eq!(w.resolution.target_ms, Some(2000. / drawnui::display_refresh_rate()));
-        for _ in 0..600 {
+        for _ in 0..1350 {
             w.resolution.sample(14.);
         }
         assert_eq!(w.resolution.scale, 0.8);
@@ -2416,13 +2466,13 @@ mod tests {
         w.set_quality(Quality3D::Desktop);
         let r = &mut w.resolution;
         r.set_auto_refresh(120.);
-        for _ in 0..64 {
+        for _ in 0..63 {
             r.sample(30.);
         }
         assert_eq!(r.scale, 0.6);
         for step in 1..=8 {
             let previous = r.scale;
-            for _ in 0..95 {
+            for _ in 0..359 {
                 r.sample(1000. / 60.);
             }
             assert_eq!(r.scale, previous);
@@ -2436,7 +2486,7 @@ mod tests {
         let (mut w, _, _) = setup();
         let r = &mut w.resolution;
         r.target_ms = Some(16.67);
-        for _ in 0..11 {
+        for _ in 0..8 {
             r.sample(30.)
         }
         assert_eq!(r.scale, 1.);
@@ -2444,7 +2494,7 @@ mod tests {
             r.sample(30.)
         }
         assert_eq!(r.scale, r.minimum);
-        for _ in 0..1200 {
+        for _ in 0..3100 {
             r.sample(16.)
         }
         assert_eq!(r.scale, 1.);

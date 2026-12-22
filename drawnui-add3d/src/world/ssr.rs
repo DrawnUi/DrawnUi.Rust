@@ -37,7 +37,7 @@ pub(crate) fn receiver(m: &Material3D) -> bool {
 }
 
 pub(crate) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
-    let mut opts = w.screen_reflections?;
+    let mut opts = w.screen_reflections.filter(|_| w.feature_enabled(WorldFeatures3D::SSR))?;
     if w.camera.ortho_height.is_some()
         || !opts.distance.is_finite()
         || opts.distance <= 0.
@@ -105,11 +105,12 @@ pub(super) static MASK: Key = (
 
 #[cfg(any(test, not(target_vendor = "apple")))]
 fn keep_planar_target(w: &World3D) -> bool {
-    w.screen_reflections.is_some() && w.planar_reflection.is_some()
+    w.feature_enabled(WorldFeatures3D::SSR | WorldFeatures3D::PLANAR) && w.screen_reflections.is_some() && w.planar_reflection.is_some()
 }
 
 pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Option<&'a PlanarReflection>{
     w.planar_reflection.as_ref().filter(|p| {
+                w.feature_enabled(WorldFeatures3D::PLANAR | WorldFeatures3D::SSR) &&
                 enabled
                     && !p.roots.is_empty()
                     && w.camera.eye.y > p.y
@@ -387,13 +388,13 @@ impl Resources {
                     "roughness",
                     &Uniform::Float(m.roughness.clamp(0., 1.)),
                 );
-                let mask = m.textures.get("wearMap").filter(|_| m.wetness.x > 0.);
+                let mask = m.textures.get("wearMap").filter(|_| w.active_wetness(m).x > 0.);
                 uniform(
                     g,
                     p,
                     "wetParams",
                     &Uniform::Vec4(if mask.is_some() {
-                        m.wetness
+                        w.active_wetness(m)
                     } else {
                         Vec4::ZERO
                     }),
