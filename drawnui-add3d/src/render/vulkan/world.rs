@@ -409,6 +409,11 @@ pub(super) struct Resources {
     cube: Option<(u64, Img)>,
     shadow: Option<Shadow>,
     scene_depth: Option<Shadow>,
+    /// Single-sampled main pass: its own depth, kept and sampled by the post passes (see
+    /// `Dev::keep_depth_pass`), for the main color view, size and epoch it was made for.
+    main_depth: Option<(Shadow, (vk::ImageView, ISize, u32))>,
+    /// What `shadow` shows (`gpu::sun_shadow_key`); `None` = draw it.
+    shadow_key: Option<u64>,
     noise: Option<Img>,
     pass: vk::RenderPass,
     samplers: Vec<vk::Sampler>,
@@ -453,7 +458,7 @@ impl Resources {
             if let Some(n) = self.noise {
                 c.free_image(&n);
             }
-            for s in [self.shadow, self.scene_depth].into_iter().flatten() {
+            for s in [self.shadow, self.scene_depth, self.main_depth.map(|m| m.0)].into_iter().flatten() {
                 d.destroy_framebuffer(s.fb, None);
                 c.free_image(&s.img)
             }
@@ -485,6 +490,7 @@ impl Resources {
         bloom: bool,
         fog: Option<ISize>,
         need_depth: bool,
+        keep_main_depth: bool,
         overlay: bool,
         selected: Option<ISize>,
     ) -> Result<()> {
@@ -527,6 +533,9 @@ impl Resources {
                 128,
                 1,
             ))?);
+        }
+        if self.shadow.as_ref().map(|s| s.size) != Some(ISize::new(n, n)) {
+            self.shadow_key = None;
         }
         for (slot, dim) in [
             (&mut self.shadow, Some(ISize::new(n, n))),
@@ -621,6 +630,43 @@ impl Resources {
                 false,
             ))?;
             self.targets[i].as_mut().unwrap().serial = serial;
+        }
+        // Keep the main pass's depth for the post passes (one draw of the scene instead of two).
+        let main_key = keep_main_depth
+            .then(|| self.targets[MAIN].as_ref())
+            .flatten()
+            .filter(|t| t.samples == ONE)
+            .map(|t| (t.images[0].view, t.size, t.epoch));
+        if self.main_depth.as_ref().map(|m| m.1) != main_key {
+            if let Some((old, _)) = self.main_depth.take() {
+                unsafe {
+                    check(d.queue_wait_idle(c.prep.queue))?;
+                    d.destroy_framebuffer(old.fb, None)
+                }
+                c.free_image(&old.img)
+            }
+            if let Some(key @ (color, dim, _)) = main_key {
+                let img = ok(c.image(
+                    c.prep.depth_format,
+                    dim,
+                    1,
+                    ONE,
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageAspectFlags::DEPTH,
+                ))?;
+                let fb = check(unsafe {
+                    d.create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(c.prep.dev.keep_depth_pass)
+                            .attachments(&[color, img.view])
+                            .width(dim.width as u32)
+                            .height(dim.height as u32)
+                            .layers(1),
+                        None,
+                    )
+                })?;
+                self.main_depth = Some((Shadow { size: dim, img, fb }, key));
+            }
         }
         for (i, m) in w.meshes.iter().enumerate() {
             if i == self.meshes.len() {
@@ -733,6 +779,8 @@ const FIRST_FACE: usize = SUN_DEPTH + 1;
 
 struct Pass {
     face: Option<u8>,
+    /// The render pass to begin when it is not `state.pass` (compatible with it: same pipelines).
+    begin: Option<vk::RenderPass>,
     fb: vk::Framebuffer,
     size: ISize,
     state: State,
@@ -852,6 +900,10 @@ impl Resources {
         // Keep buffers across idle frames to avoid reallocating at every motion threshold.
         let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
         let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // Without MSAA the post passes read the main pass's own depth: no second draw of the scene.
+        let reuse_depth = (depth_needed || moving)
+            && c.prep.dev.keep_depth_pass != vk::RenderPass::null()
+            && w.requested_samples() == 1;
         let input = if overlay { OVERLAY } else { MAIN };
         // Object motion already lives in the overlay. When reprojection is identity,
         // finish reads RGB and supplies opaque alpha itself. Keep the target allocated
@@ -870,7 +922,8 @@ impl Resources {
             finish,
             fx.bloom > 0.,
             fog_size,
-            depth_needed || moving,
+            (depth_needed || moving) && !reuse_depth,
+            reuse_depth,
             overlay || moving,
             selected.as_ref().map(|p| p.4),
         )?;
@@ -900,6 +953,10 @@ impl Resources {
                 dynamic.insert(i, push(&mut data, bytes(&w.meshes[i].vertices), 16));
             }
         }
+        // A still sun over still casters: last frame's map is this frame's.
+        let sun_key = light.and_then(|l| gpu::sun_shadow_key(w, l, &casters, |m| self.meshes[m].2));
+        let keep_sun = !w.warming_shaders() && sun_key.is_some() && sun_key == self.shadow_key;
+        self.shadow_key = sun_key;
         let mut passes = Vec::new();
         let shadow = self.shadow.as_ref().unwrap();
         let view = |i: usize| {
@@ -928,7 +985,8 @@ impl Resources {
             let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
             let camera = face.map(|f| capture.unwrap().camera(f));
             if (id == MIRROR && mirror.is_none())
-                || (id == CAMERA_DEPTH && !depth_needed)
+                || (id == CAMERA_DEPTH && (!depth_needed || reuse_depth))
+                || (id == SUN_DEPTH && keep_sun)
                 || (id == OVERLAY && !overlay)
                 || (id == MOTION_PASS && skip_reprojection)
             {
@@ -977,9 +1035,11 @@ impl Resources {
                 bias: false,
                 blend: 0,
             };
+            let kept = (id == MAIN).then(|| self.main_depth.as_ref()).flatten();
             let mut pass = Pass {
                 face,
-                fb,
+                begin: kept.map(|_| c.prep.dev.keep_depth_pass),
+                fb: kept.map_or(fb, |m| m.0.fb),
                 size: dim,
                 state,
                 bindings: vec![],
@@ -1102,9 +1162,11 @@ impl Resources {
                             }
                             "selectedMirror" if id == OVERLAY => (view(SELECTED), 0),
                             "sceneDepth" | "imageDepth" | "opaqueDepth" if fullscreen => (
-                                self.scene_depth
+                                self.main_depth
                                     .as_ref()
-                                    .map_or(c.blank.view, |s| s.img.view),
+                                    .map(|m| m.0.img.view)
+                                    .or(self.scene_depth.as_ref().map(|s| s.img.view))
+                                    .unwrap_or(c.blank.view),
                                 3,
                             ),
                             "noiseField" if fullscreen => (self.noise.as_ref().unwrap().view, 1),
@@ -1467,7 +1529,7 @@ impl Resources {
                     depth,
                 ];
                 let info = vk::RenderPassBeginInfo::default()
-                    .render_pass(pass.state.pass)
+                    .render_pass(pass.begin.unwrap_or(pass.state.pass))
                     .framebuffer(pass.fb)
                     .render_area(rect)
                     .clear_values(if pass.state.depth {

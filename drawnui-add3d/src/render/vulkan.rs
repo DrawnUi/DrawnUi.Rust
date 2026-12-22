@@ -177,6 +177,9 @@ struct Dev {
     /// Bloom's passes: into a half-float level, into the control's image (null as above).
     post_passes: [vk::RenderPass; 2],
     shadow_pass: vk::RenderPass,
+    /// `passes[0]` with its depth kept and left ready to sample (World3D post passes read the main
+    /// pass's depth instead of drawing the scene again); null where the depth format cannot be sampled.
+    keep_depth_pass: vk::RenderPass,
     /// Into a pick's float pixel (null where the device cannot draw into one: the CPU ray picks).
     pick_pass: vk::RenderPass,
     uniforms_layout: vk::DescriptorSetLayout,
@@ -1403,6 +1406,56 @@ fn render_pass(device: &ash::Device, samples: vk::SampleCountFlags, depth_format
     render_pass_with(device, samples, depth_format, format, vk::Format::UNDEFINED)
 }
 
+/// The single-sampled `render_pass` whose depth is stored and left in `SHADER_READ_ONLY_OPTIMAL`
+/// for later passes to sample. Compatible with `render_pass` (same formats and samples), so the
+/// same pipelines draw into it.
+fn keep_depth_pass(device: &ash::Device, depth_format: vk::Format) -> Option<vk::RenderPass> {
+    let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    let attachments = [
+        vk::AttachmentDescription::default()
+            .format(COLOR_FORMAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(read),
+        vk::AttachmentDescription::default()
+            .format(depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(read),
+    ];
+    let color_ref = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+    let depth_ref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref).depth_stencil_attachment(&depth_ref)];
+    let draw_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+    let dependencies = [
+        // The previous frame's reads of color and depth end before they are drawn again.
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | draw_stages)
+            .dst_stage_mask(draw_stages)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        // Color and depth are written before the next passes sample them.
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies);
+    // SAFETY: a valid description on the live device.
+    unsafe { device.create_render_pass(&info, None) }.ok()
+}
+
 /// `render_pass`, with `velocity` a second color target in half float (motion blur), resolved as
 /// the color: attachments color, depth, [color resolve], velocity, [velocity resolve].
 /// With `second` (not `UNDEFINED`): a second color target of that format, resolved as the first.
@@ -1701,6 +1754,7 @@ impl Prepared {
                 both_passes,
                 post_passes,
                 shadow_pass: shadow_pass(&device, shadow_format)?,
+                keep_depth_pass: if features(depth_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) { keep_depth_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
                 pick_pass: if features(PICK_FORMAT).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) { pick_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
                 uniforms_layout,
                 level: vk::SampleCountFlags::TYPE_1,
@@ -1859,7 +1913,7 @@ impl Drop for Context {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
-            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.motion_passes).chain(dev.both_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.pick_pass]) {
+            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.motion_passes).chain(dev.both_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.keep_depth_pass, dev.pick_pass]) {
                 if pass != vk::RenderPass::null() {
                     device.destroy_render_pass(pass, None);
                 }
