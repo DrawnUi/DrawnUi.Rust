@@ -330,7 +330,9 @@ The workspace builds against three checkouts next to this repository:
 
 - `../rust-skia`: [DrawnUi/rust-skia](https://github.com/DrawnUi/rust-skia), branch
   `drawnui-crates` (`git clone -b drawnui-crates https://github.com/DrawnUi/rust-skia.git`). Skia
-  downloads prebuilt, as it does for apps.
+  downloads prebuilt, as it does for apps: the workspace's `.cargo/config.toml` sets
+  `FORCE_SKIA_BINARIES_DOWNLOAD`, which works only with this sibling checkout (the archive key is
+  its commit). Apps never set it.
 - `../winit` and `../android-activity`: upstream plus one fix each; the commands are in
   [`dev/winit-android`](dev/winit-android/README.md) and
   [`dev/android-activity-null-text`](dev/android-activity-null-text/README.md).
