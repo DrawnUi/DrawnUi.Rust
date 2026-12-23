@@ -114,6 +114,8 @@ impl World3D {
     }
 
     /// Replace spot list, without allocation. Pass [] to turn off. Caller selects priority.
+    /// Set spots before the scene's warm-up: the first spot in a world switches its shaders to
+    /// the spot variants, which a running scene would build on the frame it appears.
     pub fn set_spot_lights(&mut self, lights: &[SpotLight3D]) {
         let (slots, n, asked) = &mut self.lighting.spots;
         (*n, *asked) = (0, 0);
