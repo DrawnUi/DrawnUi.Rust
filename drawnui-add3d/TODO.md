@@ -65,3 +65,9 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
    fills it (march behind objects, edge blend, depth-step fix) at +1.7 ms GPU on Metal (4.45 vs 6.15 ms,
    agent-mac's stress scene). Needs a version level with 6981e9a, e.g. a second, short loop only for
    rays that hit a selected object, with larger steps and no colour read per step.
+8. Dark line where a planar-mirrored sign meets the wall's reflection (6981e9a and the shipped shader B):
+   partly covered mirror pixels show only the sign, not what lies behind it. Tracing those pixels and
+   blending the layer over the result removes it, but cost +0.25 ms GPU in agent-mac's Metal stress scene
+   (B 4.41, A 4.69, A1-A3 4.68-4.69). Shorter edge rays and no blur taps did not move it, so the cost is
+   likely the larger shader (registers), not the edge rays' work. Untried: trace only below half cover.
+   Pictures and edit scripts for A to A3: C:\t\ab-mac\ab.zip (sha256 7477f81a...babd).
