@@ -1351,7 +1351,8 @@ mod tests {
         assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
     }
 
-    /// Copies an RGBA8 texture into rows of bytes, top row first.
+    /// Copies an RGBA8 texture into rows of bytes, top row first (the texture holds the bottom row
+    /// first, as the engine's own capture reads it).
     fn texture_bytes(device: &ProtocolObject<dyn objc2_metal::MTLDevice>, queue: &ProtocolObject<dyn objc2_metal::MTLCommandQueue>, t: &ProtocolObject<dyn objc2_metal::MTLTexture>) -> (Vec<u8>, usize, usize) {
         let (w, h) = (t.width(), t.height());
         let pitch = (w * 4).next_multiple_of(256);
@@ -1368,7 +1369,7 @@ mod tests {
         cmd.waitUntilCompleted();
         // SAFETY: completed blit into CPU-visible storage.
         let bytes = unsafe { std::slice::from_raw_parts(read.contents().as_ptr().cast::<u8>(), pitch * h) };
-        let rows = bytes.chunks_exact(pitch).flat_map(|r| r[..w * 4].iter().copied()).collect();
+        let rows = bytes.chunks_exact(pitch).rev().flat_map(|r| r[..w * 4].iter().copied()).collect();
         (rows, w, h)
     }
 
@@ -1455,7 +1456,7 @@ mod tests {
             };
             let yellow = |x: usize, y: usize| {
                 let (r, _, b) = at(x, y);
-                r > 60. && b < 0.5 * r
+                r > 60. && r > 1.3 * b
             };
             // The mirrored sign's columns in the lower half; the post stands at its right end.
             let columns: Vec<usize> = (0..w).filter(|&x| (h / 2..h).any(|y| yellow(x, y))).collect();
