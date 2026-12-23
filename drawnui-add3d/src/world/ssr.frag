@@ -21,6 +21,9 @@ vec3 sceneTap(vec2 uv,vec3 center){
     return useSelected!=0 && tap.a>.5 ? center : tap.rgb;
 }
 out vec4 frag;
+bool selectedAt(vec2 uv){
+    return useSelected!=0 && textureLod(sceneColor,uv,0.).a>.5;
+}
 
 float gap(vec3 point){
     float z = textureLod(sceneDepth,point.xy,0.).r;
@@ -98,11 +101,14 @@ void main(){
         if(any(lessThan(hi,vec3(0.)))||any(greaterThanEqual(hi,vec3(1.))))return;
         // Perspective depth is monotonic. Only the final residual needs world units.
         if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;behind=0;continue;}
-        if(behind<0){lo=hi;continue;}
+        // Behind a selected object until the ray leaves it on screen; there it may already be
+        // behind what lies beyond, which is then its hit, found with the object seen through.
+        bool past=behind<0;
+        if(past && selectedAt(hi.xy)){lo=hi;continue;}
         if(behind>0){behind+=1;if(behind>behindSteps)return;lo=hi;continue;}
         for(int j=0;j<5;j++){
             vec3 mid=0.5*(lo+hi);
-            if(mid.z<textureLod(sceneDepth,mid.xy,0.).r)lo=mid;else hi=mid;
+            if(mid.z<textureLod(sceneDepth,mid.xy,0.).r || past && selectedAt(mid.xy))lo=mid;else hi=mid;
         }
         float residual=gap(hi);
         float interval=worldEyeDepth(hi.z,trace.x,trace.y)-worldEyeDepth(lo.z,trace.x,trace.y);
@@ -111,7 +117,7 @@ void main(){
             if(behindSteps==0)return;
             lo=hi;
             // Behind a selected object the ray keeps its whole budget, as after a confident hit.
-            behind=useSelected!=0 && textureLod(sceneColor,hi.xy,0.).a>.5 ? -1 : 1;
+            behind=selectedAt(hi.xy) ? -1 : 1;
             continue;
         }
         vec2 edge=min(hi.xy,1.-hi.xy);
