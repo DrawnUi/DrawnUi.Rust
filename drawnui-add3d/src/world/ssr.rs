@@ -352,6 +352,18 @@ impl Resources {
                     opts.thickness,
                 )),
             );
+            // Streaks read blurred mips of the scene and the planar mirror; only while stretch is on.
+            let streaks = opts.stretch > 0.;
+            if streaks {
+                g.active_texture(gl::TEXTURE0);
+                g.generate_mipmap(gl::TEXTURE_2D);
+                g.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+                if subjects.is_some() {
+                    g.active_texture(gl::TEXTURE4);
+                    g.generate_mipmap(gl::TEXTURE_2D);
+                    g.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+                }
+            }
             g.enable(gl::DEPTH_TEST);
             g.depth_func(gl::EQUAL);
             g.depth_mask(false);
@@ -445,6 +457,16 @@ impl Resources {
             g.disable(gl::BLEND);
             g.depth_func(gl::LEQUAL);
             g.depth_mask(true);
+            if streaks {
+                // Back to the filters every other reader of these textures expects.
+                g.active_texture(gl::TEXTURE0);
+                g.bind_texture(gl::TEXTURE_2D, Some(copy.color));
+                g.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+                if subjects.is_some() {
+                    g.active_texture(gl::TEXTURE4);
+                    g.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+                }
+            }
             for unit in [
                 gl::TEXTURE4,
                 gl::TEXTURE3,

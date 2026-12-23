@@ -51,7 +51,9 @@ pub struct SpotLight3D {
     pub inner_angle: f32,
     pub outer_angle: f32,
     /// How strongly volumetric fog shows the cone: 1 = physical, higher makes only the
-    /// shaft in the air brighter (surfaces unchanged), 0 = no shaft.
+    /// shaft in the air brighter (surfaces unchanged), 0 = no shaft. The shaft scales with the
+    /// fog's density: thin fog needs values far above 16 (a light street mist reads as a
+    /// searchlight around 64 to 128). No upper limit.
     pub fog_scatter: f32,
 }
 impl Default for SpotLight3D {
