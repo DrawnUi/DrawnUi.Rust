@@ -3119,6 +3119,7 @@ mod shadow_samples_tests {
         super::set_shadow_samples(None);
         assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (None, platform));
         // World3D follows the app-wide value until it sets its own.
+        #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
         assert_eq!(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples, None);
         // The grid is built into the programs (a define, its loops unrolled), never a uniform.
         assert!(!include_str!("../shaders/shadow.glsl").contains("u_shadow_grid"));
@@ -3128,12 +3129,15 @@ mod shadow_samples_tests {
         let variants = [1, 2, 3, 4].map(|g| super::render::shadow_variant(1, g));
         assert_eq!(variants, [0x01, 0x11, 0x21, 0x31]);
         // World3D: the default 2 x 2 is the standard text itself; the others their own texts.
+        #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
+        {
         let fs: &'static str = include_str!("world/standard.frag");
         assert!(std::ptr::eq(super::world::gpu::with_shadow_grid(fs, 2), fs));
         for g in [1u8, 3, 4] {
             let t = super::world::gpu::with_shadow_grid(fs, g);
             assert!(t.contains(&format!("#define WORLD_SHADOW_GRID_{g}\n")), "grid {g}");
             assert!(std::ptr::eq(t, super::world::gpu::with_shadow_grid(fs, g)), "made once");
+        }
         }
     }
 }
