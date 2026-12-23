@@ -21,8 +21,10 @@ vec3 sceneTap(vec2 uv,vec3 center){
     return useSelected!=0 && tap.a>.5 ? center : tap.rgb;
 }
 out vec4 frag;
+// Any trace of the selected mask: Metal and Vulkan sample the scene copy linearly, so beside
+// an object its alpha is fractional where the depth (never filtered) still shows the object.
 bool selectedAt(vec2 uv){
-    return useSelected!=0 && textureLod(sceneColor,uv,0.).a>.5;
+    return useSelected!=0 && textureLod(sceneColor,uv,0.).a>.01;
 }
 
 float gap(vec3 point){
@@ -105,7 +107,10 @@ void main(){
         // behind what lies beyond, which is then its hit, found with the object seen through.
         bool past=behind<0;
         if(past && selectedAt(hi.xy)){lo=hi;continue;}
+        // The first reject may have landed beside the object: it counts from the step that meets it.
+        if(behind>0 && selectedAt(hi.xy)){behind=-1;lo=hi;continue;}
         if(behind>0){behind+=1;if(behind>behindSteps)return;lo=hi;continue;}
+        vec2 coarse=hi.xy;
         for(int j=0;j<5;j++){
             vec3 mid=0.5*(lo+hi);
             if(mid.z<textureLod(sceneDepth,mid.xy,0.).r || past && selectedAt(mid.xy))lo=mid;else hi=mid;
@@ -117,7 +122,7 @@ void main(){
             if(behindSteps==0)return;
             lo=hi;
             // Behind a selected object the ray keeps its whole budget, as after a confident hit.
-            behind=selectedAt(hi.xy) ? -1 : 1;
+            behind=selectedAt(hi.xy) || selectedAt(coarse) ? -1 : 1;
             continue;
         }
         vec2 edge=min(hi.xy,1.-hi.xy);
