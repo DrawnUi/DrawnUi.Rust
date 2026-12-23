@@ -120,6 +120,26 @@ impl Capture {
 }
 
 impl Resources {
+    /// A 1 x 1 black cube, made once, for cube units with nothing else to sample. Leaves it bound
+    /// on the active unit.
+    pub(super) unsafe fn blank_cube(&mut self, g: &Context) -> Result<gl::Texture, String> {
+        unsafe {
+            if let Some(t) = self.blank_cube {
+                return Ok(t);
+            }
+            let t = g.create_texture()?;
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(t));
+            for face in 0..6 {
+                g.tex_image_2d(gl::TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, gl::RGBA8 as i32, 1, 1, 0, gl::RGBA, gl::UNSIGNED_BYTE, Slice(Some(&[0, 0, 0, 255])));
+            }
+            for k in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+                g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, k, gl::NEAREST as i32);
+            }
+            self.blank_cube = Some(t);
+            Ok(t)
+        }
+    }
+
     pub(super) unsafe fn capture_probe(
         &mut self,
         g: &Context,
@@ -147,18 +167,7 @@ impl Resources {
             }
             g.active_texture(gl::TEXTURE9);
             g.bind_sampler(9, None);
-            if self.blank_cube.is_none() {
-                let t = g.create_texture()?;
-                g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(t));
-                for face in 0..6 {
-                    g.tex_image_2d(gl::TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, gl::RGBA8 as i32, 1, 1, 0, gl::RGBA, gl::UNSIGNED_BYTE, Slice(Some(&[0, 0, 0, 255])));
-                }
-                for k in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
-                    g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, k, gl::NEAREST as i32);
-                }
-                self.blank_cube = Some(t);
-            }
-            g.bind_texture(gl::TEXTURE_CUBE_MAP, self.blank_cube);
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, None);
             if self.capture.as_ref().is_some_and(|c| c.size != p.size) {
                 self.capture.take().unwrap().free(g);
             }

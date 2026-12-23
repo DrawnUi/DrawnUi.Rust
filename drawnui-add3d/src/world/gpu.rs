@@ -316,8 +316,7 @@ struct Resources {
     selection: Selection,
     capture: Option<Capture>,
     capture_camera: Option<Camera3D>,
-    /// 1x1 black cube on unit 9 while no probe cube is ready: probe programs never read an
-    /// incomplete or missing texture there.
+    /// 1x1 black cube on unit 6 while the world has no environment cube (see `blank_cube`).
     blank_cube: Option<gl::Texture>,
     /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
     fade_depth: Option<Vec3>,
@@ -1860,7 +1859,13 @@ impl Renderer {
                 )?;
             }
             g.active_texture(gl::TEXTURE6);
-            g.bind_texture(gl::TEXTURE_CUBE_MAP, r.cube.map(|c| c.0));
+            // Never an empty cube unit: macOS GL warns about it on every draw that declares the
+            // sampler, even when hasCube keeps the shader from reading it.
+            let env = match r.cube {
+                Some(c) => c.0,
+                None => r.blank_cube(g)?,
+            };
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(env));
             g.active_texture(gl::TEXTURE7);
             g.bind_texture(gl::TEXTURE_2D, r.shadow.as_ref().map(|t| t.depth));
             if w.active_probe().is_some() || r.capture.is_some() {
