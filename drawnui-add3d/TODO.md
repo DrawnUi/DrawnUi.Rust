@@ -71,3 +71,27 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
    (B 4.41, A 4.69, A1-A3 4.68-4.69). Shorter edge rays and no blur taps did not move it, so the cost is
    likely the larger shader (registers), not the edge rays' work. Untried: trace only below half cover.
    Pictures and edit scripts for A to A3: C:\t\ab-mac\ab.zip (sha256 7477f81a...babd).
+9. Merging world-spot-lights into a release branch (spots + depth fade, next alpha). Trap: git merges
+   `src/world/ssr.frag` WITHOUT a conflict and takes this branch's research shader, because the release
+   shader (ssr-edges d5bee2a, B) equals the merge base 6981e9a. In the merge commit:
+   `git checkout d5bee2a -- drawnui-add3d/src/world/ssr.frag drawnui-add3d/src/world/ssr.rs`; resolve the
+   metal/world.rs and vulkan/world.rs sides that set behindSteps / selectedSteps / debugShow and the
+   mirror_samples calls to d5bee2a's lines; render.rs debug-flag doc back to d5bee2a's.
+   Gate before committing: `git diff d5bee2a -- drawnui-add3d/src/world/ssr.frag` is empty, and
+   `git grep -nE "behindSteps|selectedSteps|debugShow|ssrshow|ssrsel|ssrstop" -- drawnui-add3d` finds nothing.
+   Other conflicts are cherry-pick twins (metal/world.rs 3, vulkan/world.rs 1, gpu.rs 1, ssr.rs 1).
+10. World3D start that never shows the scene (1 of ~160 BV8800 starts of Wet street, 2026-12-23, not
+   reproduced in 174 more). Plan, accepted for after the alpha:
+   - Stall detection, not slowness: report() (render thread, every frame while "world-vk" warms up) keeps
+     the time of the last ready-count change; no new pipeline for 10 s = one log line "World3D warm-up
+     stalled: ready/total, program key being built, seconds" (logcat tag drawnui). No thread, no timer.
+   - After a stall: set the cancel flag, detach the JoinHandle (never join a call stuck in the driver),
+     the render thread compiles missing pipelines on first use with its own pipeline cache (the shared
+     cache is a suspect); a late worker's pipelines are dropped.
+   - render/vulkan.rs:707 upload fence: 5 s timeout instead of u64::MAX, log + device-lost path.
+   - render/vulkan.rs:1866 early device thread: is_finished() poll with a 5 s deadline instead of join(),
+     then log + Prepared::new on the render thread.
+   - One start-timing log line per World3D start: device prepare, warm-up, first frame (ms).
+   - The Android .so does not export dui_world_warmup_v1 (same in 6981e9a): asked drawnui-smart whether
+     .NET skips it there on purpose. Answer: (pending).
+   - On the next hang, before killing: `adb shell kill -3 <pid>`, then `adb bugreport` (native stacks).
