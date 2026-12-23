@@ -206,7 +206,9 @@ impl Resources {
             if objects.is_empty() && mask.is_empty() {
                 return Ok(None);
             }
-            let dims = ((x / plane.divisor).max(1), (y / plane.divisor).max(1), 1);
+            // The mirror image is antialiased like the view it reflects into.
+            let samples = self.target.as_ref().map_or(1, |t| t.size.2);
+            let dims = ((x / plane.divisor).max(1), (y / plane.divisor).max(1), samples);
             if self.planar.as_ref().is_none_or(|t| t.size != dims) {
                 if let Some(t) = self.planar.take() {
                     t.free(g);
@@ -225,7 +227,8 @@ impl Resources {
         unsafe {
             let target = self.planar.as_ref().unwrap();
             let dims = target.size;
-            g.bind_framebuffer(gl::FRAMEBUFFER, Some(target.fbo));
+            let (fbo, ms) = (target.fbo, target.ms.map(|m| m.0));
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(ms.unwrap_or(fbo)));
             g.viewport(0, 0, dims.0, dims.1);
             g.depth_mask(true);
             g.clear_color(0., 0., 0., 0.);
@@ -237,6 +240,12 @@ impl Resources {
             s.planar_batches += s.reflection_batches - before;
             s.reflection_batches = before;
             result?;
+            if let Some(ms) = ms {
+                // Resolve: edge pixels keep their coverage in alpha (cleared to 0).
+                g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(ms));
+                g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(fbo));
+                g.blit_framebuffer(0, 0, dims.0, dims.1, 0, 0, dims.0, dims.1, gl::COLOR_BUFFER_BIT, gl::NEAREST);
+            }
             Ok(Some(mask))
         }
     }

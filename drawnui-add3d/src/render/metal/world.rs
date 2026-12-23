@@ -478,7 +478,7 @@ impl Renderer {
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
         let d = c.device();
         if let Some(p) = &selected {
-            alloc(c.target(&mut self.selected, p.4, 1))?;
+            alloc(c.target(&mut self.selected, p.4, world_samples(c, w)))?;
         } else {
             self.selected = None;
         }
@@ -1309,6 +1309,74 @@ mod tests {
         fence.commit();
         fence.waitUntilCompleted();
         assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
+    }
+
+    /// The planar mirror image is antialiased like the view: with MSAA its edges carry partial
+    /// coverage, not stairs of whole mirror pixels.
+    #[test]
+    fn the_planar_mirror_image_has_soft_edges_with_msaa() {
+        use crate::world::{Camera3D, Material3D, PlanarReflection};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe {
+            Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0)
+        }
+        .unwrap();
+        let mut renderer = Renderer::new(&c).unwrap();
+        let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        world.camera.eye = Vec3::new(0., 1.5, 6.);
+        world.camera.target = Vec3::ZERO;
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mut ground = Material3D::default();
+        ground.screen_reflection = 0.8;
+        ground.planar_receiver = true;
+        let ground = world.material(ground);
+        let sign = world.material(Material3D::default());
+        // A slanted bar: its mirror image has long nearly horizontal edges.
+        let subject = world.add(
+            None,
+            mesh,
+            sign,
+            Mat4::from_scale_rotation_translation(Vec3::new(3., 0.5, 0.2), glam::Quat::from_rotation_z(0.06), Vec3::Y),
+        );
+        world.add(
+            None,
+            mesh,
+            ground,
+            Mat4::from_scale_rotation_translation(Vec3::new(20., 0.1, 20.), glam::Quat::IDENTITY, Vec3::NEG_Y * 0.05),
+        );
+        let mut plane = PlanarReflection::new(0., 2).unwrap();
+        plane.include(subject);
+        world.set_planar_reflection(Some(plane));
+        world.screen_reflections = Some(Default::default());
+        world.msaa = true;
+        world.msaa_samples = 4;
+        let mut stats = Stats::default();
+        renderer.frame(&c, &world, ISize::new(320, 240), 4. / 3., &mut stats).unwrap();
+        let mirror = &renderer.selected.as_ref().expect("the mirror target is used").color;
+        let (w, h) = (mirror.width(), mirror.height());
+        let pitch = (w * 4).next_multiple_of(256);
+        let read = device.newBufferWithLength_options(pitch * h, MTLResourceOptions::StorageModeShared).unwrap();
+        let cmd = queue.commandBuffer().unwrap();
+        let blit = cmd.blitCommandEncoder().unwrap();
+        // SAFETY: one RGBA8 texture into an aligned shared buffer of its size.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                mirror, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 }, &read, 0, pitch, pitch * h);
+        }
+        blit.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        // SAFETY: completed blit into CPU-visible storage.
+        let bytes = unsafe { std::slice::from_raw_parts(read.contents().as_ptr().cast::<u8>(), pitch * h) };
+        let alpha = |x: usize, y: usize| bytes[y * pitch + x * 4 + 3];
+        let covered = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| alpha(x, y) > 250).count();
+        let partial = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
+        assert!(covered > 50, "the bar is in the mirror image ({covered} pixels)");
+        assert!(partial > 10, "edge pixels with partial coverage: {partial}");
     }
 
     #[test]
