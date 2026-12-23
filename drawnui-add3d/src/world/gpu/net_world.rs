@@ -1076,7 +1076,7 @@ pub extern "C" fn dui_world_reflection_stretch_v1(id: u64, stretch: f32) -> u32 
         }
         h.stretch = stretch;
         if stretch > 0. {
-            pending(h, 1, "ScreenReflections stretch");
+            pending(h, 1, "ScreenReflections stretch", cfg!(any(world_metal, target_os = "android")));
         }
         if let Some(r) = h.w.screen_reflections.as_mut() {
             r.stretch = stretch;
@@ -1116,15 +1116,15 @@ fn fade(h: &mut Host, node: NodeId, units: f32) -> u32 {
     };
     h.w.material_mut(mat).depth_fade = units;
     if units > 0. {
-        pending(h, 2, "depth fade");
+        pending(h, 2, "depth fade", cfg!(target_os = "android"));
     }
     1
 }
 
-/// One log line per world for a feature the Metal and Vulkan backends do not draw yet; the
+/// One log line per world for a feature this build's GPU backend (`missing`) does not draw yet; the
 /// setting is kept and ignored there. Remove each feature here once its backend draws it.
-fn pending(h: &mut Host, bit: u8, feature: &str) {
-    if cfg!(any(world_metal, target_os = "android")) && h.reported & bit == 0 {
+fn pending(h: &mut Host, bit: u8, feature: &str, missing: bool) {
+    if missing && h.reported & bit == 0 {
         h.reported |= bit;
         crate::log_line(&format!("World3D: {feature} is not drawn on this GPU backend yet; ignored"));
     }

@@ -475,7 +475,12 @@ impl Renderer {
         self.objects
             .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
         let overlay = ssr.is_some() || self.objects.enabled();
-        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // Blended materials with depth_fade read the opaque camera depth, drawn before Main then.
+        let fade = draws.iter().any(|d| {
+            let m = &w.materials[d.mat.0];
+            m.depth_fade > 0. && m.blend != Blend::Opaque
+        });
+        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0. || fade;
         let d = c.device();
         if let Some(p) = &selected {
             alloc(c.target(&mut self.selected, p.4, 1))?;
@@ -578,8 +583,11 @@ impl Renderer {
         if selected.is_some() {
             passes.push(Selected);
         }
+        if fade {
+            passes.push(CameraDepth);
+        }
         passes.push(Main);
-        if need_depth {
+        if need_depth && !fade {
             passes.push(CameraDepth);
         }
         let mut add = |id, dim| -> Result<()> {
@@ -746,7 +754,27 @@ impl Renderer {
                 if fullscreen || last_binding != Some(binding) {
                     last_binding = Some(binding);
                     let mut extra;
-                    let values = if receive {
+                    let fading = fade
+                        && pass == Main
+                        && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
+                    let values = if fading {
+                        let rc = w.render_camera();
+                        extra = values.to_vec();
+                        extra.push(("depthFade", Uniform::Float(m.unwrap().depth_fade)));
+                        extra.push((
+                            "depthCamera",
+                            Uniform::Vec3(glam::Vec3::new(rc.near, rc.far, rc.ortho_height.is_some() as u8 as f32)),
+                        ));
+                        if receive {
+                            let p = capture.unwrap();
+                            extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
+                            extra.push((
+                                "probeParams",
+                                Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
+                            ));
+                        }
+                        &extra[..]
+                    } else if receive {
                         let p = capture.unwrap();
                         extra = values.to_vec();
                         extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
@@ -778,6 +806,10 @@ impl Renderer {
                                 (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
                             }
                             "dynamicCube" => (&self.probe.as_ref().unwrap().cube, &self.clamp),
+                            "opaqueDepthMap" if fading => (
+                                self.post.get(&CameraDepth).unwrap_or(&c.blank),
+                                &self.nearest,
+                            ),
                             "sourceImage" if pass == Motion => (input, &self.clamp),
                             "sourceImage" if fullscreen => (&scene.color, &self.clamp),
                             "sceneColor" if pass == Overlay => (
@@ -1097,8 +1129,11 @@ impl Renderer {
                         },
                         if special { &mut extra } else { s },
                         |b, _| {
+                            let m = &w.materials[b.mat.0];
+                            // A fading material never writes the depth it fades against.
                             if camera_depth
-                                && (!w.materials[b.mat.0].depth_write || b.opacity < 255)
+                                && (!m.depth_write || b.opacity < 255
+                                    || (m.depth_fade > 0. && m.blend != Blend::Opaque))
                             {
                                 return Ok(());
                             }
