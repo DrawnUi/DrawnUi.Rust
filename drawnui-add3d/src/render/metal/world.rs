@@ -1431,8 +1431,11 @@ mod tests {
             }
             let wall = luma(4, bottom + 2).min(luma(w - 5, bottom + 2));
             assert!(wall > 40., "the wall is reflected beside the sign (luma {wall} in row {})", bottom + 2);
+            // Inside the sign and below the edge: the two sides an edge pixel blends.
+            let bright = luma(x, bottom.saturating_sub(2)).max(luma(x, bottom + 5));
             for y in bottom + 1..=bottom + 3 {
                 assert!(luma(x, y) >= 0.5 * wall, "dark pixel at {x},{y} under the mirrored sign: {} against the wall's {wall}", luma(x, y));
+                assert!(luma(x, y) <= bright + 8., "bright pixel at {x},{y} on the mirrored sign's edge: {} above both sides' {bright}", luma(x, y));
             }
             checked += 1;
         }
