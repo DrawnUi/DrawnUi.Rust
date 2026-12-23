@@ -7,7 +7,7 @@ uniform mat4 vp;
 uniform vec3 eye;
 uniform int steps;
 uniform vec4 trace;
-uniform float strength,roughness,stretch;
+uniform float strength,roughness;
 #ifdef GL_ES
 precision highp sampler2D;
 #endif
@@ -15,8 +15,8 @@ uniform sampler2D sceneColor,sceneDepth,normalMap;
 uniform sampler2D selectedMirror;
 uniform int useSelected;
 uniform vec3 bumpParams;
-vec3 sceneTap(vec2 uv,vec3 center,float lod){
-    vec4 tap=textureLod(sceneColor,uv,lod);
+vec3 sceneTap(vec2 uv,vec3 center){
+    vec4 tap=textureLod(sceneColor,uv,0.);
     return useSelected!=0 && tap.a>.5 ? center : tap.rgb;
 }
 out vec4 frag;
@@ -59,18 +59,7 @@ void main(){
         // Within one bilinear cell, symmetric taps cancel linear and xy terms.
         vec2 sizePx=vec2(textureSize(selectedMirror,0));
         vec2 phase=fract(uv*sizePx-.5);
-        float streak=worldStreak(stretch,blur);
-        if(streak>radius.y){
-            // Taps a quarter streak apart, each read from the mip whose texels span that gap:
-            // a continuous smear, fading toward its ends.
-            float lod=log2(max(1.,streak*.25*sizePx.y));
-            layer*=.2;
-            for(int k=1;k<=4;k++){
-                vec2 tap=vec2(0.,streak*float(k)*.25);
-                float weight=.04*float(5-k);
-                layer+=weight*(textureLod(selectedMirror,uv+tap,lod)+textureLod(selectedMirror,uv-tap,lod));
-            }
-        }else if(any(greaterThan(radius*sizePx,min(phase,1.-phase)))){
+        if(any(greaterThan(radius*sizePx,min(phase,1.-phase)))){
             layer*=.4;
             for(int k=0;k<4;k++){
                 float angle=float(k)*.7853981634;
@@ -114,19 +103,10 @@ void main(){
         vec4 source=textureLod(sceneColor,hi.xy,0.);
         if(useSelected!=0 && source.a>.5)return;
         vec3 color=source.rgb*0.2;
-        float streak=worldStreak(stretch,blur);
-        if(streak>radius.y){
-            float lod=log2(max(1.,streak*.25*float(textureSize(sceneColor,0).y)));
-            for(int k=1;k<=4;k++){
-                vec2 tap=vec2(0.,streak*float(k)*.25);
-                float weight=.04*float(5-k);
-                color+=weight*(sceneTap(hi.xy+tap,source.rgb,lod)+sceneTap(hi.xy-tap,source.rgb,lod));
-            }
-        }else
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;
             vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);
-            color+=0.1*(sceneTap(hi.xy+tap,source.rgb,0.)+sceneTap(hi.xy-tap,source.rgb,0.));
+            color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
         }
         frag=vec4(color,strength*confidence*mask*weight*(1.-0.28*blur));
         return;

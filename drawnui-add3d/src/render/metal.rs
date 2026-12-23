@@ -2864,8 +2864,8 @@ mod tests {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
         // The single-sampled set of the default filter and of the 4 and 9 taps built ahead.
-        let grid = super::shadow_grid(None);
-        let ahead = 1 + super::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
+        let grid = crate::render::shadow_grid(None);
+        let ahead = 1 + crate::render::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
         assert_eq!(pipelines.sets.borrow().len(), ahead, "only the single-sampled sets until another is asked for");
         assert!(pipelines.pick(&device, grid).is_some(), "a pick draws through the single-sampled set");
         for samples in [2, 4] {

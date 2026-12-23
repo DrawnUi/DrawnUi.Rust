@@ -41,10 +41,6 @@ struct Host {
     particles: Vec<NodeId>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
-    /// ScreenReflections::stretch, kept while frames switch reflections on and off.
-    stretch: f32,
-    /// Features this backend does not draw yet that were already reported once (bits).
-    reported: u8,
 }
 thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -89,8 +85,6 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     particles: vec![],
                     rain: vec![],
                     ribbons: vec![],
-                    stretch: 0.,
-                    reported: 0,
                 },
             );
         });
@@ -151,7 +145,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],stretch:0.,reported:0 }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![] }));
         id
     }).unwrap_or(0)
 }
@@ -218,8 +212,6 @@ fn create(_angle:bool) -> u64 {
                     particles: Vec::new(),
                     rain: Vec::new(),
                     ribbons: Vec::new(),
-                    stretch: 0.,
-                    reported: 0,
                 },
             )
         });
@@ -245,8 +237,7 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
     access(id,|h|{
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
-        let stretch=h.stretch;
-        h.w.screen_reflections=(flags&2!=0).then(||ScreenReflections{stretch,..Default::default()});
+        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         #[cfg(world_metal)]
         { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
         match h.r.poll_queue(&h.w){
@@ -483,8 +474,7 @@ unsafe fn frame(
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
         h.w.msaa = a[10] > 0.;
         h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
-        let stretch = h.stretch;
-        h.w.screen_reflections = (a[11] > 0.).then(|| ScreenReflections { stretch, ..Default::default() });
+        h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
         let size = ISize::new(width, height);
         let mut stats = Stats {
             width,
@@ -1067,24 +1057,6 @@ pub unsafe extern "C" fn dui_world_spots_v1(id: u64, input: *const [f32; 14], co
     })
 }
 
-/// ScreenReflections::stretch (0 = off), kept for every frame that turns reflections on.
-#[unsafe(no_mangle)]
-pub extern "C" fn dui_world_reflection_stretch_v1(id: u64, stretch: f32) -> u32 {
-    access(id, |h| {
-        if !(stretch >= 0. && stretch.is_finite()) {
-            return 0;
-        }
-        h.stretch = stretch;
-        if stretch > 0. {
-            pending(h, 1, "ScreenReflections stretch", cfg!(any(world_metal, target_os = "android")));
-        }
-        if let Some(r) = h.w.screen_reflections.as_mut() {
-            r.stretch = stretch;
-        }
-        1
-    })
-}
-
 /// Material3D::depth_fade (world units, 0 = off) of a mesh node's material.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_depth_fade_v1(id: u64, index: u32, units: f32) -> u32 {
@@ -1118,14 +1090,6 @@ fn fade(h: &mut Host, node: NodeId, units: f32) -> u32 {
     1
 }
 
-/// One log line per world for a feature this build's GPU backend (`missing`) does not draw yet; the
-/// setting is kept and ignored there. Remove each feature here once its backend draws it.
-fn pending(h: &mut Host, bit: u8, feature: &str, missing: bool) {
-    if missing && h.reported & bit == 0 {
-        h.reported |= bit;
-        crate::log_line(&format!("World3D: {feature} is not drawn on this GPU backend yet; ignored"));
-    }
-}
 
 // SAFETY: one pinned block of 15 floats. Glow handles do not consume mesh transform slots.
 #[unsafe(no_mangle)]

@@ -1006,7 +1006,6 @@ impl Renderer {
                                     Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
                                 ),
                                 ("steps", Uniform::Int(opts.steps as i32)),
-                                ("stretch", Uniform::Float(opts.stretch.max(0.))),
                                 (
                                     "trace",
                                     Uniform::Vec4(Vec4::new(
