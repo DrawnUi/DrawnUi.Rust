@@ -624,7 +624,7 @@ impl Resources {
                 dim,
                 (match i {
                     MAIN => w.requested_samples(),
-                    SELECTED => gpu::ssr::mirror_samples(w.requested_samples()),
+                    SELECTED => w.requested_samples(),
                     _ => 1,
                 }, true),
                 serial,
@@ -1286,9 +1286,6 @@ impl Resources {
                                 Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
                             ),
                             ("steps", Uniform::Int(opts.steps as i32)),
-                            ("behindSteps", Uniform::Int(gpu::ssr::behind_steps())),
-                            ("selectedSteps", Uniform::Int(gpu::ssr::selected_steps())),
-                            ("debugShow", Uniform::Int(gpu::ssr::debug_show())),
                             (
                                 "trace",
                                 Uniform::Vec4(Vec4::new(

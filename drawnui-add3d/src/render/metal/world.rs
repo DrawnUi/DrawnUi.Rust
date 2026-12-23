@@ -478,7 +478,7 @@ impl Renderer {
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
         let d = c.device();
         if let Some(p) = &selected {
-            alloc(c.target(&mut self.selected, p.4, gpu::ssr::mirror_samples(world_samples(c, w) as u8) as usize))?;
+            alloc(c.target(&mut self.selected, p.4, world_samples(c, w)))?;
         } else {
             self.selected = None;
         }
@@ -978,9 +978,6 @@ impl Renderer {
                                     Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
                                 ),
                                 ("steps", Uniform::Int(opts.steps as i32)),
-                                ("behindSteps", Uniform::Int(gpu::ssr::behind_steps())),
-                                ("selectedSteps", Uniform::Int(gpu::ssr::selected_steps())),
-                                ("debugShow", Uniform::Int(gpu::ssr::debug_show())),
                                 (
                                     "trace",
                                     Uniform::Vec4(Vec4::new(
