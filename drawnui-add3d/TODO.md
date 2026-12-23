@@ -93,5 +93,14 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
      then log + Prepared::new on the render thread.
    - One start-timing log line per World3D start: device prepare, warm-up, first frame (ms).
    - The Android .so does not export dui_world_warmup_v1 (same in 6981e9a): asked drawnui-smart whether
-     .NET skips it there on purpose. Answer: (pending).
+     .NET skips it there on purpose. Answer (drawnui-smart, read in code, 2026-12-23): on purpose; on
+     Android .NET polls dui_world_frame_vulkan_v1 with prepare=1 (ready, total, parallel, state 1 pending /
+     2 ready / 0 failed) and cancels with dui_world_cancel_vulkan_v1. With WarmUpAsync a pending state draws
+     nothing and asks for another frame, with no time limit and no log; without it, prepare=0 cancels and
+     anything but 2 throws "Vulkan frame failed.".
+   - Both engines log the same line: "World3D warm-up stalled: {ready}/{total} pipelines, {seconds} s
+     without progress, {polls} polls" (Rust adds the program key). N = 10 s. The poll count tells
+     "polled but pending" from "no longer polled" (a Rust-only check inside the poll cannot see frames stop).
+   - .NET also: SkiaWorld3D returns without drawing, logging or asking for a frame when the canvas has no
+     platform view yet. The empty start was the .NET Wet street gallery, so that path is not ruled out.
    - On the next hang, before killing: `adb shell kill -3 <pid>`, then `adb bugreport` (native stacks).
