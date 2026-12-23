@@ -1440,6 +1440,17 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 20, "the mirrored sign's lower edge is in view ({checked} columns)");
+        // The floor shows no isolated dark pixel among bright ones (the part of the wall the
+        // sign hides, with no data on screen, is a whole dark area, not single pixels).
+        let wall = luma(4, h * 3 / 4).min(luma(w - 5, h * 3 / 4));
+        for y in h / 2 + 1..h - 1 {
+            for x in 1..w - 1 {
+                let around = [luma(x - 1, y), luma(x + 1, y), luma(x, y - 1), luma(x, y + 1)];
+                if around.iter().all(|l| *l > 0.6 * wall) {
+                    assert!(luma(x, y) >= 0.4 * wall, "isolated dark pixel at {x},{y}: {} among {around:?}", luma(x, y));
+                }
+            }
+        }
     }
 
     #[test]
