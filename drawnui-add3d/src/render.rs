@@ -5144,6 +5144,7 @@ mod vk_tests {
     use super::vk_glsl::{DRAW, FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
 
     #[test]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
     fn world_finish_and_fog_translate_with_depth_samplers() {
         use crate::world::gpu::{finish, volume_pass, world_fragment};
         for ((vs, fs), names) in [
@@ -5161,6 +5162,7 @@ mod vk_tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
     fn world_probe_variant_translates_for_vulkan() {
         let frag = crate::world::gpu::fragment_variant(include_str!("world/standard.frag"), true);
         let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
