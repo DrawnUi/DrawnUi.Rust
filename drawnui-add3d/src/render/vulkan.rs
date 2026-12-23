@@ -1866,7 +1866,14 @@ fn prepared(handles: drawnui::VulkanHandles) -> Option<Prepared> {
     let started = STARTED.lock().ok().and_then(|mut slot| slot.take()).and_then(|job| job.join().ok()).flatten();
     match started {
         Some(p) if p.device_handle == handles.device => Some(p),
-        _ => Prepared::new(handles),
+        _ => {
+            // One line per device preparation on the calling thread: a start that hangs before it
+            // hangs here, after it in the frame (the first-submit line follows the first frame).
+            let at = std::time::Instant::now();
+            let p = Prepared::new(handles);
+            log!("Add3D Vulkan device prepared in {} ms ({})", at.elapsed().as_millis(), if p.is_some() { "ok" } else { "failed" });
+            p
+        }
     }
 }
 
