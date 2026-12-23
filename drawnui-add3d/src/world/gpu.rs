@@ -307,6 +307,9 @@ struct Resources {
     selection: Selection,
     capture: Option<Capture>,
     capture_camera: Option<Camera3D>,
+    /// 1x1 black cube on unit 9 while no probe cube is ready: probe programs never read an
+    /// incomplete or missing texture there.
+    blank_cube: Option<gl::Texture>,
     /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
     fade_depth: Option<Vec3>,
     probe_programs: HashMap<ProgramId, Program>,
@@ -484,6 +487,7 @@ impl Resources {
                 g.delete_program(p);
             }
             if let Some(t) = self.planar { t.free(g) }
+            if let Some(t) = self.blank_cube { g.delete_texture(t) }
             if let Some(t) = self.mirror {
                 t.free(g)
             }

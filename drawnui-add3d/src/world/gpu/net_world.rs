@@ -41,6 +41,8 @@ struct Host {
     particles: Vec<NodeId>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
+    /// ScreenReflections::stretch, kept while frames switch reflections on and off.
+    stretch: f32,
 }
 thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -85,6 +87,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     particles: vec![],
                     rain: vec![],
                     ribbons: vec![],
+                    stretch: 0.,
                 },
             );
         });
@@ -145,7 +148,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![] }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],stretch:0. }));
         id
     }).unwrap_or(0)
 }
@@ -212,6 +215,7 @@ fn create(_angle:bool) -> u64 {
                     particles: Vec::new(),
                     rain: Vec::new(),
                     ribbons: Vec::new(),
+                    stretch: 0.,
                 },
             )
         });
@@ -237,7 +241,8 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
     access(id,|h|{
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
-        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
+        let stretch=h.stretch;
+        h.w.screen_reflections=(flags&2!=0).then(||ScreenReflections{stretch,..Default::default()});
         #[cfg(world_metal)]
         { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
         match h.r.poll_queue(&h.w){
@@ -474,7 +479,8 @@ unsafe fn frame(
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
         h.w.msaa = a[10] > 0.;
         h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
-        h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
+        let stretch = h.stretch;
+        h.w.screen_reflections = (a[11] > 0.).then(|| ScreenReflections { stretch, ..Default::default() });
         let size = ISize::new(width, height);
         let mut stats = Stats {
             width,
@@ -1024,6 +1030,85 @@ pub unsafe extern "C" fn dui_world_points_v1(id: u64, input: *const [f32; 8], co
         }));
         1
     })
+}
+
+// SAFETY: C# pins count contiguous groups of 14 floats: position, direction, color, intensity,
+// range, inner and outer half-angles in degrees, fog scatter. Null allowed only for an empty list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_spots_v1(id: u64, input: *const [f32; 14], count: u32) -> u32 {
+    access(id, |h| {
+        if count == 0 {
+            h.w.set_spot_lights(&[]);
+            return 1;
+        }
+        if input.is_null() || count as usize > isize::MAX as usize / 56 {
+            return 0;
+        }
+        let rows = unsafe { std::slice::from_raw_parts(input, count as usize) };
+        if !rows.iter().flatten().all(|v| v.is_finite()) || rows.iter().any(|a| a[13] < 0.) {
+            return 0;
+        }
+        let spots: Vec<SpotLight3D> = rows.iter().map(|a| SpotLight3D {
+            position: Vec3::from_slice(&a[..3]),
+            direction: Vec3::from_slice(&a[3..6]),
+            color: Vec3::from_slice(&a[6..9]),
+            intensity: a[9],
+            range: a[10],
+            inner_angle: a[11],
+            outer_angle: a[12],
+            fog_scatter: a[13],
+        }).collect();
+        h.w.set_spot_lights(&spots);
+        1
+    })
+}
+
+/// ScreenReflections::stretch (0 = off), kept for every frame that turns reflections on.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_reflection_stretch_v1(id: u64, stretch: f32) -> u32 {
+    access(id, |h| {
+        if !(stretch >= 0. && stretch.is_finite()) {
+            return 0;
+        }
+        h.stretch = stretch;
+        if let Some(r) = h.w.screen_reflections.as_mut() {
+            r.stretch = stretch;
+        }
+        1
+    })
+}
+
+/// Material3D::depth_fade (world units, 0 = off) of a mesh node's material.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_depth_fade_v1(id: u64, index: u32, units: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        fade(h, node, units)
+    })
+}
+
+/// ParticleSystem3D::depth_fade (world units, 0 = off), same index as dui_world_particle_state_v1.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_particle_fade_v1(id: u64, index: u32, units: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.particles.get(index as usize) else {
+            return 0;
+        };
+        fade(h, node, units)
+    })
+}
+
+fn fade(h: &mut Host, node: NodeId, units: f32) -> u32 {
+    if !(units >= 0. && units.is_finite()) {
+        return 0;
+    }
+    let Some((_, mat)) = h.w.node(node).geometry else {
+        return 0;
+    };
+    h.w.material_mut(mat).depth_fade = units;
+    1
 }
 
 // SAFETY: one pinned block of 15 floats. Glow handles do not consume mesh transform slots.

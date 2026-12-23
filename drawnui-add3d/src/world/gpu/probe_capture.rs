@@ -138,7 +138,18 @@ impl Resources {
             }
             g.active_texture(gl::TEXTURE9);
             g.bind_sampler(9, None);
-            g.bind_texture(gl::TEXTURE_CUBE_MAP, None);
+            if self.blank_cube.is_none() {
+                let t = g.create_texture()?;
+                g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(t));
+                for face in 0..6 {
+                    g.tex_image_2d(gl::TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, gl::RGBA8 as i32, 1, 1, 0, gl::RGBA, gl::UNSIGNED_BYTE, Slice(Some(&[0, 0, 0, 255])));
+                }
+                for k in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+                    g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, k, gl::NEAREST as i32);
+                }
+                self.blank_cube = Some(t);
+            }
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, self.blank_cube);
             if self.capture.as_ref().is_some_and(|c| c.size != p.size) {
                 self.capture.take().unwrap().free(g);
             }
