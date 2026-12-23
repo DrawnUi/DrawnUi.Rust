@@ -11,6 +11,17 @@ pub(crate) static KEY: Key = (
     ),
 );
 
+/// Steps a reflected ray may run behind a surface too thin to be its hit before it gives up.
+/// Measuring switch `ssrstop` (DRAWNUI_3D_DEBUG / debug.drawnui.3d): 0, the ray stops there.
+pub(crate) fn behind_steps() -> i32 {
+    if crate::render::debug_flag("ssrstop") { 0 } else { 2 }
+}
+
+/// Samples of the planar mirror target: the view's. Measuring switch `ssrmsaa1`: one.
+pub(crate) fn mirror_samples<T: From<u8>>(view: T) -> T {
+    if crate::render::debug_flag("ssrmsaa1") { T::from(1) } else { view }
+}
+
 pub(crate) fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
     let strength = m.screen_normal_strength;
     if !strength.is_finite() || strength <= 0. {
@@ -207,7 +218,7 @@ impl Resources {
                 return Ok(None);
             }
             // The mirror image is antialiased like the view it reflects into.
-            let samples = self.target.as_ref().map_or(1, |t| t.size.2);
+            let samples = mirror_samples(self.target.as_ref().map_or(1, |t| t.size.2));
             let dims = ((x / plane.divisor).max(1), (y / plane.divisor).max(1), samples);
             if self.planar.as_ref().is_none_or(|t| t.size != dims) {
                 if let Some(t) = self.planar.take() {
@@ -349,6 +360,7 @@ impl Resources {
             uniform(g, p, "vp", &Uniform::Matrix(vp));
             uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
             uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
+            uniform(g, p, "behindSteps", &Uniform::Int(behind_steps()));
             uniform(
                 g,
                 p,
