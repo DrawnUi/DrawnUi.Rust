@@ -51,3 +51,7 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 5. GL probe receivers bind the probe cube on unit 9 themselves (46cce0c, release dbc12e3): written from reading
    (upload() binds a changed environment cube on the active unit, which can still be 9), not reproduced at run time.
    Reproduce on a GL head: probe faces done, environment cube changed in a later frame, read a receiver pixel.
+6. Reflected depth steps (BV8800 wet street, kerb): after cf7d0aa about half of the dark dots along the
+   reflected wall-pavement line are gone; four or five faint ones and a small block at its left end remain
+   (C:\t\wetstreet-apk\kerb-fix.png, ssrshow shows the block as misses). Next idea: search the step's far
+   surface over more than one texel, or refine with the depth slope.
