@@ -38,12 +38,46 @@ impl Default for Glow3D {
     }
 }
 
+/// Cone light with finite range. Shares the 12 local-light slots with point lights;
+/// spots take theirs first. Angles are half-angles in degrees, measured from `direction`;
+/// light fades from full at `inner_angle` to none at `outer_angle`.
+#[derive(Clone, Copy, Debug)]
+pub struct SpotLight3D {
+    pub position: Vec3,
+    pub direction: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+}
+impl Default for SpotLight3D {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            direction: -Vec3::Y,
+            color: Vec3::ONE,
+            intensity: 1.,
+            range: 10.,
+            inner_angle: 20.,
+            outer_angle: 30.,
+        }
+    }
+}
+
+/// One packed slot: position + 1/r², color + cone scale (0 = point), axis + cos outer.
+type Slot = [Vec4; 3];
+
 #[derive(Default)]
 pub(super) struct Lighting {
     pub glow: Option<(MeshId, MaterialId)>,
     pub count: usize,
     pub positions: [[Vec4; 4]; 3],
     pub colors: [[Vec4; 4]; 3],
+    pub axes: [[Vec4; 4]; 3],
+    points: ([Slot; 12], usize, usize),
+    spots: ([Slot; 12], usize, usize),
+    warned: bool,
 }
 
 impl World3D {
@@ -53,29 +87,46 @@ impl World3D {
     }
 
     pub(super) fn replace_points(&mut self, lights: impl Iterator<Item = PointLight3D>) {
-        let l = &mut self.lighting;
-        l.count = 0;
+        let (slots, n, asked) = &mut self.lighting.points;
+        (*n, *asked) = (0, 0);
         for light in lights {
-            let color = light.color * light.intensity;
-            let radius2 = light.radius * light.radius;
-            if !light.position.is_finite()
-                || !color.is_finite()
-                || color.min_element() < 0.
-                || color.max_element() <= 0.
-                || light.intensity <= 0.
-                || light.radius <= 0.
-                || !radius2.is_normal()
-            {
+            let Some(slot) = slot(light.position, light.color * light.intensity, light.intensity, light.radius)
+            else {
                 continue;
-            }
-            let (i, j) = (l.count / 4, l.count % 4);
-            l.positions[i][j] = light.position.extend(1. / radius2);
-            l.colors[i][j] = color.extend(0.);
-            l.count += 1;
-            if l.count == 12 {
-                break;
+            };
+            *asked += 1;
+            if *n < 12 {
+                slots[*n] = slot;
+                *n += 1;
             }
         }
+        self.lighting.pack();
+    }
+
+    /// Replace spot list, without allocation. Pass [] to turn off. Caller selects priority.
+    pub fn set_spot_lights(&mut self, lights: &[SpotLight3D]) {
+        let (slots, n, asked) = &mut self.lighting.spots;
+        (*n, *asked) = (0, 0);
+        for light in lights {
+            let axis = light.direction.normalize_or_zero();
+            let outer = light.outer_angle.clamp(0.1, 89.9).to_radians().cos();
+            let inner = light.inner_angle.clamp(0., light.outer_angle.clamp(0.1, 89.9)).to_radians().cos();
+            let Some(mut slot) = slot(light.position, light.color * light.intensity, light.intensity, light.range)
+            else {
+                continue;
+            };
+            if axis == Vec3::ZERO || !outer.is_finite() || !inner.is_finite() {
+                continue;
+            }
+            slot[1].w = 1. / (inner - outer).max(1e-4);
+            slot[2] = axis.extend(outer);
+            *asked += 1;
+            if *n < 12 {
+                slots[*n] = slot;
+                *n += 1;
+            }
+        }
+        self.lighting.pack();
     }
 
     /// Instanced additive glow. Shares one mesh/material per world. Animate via node.tint = color.extend(intensity).
@@ -127,7 +178,41 @@ impl World3D {
     }
 }
 
+fn slot(position: Vec3, color: Vec3, intensity: f32, radius: f32) -> Option<Slot> {
+    let radius2 = radius * radius;
+    if !position.is_finite()
+        || !color.is_finite()
+        || color.min_element() < 0.
+        || color.max_element() <= 0.
+        || intensity <= 0.
+        || radius <= 0.
+        || !radius2.is_normal()
+    {
+        return None;
+    }
+    Some([position.extend(1. / radius2), color.extend(0.), Vec4::ZERO])
+}
+
 impl Lighting {
+    fn pack(&mut self) {
+        let (points, np, asked_points) = &self.points;
+        let (spots, ns, asked_spots) = &self.spots;
+        self.count = 0;
+        let asked = asked_points + asked_spots;
+        if asked > 12 && !self.warned {
+            self.warned = true;
+            crate::log_line(&format!(
+                "World3D: {asked_spots} spot + {asked_points} point lights asked, 12 drawn (spots first); the rest are left out"
+            ));
+        }
+        for s in spots[..*ns].iter().chain(&points[..*np]).take(12) {
+            let (i, j) = (self.count / 4, self.count % 4);
+            self.positions[i][j] = s[0];
+            self.colors[i][j] = s[1];
+            self.axes[i][j] = s[2];
+            self.count += 1;
+        }
+    }
     pub fn uniforms(&self, mut set: impl FnMut(&'static str, Uniform)) {
         set("worldLightCount", Uniform::Int(self.count as i32));
         for i in 0..self.count.div_ceil(4) {
@@ -139,6 +224,10 @@ impl Lighting {
             set(
                 ["worldRgb0", "worldRgb1", "worldRgb2"][i],
                 matrix(self.colors[i]),
+            );
+            set(
+                ["worldAxis0", "worldAxis1", "worldAxis2"][i],
+                matrix(self.axes[i]),
             );
         }
     }
@@ -199,6 +288,27 @@ mod tests {
             reset = matches!(v, Uniform::Int(0));
         });
         assert!(reset);
+    }
+    #[test]
+    fn spots_follow_points_share_twelve_slots_and_carry_cones() {
+        let mut w = world();
+        let point = PointLight3D { position: Vec3::Y, color: Vec3::ONE, intensity: 1., radius: 2. };
+        let spot = SpotLight3D { direction: Vec3::new(0., -2., 0.), inner_angle: 10., outer_angle: 20., ..Default::default() };
+        w.set_spot_lights(&[spot, SpotLight3D { direction: Vec3::ZERO, ..spot }]);
+        assert_eq!(w.lighting.count, 1);
+        let cone = w.lighting.colors[0][0].w;
+        let expect = 1. / (10f32.to_radians().cos() - 20f32.to_radians().cos());
+        assert!((cone - expect).abs() < 1e-3 * expect);
+        assert_eq!(w.lighting.axes[0][0], (-Vec3::Y).extend(20f32.to_radians().cos()));
+        w.set_point_lights(&[point; 12]);
+        assert_eq!(w.lighting.count, 12);
+        assert_eq!(w.lighting.colors[0][0].w, cone);
+        assert!(w.lighting.colors.iter().flatten().skip(1).all(|c| c.w == 0.));
+        assert!(w.lighting.warned);
+        w.set_point_lights(&[]);
+        assert_eq!(w.lighting.count, 1);
+        w.set_spot_lights(&[]);
+        assert_eq!(w.lighting.count, 0);
     }
     #[test]
     fn glow_batch_fade_orientation_depth_and_pixels() {

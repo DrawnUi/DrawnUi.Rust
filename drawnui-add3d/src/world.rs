@@ -25,7 +25,7 @@ pub use post_processing::PostProcessing3D;
 mod features;
 pub use features::WorldFeatures3D;
 mod lights;
-pub use lights::{PointLight3D,Glow3D};
+pub use lights::{PointLight3D,SpotLight3D,Glow3D};
 mod coverage;
 mod scatter;
 pub use scatter::{Scatter2D, ScatterPoint};

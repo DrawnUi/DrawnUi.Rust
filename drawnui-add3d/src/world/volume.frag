@@ -7,7 +7,7 @@ uniform vec3 eye,lightDir,mistColor,sunTint;
 uniform vec4 medium,flow,rayLimits;
 uniform float scatterGain;
 uniform int lightCount;
-uniform mat4 worldPos0,worldPos1,worldPos2,worldRgb0,worldRgb1,worldRgb2;
+uniform mat4 worldPos0,worldPos1,worldPos2,worldRgb0,worldRgb1,worldRgb2,worldAxis0,worldAxis1,worldAxis2;
 vec4 lampPosition(int i){
     if(i==0)return worldPos0[0];
     if(i==1)return worldPos0[1];
@@ -21,6 +21,16 @@ vec4 lampPosition(int i){
     if(i==9)return worldPos2[1];
     if(i==10)return worldPos2[2];
     return worldPos2[3];
+}
+vec4 lampAxis(int i){
+    if(i<4)return worldAxis0[i];
+    if(i<8)return worldAxis1[i-4];
+    return worldAxis2[i-8];
+}
+float lampCone(int i){
+    if(i<4)return worldRgb0[i].w;
+    if(i<8)return worldRgb1[i-4].w;
+    return worldRgb2[i-8].w;
 }
 vec3 lampColor(int i){
     if(i==0)return worldRgb0[0].xyz;

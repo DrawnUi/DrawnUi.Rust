@@ -22,6 +22,7 @@ uniform int shading;
 uniform int worldLightCount;
 uniform mat4 worldPos0,worldPos1,worldPos2;
 uniform mat4 worldRgb0,worldRgb1,worldRgb2;
+uniform mat4 worldAxis0,worldAxis1,worldAxis2;
 //!include world/lights.sksl
 uniform sampler2D baseMap,aoMap,emissiveMap;
 uniform sampler2DShadow shadowMap;
@@ -194,15 +195,15 @@ void main(){
             if(worldLightCount>0){
                 for(int j=0;j<4;++j){
                     if(j>=worldLightCount)break;
-                    rgb+=worldPointTerm(worldPos0[j],worldRgb0[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                    rgb+=worldPointTerm(worldPos0[j],worldRgb0[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis0[j],worldRgb0[j].a,P,worldPos0[j].xyz);
                 }
                 for(int j=0;j<4;++j){
                     if(j+4>=worldLightCount)break;
-                    rgb+=worldPointTerm(worldPos1[j],worldRgb1[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                    rgb+=worldPointTerm(worldPos1[j],worldRgb1[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis1[j],worldRgb1[j].a,P,worldPos1[j].xyz);
                 }
                 for(int j=0;j<4;++j){
                     if(j+8>=worldLightCount)break;
-                    rgb+=worldPointTerm(worldPos2[j],worldRgb2[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+                    rgb+=worldPointTerm(worldPos2[j],worldRgb2[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis2[j],worldRgb2[j].a,P,worldPos2[j].xyz);
                 }
             }
             if(environmentActive()){

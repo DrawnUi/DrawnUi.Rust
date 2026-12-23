@@ -29,6 +29,26 @@ float3 fogPoint(float3 origin,float3 dir,float span,float optical,float4 lamp,fl
     float attenuation=exp(-optical*t/span);
     return color*(attenuation*edge*edge*(b-a)*fogDensity(origin+t*dir)*0.53);
 }
+// Spot: the cone is narrow next to the lamp, so sample the chord instead of its midpoint.
+float3 fogSpot(float3 origin,float3 dir,float span,float optical,float4 lamp,float3 color,float4 axis,float scale){
+    float3 rel=lamp.xyz-origin;
+    float center=dot(rel,dir);
+    float width=1.0/lamp.w-max(0.0,dot(rel,rel)-center*center);
+    if(width<=0.0)return float3(0.0);
+    float halfChord=sqrt(width);
+    float a=max(0.0,center-halfChord),b=min(span,center+halfChord);
+    if(b<=a)return float3(0.0);
+    float sum=0.0;
+    for(int s=0;s<8;s++){
+        float3 d=origin+(a+(b-a)*(float(s)+0.5)/8.0)*dir-lamp.xyz;
+        float d2=max(dot(d,d),0.0001);
+        float edge=max(0.0,1.0-d2*lamp.w);
+        float f=clamp((dot(d*inversesqrt(d2),axis.xyz)-axis.w)*scale,0.0,1.0);
+        sum+=edge*edge*f*f*(3.0-2.0*f);
+    }
+    float t=0.5*(a+b);
+    return color*(exp(-optical*t/span)*sum*(b-a)/8.0*fogDensity(origin+t*dir)*0.53);
+}
 float4 fogIntegral(float3 eyePos,float3 delta){
     float len=length(delta);
     float span=min(len,rayLimits.y)-rayLimits.x;
@@ -48,7 +68,10 @@ float4 fogIntegral(float3 eyePos,float3 delta){
     if(scatterGain>0.0){
         for(int i=0;i<12;i++){
             if(i>=lightCount)break;
-            radiance+=scatterGain*fogPoint(origin,dir,span,optical,lampPosition(i),lampColor(i));
+            float cone=lampCone(i);
+            radiance+=scatterGain*(cone>0.0
+                ?fogSpot(origin,dir,span,optical,lampPosition(i),lampColor(i),lampAxis(i),cone)
+                :fogPoint(origin,dir,span,optical,lampPosition(i),lampColor(i)));
         }
     }
     return float4(sqrt(max(radiance*rayLimits.w,float3(0.0))),coverage*rayLimits.w);
