@@ -154,6 +154,9 @@ void main(){
         float confidence=hitConfidence(lo,hi,endPoint-start);
         vec4 source=textureLod(sceneColor,hi.xy,0.);
         bool selected=useSelected!=0 && (source.a>.01 || confidence<=0. && selectedAt(coarse));
+        // Only the mirror layer's edge pixels look past a selected object (their uncovered part);
+        // elsewhere what it hides stays unreflected, as the screen has no data there anyway.
+        if(selected && cover<=0.)return;
         if(confidence>0. && !selected){
             frag=hitColor(hi,start,endPoint,confidence,source,incident,normal,mask,blur,top,cover);
             return;
@@ -173,6 +176,7 @@ void main(){
         if(any(lessThan(hi,vec3(0.)))||any(greaterThanEqual(hi,vec3(1.))))return;
         if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;behind=0;continue;}
         bool selectedHere=selectedAt(hi.xy);
+        if(selectedHere && cover<=0.)return;
         if(selectedHere){
             behind=min(behind,0)-1;
             if(-behind>selectedSteps)return;
