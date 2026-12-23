@@ -50,6 +50,9 @@ pub struct SpotLight3D {
     pub range: f32,
     pub inner_angle: f32,
     pub outer_angle: f32,
+    /// How strongly volumetric fog shows the cone: 1 = physical, higher makes only the
+    /// shaft in the air brighter (surfaces unchanged), 0 = no shaft.
+    pub fog_scatter: f32,
 }
 impl Default for SpotLight3D {
     fn default() -> Self {
@@ -61,6 +64,7 @@ impl Default for SpotLight3D {
             range: 10.,
             inner_angle: 20.,
             outer_angle: 30.,
+            fog_scatter: 1.,
         }
     }
 }
@@ -119,7 +123,8 @@ impl World3D {
                 continue;
             }
             slot[1].w = 1. / (inner - outer).max(1e-4);
-            slot[2] = axis.extend(outer);
+            // The axis length carries the fog gain (the shaders normalize it for the cone).
+            slot[2] = (axis * light.fog_scatter.max(0.).max(1e-6)).extend(outer);
             *asked += 1;
             if *n < 12 {
                 slots[*n] = slot;
@@ -300,6 +305,9 @@ mod tests {
         let expect = 1. / (10f32.to_radians().cos() - 20f32.to_radians().cos());
         assert!((cone - expect).abs() < 1e-3 * expect);
         assert_eq!(w.lighting.axes[0][0], (-Vec3::Y).extend(20f32.to_radians().cos()));
+        w.set_spot_lights(&[SpotLight3D { fog_scatter: 4., ..spot }]);
+        assert_eq!(w.lighting.axes[0][0].truncate(), -Vec3::Y * 4.);
+        w.set_spot_lights(&[spot]);
         w.set_point_lights(&[point; 12]);
         assert_eq!(w.lighting.count, 12);
         assert_eq!(w.lighting.colors[0][0].w, cone);

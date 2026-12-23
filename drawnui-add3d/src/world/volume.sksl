@@ -38,16 +38,18 @@ float3 fogSpot(float3 origin,float3 dir,float span,float optical,float4 lamp,flo
     float halfChord=sqrt(width);
     float a=max(0.0,center-halfChord),b=min(span,center+halfChord);
     if(b<=a)return float3(0.0);
+    float gain=length(axis.xyz);
+    float3 cone=axis.xyz/gain;
     float sum=0.0;
     for(int s=0;s<8;s++){
         float3 d=origin+(a+(b-a)*(float(s)+0.5)/8.0)*dir-lamp.xyz;
         float d2=max(dot(d,d),0.0001);
         float edge=max(0.0,1.0-d2*lamp.w);
-        float f=clamp((dot(d*inversesqrt(d2),axis.xyz)-axis.w)*scale,0.0,1.0);
+        float f=clamp((dot(d*inversesqrt(d2),cone)-axis.w)*scale,0.0,1.0);
         sum+=edge*edge*f*f*(3.0-2.0*f);
     }
     float t=0.5*(a+b);
-    return color*(exp(-optical*t/span)*sum*(b-a)/8.0*fogDensity(origin+t*dir)*0.53);
+    return color*(gain*exp(-optical*t/span)*sum*(b-a)/8.0*fogDensity(origin+t*dir)*0.53);
 }
 float4 fogIntegral(float3 eyePos,float3 delta){
     float len=length(delta);
