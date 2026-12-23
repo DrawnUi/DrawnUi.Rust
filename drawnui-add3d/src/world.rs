@@ -9,10 +9,14 @@ pub struct ScreenReflections {
     pub steps: u8,
     pub distance: f32,
     pub thickness: f32,
+    /// Vertical streaks on rough wet surfaces (lights and signs pulled into long lines), for
+    /// the screen-space and the planar mirror alike. 0 = off; 1 = streaks about a tenth of the
+    /// view tall at full roughness. Follows roughness per pixel: smooth puddles stay sharp.
+    pub stretch: f32,
 }
 impl Default for ScreenReflections {
     fn default() -> Self {
-        Self { steps: 24, distance: 25., thickness: 0.35 }
+        Self { steps: 24, distance: 25., thickness: 0.35, stretch: 0. }
     }
 }
 

@@ -7,7 +7,7 @@ uniform mat4 vp;
 uniform vec3 eye;
 uniform int steps;
 uniform vec4 trace;
-uniform float strength,roughness;
+uniform float strength,roughness,stretch;
 #ifdef GL_ES
 precision highp sampler2D;
 #endif
@@ -59,7 +59,14 @@ void main(){
         // Within one bilinear cell, symmetric taps cancel linear and xy terms.
         vec2 sizePx=vec2(textureSize(selectedMirror,0));
         vec2 phase=fract(uv*sizePx-.5);
-        if(any(greaterThan(radius*sizePx,min(phase,1.-phase)))){
+        float streak=worldStreak(stretch,blur);
+        if(streak>radius.y){
+            layer*=.2;
+            for(int k=1;k<=4;k++){
+                vec2 tap=vec2(radius.x*(k%2==0?.5:-.5),streak*float(k)*.25);
+                layer+=.1*(textureLod(selectedMirror,uv+tap,0.)+textureLod(selectedMirror,uv-tap,0.));
+            }
+        }else if(any(greaterThan(radius*sizePx,min(phase,1.-phase)))){
             layer*=.4;
             for(int k=0;k<4;k++){
                 float angle=float(k)*.7853981634;
@@ -103,6 +110,13 @@ void main(){
         vec4 source=textureLod(sceneColor,hi.xy,0.);
         if(useSelected!=0 && source.a>.5)return;
         vec3 color=source.rgb*0.2;
+        float streak=worldStreak(stretch,blur);
+        if(streak>radius.y){
+            for(int k=1;k<=4;k++){
+                vec2 tap=vec2(radius.x*(k%2==0?.5:-.5),streak*float(k)*.25);
+                color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
+            }
+        }else
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;
             vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);

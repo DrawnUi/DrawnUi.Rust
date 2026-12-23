@@ -340,6 +340,7 @@ impl Resources {
             uniform(g, p, "vp", &Uniform::Matrix(vp));
             uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
             uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
+            uniform(g, p, "stretch", &Uniform::Float(opts.stretch.max(0.)));
             uniform(
                 g,
                 p,

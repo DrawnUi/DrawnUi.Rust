@@ -9,6 +9,11 @@ float worldEyeDepth(float z, float nearZ, float farZ) {
 float worldBlurRadius(float roughness, float path) {
     return roughness * roughness * min(0.014, 0.002 + 0.06 * path);
 }
+// Half length of a wet streak in screen units: the same in the SSR and the planar path, so a
+// reflection keeps its streak where it passes from one to the other. 0 below moderate roughness.
+float worldStreak(float stretch, float rough) {
+    return stretch * 0.05 * smoothstep(0.15, 0.6, rough);
+}
 float worldHitWeight(float cosine, float travel, float edge) {
     float grazing = 1.0 - clamp(cosine, 0.0, 1.0);
     return (0.32 + 0.68 * grazing * grazing)
