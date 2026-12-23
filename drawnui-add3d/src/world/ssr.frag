@@ -51,6 +51,9 @@ void main(){
     if(mask<=0.)return;
     vec3 ray=reflect(incident,normal);
     if(dot(ray,geometric)<=0.)return;
+    // The mirror layer of the selected objects. Where it covers the pixel fully it is the
+    // reflection; at its edges the ray is traced too and the layer goes over what it finds.
+    vec4 top=vec4(0.);
     if(useSelected!=0){
         vec4 shift=vp*vec4(ray-reflect(incident,geometric),0.);
         vec2 screen=gl_FragCoord.xy/vec2(textureSize(sceneColor,0));
@@ -70,8 +73,9 @@ void main(){
         }
         if(layer.a>.001){
             float f=worldHitWeight(dot(-incident,normal),0.,1.);
-            frag=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
-            return;
+            top=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
+            frag=top;
+            if(layer.a>=.999)return;
         }
     }
     vec4 a=vp*vec4(P+geometric*min(0.035,trace.w*0.1),1.);
@@ -83,7 +87,8 @@ void main(){
     vec3 start=lo;
     // Steps the ray has run behind a surface too thin to be its hit: it goes on to what lies behind
     // instead of leaving the pixel without a reflection, for at most behindSteps steps (a thick
-    // surface hides the rest of the ray, which would only cost reads).
+    // surface hides the rest of the ray, which would only cost reads). -1: behind a selected
+    // object, which the mirror layer draws; few rays meet one, so they keep their whole budget.
     int behind=0;
     for(int i=1;i<=steps;i++){
         float t=float(i)/float(steps);
@@ -91,6 +96,7 @@ void main(){
         if(any(lessThan(hi,vec3(0.)))||any(greaterThanEqual(hi,vec3(1.))))return;
         // Perspective depth is monotonic. Only the final residual needs world units.
         if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;behind=0;continue;}
+        if(behind<0){lo=hi;continue;}
         if(behind>0){behind+=1;if(behind>behindSteps)return;lo=hi;continue;}
         for(int j=0;j<5;j++){
             vec3 mid=0.5*(lo+hi);
@@ -107,14 +113,16 @@ void main(){
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,length(hi.xy-start.xy));
         vec4 source=textureLod(sceneColor,hi.xy,0.);
         // A selected object belongs to the mirror layer, which is empty here: what lies behind it.
-        if(useSelected!=0 && source.a>.5){if(behindSteps==0)return;lo=hi;behind=1;continue;}
+        if(useSelected!=0 && source.a>.5){if(behindSteps==0)return;lo=hi;behind=-1;continue;}
         vec3 color=source.rgb*0.2;
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;
             vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);
             color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
         }
-        frag=vec4(color,strength*confidence*mask*weight*(1.-0.28*blur));
+        float hitAlpha=strength*confidence*mask*weight*(1.-0.28*blur);
+        float coverage=top.a+hitAlpha*(1.-top.a);
+        frag=vec4((top.rgb*top.a+color*hitAlpha*(1.-top.a))/max(coverage,1e-5),coverage);
         return;
     }
 }
