@@ -54,6 +54,7 @@ void main(){
     // The mirror layer of the selected objects. Where it covers the pixel fully it is the
     // reflection; at its edges the ray is traced too and the layer goes over what it finds.
     vec4 top=vec4(0.);
+    float cover=0.;
     if(useSelected!=0){
         vec4 shift=vp*vec4(ray-reflect(incident,geometric),0.);
         vec2 screen=gl_FragCoord.xy/vec2(textureSize(sceneColor,0));
@@ -73,6 +74,7 @@ void main(){
         }
         if(layer.a>.001){
             float f=worldHitWeight(dot(-incident,normal),0.,1.);
+            cover=layer.a;
             top=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
             frag=top;
             if(layer.a>=.999)return;
@@ -105,7 +107,13 @@ void main(){
         float residual=gap(hi);
         float interval=worldEyeDepth(hi.z,trace.x,trace.y)-worldEyeDepth(lo.z,trace.x,trace.y);
         float confidence=residual>trace.w?0.:worldHitConfidence(residual,interval,trace.w);
-        if(confidence<=0.){if(behindSteps==0)return;lo=hi;behind=1;continue;}
+        if(confidence<=0.){
+            if(behindSteps==0)return;
+            lo=hi;
+            // Behind a selected object the ray keeps its whole budget, as after a confident hit.
+            behind=useSelected!=0 && textureLod(sceneColor,hi.xy,0.).a>.5 ? -1 : 1;
+            continue;
+        }
         vec2 edge=min(hi.xy,1.-hi.xy);
         float travel=length((hi-start).xy)/max(length((endPoint-start).xy),0.00001);
         float weight=worldHitWeight(dot(-incident,normal),travel,min(edge.x,edge.y));
@@ -121,8 +129,9 @@ void main(){
             color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
         }
         float hitAlpha=strength*confidence*mask*weight*(1.-0.28*blur);
-        float coverage=top.a+hitAlpha*(1.-top.a);
-        frag=vec4((top.rgb*top.a+color*hitAlpha*(1.-top.a))/max(coverage,1e-5),coverage);
+        // The layer covers `cover` of the pixel, the traced ray the rest.
+        float coverage=top.a+hitAlpha*(1.-cover);
+        frag=vec4((top.rgb*top.a+color*hitAlpha*(1.-cover))/max(coverage,1e-5),coverage);
         return;
     }
 }
