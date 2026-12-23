@@ -15,6 +15,15 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    /// Binds the probe cube on unit 9 (leaves unit 9 active). Other code can replace or free
+    /// what unit 9 held since the capture (an environment cube upload, a deleted cube), so the
+    /// receivers bind it themselves.
+    pub(super) unsafe fn bind(&self, g: &Context) {
+        unsafe {
+            g.active_texture(gl::TEXTURE9);
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(self.cube));
+        }
+    }
     unsafe fn new(g: &Context, p: &ReflectionProbe) -> Result<Self, String> {
         unsafe {
             let size = p.size;
