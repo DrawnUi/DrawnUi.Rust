@@ -17,6 +17,15 @@ pub(crate) fn behind_steps() -> i32 {
     if crate::render::debug_flag("ssrstop") { 0 } else { 2 }
 }
 
+/// Steps a reflected ray may run behind a selected object (the mirror layer draws it) before it
+/// gives up. Measuring switches `ssrsel2` / `ssrsel4` / `ssrsel16` / `ssrsel32`: that many.
+pub(crate) fn selected_steps() -> i32 {
+    [2, 4, 16, 32]
+        .into_iter()
+        .find(|n| crate::render::debug_flag(&format!("ssrsel{n}")))
+        .unwrap_or(8)
+}
+
 /// Samples of the planar mirror target: the view's. Measuring switch `ssrmsaa1`: one.
 pub(crate) fn mirror_samples<T: From<u8>>(view: T) -> T {
     if crate::render::debug_flag("ssrmsaa1") { T::from(1) } else { view }
@@ -361,6 +370,7 @@ impl Resources {
             uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
             uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
             uniform(g, p, "behindSteps", &Uniform::Int(behind_steps()));
+            uniform(g, p, "selectedSteps", &Uniform::Int(selected_steps()));
             uniform(
                 g,
                 p,
