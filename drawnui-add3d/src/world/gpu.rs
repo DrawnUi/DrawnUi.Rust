@@ -66,6 +66,13 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body=include_str!("object_motion.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/object_motion.sksl",&body).into();
     }
+    // volume.sksl stays SkSL (no preprocessor): the spot variant swaps its lamp call here.
+    if out.contains("#define WORLD_SPOTS") && out.contains("//!include world/volume.sksl") {
+        let body=include_str!("volume.sksl").replace("float4","vec4").replace("float3","vec3").replace("float2","vec2")
+            .replacen(VOLUME_LAMP, "fogLamp(origin,dir,span,optical,i)", 1)
+            .replacen("vec4 fogIntegral(", concat!(include_str!("volume_spot.glsl"), "vec4 fogIntegral("), 1);
+        out=out.replace("//!include world/volume.sksl",&body).into();
+    }
     for (marker,source) in [
         ("//!include world/volume.sksl",include_str!("volume.sksl")),
         ("//!include world/volume_composite.sksl",include_str!("volume_composite.sksl"))
@@ -95,6 +102,8 @@ static ENV_FS: &str = concat!(
     include_str!("standard.frag")
 );
 static DEPTH: &str = include_str!("shadow.frag");
+/// fogIntegral's lamp call in volume.sksl, pointed at volume.frag's fogLamp in the spot variant.
+pub(crate) const VOLUME_LAMP: &str = "fogPoint(origin,dir,span,optical,lampPosition(i),lampColor(i))";
 pub(crate) type Key = (&'static str, &'static str);
 // Equal shader text can occupy different addresses across codegen units.
 // Keep hash cost independent of source length and compare bytes only on a pointer miss.
@@ -1214,8 +1223,29 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { with_shadow_grid(m.fragment.unwrap_or(fs), world_shadow_grid(w)) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m)) })
 }
+
+/// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
+/// shader at all, so a world without it runs the same program as before the option existed.
+pub(crate) fn world_options(w: &World3D) -> u8 {
+    if w.active_lights().has_spots() { SPOTS } else { 0 }
+}
+
+/// `FADE` for a blended material with depth_fade.
+pub(crate) fn fades(m: &Material3D) -> u8 {
+    if m.depth_fade > 0. && m.blend != Blend::Opaque { FADE } else { 0 }
+}
+
+/// The fog program of a world (`RAY`, with spot shafts when the world has spots).
+pub(crate) fn ray_key(w: &World3D) -> Key {
+    (volume_pass::RAY.0, variant(volume_pass::RAY.1, 2, world_options(w)))
+}
+
+/// Spot lights: `WORLD_SPOTS` in standard.frag and volume.frag.
+pub(crate) const SPOTS: u8 = 1;
+/// Soft depth fade: `WORLD_DEPTH_FADE` in standard.frag and particles.frag.
+pub(crate) const FADE: u8 = 2;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1226,27 +1256,42 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 /// `WORLD_SHADOW_GRID`): its own text, so each value is its own program in every backend's cache
 /// and its loop unrolls. The default (2 x 2) and texts without the filter are `fs` itself.
 pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
+    variant(fs, grid, 0)
+}
+
+/// `fs` with the shadow filter `grid` and the shader `options` (`SPOTS`, `FADE`) built in. Only
+/// what the text uses counts; with nothing to add it is `fs` itself.
+pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
     const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
-    if grid == 2 {
+    let grid = if grid != 2 && fs.contains(MARK) { grid } else { 2 };
+    let options = options
+        & (if fs.contains("WORLD_SPOTS") { SPOTS } else { 0 } | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 });
+    if grid == 2 && options == 0 {
         return fs;
     }
     MADE.with_borrow_mut(|made| {
-        *made.entry((fs.as_ptr() as usize, fs.len(), grid)).or_insert_with(|| {
-            if !fs.contains(MARK) {
-                return fs;
+        *made.entry((fs.as_ptr() as usize, fs.len(), grid, options)).or_insert_with(|| {
+            let mut t = fs.to_string();
+            if grid != 2 {
+                t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
             }
-            let t: &'static str = Box::leak(fs.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1).into_boxed_str());
-            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, fs));
+            let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n")]
+                .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
+            // Right after the #version line, which must stay first.
+            let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
+            t.insert_str(at, &defines);
+            let t: &'static str = Box::leak(t.into_boxed_str());
+            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, (fs, options)));
             t
         })
     })
 }
 
 thread_local! {
-    /// `with_shadow_grid`'s texts, by their source text and grid.
-    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
-    /// The source text of each text `with_shadow_grid` made.
-    static BASE: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default();
+    /// `variant`'s texts, by their source text, grid and options.
+    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8, u8), &'static str>> = Default::default();
+    /// The source text and options of each text `variant` made.
+    static BASE: std::cell::RefCell<HashMap<usize, (&'static str, u8)>> = Default::default();
 }
 
 /// The texts of `fs` (a material's fragment key) with the filters built ahead, 4 and 9 taps
@@ -1254,8 +1299,8 @@ thread_local! {
 /// between them never builds a shader in a frame. None for a world without shadows; texts without
 /// the filter give themselves.
 pub(crate) fn shadow_grids_ahead(w: &World3D, fs: &'static str) -> impl Iterator<Item = &'static str> {
-    let base = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or(fs);
-    w.shadow.is_some().then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| with_shadow_grid(base, g))).into_iter().flatten()
+    let (base, options) = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or((fs, 0));
+    w.shadow.is_some().then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| variant(base, g, options))).into_iter().flatten()
 }
 pub(crate) fn batches_at(
     w: &World3D,
@@ -1567,12 +1612,15 @@ impl Resources {
                             uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
                         }
                     }
-                    // Every pass sets it: a program keeps its last value across passes.
-                    let fade = self.fade_depth.filter(|_| !depth && !mirror && m.blend != Blend::Opaque && m.depth_fade > 0.);
-                    uniform(g, p, "depthFade", &Uniform::Float(fade.map_or(0., |_| m.depth_fade)));
-                    if let Some(camera) = fade {
-                        uniform(g, p, "opaqueDepthMap", &Uniform::Int(10));
-                        uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
+                    // Only fading materials have the fade program; every pass sets it there (a
+                    // program keeps its last value across passes).
+                    if fades(m) != 0 {
+                        let fade = self.fade_depth.filter(|_| !depth && !mirror);
+                        uniform(g, p, "depthFade", &Uniform::Float(fade.map_or(0., |_| m.depth_fade)));
+                        if let Some(camera) = fade {
+                            uniform(g, p, "opaqueDepthMap", &Uniform::Int(10));
+                            uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
+                        }
                     }
                     if let Some(probe) = receiver {
                         uniform(g, p, "dynamicCube", &Uniform::Int(9));
@@ -2770,4 +2818,24 @@ mod tests {
         };
         assert_eq!(a.matrix(Vec3::Y), b.matrix(Vec3::Y));
     }
+}
+
+#[test]
+fn options_off_leave_the_shaders_as_they_were() {
+    // No option: the very same text (and program) as before the options existed.
+    assert!(std::ptr::eq(variant(FS, 2, 0), FS));
+    assert!(std::ptr::eq(variant(volume_pass::RAY.1, 2, 0), volume_pass::RAY.1));
+    let particles = include_str!("particles.frag");
+    assert!(std::ptr::eq(variant(particles, 2, SPOTS), particles), "particles have no spot code");
+    // Each option adds only its define; the spot fog calls fogLamp instead of fogPoint.
+    let spots = variant(FS, 2, SPOTS);
+    assert!(spots.contains("#define WORLD_SPOTS") && !spots.contains("#define WORLD_DEPTH_FADE"));
+    assert!(std::ptr::eq(variant(FS, 2, SPOTS), spots), "made once");
+    assert!(spots.starts_with("#version 330 core\n#define WORLD_SPOTS\n"));
+    let ray = world_fragment(variant(volume_pass::RAY.1, 2, SPOTS)).into_owned();
+    assert!(ray.contains("scatterGain*fogLamp(origin,dir,span,optical,i)") && !ray.contains("scatterGain*fogPoint("));
+    assert!(world_fragment(volume_pass::RAY.1).contains(&format!("scatterGain*{VOLUME_LAMP}")));
+    // The filters built ahead keep the options.
+    let faded = variant(FS, 3, SPOTS | FADE);
+    assert!(faded.contains("WORLD_SHADOW_GRID 3") && faded.contains("#define WORLD_DEPTH_FADE"));
 }

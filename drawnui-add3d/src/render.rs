@@ -5149,6 +5149,7 @@ mod vk_tests {
         for ((vs, fs), names) in [
             (finish::FINISH, &["imageColor", "imageDepth", "imageBloom", "volumeMap"][..]),
             (volume_pass::RAY, &["sceneDepth", "noiseField"][..]),
+            ((volume_pass::RAY.0, crate::world::gpu::variant(volume_pass::RAY.1, 2, crate::world::gpu::SPOTS)), &["sceneDepth", "noiseField"][..]),
             (crate::world::gpu::ssr::DEPTH_MASK, &["opaqueDepth"][..]),
             (crate::world::gpu::ssr::KEY, &["sceneDepth","sceneColor"][..]),
             (crate::world::gpu::object_motion::KEY, &["opaqueDepth","sourceImage"][..]),
@@ -5167,13 +5168,13 @@ mod vk_tests {
         assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
         // Particles (depth fade reads the opaque depth).
         let vs = concat!("#version 330 core\n", include_str!("world/particles.vert"));
-        let fs = crate::world::gpu::world_fragment(include_str!("world/particles.frag"));
+        let fs = crate::world::gpu::world_fragment(crate::world::gpu::variant(include_str!("world/particles.frag"), 2, crate::world::gpu::FADE));
         let code = translate(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
         translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
-        // Every shadow filter of World3D translates too.
-        for g in 1..=4 {
-            let fs = crate::world::gpu::with_shadow_grid(include_str!("world/standard.frag"), g);
+        // Every shadow filter of World3D translates too, with and without spots and depth fade.
+        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE)]) {
+            let fs = crate::world::gpu::variant(include_str!("world/standard.frag"), g, options);
             translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
             translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));
         }

@@ -22,12 +22,23 @@ uniform int shading;
 uniform int worldLightCount;
 uniform mat4 worldPos0,worldPos1,worldPos2;
 uniform mat4 worldRgb0,worldRgb1,worldRgb2;
-uniform mat4 worldAxis0,worldAxis1,worldAxis2;
 //!include world/lights.sksl
+#ifdef WORLD_SPOTS
+// Spot lights: built only into the variant of a world with spots (material_key).
+uniform mat4 worldAxis0,worldAxis1,worldAxis2;
+// 1 outside spot data (point light); smooth cone falloff from inner to outer angle.
+float worldSpotCone(vec4 axis, float scale, vec3 pos, vec3 lamp) {
+    if(scale<=0.)return 1.;
+    float f=clamp((dot(normalize(pos-lamp),normalize(axis.xyz))-axis.w)*scale,0.,1.);
+    return f*f*(3.-2.*f);
+}
+#endif
 uniform sampler2D baseMap,aoMap,emissiveMap;
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
-// Soft depth fade: the opaque scene's depth and the camera's near, far and projection (1 = ortho).
+#ifdef WORLD_DEPTH_FADE
+// Soft depth fade, built only into the variant of a blended material with depth_fade: the
+// opaque scene's depth and the camera's near, far and projection (1 = ortho).
 uniform float depthFade;
 uniform sampler2D opaqueDepthMap;
 uniform vec3 depthCamera;
@@ -39,6 +50,7 @@ float worldDepthFade(vec4 frag){
     float behind=worldEyeDepth(texelFetch(opaqueDepthMap,ivec2(frag.xy),0).r)-worldEyeDepth(frag.z);
     return clamp(behind/depthFade,0.,1.);
 }
+#endif
 uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
@@ -207,15 +219,27 @@ void main(){
             if(worldLightCount>0){
                 for(int j=0;j<4;++j){
                     if(j>=worldLightCount)break;
+#ifdef WORLD_SPOTS
                     rgb+=worldPointTerm(worldPos0[j],worldRgb0[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis0[j],worldRgb0[j].a,P,worldPos0[j].xyz);
+#else
+                    rgb+=worldPointTerm(worldPos0[j],worldRgb0[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+#endif
                 }
                 for(int j=0;j<4;++j){
                     if(j+4>=worldLightCount)break;
+#ifdef WORLD_SPOTS
                     rgb+=worldPointTerm(worldPos1[j],worldRgb1[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis1[j],worldRgb1[j].a,P,worldPos1[j].xyz);
+#else
+                    rgb+=worldPointTerm(worldPos1[j],worldRgb1[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+#endif
                 }
                 for(int j=0;j<4;++j){
                     if(j+8>=worldLightCount)break;
+#ifdef WORLD_SPOTS
                     rgb+=worldPointTerm(worldPos2[j],worldRgb2[j].rgb,P,n,view,diffusePart,f0,a2,k,nv)*worldSpotCone(worldAxis2[j],worldRgb2[j].a,P,worldPos2[j].xyz);
+#else
+                    rgb+=worldPointTerm(worldPos2[j],worldRgb2[j].rgb,P,n,view,diffusePart,f0,a2,k,nv);
+#endif
                 }
             }
             if(environmentActive()){
@@ -291,6 +315,8 @@ void main(){
     if(airControl.x>0.)rgb=worldAtmosphere(rgb,eye,P,sun);
     else if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
     outputColor=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2))*diffuse.a,diffuse.a);
+#ifdef WORLD_DEPTH_FADE
     if(depthFade>0.)outputColor*=worldDepthFade(gl_FragCoord);
+#endif
     if(scenery)outputColor.a=1.-min(.99,gl_FragCoord.w*3.);
 }

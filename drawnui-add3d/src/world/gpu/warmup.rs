@@ -45,7 +45,7 @@ fn variants(w: &World3D) -> Vec<Variant> {
         add(object_motion::KEY, false)
     }
     if w.volume_settings().is_some() {
-        add(volume_pass::RAY, false)
+        add(super::ray_key(w), false)
     }
     if w.smaa && w.feature_enabled(WorldFeatures3D::SMAA) {
         for key in smaa::STAGES { add(key, false) }

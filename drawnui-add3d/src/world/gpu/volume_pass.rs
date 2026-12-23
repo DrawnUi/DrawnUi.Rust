@@ -70,9 +70,10 @@ pub(super) unsafe fn draw(
     s: &mut Stats,
 ) -> Result<(), String> {
     unsafe {
-        let p = match programs.entry(RAY.into()) {
+        let key = super::ray_key(w);
+        let p = match programs.entry(key.into()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, RAY)?),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
         };
         let t = target.finish.fog.as_ref().unwrap();
         g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.surface.fbo));

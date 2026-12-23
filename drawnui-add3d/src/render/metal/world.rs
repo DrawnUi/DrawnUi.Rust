@@ -1062,7 +1062,7 @@ impl Renderer {
                 } else if pass == Fog {
                     let mut args = vec![];
                     gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
-                    emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                    emit(gpu::ray_key(w), &args, None, 0, 255, &[])?;
                     s.batches += 1;
                 } else if pass == Bloom || pass == Finish {
                     let mut args = vec![];
@@ -1372,6 +1372,8 @@ mod tests {
             (gpu::ssr::DEPTH_MASK, Mode::Mask, false),
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
+            ((gpu::volume_pass::RAY.0, gpu::variant(gpu::volume_pass::RAY.1, 2, gpu::SPOTS)), Mode::Post, false),
+            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE)), Mode::Alpha, false),
             (gpu::finish::FINISH, Mode::Post, false),
             (depth_key((vertex, depth)), Mode::CameraDepth, false),
             ((vertex, fragment), Mode::Opaque, true),
@@ -1514,7 +1516,7 @@ impl Renderer {
             build(gpu::object_motion::KEY, Mode::Object, 1, false)?;
         }
         if fog {
-            build(gpu::volume_pass::RAY, Mode::Post, 1, false)?;
+            build(gpu::ray_key(w), Mode::Post, 1, false)?;
         }
         if fx.is_some() || fog {
             build(gpu::finish::FINISH, Mode::Post, 1, false)?;

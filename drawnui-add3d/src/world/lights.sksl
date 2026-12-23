@@ -17,12 +17,6 @@ float3 worldPointTerm(float4 source, float3 energy, float3 pos, float3 n, float3
     float3 f=f0+(1.-f0)*t*t*t*t*t;
     return energy*(edge*edge*nl)*((1.-f)*base+spec*f);
 }
-// 1 outside spot data (point light); smooth cone falloff from inner to outer angle.
-float worldSpotCone(float4 axis, float scale, float3 pos, float3 lamp) {
-    if(scale<=0.)return 1.;
-    float f=clamp((dot(normalize(pos-lamp),normalize(axis.xyz))-axis.w)*scale,0.,1.);
-    return f*f*(3.-2.*f);
-}
 float worldGlow(float2 uv) {
     float2 p=uv*2.-1.;
     float r=dot(p,p);

@@ -40,7 +40,9 @@ impl Default for Glow3D {
 
 /// Cone light with finite range. Shares the 12 local-light slots with point lights;
 /// spots take theirs first. Angles are half-angles in degrees, measured from `direction`;
-/// light fades from full at `inner_angle` to none at `outer_angle`.
+/// light fades from full at `inner_angle` to none at `outer_angle`. Spot lights cast no shadows
+/// (only the sun does). Shaders get spot code only while a world has a spot: without one,
+/// worlds draw exactly as before, at the same speed.
 #[derive(Clone, Copy, Debug)]
 pub struct SpotLight3D {
     pub position: Vec3,
@@ -52,8 +54,8 @@ pub struct SpotLight3D {
     pub outer_angle: f32,
     /// How strongly volumetric fog shows the cone: 1 = physical, higher makes only the
     /// shaft in the air brighter (surfaces unchanged), 0 = no shaft. The shaft scales with the
-    /// fog's density: thin fog needs values far above 16 (a light street mist reads as a
-    /// searchlight around 64 to 128). No upper limit.
+    /// fog's density, and near 1 it is barely visible in thin fog: 16 gives a clear shaft in
+    /// moderate fog, a light street mist needs 64 to 128. No upper limit.
     pub fog_scatter: f32,
 }
 impl Default for SpotLight3D {
@@ -81,6 +83,8 @@ pub(super) struct Lighting {
     pub positions: [[Vec4; 4]; 3],
     pub colors: [[Vec4; 4]; 3],
     pub axes: [[Vec4; 4]; 3],
+    /// Spots among the drawn slots (they come first).
+    spot_count: usize,
     points: ([Slot; 12], usize, usize),
     spots: ([Slot; 12], usize, usize),
     warned: bool,
@@ -205,6 +209,7 @@ impl Lighting {
         let (points, np, asked_points) = &self.points;
         let (spots, ns, asked_spots) = &self.spots;
         self.count = 0;
+        self.spot_count = (*ns).min(12);
         let asked = asked_points + asked_spots;
         if asked > 12 && !self.warned {
             self.warned = true;
@@ -220,6 +225,10 @@ impl Lighting {
             self.count += 1;
         }
     }
+    /// Any spot drawn: shaders are built with spot code only then (gpu::world_options).
+    pub fn has_spots(&self) -> bool {
+        self.spot_count > 0
+    }
     pub fn uniforms(&self, mut set: impl FnMut(&'static str, Uniform)) {
         set("worldLightCount", Uniform::Int(self.count as i32));
         for i in 0..self.count.div_ceil(4) {
@@ -232,10 +241,9 @@ impl Lighting {
                 ["worldRgb0", "worldRgb1", "worldRgb2"][i],
                 matrix(self.colors[i]),
             );
-            set(
-                ["worldAxis0", "worldAxis1", "worldAxis2"][i],
-                matrix(self.axes[i]),
-            );
+            if self.has_spots() {
+                set(["worldAxis0", "worldAxis1", "worldAxis2"][i], matrix(self.axes[i]));
+            }
         }
     }
 }

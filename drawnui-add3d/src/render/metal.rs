@@ -2878,7 +2878,7 @@ mod tests {
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
-        assert_eq!(made, 1 + [2, 4].iter().filter(|n| **n <= max).count());
+        assert_eq!(made, ahead + [2, 4].iter().filter(|n| **n <= max).count());
         pipelines.get(&device, false, 2, false, 0, grid);
         assert_eq!(pipelines.sets.borrow().len(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.

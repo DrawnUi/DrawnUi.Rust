@@ -1382,7 +1382,7 @@ impl Resources {
             } else if id == FOG {
                 let mut args = vec![];
                 gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
-                emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                emit(gpu::ray_key(w), &args, None, 0, 255, &[])?;
                 s.batches += 1;
             } else if id == BLOOM || id == FINISH {
                 let mut args = vec![];

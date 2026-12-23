@@ -109,7 +109,7 @@ impl super::World3D {
 fn volume_is_sksl() {
     let src = concat!(
         "uniform float4 medium,flow,rayLimits; uniform float3 mistColor,sunTint,lightDir; uniform float scatterGain; uniform int lightCount; uniform float2 volumeSize;",
-        "float2 fogLookup(float2 q){return q;} float4 lampPosition(int i){return float4(1.);} float3 lampColor(int i){return float3(1.);} float4 lampAxis(int i){return float4(0.,-1.,0.,.9);} float lampCone(int i){return 0.;}",
+        "float2 fogLookup(float2 q){return q;} float4 lampPosition(int i){return float4(1.);} float3 lampColor(int i){return float3(1.);}",
         "float sourceDepth(float2 p){return p.x;} float4 readVolume(float2 p){return float4(p,0.,1.);}",
         include_str!("volume.sksl"),
         include_str!("volume_composite.sksl"),
