@@ -910,7 +910,9 @@ pub struct World3D {
 }
 impl World3D {
     pub(crate) fn requested_samples(&self) -> u32 {
-        if !self.msaa || self.msaa_samples < 2 { 1 }
+        // Measuring switch `msaa1` (DRAWNUI_3D_DEBUG / debug.drawnui.3d): no multisampling.
+        if !self.msaa || crate::render::debug_flag("msaa1") { 1 }
+        else if self.msaa_samples < 2 { 1 }
         else if self.msaa_samples < 4 { 2 } else { 4 }
     }
 
