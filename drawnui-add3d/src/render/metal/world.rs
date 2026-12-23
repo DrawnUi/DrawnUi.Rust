@@ -1011,6 +1011,7 @@ impl Renderer {
                                 ),
                                 ("steps", Uniform::Int(opts.steps as i32)),
                                 ("behindSteps", Uniform::Int(gpu::ssr::behind_steps())),
+                                ("selectedSteps", Uniform::Int(gpu::ssr::selected_steps())),
                                 (
                                     "trace",
                                     Uniform::Vec4(Vec4::new(

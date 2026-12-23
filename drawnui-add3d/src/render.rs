@@ -954,7 +954,7 @@ pub(super) fn gpu_times_on() -> bool {
 /// A measuring switch named in `DRAWNUI_3D_DEBUG` (Android: `adb shell setprop debug.drawnui.3d
 /// nochain,msaa1` before the start): `nochain` = bloom without its chain, `msaa1` = no
 /// multisampling, `msaa4` = 4x even in HDR (Vulkan), `noaa` = no FXAA in the last pass, `noshadow` =
-/// no shadows, `taps4` = 4 shadow taps instead of 16 (the Android default; `taps16` = all 16 there), `map1024` = shadow maps at most 1024 px, `mediump` = surface fragments at GL ES mediump (Vulkan: RelaxedPrecision), `notiles` / `nogather` = motion blur without that pass (Vulkan), `ssrstop` = screen reflection rays stop at a too-thin hit, `ssrmsaa1` = the planar mirror target single-sampled. Only to find what a pass costs by leaving it out.
+/// no shadows, `taps4` = 4 shadow taps instead of 16 (the Android default; `taps16` = all 16 there), `map1024` = shadow maps at most 1024 px, `mediump` = surface fragments at GL ES mediump (Vulkan: RelaxedPrecision), `notiles` / `nogather` = motion blur without that pass (Vulkan), `ssrstop` = screen reflection rays stop at a too-thin hit, `ssrmsaa1` = the planar mirror target single-sampled, `ssrsel2` / `ssrsel4` / `ssrsel16` / `ssrsel32` = steps behind a selected object (default 8). Only to find what a pass costs by leaving it out.
 #[allow(dead_code)]
 pub(super) fn debug_flag(name: &str) -> bool {
     static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
