@@ -1,5 +1,10 @@
 # drawnui-add3d TODO
 
+> **Before releasing anything from world-spot-lights:** its `src/world/ssr.frag` is the slow
+> research shader (march behind objects, depth-step fix, measuring switches: about +1.7 ms GPU in
+> agent-mac's Metal stress scene). Replace it with the release shader from ssr-edges (B, d5bee2a,
+> or A if accepted) and drop the switch uniforms (`behindSteps`, `selectedSteps`, `debugShow`) first.
+
 ## Mobile quality tier (drawnui-smart 2026-12-07; target Crowd 500 at 60 fps on BV8800, Mali-G57)
 
 Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step:
