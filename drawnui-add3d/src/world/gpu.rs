@@ -307,6 +307,8 @@ struct Resources {
     selection: Selection,
     capture: Option<Capture>,
     capture_camera: Option<Camera3D>,
+    /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
+    fade_depth: Option<Vec3>,
     probe_programs: HashMap<ProgramId, Program>,
     mirror: Option<Target>,
     planar: Option<Target>,
@@ -1561,6 +1563,13 @@ impl Resources {
                             uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
                         }
                     }
+                    // Every pass sets it: a program keeps its last value across passes.
+                    let fade = self.fade_depth.filter(|_| !depth && !mirror && m.blend != Blend::Opaque && m.depth_fade > 0.);
+                    uniform(g, p, "depthFade", &Uniform::Float(fade.map_or(0., |_| m.depth_fade)));
+                    if let Some(camera) = fade {
+                        uniform(g, p, "opaqueDepthMap", &Uniform::Int(10));
+                        uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
+                    }
                     if let Some(probe) = receiver {
                         uniform(g, p, "dynamicCube", &Uniform::Int(9));
                         uniform(g, p, "probeBounds", &Uniform::Vec4(probe.center.extend(probe.radius)));
@@ -1755,7 +1764,8 @@ impl Renderer {
             if fx.is_some() || volume.is_some() {
                 target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
             }
-            if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled()
+            let fade = draws.iter().any(|d| { let m = &w.materials[d.mat.0]; m.depth_fade > 0. && m.blend != Blend::Opaque });
+            if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled() || fade
                 || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
                 target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
             }
@@ -1838,11 +1848,26 @@ impl Renderer {
             g.depth_mask(true);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             // Resolve opaque geometry before drawing translucent overlays.
-            let split = if ssr_settings.is_some() || r.objects.enabled() {
+            let split = if ssr_settings.is_some() || r.objects.enabled() || fade {
                 let end = draws.partition_point(|d| d.opacity == 255 && w.materials[d.mat.0].blend == Blend::Opaque);
                 r.pass(g, w, &draws[..end], vp, light.unwrap_or_default(), false, None, s)?;
                 if let Some(settings)=ssr_settings {r.screen_reflections(g, w, &draws[..end], subjects.as_deref(), vp, settings, s)?;}
                 r.blur_objects(g,w,vp,ssr_settings.is_some(),s)?;
+                if fade {
+                    let t = r.target.as_ref().unwrap();
+                    let copy = t.scene_copy.as_ref().unwrap();
+                    // The copy holds the opaque depth once SSR or object blur ran; else copy it now.
+                    if ssr_settings.is_none() && !r.objects.enabled() {
+                        g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(t.ms.map_or(t.fbo, |ms| ms.0)));
+                        g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(copy.fb));
+                        g.blit_framebuffer(0, 0, x, y, 0, 0, x, y, gl::DEPTH_BUFFER_BIT, gl::NEAREST);
+                        g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.ms.map_or(t.fbo, |ms| ms.0)));
+                    }
+                    g.active_texture(gl::TEXTURE10);
+                    g.bind_texture(gl::TEXTURE_2D, Some(copy.depth));
+                    let c = w.render_camera();
+                    r.fade_depth = Some(Vec3::new(c.near, c.far, c.ortho_height.is_some() as u8 as f32));
+                }
                 end
             } else {
                 if !w.enabled_post().and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
@@ -1853,6 +1878,7 @@ impl Renderer {
             if split < draws.len() {
                 r.pass(g, w, &draws[split..], vp, light.unwrap_or_default(), false, None, s)?;
             }
+            r.fade_depth = None;
             let target = r.target.as_ref().unwrap();
             if target.ms.is_some() {
                 g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(target.fbo));

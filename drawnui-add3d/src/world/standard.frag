@@ -27,6 +27,18 @@ uniform mat4 worldAxis0,worldAxis1,worldAxis2;
 uniform sampler2D baseMap,aoMap,emissiveMap;
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
+// Soft depth fade: the opaque scene's depth and the camera's near, far and projection (1 = ortho).
+uniform float depthFade;
+uniform sampler2D opaqueDepthMap;
+uniform vec3 depthCamera;
+float worldEyeDepth(float z){
+    return depthCamera.z>0.?mix(depthCamera.x,depthCamera.y,z)
+        :2.*depthCamera.x*depthCamera.y/(depthCamera.y+depthCamera.x-(z*2.-1.)*(depthCamera.y-depthCamera.x));
+}
+float worldDepthFade(vec4 frag){
+    float behind=worldEyeDepth(texelFetch(opaqueDepthMap,ivec2(frag.xy),0).r)-worldEyeDepth(frag.z);
+    return clamp(behind/depthFade,0.,1.);
+}
 uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
@@ -279,5 +291,6 @@ void main(){
     if(airControl.x>0.)rgb=worldAtmosphere(rgb,eye,P,sun);
     else if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
     outputColor=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2))*diffuse.a,diffuse.a);
+    if(depthFade>0.)outputColor*=worldDepthFade(gl_FragCoord);
     if(scenery)outputColor.a=1.-min(.99,gl_FragCoord.w*3.);
 }
