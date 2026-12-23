@@ -48,3 +48,6 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 3. Spot cost (44 -> 37 FPS on BV8800, single runs): skip spots outside the frustum before packing slots.
 4. Depth fade without MSAA: draw the fade's depth from MAIN's own depth instead of an extra CAMERA_DEPTH pass
    (needs a split of MAIN; fade cost was inside the noise on the phone, so measure first).
+5. GL probe receivers bind the probe cube on unit 9 themselves (46cce0c, release dbc12e3): written from reading
+   (upload() binds a changed environment cube on the active unit, which can still be 9), not reproduced at run time.
+   Reproduce on a GL head: probe faces done, environment cube changed in a later frame, read a receiver pixel.
