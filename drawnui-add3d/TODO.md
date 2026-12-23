@@ -60,3 +60,8 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
    reflected wall-pavement line are gone; four or five faint ones and a small block at its left end remain
    (C:\t\wetstreet-apk\kerb-fix.png, ssrshow shows the block as misses). Next idea: search the step's far
    surface over more than one texel, or refine with the depth slope.
+7. Dark hole in the wet floor above a planar-mirrored sign (6981e9a behaviour, shipped in the alpha): rays
+   stop at the selected object instead of finding what lies behind it. The research shader on this branch
+   fills it (march behind objects, edge blend, depth-step fix) at +1.7 ms GPU on Metal (4.45 vs 6.15 ms,
+   agent-mac's stress scene). Needs a version level with 6981e9a, e.g. a second, short loop only for
+   rays that hit a selected object, with larger steps and no colour read per step.
