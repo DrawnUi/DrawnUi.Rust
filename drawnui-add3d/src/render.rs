@@ -5165,6 +5165,12 @@ mod vk_tests {
         let frag = crate::world::gpu::fragment_variant(include_str!("world/standard.frag"), true);
         let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
         assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
+        // Particles (depth fade reads the opaque depth).
+        let vs = concat!("#version 330 core\n", include_str!("world/particles.vert"));
+        let fs = crate::world::gpu::world_fragment(include_str!("world/particles.frag"));
+        let code = translate(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
+        assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
+        translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         // Every shadow filter of World3D translates too.
         for g in 1..=4 {
             let fs = crate::world::gpu::with_shadow_grid(include_str!("world/standard.frag"), g);

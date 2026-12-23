@@ -1175,6 +1175,7 @@ pub unsafe extern "C" fn dui_world_particles_v1(
             aspect: a[18],
             color: Vec4::from_slice(&a[19..]),
             additive: a[23] > 0.,
+            ..Default::default()
         };
         let Ok(n) = h.w.add_particles(root, v(0), opts) else {
             return 0;

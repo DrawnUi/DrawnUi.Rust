@@ -14,6 +14,9 @@ pub struct ParticleSystem3D {
     pub aspect: f32,
     pub color: Vec4,
     pub additive: bool,
+    /// Soft edges where particles cut into walls and ground (Material3D::depth_fade), in world
+    /// units; 0 = off.
+    pub depth_fade: f32,
 }
 impl Default for ParticleSystem3D {
     fn default() -> Self {
@@ -29,6 +32,7 @@ impl Default for ParticleSystem3D {
             aspect: 1.,
             color: Vec4::ONE,
             additive: false,
+            depth_fade: 0.,
         }
     }
 }
@@ -49,6 +53,7 @@ impl World3D {
             || ![p.lifetime, p.aspect, p.size[0], p.size[1]]
                 .iter()
                 .all(|v| v.is_finite())
+            || !(p.depth_fade >= 0. && p.depth_fade.is_finite())
             || p.lifetime <= 0.
             || p.aspect <= 0.
             || p.size.iter().any(|v| *v < 0.)
@@ -87,6 +92,7 @@ impl World3D {
             order: 3,
             double_sided: true,
             reflected: false,
+            depth_fade: p.depth_fade,
             vertex: Some(concat!(
                 "#version 330 core\n",
                 include_str!("particles.vert")
