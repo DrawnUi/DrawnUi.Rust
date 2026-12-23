@@ -622,7 +622,11 @@ impl Resources {
             ok(c.target(
                 &mut self.targets[i],
                 dim,
-                (if i == MAIN || i == SELECTED { w.requested_samples() } else { 1 }, true),
+                (match i {
+                    MAIN => w.requested_samples(),
+                    SELECTED => gpu::ssr::mirror_samples(w.requested_samples()),
+                    _ => 1,
+                }, true),
                 serial,
                 false,
                 false,
@@ -1282,6 +1286,7 @@ impl Resources {
                                 Uniform::Int((selected.is_some() && m.planar_receiver) as i32),
                             ),
                             ("steps", Uniform::Int(opts.steps as i32)),
+                            ("behindSteps", Uniform::Int(gpu::ssr::behind_steps())),
                             (
                                 "trace",
                                 Uniform::Vec4(Vec4::new(
