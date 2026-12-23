@@ -80,28 +80,32 @@ void main(){
     vec4 b=a+delta*limit;
     vec3 lo=0.5+0.5*a.xyz/a.w, endPoint=0.5+0.5*b.xyz/b.w;
     vec3 start=lo;
+    // Set while the ray runs behind a surface too thin to be its hit: it goes on to what lies
+    // behind instead of leaving the pixel without a reflection.
+    bool behind=false;
     for(int i=1;i<=steps;i++){
         float t=float(i)/float(steps);
         vec3 hi=mix(start,endPoint,t*(0.4+0.6*t));
         if(any(lessThan(hi,vec3(0.)))||any(greaterThanEqual(hi,vec3(1.))))return;
         // Perspective depth is monotonic. Only the final residual needs world units.
-        if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;continue;}
+        if(hi.z<textureLod(sceneDepth,hi.xy,0.).r){lo=hi;behind=false;continue;}
+        if(behind){lo=hi;continue;}
         for(int j=0;j<5;j++){
             vec3 mid=0.5*(lo+hi);
             if(mid.z<textureLod(sceneDepth,mid.xy,0.).r)lo=mid;else hi=mid;
         }
         float residual=gap(hi);
-        if(residual>trace.w)return;
         float interval=worldEyeDepth(hi.z,trace.x,trace.y)-worldEyeDepth(lo.z,trace.x,trace.y);
-        float confidence=worldHitConfidence(residual,interval,trace.w);
-        if(confidence<=0.)return;
+        float confidence=residual>trace.w?0.:worldHitConfidence(residual,interval,trace.w);
+        if(confidence<=0.){lo=hi;behind=true;continue;}
         vec2 edge=min(hi.xy,1.-hi.xy);
         float travel=length((hi-start).xy)/max(length((endPoint-start).xy),0.00001);
         float weight=worldHitWeight(dot(-incident,normal),travel,min(edge.x,edge.y));
         // Widen footprint with projected path length and material roughness.
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,length(hi.xy-start.xy));
         vec4 source=textureLod(sceneColor,hi.xy,0.);
-        if(useSelected!=0 && source.a>.5)return;
+        // A selected object belongs to the mirror layer, which is empty here: what lies behind it.
+        if(useSelected!=0 && source.a>.5){lo=hi;behind=true;continue;}
         vec3 color=source.rgb*0.2;
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;

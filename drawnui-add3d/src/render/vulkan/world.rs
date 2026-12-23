@@ -622,7 +622,7 @@ impl Resources {
             ok(c.target(
                 &mut self.targets[i],
                 dim,
-                (if i == 0 { w.requested_samples() } else { 1 }, true),
+                (if i == MAIN || i == SELECTED { w.requested_samples() } else { 1 }, true),
                 serial,
                 false,
                 false,
