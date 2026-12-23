@@ -156,7 +156,10 @@ pub struct Material3D {
     /// Screen-space reflection weight (0..1). Requires standard vertex stage,
     /// opaque depth-writing geometry without cutouts and World3D::screen_reflections.
     pub screen_reflection: f32,
-    /// Composite selected planar subjects in this SSR receiver.
+    /// Composite selected planar subjects in this SSR receiver. What a selected subject hides
+    /// has no data on screen: give such a floor its own reflection there too, an environment
+    /// cube with `reflectivity` above 0 or a reflection probe with `probe_strength` above 0
+    /// (both default to 0, which shows the floor's own color).
     pub planar_receiver: bool,
     /// Normal-map distortion for screen reflections. 0 disables, 1 default, 2 maximum.
     pub screen_normal_strength: f32,
