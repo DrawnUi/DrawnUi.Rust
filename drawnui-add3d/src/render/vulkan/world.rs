@@ -903,9 +903,16 @@ impl Resources {
         }
         // Keep buffers across idle frames to avoid reallocating at every motion threshold.
         let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
-        let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // Blended materials with depth_fade read the opaque camera depth: its pass then runs
+        // before Main, as its own draw.
+        let fade = draws.iter().any(|d| {
+            let m = &w.materials[d.mat.0];
+            m.depth_fade > 0. && m.blend != Blend::Opaque
+        });
+        let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0. || fade;
         // Without MSAA the post passes read the main pass's own depth: no second draw of the scene.
         let reuse_depth = (depth_needed || moving)
+            && !fade
             && c.prep.dev.keep_depth_pass != vk::RenderPass::null()
             && w.requested_samples() == 1;
         let input = if overlay { OVERLAY } else { MAIN };
@@ -973,11 +980,12 @@ impl Resources {
         // Vulkan 1.1 does not guarantee multisampled depth resolve.
         for id in std::iter::once(SUN_DEPTH)
             .chain(FIRST_FACE..FIRST_FACE + face_count as usize)
+            .chain(if fade {
+                [MIRROR, SELECTED, CAMERA_DEPTH, MAIN]
+            } else {
+                [MIRROR, SELECTED, MAIN, CAMERA_DEPTH]
+            })
             .chain([
-                MIRROR,
-                SELECTED,
-                MAIN,
-                CAMERA_DEPTH,
                 MASK,
                 OVERLAY,
                 MOTION_PASS,
@@ -1126,9 +1134,29 @@ impl Resources {
                 } else {
                     0
                 };
+                let fading = fade
+                    && id == MAIN
+                    && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
                 let bindings = *by_material.entry((mat, unique)).or_insert_with(|| {
                     let mut extra;
-                    let values = if state.receive {
+                    let values = if fading {
+                        let rc = w.render_camera();
+                        extra = values.to_vec();
+                        extra.push(("depthFade", Uniform::Float(m.unwrap().depth_fade)));
+                        extra.push((
+                            "depthCamera",
+                            Uniform::Vec3(glam::Vec3::new(rc.near, rc.far, rc.ortho_height.is_some() as u8 as f32)),
+                        ));
+                        if state.receive {
+                            let p = capture.unwrap();
+                            extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
+                            extra.push((
+                                "probeParams",
+                                Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
+                            ));
+                        }
+                        &extra[..]
+                    } else if state.receive {
                         let p = capture.unwrap();
                         extra = values.to_vec();
                         extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
@@ -1156,6 +1184,10 @@ impl Resources {
                     for t in &program.code.textures {
                         let (image, sampler) = match t.name.as_str() {
                             "dynamicCube" => (self.probe.as_ref().unwrap().image.view, 0),
+                            "opaqueDepthMap" if fading => (
+                                self.scene_depth.as_ref().map_or(c.blank.view, |s| s.img.view),
+                                3,
+                            ),
                             "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
                             "shadowMap" => (shadow.img.view, 2),
                             "planarMap" if !reflected && mirror.is_some() => (view(MIRROR), 0),
@@ -1419,7 +1451,12 @@ impl Resources {
                         s
                     },
                     |b, _| {
-                        if camera_depth && (!w.materials[b.mat.0].depth_write || b.opacity < 255) {
+                        let m = &w.materials[b.mat.0];
+                        // A fading material never writes the depth it fades against.
+                        if camera_depth
+                            && (!m.depth_write || b.opacity < 255
+                                || (m.depth_fade > 0. && m.blend != Blend::Opaque))
+                        {
                             return Ok(());
                         }
                         emit(

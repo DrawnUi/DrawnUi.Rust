@@ -1115,9 +1115,6 @@ fn fade(h: &mut Host, node: NodeId, units: f32) -> u32 {
         return 0;
     };
     h.w.material_mut(mat).depth_fade = units;
-    if units > 0. {
-        pending(h, 2, "depth fade", cfg!(target_os = "android"));
-    }
     1
 }
 
