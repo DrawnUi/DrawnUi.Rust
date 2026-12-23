@@ -1,5 +1,11 @@
 # drawnui-add3d TODO
 
+> **Publish order for this alpha (release-prep-alpha1b, only on Nick's go):**
+> 1. `drawnui-skia-bindings` 0.153.8, then `drawnui-skia-safe` 0.153.8 (DrawnUi/rust-skia, with their
+>    binaries release), since drawnui 1.8.16 pins `=0.153.8` and crates.io has only up to 0.153.7;
+> 2. `drawnui` 1.8.16; 3. `drawnui-audio` 0.1.5; 4. `drawnui-add3d` 1.1.0-alpha.1;
+> 5. template proof against crates.io only: templates/app copied outside the repo, no [patch], release build.
+
 ## Mobile quality tier (drawnui-smart 2026-12-07; target Crowd 500 at 60 fps on BV8800, Mali-G57)
 
 Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step:
