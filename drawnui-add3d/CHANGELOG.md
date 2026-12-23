@@ -14,6 +14,9 @@ World3D alpha, with `drawnui` 1.8.16: large lit 3D worlds inside a DrawnUI scree
 - Depth of field, fog and screen reflections on Android Vulkan cost one scene draw.
 - Shadows kept between frames while the scene is still.
 - Softer shadow filtering at less than half the texture reads.
+- Shadow softness for one world (`World3D::shadow_samples`) or the whole app (`set_shadow_samples`):
+  1, 4, 9 or 16 filter taps.
+- Smooth, antialiased edges on planar mirror reflections.
 - Ribbons, selection outlines, groups and local zones.
 - Windows and Linux on OpenGL, the browser on WebGL2, Android on Vulkan, Apple on Metal.
 
