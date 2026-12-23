@@ -38,3 +38,13 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
   the phone's Crowd view takes 2048. Arm advises 512 to 1024 on phones; pixel_ratio lowers it too.
 - R11G11B10F has no alpha: the 3D frame is composited over the app's 2D background, so it fits
   only scenes that cover the whole frame (sky or environment behind). Not a general tier step.
+
+## World3D spot lights / depth fade follow-ups (drawnui-3d 2026-12-23, BV8800 Vulkan, b2a7ce7)
+
+1. First-frame hitch ~1 s with an option on (1021 / 1093 ms in the first two starts, then max 16-43 ms):
+   list the pipelines compiled after the first frame when spots / depth fade are on, add them to the warm-up.
+2. Stepped edges with a dark outline on SSR-reflected signs (wet street, on and off alike): march steps plus hits
+   just off the edge picking up background. Check at 6981e9a first.
+3. Spot cost (44 -> 37 FPS on BV8800, single runs): skip spots outside the frustum before packing slots.
+4. Depth fade without MSAA: draw the fade's depth from MAIN's own depth instead of an extra CAMERA_DEPTH pass
+   (needs a split of MAIN; fade cost was inside the noise on the phone, so measure first).
