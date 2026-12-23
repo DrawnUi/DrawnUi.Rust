@@ -8,6 +8,8 @@ uniform vec3 eye;
 uniform int steps;
 uniform int behindSteps;
 uniform int selectedSteps;
+// Measuring switch: 1 = rays that find nothing magenta, redraws failing the depth match green.
+uniform int debugShow;
 uniform vec4 trace;
 uniform float strength,roughness;
 #ifdef GL_ES
@@ -53,7 +55,10 @@ vec4 hitColor(vec3 hi,vec3 start,vec3 endPoint,float confidence,vec4 source,vec3
 uniform int matchDepth;
 //!include world/receiver_depth.sksl
 void main(){
-    if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
+    if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r)){
+        if(debugShow!=0){frag=vec4(0.,1.,0.,1.);return;}
+        discard;
+    }
     frag=vec4(0.);
     float mask=wetParams.x>0.?texture(wearMap,UV*wearRepeat).a*wetParams.x:1.;
 
@@ -111,6 +116,7 @@ void main(){
     vec4 b=a+delta*limit;
     vec3 lo=0.5+0.5*a.xyz/a.w, endPoint=0.5+0.5*b.xyz/b.w;
     vec3 start=lo;
+    if(debugShow!=0)frag=vec4(1.,0.,1.,1.);
     // The ordinary march: a ray that meets its hit is shaded here. A ray rejected at a surface
     // too thin to be its hit, or at a selected object (drawn by the mirror layer), leaves this
     // loop and goes on in the second one, which only such rays run.

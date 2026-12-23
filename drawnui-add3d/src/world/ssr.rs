@@ -26,6 +26,12 @@ pub(crate) fn selected_steps() -> i32 {
         .unwrap_or(8)
 }
 
+/// Measuring switch `ssrshow`: rays that find nothing drawn magenta, receiver redraws failing
+/// the depth match green.
+pub(crate) fn debug_show() -> i32 {
+    crate::render::debug_flag("ssrshow") as i32
+}
+
 /// Samples of the planar mirror target: the view's. Measuring switch `ssrmsaa1`: one.
 pub(crate) fn mirror_samples<T: From<u8>>(view: T) -> T {
     if crate::render::debug_flag("ssrmsaa1") { T::from(1) } else { view }
@@ -371,6 +377,7 @@ impl Resources {
             uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
             uniform(g, p, "behindSteps", &Uniform::Int(behind_steps()));
             uniform(g, p, "selectedSteps", &Uniform::Int(selected_steps()));
+            uniform(g, p, "debugShow", &Uniform::Int(debug_show()));
             uniform(
                 g,
                 p,
