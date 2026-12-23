@@ -1337,9 +1337,11 @@ mod tests {
         (rows, w, h)
     }
 
-    /// A selected sign in front of a bright wall, over a planar receiver, with MSAA: the mirror
-    /// image has soft edges (partial coverage in its alpha), and the floor next to the mirrored
-    /// sign shows the wall's reflection, with no dark outline between the two.
+    /// A selected sign and post in front of a wall, over a glossy planar receiver, with MSAA, at
+    /// mirror divisors 1 and 2 and a few camera positions (agent-mac's wall scene): the mirror
+    /// image has soft edges (partial coverage in its alpha) and is transparent elsewhere; under
+    /// the mirrored sign the floor shows the wall's reflection, with neither a dark nor a bright
+    /// outline at the edge; and the floor has no isolated dark pixel.
     #[test]
     fn the_planar_mirror_image_has_soft_edges_with_msaa() {
         use crate::world::{Camera3D, Material3D, PlanarReflection, Shading};
@@ -1352,104 +1354,109 @@ mod tests {
             Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0)
         }
         .unwrap();
-        let mut renderer = Renderer::new(&c).unwrap();
-        let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
-        world.camera.eye = Vec3::new(0., 1.5, 6.);
-        world.camera.target = Vec3::new(0., 0.8, 0.);
-        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
-        let unlit = |color: Vec4| {
-            let mut m = Material3D::default();
-            m.shading = Shading::Unlit;
-            m.color = color;
-            m
-        };
-        let mut ground = unlit(Vec4::new(0., 0., 0., 1.));
-        ground.screen_reflection = 0.8;
-        ground.planar_receiver = true;
-        let ground = world.material(ground);
-        let wall = world.material(unlit(Vec4::new(0.9, 0.9, 0.9, 1.)));
-        let sign = world.material(unlit(Vec4::new(1., 0.85, 0.1, 1.)));
-        // A slanted bar: its mirror image has long nearly horizontal edges.
-        let subject = world.add(
-            None,
-            mesh,
-            sign,
-            Mat4::from_scale_rotation_translation(Vec3::new(3., 0.5, 0.2), glam::Quat::from_rotation_z(0.06), Vec3::Y * 1.2),
-        );
-        world.add(
-            None,
-            mesh,
-            wall,
-            Mat4::from_scale_rotation_translation(Vec3::new(30., 6., 0.5), glam::Quat::IDENTITY, Vec3::new(0., 3., -2.)),
-        );
-        world.add(
-            None,
-            mesh,
-            ground,
-            Mat4::from_scale_rotation_translation(Vec3::new(30., 0.1, 30.), glam::Quat::IDENTITY, Vec3::NEG_Y * 0.05),
-        );
-        let mut plane = PlanarReflection::new(0., 2).unwrap();
-        plane.include(subject);
-        world.set_planar_reflection(Some(plane));
-        world.screen_reflections = Some(Default::default());
-        world.msaa = true;
-        world.msaa_samples = 4;
-        let mut stats = Stats::default();
-        let output = renderer.frame(&c, &world, ISize::new(320, 240), 4. / 3., &mut stats).unwrap();
-
-        let mirror = &renderer.selected.as_ref().expect("the mirror target is used").color;
-        let (bytes, w, h) = texture_bytes(&device, &queue, mirror);
-        let alpha = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
-        let pixels = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
-        let covered = pixels().filter(|&(x, y)| alpha(x, y) > 250).count();
-        let partial = pixels().filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
-        let empty = pixels().filter(|&(x, y)| alpha(x, y) == 0).count();
-        assert!(covered > 50, "the bar is in the mirror image ({covered} pixels)");
-        assert!(partial > 10, "edge pixels with partial coverage: {partial}");
-        assert!(empty > w * h / 2, "the mirror target is transparent where nothing is ({empty} pixels)");
-
-        let (bytes, w, h) = texture_bytes(&device, &queue, &output);
-        let at = |x: usize, y: usize| {
-            let p = &bytes[(y * w + x) * 4..][..3];
-            (p[0] as f32, p[1] as f32, p[2] as f32)
-        };
-        let luma = |x: usize, y: usize| {
-            let (r, g, b) = at(x, y);
-            0.3 * r + 0.59 * g + 0.11 * b
-        };
-        let yellow = |x: usize, y: usize| {
-            let (r, _, b) = at(x, y);
-            r > 60. && b < 0.5 * r
-        };
-        // The mirrored sign: the lowest yellow pixel of each column in the lower half. Below it
-        // the floor reflects the wall (the side away from the sign's hidden back).
-        let mut checked = 0;
-        for x in w / 4..w * 3 / 4 {
-            let Some(bottom) = (h / 2..h).rev().find(|&y| yellow(x, y)) else { continue };
-            if bottom + 4 >= h {
-                continue;
+        for (divisor, shift) in [(1, 0.), (2, 0.), (1, 3.), (2, 5.)] {
+            let mut renderer = Renderer::new(&c).unwrap();
+            let mut world = World3D::new(Camera3D::perspective(50., 0.1, 100.));
+            world.camera.eye = Vec3::new(0., 1.6, 6.5) + Vec3::new(0.013, 0.007, -0.011) * shift;
+            world.camera.target = Vec3::new(0., 0.7, 0.);
+            world.sun_color = Vec3::splat(0.1);
+            world.sky_light = Vec3::splat(0.15);
+            world.ground_light = Vec3::splat(0.1);
+            world.clear = Vec3::new(0.02, 0.02, 0.05);
+            let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+            let mut ground = Material3D::default();
+            ground.shading = Shading::MetallicRoughness;
+            ground.color = Vec4::new(0.12, 0.13, 0.16, 1.);
+            ground.roughness = 0.08;
+            ground.screen_reflection = 1.;
+            ground.planar_receiver = true;
+            let ground = world.material(ground);
+            let unlit = |color: Vec4| {
+                let mut m = Material3D::default();
+                m.shading = Shading::Unlit;
+                m.color = color;
+                m
+            };
+            let sign = world.material(unlit(Vec4::new(1., 0.85, 0.3, 1.)));
+            let wall = world.material(unlit(Vec4::new(0.25, 0.45, 0.6, 1.)));
+            let bar = world.add(None, mesh, sign, Mat4::from_scale_rotation_translation(Vec3::new(3.4, 0.45, 0.15), glam::Quat::from_rotation_z(0.06), Vec3::new(0., 1.1, 0.)));
+            let post = world.add(None, mesh, sign, Mat4::from_scale_rotation_translation(Vec3::new(0.12, 1.1, 0.12), glam::Quat::from_rotation_z(0.12), Vec3::new(1.3, 0.55, 0.)));
+            world.add(None, mesh, ground, Mat4::from_scale_rotation_translation(Vec3::new(30., 0.1, 30.), glam::Quat::IDENTITY, Vec3::new(0., -0.05, 0.)));
+            world.add(None, mesh, wall, Mat4::from_scale_rotation_translation(Vec3::new(9., 4., 0.3), glam::Quat::IDENTITY, Vec3::new(0., 2., -3.)));
+            let mut plane = PlanarReflection::new(0., divisor).unwrap();
+            plane.include(bar);
+            plane.include(post);
+            world.set_planar_reflection(Some(plane));
+            world.screen_reflections = Some(Default::default());
+            world.msaa = true;
+            world.msaa_samples = 4;
+            let mut output = None;
+            for _ in 0..3 {
+                let mut stats = Stats::default();
+                output = Some(renderer.frame(&c, &world, ISize::new(960, 640), 1.5, &mut stats).unwrap());
+                assert!(stats.planar_batches > 0 && stats.ssr_batches > 0);
             }
-            let wall = luma(4, bottom + 2).min(luma(w - 5, bottom + 2));
-            assert!(wall > 40., "the wall is reflected beside the sign (luma {wall} in row {})", bottom + 2);
-            // Inside the sign and below the edge: the two sides an edge pixel blends.
-            let bright = luma(x, bottom.saturating_sub(2)).max(luma(x, bottom + 5));
-            for y in bottom + 1..=bottom + 3 {
-                assert!(luma(x, y) >= 0.5 * wall, "dark pixel at {x},{y} under the mirrored sign: {} against the wall's {wall}", luma(x, y));
-                assert!(luma(x, y) <= bright + 8., "bright pixel at {x},{y} on the mirrored sign's edge: {} above both sides' {bright}", luma(x, y));
+            let case = format!("divisor {divisor}, camera shift {shift}");
+
+            let mirror = &renderer.selected.as_ref().expect("the mirror target is used").color;
+            let (bytes, w, h) = texture_bytes(&device, &queue, mirror);
+            let alpha = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
+            let pixels = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
+            let covered = pixels().filter(|&(x, y)| alpha(x, y) > 250).count();
+            let partial = pixels().filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
+            let empty = pixels().filter(|&(x, y)| alpha(x, y) == 0).count();
+            assert!(covered > 50, "{case}: the sign is in the mirror image ({covered} pixels)");
+            assert!(partial > 10, "{case}: edge pixels with partial coverage: {partial}");
+            assert!(empty > w * h / 2, "{case}: the mirror target is transparent where nothing is ({empty} pixels)");
+
+            let (bytes, w, h) = texture_bytes(&device, &queue, output.as_ref().unwrap());
+            let at = |x: usize, y: usize| {
+                let p = &bytes[(y * w + x) * 4..][..3];
+                (p[0] as f32, p[1] as f32, p[2] as f32)
+            };
+            let luma = |x: usize, y: usize| {
+                let (r, g, b) = at(x, y);
+                0.3 * r + 0.59 * g + 0.11 * b
+            };
+            let yellow = |x: usize, y: usize| {
+                let (r, _, b) = at(x, y);
+                r > 60. && b < 0.5 * r
+            };
+            // The mirrored sign's columns in the lower half; the post stands at its right end.
+            let columns: Vec<usize> = (0..w).filter(|&x| (h / 2..h).any(|y| yellow(x, y))).collect();
+            let (left, right) = (columns[0], *columns.last().unwrap());
+            assert!(right - left > w / 4, "{case}: the mirrored sign is in view ({left}..{right})");
+            let mut checked = 0;
+            for x in left + 8..left + (right - left) * 3 / 5 {
+                let Some(bottom) = (h / 2..h).rev().find(|&y| yellow(x, y)) else { continue };
+                if bottom + 6 >= h {
+                    continue;
+                }
+                // The wall's reflection in the same row, beside the sign.
+                let wall = luma(left.saturating_sub(20), bottom + 2).min(luma((right + 20).min(w - 1), bottom + 2));
+                assert!(wall > 25., "{case}: the wall is reflected beside the sign (luma {wall} in row {})", bottom + 2);
+                // Inside the sign and below the edge: the two sides an edge pixel blends.
+                let bright = luma(x, bottom.saturating_sub(2)).max(luma(x, bottom + 5));
+                for y in bottom + 1..=bottom + 3 {
+                    assert!(luma(x, y) >= 0.5 * wall, "{case}: dark pixel at {x},{y} under the mirrored sign: {} against the wall's {wall}", luma(x, y));
+                    assert!(luma(x, y) <= bright + 8., "{case}: bright pixel at {x},{y} on the mirrored sign's edge: {} above both sides' {bright}", luma(x, y));
+                }
+                checked += 1;
             }
-            checked += 1;
-        }
-        assert!(checked > 20, "the mirrored sign's lower edge is in view ({checked} columns)");
-        // The floor shows no isolated dark pixel among bright ones (the part of the wall the
-        // sign hides, with no data on screen, is a whole dark area, not single pixels).
-        let wall = luma(4, h * 3 / 4).min(luma(w - 5, h * 3 / 4));
-        for y in h / 2 + 1..h - 1 {
-            for x in 1..w - 1 {
-                let around = [luma(x - 1, y), luma(x + 1, y), luma(x, y - 1), luma(x, y + 1)];
-                if around.iter().all(|l| *l > 0.6 * wall) {
-                    assert!(luma(x, y) >= 0.4 * wall, "isolated dark pixel at {x},{y}: {} among {around:?}", luma(x, y));
+            assert!(checked > 20, "{case}: the mirrored sign's lower edge is in view ({checked} columns)");
+            // No isolated dark pixel on the floor (what the sign hides, with no data on screen,
+            // is a whole dark area, not single pixels).
+            let reference = luma(left.saturating_sub(20), h * 3 / 4).min(luma((right + 20).min(w - 1), h * 3 / 4));
+            let mut isolated = Vec::new();
+            for y in h / 2 + 1..h - 1 {
+                for x in 1..w - 1 {
+                    let around = [luma(x - 1, y), luma(x + 1, y), luma(x, y - 1), luma(x, y + 1)];
+                    if around.iter().all(|l| *l > 0.6 * reference) && luma(x, y) < 0.4 * reference {
+                        isolated.push((x, y));
+                    }
                 }
             }
+            assert!(isolated.is_empty(), "{case}: {} isolated dark pixels, first {:?}", isolated.len(), &isolated[..isolated.len().min(8)]);
         }
     }
 
