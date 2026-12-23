@@ -1515,6 +1515,7 @@ impl Resources {
         // Skia and other passes can change GL state between passes.
         let mut bound_program = None;
         let mut bound_material = None;
+        let mut probe_bound = false;
         let mut textures = [None; 6];
         let mut raster = None;
         unsafe {
@@ -1565,6 +1566,10 @@ impl Resources {
                         }
                     }
                     if let Some(probe) = receiver {
+                        if !probe_bound {
+                            self.capture.as_ref().unwrap().bind(g);
+                            probe_bound = true;
+                        }
                         uniform(g, p, "dynamicCube", &Uniform::Int(9));
                         uniform(g, p, "probeBounds", &Uniform::Vec4(probe.center.extend(probe.radius)));
                         uniform(g, p, "probeParams", &Uniform::Vec2([m.probe_strength, (probe.size as f32).log2()]));
