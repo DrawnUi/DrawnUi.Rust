@@ -690,6 +690,10 @@ impl Renderer {
                         Mirror => mirror.unwrap(),
                         _ => scene,
                     };
+                    if matches!(pass, Selected | Mirror) {
+                        // Mirror images are layers: what they do not cover stays transparent (as GL).
+                        color.setClearColor(MTLClearColor { red: 0., green: 0., blue: 0., alpha: 0. });
+                    }
                     if let Some((ms, dep)) = &t.msaa {
                         samples = ms.sampleCount();
                         color.setTexture(Some(ms));
@@ -1347,11 +1351,33 @@ mod tests {
         assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
     }
 
-    /// The planar mirror image is antialiased like the view: with MSAA its edges carry partial
-    /// coverage, not stairs of whole mirror pixels.
+    /// Copies an RGBA8 texture into rows of bytes, top row first.
+    fn texture_bytes(device: &ProtocolObject<dyn objc2_metal::MTLDevice>, queue: &ProtocolObject<dyn objc2_metal::MTLCommandQueue>, t: &ProtocolObject<dyn objc2_metal::MTLTexture>) -> (Vec<u8>, usize, usize) {
+        let (w, h) = (t.width(), t.height());
+        let pitch = (w * 4).next_multiple_of(256);
+        let read = device.newBufferWithLength_options(pitch * h, MTLResourceOptions::StorageModeShared).unwrap();
+        let cmd = queue.commandBuffer().unwrap();
+        let blit = cmd.blitCommandEncoder().unwrap();
+        // SAFETY: one RGBA8 texture into an aligned shared buffer of its size.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 }, &read, 0, pitch, pitch * h);
+        }
+        blit.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        // SAFETY: completed blit into CPU-visible storage.
+        let bytes = unsafe { std::slice::from_raw_parts(read.contents().as_ptr().cast::<u8>(), pitch * h) };
+        let rows = bytes.chunks_exact(pitch).flat_map(|r| r[..w * 4].iter().copied()).collect();
+        (rows, w, h)
+    }
+
+    /// A selected sign in front of a bright wall, over a planar receiver, with MSAA: the mirror
+    /// image has soft edges (partial coverage in its alpha), and the floor next to the mirrored
+    /// sign shows the wall's reflection, with no dark outline between the two.
     #[test]
     fn the_planar_mirror_image_has_soft_edges_with_msaa() {
-        use crate::world::{Camera3D, Material3D, PlanarReflection};
+        use crate::world::{Camera3D, Material3D, PlanarReflection, Shading};
         let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             return;
         };
@@ -1364,25 +1390,38 @@ mod tests {
         let mut renderer = Renderer::new(&c).unwrap();
         let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
         world.camera.eye = Vec3::new(0., 1.5, 6.);
-        world.camera.target = Vec3::ZERO;
+        world.camera.target = Vec3::new(0., 0.8, 0.);
         let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
-        let mut ground = Material3D::default();
+        let unlit = |color: Vec4| {
+            let mut m = Material3D::default();
+            m.shading = Shading::Unlit;
+            m.color = color;
+            m
+        };
+        let mut ground = unlit(Vec4::new(0., 0., 0., 1.));
         ground.screen_reflection = 0.8;
         ground.planar_receiver = true;
         let ground = world.material(ground);
-        let sign = world.material(Material3D::default());
+        let wall = world.material(unlit(Vec4::new(0.9, 0.9, 0.9, 1.)));
+        let sign = world.material(unlit(Vec4::new(1., 0.85, 0.1, 1.)));
         // A slanted bar: its mirror image has long nearly horizontal edges.
         let subject = world.add(
             None,
             mesh,
             sign,
-            Mat4::from_scale_rotation_translation(Vec3::new(3., 0.5, 0.2), glam::Quat::from_rotation_z(0.06), Vec3::Y),
+            Mat4::from_scale_rotation_translation(Vec3::new(3., 0.5, 0.2), glam::Quat::from_rotation_z(0.06), Vec3::Y * 1.2),
+        );
+        world.add(
+            None,
+            mesh,
+            wall,
+            Mat4::from_scale_rotation_translation(Vec3::new(30., 6., 0.5), glam::Quat::IDENTITY, Vec3::new(0., 3., -2.)),
         );
         world.add(
             None,
             mesh,
             ground,
-            Mat4::from_scale_rotation_translation(Vec3::new(20., 0.1, 20.), glam::Quat::IDENTITY, Vec3::NEG_Y * 0.05),
+            Mat4::from_scale_rotation_translation(Vec3::new(30., 0.1, 30.), glam::Quat::IDENTITY, Vec3::NEG_Y * 0.05),
         );
         let mut plane = PlanarReflection::new(0., 2).unwrap();
         plane.include(subject);
@@ -1391,28 +1430,48 @@ mod tests {
         world.msaa = true;
         world.msaa_samples = 4;
         let mut stats = Stats::default();
-        renderer.frame(&c, &world, ISize::new(320, 240), 4. / 3., &mut stats).unwrap();
+        let output = renderer.frame(&c, &world, ISize::new(320, 240), 4. / 3., &mut stats).unwrap();
+
         let mirror = &renderer.selected.as_ref().expect("the mirror target is used").color;
-        let (w, h) = (mirror.width(), mirror.height());
-        let pitch = (w * 4).next_multiple_of(256);
-        let read = device.newBufferWithLength_options(pitch * h, MTLResourceOptions::StorageModeShared).unwrap();
-        let cmd = queue.commandBuffer().unwrap();
-        let blit = cmd.blitCommandEncoder().unwrap();
-        // SAFETY: one RGBA8 texture into an aligned shared buffer of its size.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                mirror, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 }, &read, 0, pitch, pitch * h);
-        }
-        blit.endEncoding();
-        cmd.commit();
-        cmd.waitUntilCompleted();
-        // SAFETY: completed blit into CPU-visible storage.
-        let bytes = unsafe { std::slice::from_raw_parts(read.contents().as_ptr().cast::<u8>(), pitch * h) };
-        let alpha = |x: usize, y: usize| bytes[y * pitch + x * 4 + 3];
-        let covered = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| alpha(x, y) > 250).count();
-        let partial = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
+        let (bytes, w, h) = texture_bytes(&device, &queue, mirror);
+        let alpha = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
+        let pixels = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
+        let covered = pixels().filter(|&(x, y)| alpha(x, y) > 250).count();
+        let partial = pixels().filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
+        let empty = pixels().filter(|&(x, y)| alpha(x, y) == 0).count();
         assert!(covered > 50, "the bar is in the mirror image ({covered} pixels)");
         assert!(partial > 10, "edge pixels with partial coverage: {partial}");
+        assert!(empty > w * h / 2, "the mirror target is transparent where nothing is ({empty} pixels)");
+
+        let (bytes, w, h) = texture_bytes(&device, &queue, &output);
+        let at = |x: usize, y: usize| {
+            let p = &bytes[(y * w + x) * 4..][..3];
+            (p[0] as f32, p[1] as f32, p[2] as f32)
+        };
+        let luma = |x: usize, y: usize| {
+            let (r, g, b) = at(x, y);
+            0.3 * r + 0.59 * g + 0.11 * b
+        };
+        let yellow = |x: usize, y: usize| {
+            let (r, _, b) = at(x, y);
+            r > 60. && b < 0.5 * r
+        };
+        // The mirrored sign: the lowest yellow pixel of each column in the lower half. Below it
+        // the floor reflects the wall (the side away from the sign's hidden back).
+        let mut checked = 0;
+        for x in w / 4..w * 3 / 4 {
+            let Some(bottom) = (h / 2..h).rev().find(|&y| yellow(x, y)) else { continue };
+            if bottom + 4 >= h {
+                continue;
+            }
+            let wall = luma(4, bottom + 2).min(luma(w - 5, bottom + 2));
+            assert!(wall > 40., "the wall is reflected beside the sign (luma {wall} in row {})", bottom + 2);
+            for y in bottom + 1..=bottom + 3 {
+                assert!(luma(x, y) >= 0.5 * wall, "dark pixel at {x},{y} under the mirrored sign: {} against the wall's {wall}", luma(x, y));
+            }
+            checked += 1;
+        }
+        assert!(checked > 20, "the mirrored sign's lower edge is in view ({checked} columns)");
     }
 
     #[test]
