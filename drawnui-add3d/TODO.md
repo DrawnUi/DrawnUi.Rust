@@ -80,8 +80,18 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
    Gate before committing: `git diff d5bee2a -- drawnui-add3d/src/world/ssr.frag` is empty, and
    `git grep -nE "behindSteps|selectedSteps|debugShow|ssrshow|ssrsel|ssrstop" -- drawnui-add3d` finds nothing.
    Other conflicts are cherry-pick twins (metal/world.rs 3, vulkan/world.rs 1, gpu.rs 1, ssr.rs 1).
-10. World3D start that never shows the scene (1 of ~160 BV8800 starts of Wet street, 2026-12-23, not
-   reproduced in 174 more). Plan, accepted for after the alpha:
+10. World3D start that never shows the scene (1 of ~160 BV8800 starts of the .NET Wet street gallery,
+   2026-12-23, not reproduced in 174 more). The warm-up stall below cannot be it: the gallery never calls
+   WarmUpAsync, its frames pass prepare=0, which cancels the warm-up first, so "world-vk" never starts and
+   pipelines are built on the render thread inside the frame call (drawnui-smart, read in code). Cases left:
+   (1) work blocking the render thread: Prepared::new when the world is created (.NET never starts the
+   early device thread, so prepared() does not join one there) or a pipeline build inside a frame call;
+   logcat now tells them apart: "Add3D Vulkan device prepared in N ms", then the first-submit line;
+   (2) the frame returned 0 and .NET threw "Vulkan frame failed.": its reason was printed with eprintln!,
+   lost on Android; routed to logcat on world-spot-lights (2026-12-23);
+   (3) .NET found no platform view and skipped the draw silently (.NET side, drawnui-smart adds a log).
+   drawnui-3d's script now saves screenshot, logcat, thread stacks and a bugreport on a hang.
+   Warm-up stall plan, accepted for after the alpha (for apps that do use the warm-up):
    - Stall detection, not slowness: report() (render thread, every frame while "world-vk" warms up) keeps
      the time of the last ready-count change; no new pipeline for 10 s = one log line "World3D warm-up
      stalled: ready/total, program key being built, seconds" (logcat tag drawnui). No thread, no timer.
