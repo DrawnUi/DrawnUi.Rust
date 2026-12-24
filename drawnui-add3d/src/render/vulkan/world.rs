@@ -1424,6 +1424,7 @@ impl Resources {
                             emit(b.key, b.values, Some(b.mat.0), b.mesh.0, b.opacity, b.instances)
                         })?;
                     }
+                    { let (n, t) = gpu::ssr::behind_cost(w, &p.5); s.planar_behind_draws += n; s.planar_behind_triangles += t; }
                     scissor_now.set(None);
                 }
                 gpu::batches_at(

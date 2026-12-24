@@ -483,6 +483,9 @@ pub struct Stats {
     pub ssr_batches: usize,
     /// Selected mirror draws including SSR exclusion mask.
     pub planar_batches: usize,
+    /// Draws and triangles the planar mirror adds behind its selected objects.
+    pub planar_behind_draws: usize,
+    pub planar_behind_triangles: usize,
     /// Cubemap faces refreshed and draw batches submitted for them in this frame.
     pub probe_faces: usize,
     pub probe_batches: usize,

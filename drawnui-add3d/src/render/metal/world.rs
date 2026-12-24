@@ -1097,6 +1097,7 @@ impl Renderer {
                                 emit(b.key, b.values, Some(b.mat.0), b.mesh.0, b.opacity, b.instances)
                             })?;
                         }
+                        { let (n, t) = gpu::ssr::behind_cost(w, &p.5); s.planar_behind_draws += n; s.planar_behind_triangles += t; }
                         if !p.5.is_empty() {
                             enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: p.4.width as usize, height: p.4.height as usize });
                         }
