@@ -1,4 +1,3 @@
-#version 330 core
 uniform float sunPower;
 in vec2 UV;
 in vec4 C;
@@ -14,6 +13,7 @@ uniform float nightLevel;
 void main(){
     vec4 texel=texture(baseMap,UV);
     if(texel.a<alphaCutoff) discard;
+    if(sceneryCut(eye))discard;
     vec3 color=texel.rgb*C.rgb;
     float lit=max(dot(normalize(N),sun),0.);
     float tips=UV.x<.06?.47:.31+.81*UV.y;

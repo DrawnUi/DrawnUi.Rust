@@ -112,6 +112,7 @@ use daylight::TimeOfDay;
 mod weather;
 use weather::Weather;
 mod woodland;
+mod merge;
 mod sparks;
 mod spray;
 mod suspension;
@@ -543,11 +544,12 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let (post, steel) = circuit::rail_post(&mut w, mirror);
     let guard_pipe = w.mesh(circuit::guard_pipe());
     let plain_post = w.mesh(Mesh3D::cuboid(0.21, 1.12, 0.18));
+    detail.post_lod = Some((plain_post, roadside));
     let mesh = w.geometry(plain_post);
     mesh.edit(0..mesh.vertices().len(), |vertices| {
         for v in vertices { v.position[1] += 0.43; }
     });
-    detail.post_lod = Some((plain_post, roadside));
+
     gantry::build(&mut w, steel);
     crossing::build(&mut w, cube, steel);
     for i in 0..(LAP as usize / 2) {
@@ -564,17 +566,15 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
                     p + delta * 0.5 + Vec3::Y * y,
                 )
             };
-            colored(
-                &mut w,
-                None,
+            // Static: merged per stretch (merge.rs), like every node of this loop but the flags.
+            let mut fixed = |mesh, mat, model, color| detail.merge.add(mesh, mat, model, color, true);
+            fixed(
                 cube,
                 if bridge { steel } else { roadside },
                 beam(0.52, 0.18, if bridge { 0.17 } else { 0.48 }),
                 if bridge { 0x48515b } else if i % 4 < 2 { 0xf05536 } else { 0xfff4cd },
             );
-            colored(
-                &mut w,
-                None,
+            fixed(
                 guard_pipe,
                 steel,
                 beam(if bridge { 0.39 } else { 0.93 }, 0.105, 0.105),
@@ -582,32 +582,20 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
             );
             // Continuous toe below panels. Overlap coping and subdeck on
             // both grades. Align to same chord as rail above each segment.
-            colored(&mut w, None, cube, roadside, beam(0.11, 0.22, 0.44), 0x716f69);
-            let support = colored(
-                &mut w,
-                None,
-                post,
-                steel,
-                Mat4::from_rotation_translation(Quat::from_rotation_y(heading(d)), p),
-                0x667481,
-            );
-            detail.posts.push(support);
+            fixed(cube, roadside, beam(0.11, 0.22, 0.44), 0x716f69);
             if bridge {
-                colored(&mut w,None,cube,steel,beam(0.61,0.19,0.035),0x9d9d98);
+                fixed(cube,steel,beam(0.61,0.19,0.035),0x9d9d98);
             }
             if bridge && i % 4 == 0 {
-                colored(&mut w,None,cube,lamp,tr(p + Vec3::Y * 0.78, v(0.08,0.09,0.075)),if k>0. {0xff3720} else {0xffdfab});
+                fixed(cube,lamp,tr(p + Vec3::Y * 0.78, v(0.08,0.09,0.075)),if k>0. {0xff3720} else {0xffdfab});
             }
+            // Posts stay instanced nodes: one draw, and Low's plain far version per post.
+            let support = colored(&mut w, None, post, steel,
+                Mat4::from_rotation_translation(Quat::from_rotation_y(heading(d)), p), 0x667481);
+            detail.posts.push(support);
             if i % 3 == 0 && !crossing::span(d) && !(tunnel::ENTRY..tunnel::EXIT).contains(&d) {
                 let depth = p.y + 8.;
-                colored(
-                    &mut w,
-                    None,
-                    cube,
-                    roadside,
-                    tr(p - Vec3::Y * (0.5 * depth), v(0.6, depth, 0.66)),
-                    0x566176,
-                );
+                detail.merge.add(cube, roadside, tr(p - Vec3::Y * (0.5 * depth), v(0.6, depth, 0.66)), 0x566176, true);
             }
             if i % 24 == 0 && (!bridge || (d - crossing::MID).abs() > 124.)
                 && !(tunnel::ENTRY - 12.0..tunnel::EXIT + 12.).contains(&d)
@@ -658,6 +646,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     }).collect();
     let halos = cars.iter().map(|car| lamps::rear(&mut w, car.id)).collect();
     let harbor = harbor::Harbor::new(&mut w, flag, flag_mat);
+    detail.finish(&mut w);
     animate(w, app, cars, sky_id, [sky, sea], asphalt_mat, [paint, player_paint], halos, harbor, detail, interior)
 }
 
@@ -1662,11 +1651,20 @@ fn animate(
         let mut ticks = 0;
         let mut last = clock;
         let mut worst = 0;
+        // The Shadow softness steps the library does not build ahead (1 and 16 taps): warmed
+        // too while loading, so the slider never builds a shader in a frame.
+        let mut extra_taps = vec![16u8, 1];
         return SkiaWorld3D::animated_observed(w, move |w, dt| {
             if loading.get().is_some() {
                 ticks += 1;
                 if ticks > 2 { worst = worst.max(last.elapsed().as_millis()); }
                 last = std::time::Instant::now();
+                if matches!(w.shader_warmup(), Some(Ok(s)) if s.complete) {
+                    if let Some(taps) = extra_taps.pop() {
+                        w.shadow_samples = Some(taps);
+                        w.warm_up_shaders();
+                    }
+                }
                 if let Some(Ok(status)) = w.shader_warmup() {
                     if !status.complete {
                         let pair = Some((status.ready, status.total));
@@ -2269,9 +2267,14 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
             false
         })
     } else { ui };
-    ui.on_canvas_resized(|a, size, _| {
+    ui.on_canvas_resized(|a, size, cx| {
         a.canvas_width = size.width;
         a.canvas_height = size.height;
+        // `COAST_FULLSCREEN` starts fullscreen, for frame-rate checks on a computer.
+        static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("COAST_FULLSCREEN").is_some() && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            cx.set_fullscreen(true);
+        }
     })
         .on_fullscreen_changed(|a, on, _| a.fullscreen = on)
         .on_visibility_changed(|a, visible, _| {

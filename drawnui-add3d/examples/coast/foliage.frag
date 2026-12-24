@@ -1,4 +1,3 @@
-#version 330 core
 in vec2 UV;
 in vec4 C;
 in vec3 P,N;
@@ -13,6 +12,7 @@ uniform float nightLevel;
 void main(){
     vec4 needles=texture(baseMap,UV);
     if(needles.a<alphaCutoff)discard;
+    if(sceneryCut(eye))discard;
     // Card edges are coverage, never translucent after alpha testing.
     vec3 rgb=needles.rgb*C.rgb*(.52+.66*UV.y);
     // Approximate rounded crown normals on distant crossed planes.

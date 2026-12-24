@@ -304,7 +304,11 @@ fn offshore(w: &mut World3D, rock: MaterialId, center: Vec3, radius: f32, height
     trees
 }
 
+/// Reach of the detailed spruces on Low (where they end), the scale of their far version's switch.
+pub(super) const SPRUCE_REACH: f32 = 320.;
+
 pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3> {
+    use merge::Kind::{Far, Fixed};
     let mut rocky = Material3D {
         reflected: true,
         fragment: Some(include_str!("ridge.frag")),
@@ -355,7 +359,8 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
         scenery: true,
         reflected: true,
         alpha_cutoff: 0.45,
-        fragment: Some(include_str!("branch.frag")),
+        vertex: Some(include_str!("scenery.vert")),
+        fragment: Some(concat!("#version 330 core\n", include_str!("scenery.glsl"), include_str!("branch.frag"))),
         double_sided: true,
         order: 3,
         ..Default::default()
@@ -374,7 +379,8 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
             scenery: true,
             reflected: true,
             alpha_cutoff: 0.39,
-            fragment: Some(include_str!("foliage.frag")),
+            vertex: Some(include_str!("scenery.vert")),
+            fragment: Some(concat!("#version 330 core\n", include_str!("scenery.glsl"), include_str!("foliage.frag"))),
             order: 3,
             double_sided: true,
             ..Default::default()
@@ -389,8 +395,7 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
             for yaw in [0.47,2.04] {
                 let model=Mat4::from_scale_rotation_translation(
                     v(h*0.55,h,1.),Quat::from_rotation_y(yaw+noise(i as i32)),*p+Vec3::Y*(h*0.5-1.4));
-                let tree_id=colored(w,None,tree,mat,model,[0x93b6a4,0xcaecbd,0x8fa495,0xa9c594][i%4]);
-                w.node(tree_id).casts_shadow=false;
+                detail.plant(w, tree,mat,model,[0x93b6a4,0xcaecbd,0x8fa495,0xa9c594][i%4],Vec4::ZERO,false,Fixed,0.);
             }
         }
         for i in 0..680 {
@@ -415,16 +420,18 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
                     Quat::from_rotation_y(noise(key + 4) * TAU),
                     point(local, -x, y),
                 );
-                let id = colored(
-                    w,
-                    None,
-                    detailed,
-                    forest,
-                    model,
-                    [0xcce6e2, 0xc4ccc4, 0xb0d1c8, 0xfff2b5][i as usize % 4],
-                );
-                detail.small.push((id, 320.));
-                w.node(id).casts_shadow = x < 25.;
+                detail.plant(w, detailed, forest, model, [0xcce6e2, 0xc4ccc4, 0xb0d1c8, 0xfff2b5][i as usize % 4],
+                    Vec4::ZERO, x < 25., Fixed, SPRUCE_REACH);
+                // The back rows' two-card tree, shown past the detailed one's reach on phones.
+                for yaw in [-0.47, 1.10] {
+                    let card = Mat4::from_scale_rotation_translation(
+                        v(h * 0.46, h, 1.),
+                        Quat::from_rotation_y(heading(local) + yaw + noise(key + 3) * 0.31),
+                        point(local, -x, y + h * 0.5),
+                    );
+                    detail.plant(w, tree, mat, card, [0x97c3a6, 0xecffcc, 0x80a696, 0xffee99][i as usize % 4],
+                        Vec4::ZERO, false, Far, -SPRUCE_REACH);
+                }
                 continue;
             }
             if y > 29. {
@@ -438,15 +445,8 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
                         Quat::from_rotation_y(heading(d) + yaw + noise(key + 3) * 0.31),
                         point(d, -x, y + h * 0.5),
                     );
-                    let id = colored(
-                        w,
-                        None,
-                        tree,
-                        mat,
-                        model,
-                        [0x97c3a6, 0xecffcc, 0x80a696, 0xffee99][i as usize % 4],
-                    );
-                    w.node(id).casts_shadow = x < 25.;
+                    detail.plant(w, tree, mat, model, [0x97c3a6, 0xecffcc, 0x80a696, 0xffee99][i as usize % 4],
+                        Vec4::ZERO, x < 25., Fixed, 0.);
                 }
             }
         }

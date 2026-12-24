@@ -11,6 +11,7 @@ out vec4 outputColor;
 void main(){
     vec4 texel=texture(baseMap,UV);
     if(texel.a<alphaCutoff)discard;
+    if(sceneryCut(eye))discard;
     vec3 n=normalize(N);
     float lit=1.;
     if(hasShadow){

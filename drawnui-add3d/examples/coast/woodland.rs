@@ -142,8 +142,10 @@ fn surface(w: &mut World3D, kind: f32, color: &[u8], alpha: Option<&[u8]>) -> Ma
         double_sided: alpha.is_some(),
         alpha_cutoff: if alpha.is_some() { CUT } else { 0. },
         order: if alpha.is_some() { 3 } else { 0 },
+        vertex: Some(include_str!("scenery.vert")),
         fragment: Some(concat!(
             "#version 330 core\n",
+            include_str!("scenery.glsl"),
             include_str!("shared/types.glsl"),
             "\n",
             include_str!("shared/woodland.sksl"),
@@ -164,6 +166,7 @@ fn clear(p: &ScatterPoint) -> bool {
 }
 
 pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Vec3]) {
+    use merge::Kind::Fixed;
     let rocks = [
         include_bytes!("nature/rock_moss_set_01-0.mesh").as_slice(),
         include_bytes!("nature/rock_moss_set_01-2.mesh").as_slice(),
@@ -197,11 +200,8 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
         let model = Mat4::from_scale_rotation_translation(
             v(h, h, h), Quat::from_rotation_y(i as f32 * 2.4), center,
         );
-        let id = colored(w, None, trees[i % 3], leaf, model,
-            [0xb1cf90, 0x92b899, 0xd6dd94, 0x9fb466][i % 4]);
-        let node = w.node(id);
-        node.casts_shadow = false;
-        node.data = Vec4::new(center.y, h, 0.87, 0.);
+        detail.plant(w, trees[i % 3], leaf, model, [0xb1cf90, 0x92b899, 0xd6dd94, 0x9fb466][i % 4],
+            Vec4::new(center.y, h, 0.87, 0.), false, Fixed, 0.);
     }
     // Place detail once. All layers keep their original geometry as camera
     // moves, including reflections. Limit density here instead of fading
@@ -269,11 +269,9 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
                 Quat::from_rotation_y(TAU * p.random(3)),
                 center,
             );
-            let id = colored(w, None, mesh, mat, model, color);
-            let node = w.node(id);
-            detail.small.push((id, [135., 290., 105., 82.][layer as usize]));
-            node.casts_shadow = layer != 3 && p.x < 22.;
-            node.data = Vec4::new(center.y, height, 0.72 + 0.41 * p.random(4), 0.);
+            // Reach: where Low ends each layer.
+            detail.plant(w, mesh, mat, model, color, Vec4::new(center.y, height, 0.72 + 0.41 * p.random(4), 0.),
+                layer != 3 && p.x < 22., Fixed, [135., 290., 105., 82.][layer as usize]);
         }
     }
 }

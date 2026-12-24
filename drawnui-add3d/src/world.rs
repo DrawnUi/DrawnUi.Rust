@@ -394,6 +394,11 @@ impl Geometry {
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
     }
+    /// The triangles: a list, three indices per triangle, each pointing into `vertices()`.
+    /// Counter-clockwise triangles (seen from outside) are front faces.
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
     pub fn set_draw_range(&mut self, range: Range<usize>) {
         assert!(
             range.start <= range.end && range.end <= self.indices.len() && range.len() % 3 == 0

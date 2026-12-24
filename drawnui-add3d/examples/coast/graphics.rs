@@ -9,20 +9,69 @@ pub(super) enum Graphics {
     Ultra,
 }
 
+/// Reach of the detailed spruces above Low; past it their two-card version shows.
+const SPRUCE_NEAR: f32 = 120.;
+/// Small trees, rocks, bushes and ferns end at this times Low's reach.
+const SMALL_REACH: f32 = 1.;
+
 #[derive(Default)]
 pub(super) struct Scenery {
-    pub small: Vec<(NodeId, f32)>,
+    /// Collects the roadside furniture while the scene is built (`finish` merges it).
+    pub merge: merge::Merge,
+    merged: Vec<(NodeId, MeshId)>,
+    /// Trees, rocks, bushes and ferns: instanced nodes, reach in node data w (`scenery.glsl`).
+    plants: Vec<(NodeId, MaterialId, merge::Kind, f32)>,
     pub posts: Vec<NodeId>,
     pub post_lod: Option<(MeshId, MaterialId)>,
 }
 
 impl Scenery {
+    /// A plant placed like `colored`, its data's w replaced by its reach (negative: a far
+    /// version that dissolves in where the near one ends).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plant(&mut self, w: &mut World3D, mesh: MeshId, mat: MaterialId, model: Mat4, color: u32, data: Vec4, shadow: bool, kind: merge::Kind, reach: f32) {
+        let id = super::colored(w, None, mesh, mat, model, color);
+        let n = w.node(id);
+        n.data = Vec4::new(data.x, data.y, data.z, reach);
+        n.casts_shadow = shadow;
+        self.plants.push((id, mat, kind, reach));
+    }
+
+    pub fn finish(&mut self, w: &mut World3D) {
+        self.merged = std::mem::take(&mut self.merge).build(w);
+        let (mut triangles, mut bytes) = (0, 0);
+        for &(_, mesh) in &self.merged {
+            let g = w.geometry(mesh);
+            triangles += g.indices().len() / 3;
+            bytes += std::mem::size_of_val(g.vertices()) + std::mem::size_of_val(g.indices());
+        }
+        eprintln!("Coast merged furniture: {} nodes, {triangles} triangles, {} KB", self.merged.len(), bytes / 1024);
+    }
+
+    /// Every level ends small scenery at its reach; above Low the spruces past `SPRUCE_NEAR`
+    /// show as two cards (Low ends them at their reach).
     pub fn apply(&self, w: &mut World3D, preset: Graphics) {
+        let low = preset == Graphics::Low;
+        let spruce = if low { 1. } else { SPRUCE_NEAR / landscape::SPRUCE_REACH };
+        let small = SMALL_REACH;
+        for &(id, mat, kind, reach) in &self.plants {
+            let factor = if reach.abs() == landscape::SPRUCE_REACH { spruce } else { small };
+            if reach != 0. {
+                w.material_mut(mat).uniforms.insert("sceneryReach".into(), Uniform::Float(factor));
+            }
+            let n = w.node(id);
+            n.fade_start = f32::INFINITY;
+            // Gone past its reach: the shader has dissolved it by then.
+            n.max_distance = if reach > 0. && factor > 0. { reach * factor } else { f32::INFINITY };
+            if kind == merge::Kind::Far {
+                n.visible = !low;
+            }
+        }
         if let Some((mesh, material)) = self.post_lod {
             for &id in &self.posts {
                 let n = w.node(id);
-                n.casts_shadow = preset != Graphics::Low;
-                if preset == Graphics::Low {
+                n.casts_shadow = !low;
+                if low {
                     // Preserve spacing and silhouette. Beyond 12 m the bevel is subpixel.
                     n.set_distant_lod(10., 12., mesh, material);
                     n.max_distance = 90.;
@@ -32,16 +81,6 @@ impl Scenery {
                     n.max_distance = f32::INFINITY;
                     n.fade_start = f32::INFINITY;
                 }
-            }
-        }
-        for &(id, range) in &self.small {
-            let n = w.node(id);
-            if preset == Graphics::Low {
-                n.max_distance = range;
-                n.fade_start = n.max_distance * 0.94;
-            } else {
-                n.max_distance = f32::INFINITY;
-                n.fade_start = f32::INFINITY;
             }
         }
     }
