@@ -52,6 +52,9 @@ const BLOCK_RANGE: u64 = 16 * 1024;
 /// The vertex streams: positions, normals, texture coordinates, joints, weights, outline normals,
 /// tangents; their strides and formats.
 const STREAMS: usize = 7;
+/// `Context::variants` bits: shapes (DUI_MORPH), vertex colors and map coordinates (DUI_MAP_UV).
+const VARIANT_MORPH: u8 = 1;
+const VARIANT_EXTRA: u8 = 2;
 const STRIDES: [u32; STREAMS] = [12, 12, 8, 16, 16, 12, 16];
 const FORMATS: [vk::Format; STREAMS] = [
     vk::Format::R32G32B32_SFLOAT,
@@ -106,6 +109,9 @@ struct Img {
 /// One primitive on the GPU: its vertex streams (`STREAMS`), its indices and their count.
 struct Primitive {
     vertices: [Buffer; STREAMS],
+    /// glTF COLOR_0 and the maps' own texture points (locations 7, 8, 9, as GL's a_color, a_uv_nm,
+    /// a_uv_ea), only on surfaces that have any: drawn with the program variant that reads them.
+    extra: Option<[Buffer; 3]>,
     indices: Buffer,
     count: u32,
     /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
@@ -158,6 +164,9 @@ struct Program {
     pipelines: RefCell<HashMap<(Pass, bool, i32), vk::Pipeline>>,
     /// An alpha slot: drawn with the blended surfaces.
     blend: bool,
+    /// The variant for vertex colors and map coordinates (`DUI_MAP_UV`): never instanced, the
+    /// surface's three extra streams where the per-copy rows go otherwise.
+    extra: bool,
 }
 
 // SAFETY: Vulkan handles, built on a worker and used by one thread at a time.
@@ -251,6 +260,7 @@ impl Program {
         if [VS_BLOCK, FS_BLOCK, DRAW].iter().any(|&k| t.blocks[k].size as u64 > BLOCK_RANGE) {
             return Err(format!("the uniforms take more than {} KB", BLOCK_RANGE / 1024));
         }
+        let extra = vs.contains("#define DUI_MAP_UV");
         let device = &dev.device;
         // SAFETY: valid descriptions on the live device; what is made here is destroyed by `free`.
         let program = unsafe {
@@ -270,7 +280,7 @@ impl Program {
             let set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| e.to_string())?;
             let layouts = [dev.uniforms_layout, set_layout];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(|e| e.to_string())?;
-            Program { blocks: t.blocks, textures: t.textures, modules, set_layout, layout, pipelines: RefCell::new(HashMap::new()), blend }
+            Program { blocks: t.blocks, textures: t.textures, modules, set_layout, layout, pipelines: RefCell::new(HashMap::new()), blend, extra }
         };
         Ok(program)
     }
@@ -296,8 +306,15 @@ impl Program {
         let streams = if post { 0 } else if ground { 1 } else { STREAMS as u32 };
         let mut bindings: Vec<_> = (0..streams).map(|i| vk::VertexInputBindingDescription { binding: i, stride: STRIDES[i as usize], input_rate: vk::VertexInputRate::VERTEX }).collect();
         let mut attributes: Vec<_> = (0..streams).map(|i| vk::VertexInputAttributeDescription { location: i, binding: i, format: FORMATS[i as usize], offset: 0 }).collect();
+        // Vertex colors and map coordinates: three more streams of four floats (`Primitive::extra`).
+        if streams == STREAMS as u32 && self.extra {
+            for location in STREAMS as u32..STREAMS as u32 + 3 {
+                bindings.push(vk::VertexInputBindingDescription { binding: location, stride: 16, input_rate: vk::VertexInputRate::VERTEX });
+                attributes.push(vk::VertexInputAttributeDescription { location, binding: location, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 });
+            }
+        }
         // A mesh's objects: one row each (`INSTANCE_INPUTS`), one row for a draw of one.
-        if streams == STREAMS as u32 {
+        else if streams == STREAMS as u32 {
             let binding = STREAMS as u32;
             bindings.push(vk::VertexInputBindingDescription { binding, stride: INSTANCE_STRIDE, input_rate: vk::VertexInputRate::INSTANCE });
             attributes.extend(INSTANCE_INPUTS.map(|(location, format, offset)| vk::VertexInputAttributeDescription { location, binding, format, offset }));
@@ -531,11 +548,12 @@ struct Context {
     /// The plain program, the shadow floor's per filter (`grid` - 1; the platform's made with the
     /// device, the others when a control asks) and the blob shadows'.
     plain: Rc<Program>,
-    /// The programs of surfaces with shapes (morph targets, DUI_MORPH), by the program they vary;
-    /// asked for only when a drawn model has shapes, built on threads as `programs`. Until one is
-    /// ready its surfaces draw at rest with the program they vary.
-    morph_programs: HashMap<Slots, Result<Rc<Program>, String>>,
-    morph_building: HashMap<Slots, std::thread::JoinHandle<Result<Program, String>>>,
+    /// Program variants of surfaces drawn one at a time, by the program they vary and `VARIANT_*`
+    /// bits: shapes (morph targets, DUI_MORPH), vertex colors and map coordinates (DUI_MAP_UV).
+    /// Asked for only when a drawn model has such surfaces, built on threads as `programs`; until
+    /// one is ready its surfaces draw with the program they vary (at rest, white).
+    variants: HashMap<(Slots, u8), Result<Rc<Program>, String>>,
+    variant_building: HashMap<(Slots, u8), std::thread::JoinHandle<Result<Program, String>>>,
     ground: [Option<Rc<Program>>; 4],
     blob: Rc<Program>,
     /// Bloom's programs (down, up, last) once asked for; `Some(None)` = they cannot be built here.
@@ -614,8 +632,8 @@ impl Context {
             blank_depth: null(),
             programs: HashMap::new(),
             plain: Rc::new(plain),
-            morph_programs: HashMap::new(),
-            morph_building: HashMap::new(),
+            variants: HashMap::new(),
+            variant_building: HashMap::new(),
             ground,
             blob: Rc::new(blob),
             post: None,
@@ -997,7 +1015,18 @@ impl Context {
                             self.buffer_with(vertex, bytes(&outline))?,
                             self.buffer_with(vertex, &tangents)?,
                         ];
-                        Some(Primitive { vertices, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
+                        // Vertex colors and map coordinates: white and 0 where only the other is in the file.
+                        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
+                            None
+                        } else {
+                            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
+                            Some([
+                                self.buffer_with(vertex, &four(&p.colors, [1.0; 4]))?,
+                                self.buffer_with(vertex, &four(&p.map_uvs[0], [0.0; 4]))?,
+                                self.buffer_with(vertex, &four(&p.map_uvs[1], [0.0; 4]))?,
+                            ])
+                        };
+                        Some(Primitive { vertices, extra, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
                     })
                     .collect()
             })
@@ -1456,17 +1485,27 @@ impl Context {
         );
     }
 
-    /// The program `slots` with shapes (DUI_MORPH), started on a thread the first time.
-    fn request_morph(&mut self, slots: &Slots) {
-        if self.morph_programs.contains_key(slots) || self.morph_building.contains_key(slots) {
+    /// The program `slots` with the variant bits `bits` (`VARIANT_*`), started on a thread the first time.
+    fn request_variant(&mut self, slots: &Slots, bits: u8) {
+        let key = (slots.clone(), bits);
+        if bits == 0 || self.variants.contains_key(&key) || self.variant_building.contains_key(&key) {
             return;
         }
-        let (vs, fs, _) = super::gl::slot_texts(slots);
-        let vs = vs.replacen("#version 300 es", "#version 300 es\n#define DUI_MORPH", 1);
+        let (mut vs, mut fs, _) = super::gl::slot_texts(slots);
+        if bits & VARIANT_MORPH != 0 {
+            vs = vs.replacen("#version 300 es", "#version 300 es\n#define DUI_MORPH", 1);
+        }
+        if bits & VARIANT_EXTRA != 0 {
+            // Not instanced: the translator defines DUI_INSTANCING for every Vulkan text, so the
+            // name is changed here, and the per-copy inputs give their locations to the streams.
+            for text in [&mut vs, &mut fs] {
+                *text = text.replace("DUI_INSTANCING", "DUI_ONE_AT_A_TIME").replacen("#version 300 es", "#version 300 es\n#define DUI_MAP_UV", 1);
+            }
+        }
         let dev = self.prep.dev.clone();
         let blend = slots.get(Slot::Alpha).is_some();
-        self.morph_building.insert(
-            slots.clone(),
+        self.variant_building.insert(
+            key,
             std::thread::spawn(move || {
                 let program = Program::build(&dev, &vs, &fs, blend, false);
                 save_pipelines(&dev);
@@ -1477,14 +1516,14 @@ impl Context {
 
     /// Takes the programs the threads finished.
     fn poll(&mut self) {
-        let finished: Vec<Slots> = self.morph_building.iter().filter(|(_, job)| job.is_finished()).map(|(s, _)| s.clone()).collect();
-        for slots in finished {
-            let Some(job) = self.morph_building.remove(&slots) else { continue };
+        let finished: Vec<(Slots, u8)> = self.variant_building.iter().filter(|(_, job)| job.is_finished()).map(|(k, _)| k.clone()).collect();
+        for key in finished {
+            let Some(job) = self.variant_building.remove(&key) else { continue };
             let program = job.join().unwrap_or_else(|_| Err("the shader build failed".to_string()));
             if let Err(log) = &program {
-                fail!("SkiaModel3D shapes: {log}");
+                fail!("SkiaModel3D variant {}: {log}", key.1);
             }
-            self.morph_programs.insert(slots, program.map(Rc::new));
+            self.variants.insert(key, program.map(Rc::new));
         }
         let finished: Vec<Slots> = self.building.iter().filter(|(_, job)| job.is_finished()).map(|(s, _)| s.clone()).collect();
         for slots in finished {
@@ -2096,7 +2135,7 @@ impl Drop for Context {
             let models: Vec<_> = self.models.drain().map(|(_, (_, model))| model).collect();
             for model in models {
                 for p in model.meshes.iter().flatten().flatten() {
-                    for b in &p.vertices {
+                    for b in p.vertices.iter().chain(p.extra.iter().flatten()) {
                         self.free_buffer(b);
                     }
                     self.free_buffer(&p.indices);
@@ -2129,7 +2168,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain(self.morph_programs.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
+            for p in self.programs.values().flatten().chain(self.variants.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -2449,10 +2488,18 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
                 }
                 match d.mesh {
                     Some(p) => {
-                        let buffers: Vec<vk::Buffer> = p.vertices.iter().map(|b| b.buffer).chain([slot.uniforms.buffer]).collect();
-                        let mut offsets = [0u64; STREAMS + 1];
-                        offsets[STREAMS] = d.instances.0 as u64;
-                        device.cmd_bind_vertex_buffers(commands, 0, &buffers, &offsets);
+                        match (d.program.extra, &p.extra) {
+                            (true, Some(extra)) => {
+                                let buffers: Vec<vk::Buffer> = p.vertices.iter().chain(extra).map(|b| b.buffer).collect();
+                                device.cmd_bind_vertex_buffers(commands, 0, &buffers, &[0u64; STREAMS + 3]);
+                            }
+                            _ => {
+                                let buffers: Vec<vk::Buffer> = p.vertices.iter().map(|b| b.buffer).chain([slot.uniforms.buffer]).collect();
+                                let mut offsets = [0u64; STREAMS + 1];
+                                offsets[STREAMS] = d.instances.0 as u64;
+                                device.cmd_bind_vertex_buffers(commands, 0, &buffers, &offsets);
+                            }
+                        }
                         let (indices, first, count) = d.indices;
                         device.cmd_bind_index_buffer(commands, indices, 0, vk::IndexType::UINT32);
                         device.cmd_draw_indexed(commands, count, d.instances.1, first, 0, 0);
@@ -2603,12 +2650,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             }
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
-        // Surfaces with shapes: the programs they vary, with DUI_MORPH (asked for only here).
-        if models.iter().any(|m| !m.morphs.is_empty()) {
+        // Surfaces with shapes, vertex colors or map coordinates: the variants they draw with
+        // (asked for only here, for the bit combinations the drawn models have).
+        let mut bits_used = [false; 4];
+        for (item, model) in items.iter().zip(&models) {
+            for (m, prims) in model.meshes.iter().enumerate() {
+                for (pi, p) in prims.iter().enumerate() {
+                    let Some(p) = p else { continue };
+                    let morph = model.morphs.contains_key(&(m, pi)) && item.scene.nodes.iter().enumerate().any(|(i, n)| n.mesh == Some(m) && item.morphs.contains_key(&i));
+                    bits_used[(morph as usize) | (p.extra.is_some() as usize) << 1] = true;
+                }
+            }
+        }
+        for bits in (1..4u8).filter(|b| bits_used[*b as usize]) {
             for keys in std::iter::once(&base_keys).chain(&own_keys) {
-                context.request_morph(&keys[0]);
+                context.request_variant(&keys[0], bits);
                 if any_skins {
-                    context.request_morph(&keys[1]);
+                    context.request_variant(&keys[1], bits);
                 }
             }
         }
@@ -2699,7 +2757,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             })
             .collect();
         // Shapes still building: their surfaces draw at rest meanwhile, and a frame is asked for after.
-        WAITING.set(waiting.contains(&true) || !context.morph_building.is_empty());
+        WAITING.set(waiting.contains(&true) || !context.variant_building.is_empty());
         let program_of = |s: &Slots| -> Option<Rc<Program>> {
             match s.is_empty() {
                 true => Some(context.plain.clone()),
@@ -2891,11 +2949,13 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let key = &keys[(skin.is_some() && !prim.joints.is_empty()) as usize];
                         // A cutting program that did not compile: the surface draws uncut.
                         let Some(program) = program_of(key).or_else(|| program_of(&key.cut(false))) else { continue };
-                        // Shapes (morph targets): the program with DUI_MORPH once built, its deltas and weights.
-                        let morph = item.morphs.get(&i).zip(gpu_model.morphs.get(&(m, pi))).and_then(|(w, img)| {
-                            context.morph_programs.get(key).and_then(|p| p.as_ref().ok()).map(|p| (w, img.view, p.clone()))
-                        });
-                        let program = morph.as_ref().map_or(program, |(_, _, p)| p.clone());
+                        // Shapes (morph targets): their deltas and weights; with vertex colors or map
+                        // coordinates, the variant once built.
+                        let shapes = item.morphs.get(&i).zip(gpu_model.morphs.get(&(m, pi)));
+                        let bits = (shapes.is_some() as u8) * VARIANT_MORPH | (gpu_p.extra.is_some() as u8) * VARIANT_EXTRA;
+                        let variant = (bits != 0).then(|| context.variants.get(&(key.clone(), bits)).and_then(|p| p.as_ref().ok()).cloned()).flatten();
+                        let morph = shapes.filter(|_| variant.is_some()).map(|(w, img)| (w, img.view));
+                        let program = variant.unwrap_or(program);
                         let blend = material.is_some_and(|m| m.blend) || program.blend || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
@@ -2911,7 +2971,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
                         // shadow map (a pick numbers each surface; many lights pick per surface).
-                        let instanced = instancing && skin.is_none() && morph.is_none() && !many && matches!(render.pick, 0 | 3);
+                        let instanced = instancing && skin.is_none() && bits == 0 && !many && matches!(render.pick, 0 | 3);
                         // Its level of detail: the same indices for every object it is drawn with.
                         let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.is_some());
                         let levels = scene.lods.of(m, pi);
@@ -2983,7 +3043,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             }
                         };
                         set("u_instanced", &[instanced as i32 as f32]);
-                        if let Some((weights, _, _)) = &morph {
+                        if let Some((weights, _)) = &morph {
                             set("u_morph_count", &[weights.len().min(8) as f32]);
                             set("u_morph_weights", &crate::morph::eight(weights));
                         }
@@ -2999,7 +3059,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         set("u_color", &color);
                         set("u_rough", &[changed.and_then(|c| c.roughness).unwrap_or(material.map_or(1.0, |m| m.roughness))]);
                         set("u_cut", &[cut]);
-                        set("u_maps", &[on as f32]);
+                        // Bit 32: the maps read their own texture points (`DUI_UV`).
+                        let own_points = program.extra && !prim.map_uvs[0].is_empty() && render.pick == 0;
+                        set("u_maps", &[(on | (own_points as i32) << 5) as f32]);
                         set("u_normal_scale", &[maps.normal.map_or(1.0, |n| n.1)]);
                         set("u_metal", &[maps.metallic]);
                         let mut trans = changed.and_then(|c| c.transmission).unwrap_or(maps.transmission);
