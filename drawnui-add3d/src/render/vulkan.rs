@@ -586,6 +586,9 @@ struct Context {
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// The GPU epoch whose context could not be made (its shaders did not compile): not tried
+    /// again on every frame, only on a new GPU context.
+    static FAILED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// See `super::waiting`.
     static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This device draws no half floats: bloom stays off, said once.
@@ -595,13 +598,23 @@ thread_local! {
 impl Context {
     /// SAFETY (whole impl): Vulkan calls on the device Skia draws with, from the thread Skia draws
     /// on; every object made here is destroyed in `Drop` after the device is idle.
+    /// The context for this GPU epoch, None without trying again when its shaders failed before.
+    fn made(gpu: &Gpu, epoch: u32) -> Option<Self> {
+        if FAILED.get() == Some(epoch) {
+            return None;
+        }
+        Self::new(gpu, epoch)
+    }
+
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         Self::from_handles(gpu.vulkan_handles()?, epoch)
     }
 
     fn from_handles(handles: drawnui::VulkanHandles, epoch: u32) -> Option<Self> {
-        let mut prep = prepared(handles)?;
-        let (plain, (grid, ground), blob) = prep.programs.take()?;
+        let Some((mut prep, (plain, (grid, ground), blob))) = prepared(handles).and_then(|mut p| p.programs.take().map(|t| (p, t))) else {
+            FAILED.set(Some(epoch));
+            return None;
+        };
         let ground = {
             // The platform's filter, and the 4 and 9 taps ahead (`SHADOW_GRIDS_AHEAD`).
             let mut g: [Option<Rc<Program>>; 4] = Default::default();
@@ -2194,7 +2207,7 @@ pub(in super::super) fn prepare_slots(gpu: &Gpu, slots: &Slots) {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
             context.poll();
@@ -2211,7 +2224,7 @@ pub(in super::super) fn prepare_bloom(gpu: &Gpu) {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
             context.prepare_bloom();
@@ -2612,7 +2625,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         let context = slot.as_mut()?;
         context.free_retired(completed);

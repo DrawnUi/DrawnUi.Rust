@@ -177,6 +177,10 @@ struct Row {
     float4 field_w;
 };
 
+// Declared before VOut, whose members use it.
+/// Set in the vertex function of surfaces with vertex colors or maps' own texture points (glTF
+/// COLOR_0, TEXCOORD_1), as DUI_MAP_UV on GL.
+constant bool dui_extra [[function_constant(6)]];
 struct VOut {
     float4 position [[position]];
     float4 icolor [[flat]];
@@ -215,9 +219,6 @@ constant bool dui_finish [[function_constant(3)]];
 constant bool dui_glass [[function_constant(4)]];
 /// Set in the vertex function of surfaces with shapes (glTF morph targets), as DUI_MORPH on GL.
 constant bool dui_morph [[function_constant(5)]];
-/// Set in the vertex function of surfaces with vertex colors or maps' own texture points (glTF
-/// COLOR_0, TEXCOORD_1), as DUI_MAP_UV on GL.
-constant bool dui_extra [[function_constant(6)]];
 /// A surface's shape weights (up to 8) and how many it has, as `u_morph_weights` / `u_morph_count`.
 struct Morph {
     float4 weights[2];
@@ -1494,7 +1495,7 @@ pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
             // Also where a control that is not drawing takes in what the worker finished: a
@@ -1593,6 +1594,9 @@ struct Context {
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// The GPU epoch whose context could not be made (its shaders did not compile): not tried
+    /// again on every frame, only on a new GPU context.
+    static FAILED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// A control's frame: the texture it draws into and its depth buffer, and with `antialias` the
@@ -1746,6 +1750,14 @@ fn render_texture_in(device: &Device, format: MTLPixelFormat, size: ISize, sampl
 }
 
 impl Context {
+    /// The context for this GPU epoch, None without trying again when it failed before.
+    fn made(gpu: &Gpu, epoch: u32) -> Option<Self> {
+        if FAILED.get() == Some(epoch) {
+            return None;
+        }
+        Self::new(gpu, epoch)
+    }
+
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let (device, queue) = gpu.metal_handles()?;
         // SAFETY: Skia owns the handles for the lifetime of this call.
@@ -1757,7 +1769,10 @@ impl Context {
         // retaining keeps them for this context.
         let device: Retained<Device> = unsafe { Retained::retain(device as *mut Device) }?;
         let queue: Retained<ProtocolObject<dyn MTLCommandQueue>> = unsafe { Retained::retain(queue as *mut ProtocolObject<dyn MTLCommandQueue>) }?;
-        let program = program(&device)?;
+        let Some(program) = program(&device) else {
+            FAILED.set(Some(epoch));
+            return None;
+        };
         let depth_state = |write: bool, test: MTLCompareFunction| {
             let d = MTLDepthStencilDescriptor::new();
             d.setDepthCompareFunction(test);
@@ -3656,7 +3671,7 @@ fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> O
     let epoch = gpu.epoch();
     CONTEXT.with_borrow_mut(|slot| {
         if slot.as_ref().is_none_or(|c| c.epoch != epoch) {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         let context = slot.as_mut()?;
         if !context.world_images.is_empty() {

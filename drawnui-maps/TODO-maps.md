@@ -37,3 +37,4 @@ src/SharedMaps, drawnui-cross 6dt):
 - `TilesLoaded` (fires once the visible tiles and pin pictures are in).
 - `on_pin_hovered` (.NET PinHovered: the pin under the mouse, None when it leaves).
 - A pin's label moves to the left of the pin when it would leave the map on the right.
+- SkiaMap LabelColor / LabelBackgroundColor (credit and pin labels, for a dark map); Rust names label_color, label_background_color.
