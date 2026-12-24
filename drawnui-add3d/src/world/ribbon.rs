@@ -72,6 +72,7 @@ impl Ribbon {
         }
         let total = path.last().unwrap().1;
         let mut prev = normal.any_orthonormal_vector();
+        let mut last = [Vec3::ZERO; 2];
         geo.edit(0..path.len() * 2, |vertices| {
             for (i, &(p, d)) in path.iter().enumerate() {
                 let t = d / total;
@@ -87,8 +88,15 @@ impl Ribbon {
                 let offset =
                     side * (0.5 * (widths[0] * (1. - t) + widths[1] * t) / side.dot(next).max(0.5));
                 for j in 0..2 {
+                    let mut at = if j == 0 { p - offset } else { p + offset };
+                    // On the inner side of a turn tighter than the strip, the edge would run
+                    // backwards and flip its triangles: it pivots on its last vertex instead.
+                    if i > 0 && (at - last[j]).dot(p - path[i - 1].0) < 0. {
+                        at = last[j];
+                    }
+                    last[j] = at;
                     let v = &mut vertices[2 * i + j];
-                    v.position = (if j == 0 { p - offset } else { p + offset }).to_array();
+                    v.position = at.to_array();
                     v.normal = normal.to_array();
                     v.uv = [t, j as f32];
                 }
@@ -133,4 +141,37 @@ fn dynamic_strip() {
     assert!(w.geometry(r.mesh()).radius < 1.);
     r.update(&mut w, &[], Vec3::Z, [1., 1.]);
     assert!(w.geometry(r.mesh()).range.is_empty());
+}
+
+#[cfg(test)]
+fn reversed(w: &mut World3D, r: &Ribbon, normal: Vec3) -> (usize, usize) {
+    let g = w.geometry(r.mesh());
+    let (mut front, mut back) = (0, 0);
+    for t in g.indices[g.range.clone()].chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(g.vertices[t[k] as usize].position));
+        let s = (b - a).cross(c - a).dot(normal);
+        if s > 1e-6 {
+            front += 1;
+        } else if s < -1e-6 {
+            back += 1;
+        }
+    }
+    (front, back)
+}
+
+#[test]
+fn a_hairpin_keeps_every_triangle_facing_one_way() {
+    let mut w = World3D::new(super::Camera3D::perspective(60., 0.1, 100.));
+    let mut r = w.ribbon(64);
+    // Out along x, a turn of radius 0.1 (the strip is 1 wide), back along x.
+    let mut points: Vec<Vec3> = (0..20).map(|i| Vec3::new(i as f32 * 0.1, 0., 0.)).collect();
+    for k in 1..12 {
+        let a = std::f32::consts::PI * k as f32 / 12.;
+        points.push(Vec3::new(1.9 + 0.1 * a.sin(), 0.1 - 0.1 * a.cos(), 0.));
+    }
+    points.extend((0..20).map(|i| Vec3::new(1.9 - i as f32 * 0.1, 0.2, 0.)));
+    r.update(&mut w, &points, Vec3::Z, [1., 1.]);
+    let (front, back) = reversed(&mut w, &r, Vec3::Z);
+    assert!(front > 40, "{front} front");
+    assert_eq!(back, 0, "{back} of {} triangles face the other way", front + back);
 }
