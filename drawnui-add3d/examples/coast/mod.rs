@@ -771,7 +771,9 @@ fn animate(
     let mut intervals = vec![];
     let mut costs = vec![];
     // Optional fixed route for like-for-like backend measurements on Android.
-    let bench = cfg!(target_os = "android") && option_env!("COAST_BENCH") == Some("1");
+    // On a computer only with `COAST_PC_BENCH` too (pictures at fixed places).
+    let bench = option_env!("COAST_BENCH") == Some("1")
+        && (cfg!(target_os = "android") || std::env::var_os("COAST_PC_BENCH").is_some());
     if bench {
         drawnui_add3d::set_log_enabled(true);
     }
@@ -925,7 +927,7 @@ fn animate(
             }
             app.adaptive.set(frame <= 210 || frame > 300);
             // The same moment of the route in every run, held for pictures.
-            if frame == 1300 {
+            if frame == 1300 && cfg!(target_os = "android") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
             }
@@ -1117,6 +1119,9 @@ fn animate(
         let age = (elapsed - drive::FINISH_HOLD).max(0.);
         let coast = drive::finish_travel(elapsed, drive.speed);
         let d = (drive.progress + coast as f64).rem_euclid(LAP as f64) as f32;
+        if bench && frame % 30 == 0 {
+            eprintln!("CoastPlace {frame} {d:.0}");
+        }
         let yaw = if finished {
             let line = drive.progress.rem_euclid(LAP as f64) as f32;
             let delta = drive.yaw - heading(line);
@@ -1768,9 +1773,14 @@ impl drawnui::Control for Capture {
     fn paint(&self, cx: &mut drawnui::PaintCx) {
         use drawnui::skia::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
         self.0.set(self.0.get().saturating_add(1));
-        if self.0.get() != 245 {
-            return;
-        }
+        // `COAST_SHOTS=300,900` saves coast-ui-300.jpg, coast-ui-900.jpg; else frame 245.
+        let shots = std::env::var("COAST_SHOTS").ok();
+        let frame = self.0.get();
+        let name = match &shots {
+            Some(list) if list.split(',').any(|f| f.trim().parse() == Ok(frame)) => format!("coast-ui-{frame}.jpg"),
+            None if frame == 245 => "coast-ui.jpg".into(),
+            _ => return,
+        };
         let size = (
             cx.rect.width().round() as i32,
             cx.rect.height().round() as i32,
@@ -1781,7 +1791,7 @@ impl drawnui::Control for Capture {
         if cx.canvas.read_pixels(&info, &mut data, stride, (0, 0)) {
             let im = images::raster_from_data(&info, Data::new_copy(&data), stride).unwrap();
             let jpg = im.encode(None, EncodedImageFormat::JPEG, 94).unwrap();
-            std::fs::write(self.1.with_file_name("coast-ui.jpg"), jpg.as_bytes()).unwrap();
+            std::fs::write(self.1.with_file_name(name), jpg.as_bytes()).unwrap();
         }
     }
 }
@@ -2154,6 +2164,16 @@ fn ui() -> Ui<App> {
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
         sound: if cfg!(test) || view != 0 { None } else { sound::Sound::open().map(Rc::new) },
         ..App::default()
+    };
+    // `COAST_WEATHER=2` starts in rain (dry, wet, rain, snow, fog), for captures.
+    #[cfg(not(target_os = "emscripten"))]
+    let app = {
+        let mut app = app;
+        let index = std::env::var("COAST_WEATHER").ok().and_then(|s| s.parse::<usize>().ok());
+        if let Some(&mode) = index.and_then(|i| [Weather::Dry, Weather::Wet, Weather::Rain, Weather::Snow, Weather::Fog].get(i)) {
+            app.apply_weather(mode);
+        }
+        app
     };
     #[cfg(target_os = "emscripten")]
     let app = {
