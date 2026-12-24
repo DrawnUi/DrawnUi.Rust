@@ -12,17 +12,22 @@ macro_rules! pass {
         )
     };
 }
-pub(super) static STAGES: [Key; 3] = [
+pub(crate) static STAGES: [Key; 3] = [
     pass!("smaa/edge.glsl"),
     pass!("smaa/weight.glsl"),
     pass!("smaa/blend.glsl"),
 ];
+/// SMAA's precomputed area (160x560, RG) and search (64x16, R) tables.
+pub(crate) static AREA: &[u8] = include_bytes!("smaa/Area.bin");
+pub(crate) static SEARCH: &[u8] = include_bytes!("smaa/Search.bin");
+#[cfg(not(world_metal))]
 pub(super) struct Buffers {
     edge: Post,
     weight: Post,
     area: gl::Texture,
     search: gl::Texture,
 }
+#[cfg(not(world_metal))]
 unsafe fn drop_post(g: &Context, p: Post) {
     unsafe {
         g.delete_vertex_array(p.vao);
@@ -30,6 +35,7 @@ unsafe fn drop_post(g: &Context, p: Post) {
         g.delete_texture(p.texture);
     }
 }
+#[cfg(not(world_metal))]
 unsafe fn table(
     g: &Context,
     w: i32,
@@ -61,6 +67,7 @@ unsafe fn table(
         Ok(t)
     }
 }
+#[cfg(not(world_metal))]
 impl Buffers {
     pub(super) unsafe fn new(g: &Context, x: i32, y: i32) -> Result<Self, String> {
         unsafe {
@@ -70,7 +77,7 @@ impl Buffers {
                 560,
                 gl::RG8,
                 gl::RG,
-                include_bytes!("smaa/Area.bin"),
+                AREA,
             )?;
             let search = table(
                 g,
@@ -78,7 +85,7 @@ impl Buffers {
                 16,
                 gl::R8,
                 gl::RED,
-                include_bytes!("smaa/Search.bin"),
+                SEARCH,
             )
             .inspect_err(|_| g.delete_texture(area))?;
             let edge = finish::surface(g, x, y).inspect_err(|_| {

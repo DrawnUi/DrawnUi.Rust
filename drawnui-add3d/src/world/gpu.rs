@@ -30,8 +30,7 @@ use probe_capture::Capture;
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
 #[path="finish.rs"] pub(crate) mod finish;
-#[cfg(not(world_metal))]
-#[path="smaa.rs"] mod smaa;
+#[path="smaa.rs"] pub(crate) mod smaa;
 
 static VS: &str = include_str!("standard.vert");
 static FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));

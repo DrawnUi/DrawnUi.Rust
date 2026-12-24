@@ -248,6 +248,10 @@ enum Pass {
     Fog,
     Bloom,
     Finish,
+    /// SMAA's three passes on the finished image: edges, blending weights, the blended image.
+    SmaaEdge,
+    SmaaWeight,
+    SmaaBlend,
 }
 
 pub(crate) struct Renderer {
@@ -262,6 +266,8 @@ pub(crate) struct Renderer {
     selected: Option<Target>,
     camera_depth: Option<Texture>,
     noise: Option<Texture>,
+    /// SMAA's area and search tables (RG / R in RGBA8), made the first time SMAA is on.
+    smaa_tables: Option<[Texture; 2]>,
     nearest: Sampler,
     selection: gpu::probe_selection::Selection,
     probe: Option<Probe>,
@@ -309,6 +315,7 @@ impl Renderer {
             selected: None,
             camera_depth: None,
             noise: None,
+            smaa_tables: None,
             nearest: alloc(d.newSamplerStateWithDescriptor(&MTLSamplerDescriptor::new()))?,
             selection: Default::default(),
             probe: None,
@@ -648,6 +655,21 @@ impl Renderer {
         if finish {
             add(Finish, size)?;
         }
+        // SMAA on the finished image, the last pass (as GL).
+        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
+        if smaa {
+            if self.smaa_tables.is_none() {
+                // The tables' red / green channels as RGBA8: SMAA reads .rg and .r.
+                let rgba = |data: &[u8], channels: usize| data.chunks_exact(channels).flat_map(|t| [t[0], if channels > 1 { t[1] } else { 0 }, 0, 0]).collect::<Vec<u8>>();
+                self.smaa_tables = Some([
+                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::AREA, 2), 160, 560))?,
+                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::SEARCH, 1), 64, 16))?,
+                ]);
+            }
+            for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
+                add(pass, size)?;
+            }
+        }
         let scene = self.targets[0].as_ref().unwrap();
         let mirror = self.targets[1].as_ref().filter(|_| plane.is_some());
         let shadow = self.shadow.as_ref().unwrap();
@@ -657,6 +679,7 @@ impl Renderer {
             &scene.color
         };
         let output = if post { &self.post[&Motion] } else { input };
+        let finished = if finish { &self.post[&Finish] } else { output };
         for pass in passes {
             let camera = if let Face(i) = pass {
                 Some(capture.unwrap().camera(i))
@@ -666,7 +689,7 @@ impl Renderer {
             let camera_depth = pass == CameraDepth;
             let is_shadow = pass == Shadow || camera_depth;
             let reflected = matches!(pass, Mirror | Selected);
-            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask);
+            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask | SmaaEdge | SmaaWeight | SmaaBlend);
             if pass == Shadow && light.is_none() {
                 continue;
             }
@@ -854,6 +877,12 @@ impl Renderer {
                             "imageBloom" if pass == Finish && fx.bloom > 0. => {
                                 (&self.post[&Bloom], &self.clamp)
                             }
+                            // SMAA: the finished image, then the edges, then the weights.
+                            "sourceTex" if matches!(pass, SmaaEdge | SmaaBlend) => (finished, &self.clamp),
+                            "sourceTex" if pass == SmaaWeight => (&self.post[&SmaaEdge], &self.clamp),
+                            "tableA" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[0], &self.clamp),
+                            "tableA" if pass == SmaaBlend => (&self.post[&SmaaWeight], &self.clamp),
+                            "tableB" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[1], &self.clamp),
                             name => match m.and_then(|mat| mat.textures.get(name)) {
                                 Some(id) => (
                                     &self.maps[id.0],
@@ -1080,6 +1109,11 @@ impl Renderer {
                     gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
                     emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
                     s.batches += 1;
+                } else if matches!(pass, SmaaEdge | SmaaWeight | SmaaBlend) {
+                    let stage = match pass { SmaaEdge => 0, SmaaWeight => 1, _ => 2 };
+                    let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
+                    emit(gpu::smaa::STAGES[stage], &[("metrics", metrics)], None, 0, 255, &[])?;
+                    s.batches += 1;
                 } else if pass == Bloom || pass == Finish {
                     let mut args = vec![];
                     gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
@@ -1203,7 +1237,7 @@ impl Renderer {
             cap.next = (cap.next + p.budget) % 6;
             cap.center = p.center;
         }
-        let output = if finish { &self.post[&Finish] } else { output };
+        let output = if smaa { &self.post[&SmaaBlend] } else { finished };
         #[cfg(feature = "metal-bench")]
         bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
         if let Some(path) = w.capture.take() {
