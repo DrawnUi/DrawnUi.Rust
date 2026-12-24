@@ -40,17 +40,19 @@ void main(){
     vec3 normal=faceforward(normalize(N),incident,normalize(N));
     vec3 geometric=normal;
     // Derivatives must precede any per-fragment exits. Match standard.frag's tangent frame.
+    // Derivatives before any per-fragment exit; dry pixels then leave before the normal map read
+    // (read with explicit gradients, so pixels that left do not matter).
+    vec3 dx=dFdx(P),dy=dFdy(P);
+    vec2 uvDx=dFdx(UV),uvDy=dFdy(UV);
+    if(mask<=0.)return;
     if(bumpParams.z>0.){
-        vec3 dx=dFdx(P),dy=dFdy(P);
-        vec2 a=dFdx(UV),b=dFdy(UV);
         vec3 u=cross(dy,normal),v=cross(normal,dx);
-        vec3 T=u*a.x+v*b.x,B=u*a.y+v*b.y;
+        vec3 T=u*uvDx.x+v*uvDy.x,B=u*uvDx.y+v*uvDy.y;
         float inv=inversesqrt(max(1e-18,max(dot(T,T),dot(B,B))));
-        vec3 bump=texture(normalMap,UV*bumpParams.xy).xyz*2.-1.;
+        vec3 bump=textureGrad(normalMap,UV*bumpParams.xy,uvDx*bumpParams.xy,uvDy*bumpParams.xy).xyz*2.-1.;
         float slope=worldRaySlope(bumpParams.z,mask,wetParams.w,blur);
         normal=normalize(normal*max(bump.z,.25)+(T*bump.x+B*bump.y)*inv*slope);
     }
-    if(mask<=0.)return;
     vec3 ray=reflect(incident,normal);
     if(dot(ray,geometric)<=0.)return;
     vec4 layer=vec4(0.);
@@ -122,11 +124,18 @@ void main(){
             if(layer.a>MIRROR_BEHIND*.5)frag=vec4(layer.rgb/(layer.a*(1./MIRROR_BEHIND)),strength*confidence*mask*weight*(1.-0.28*blur));
             return;
         }
-        vec3 color=source.rgb*0.2;
-        for(int k=0;k<4;k++){
-            float angle=float(k)*0.785398;
-            vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);
-            color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
+        vec3 color=source.rgb;
+        // Taps that all stay inside the hit's bilinear cell average to the centre sample
+        // (symmetric pairs cancel the linear and xy terms): read them only when they leave it.
+        vec2 colorPx=vec2(textureSize(sceneColor,0));
+        vec2 cell=fract(hi.xy*colorPx-.5);
+        if(any(greaterThan(radius*colorPx,min(cell,1.-cell)))){
+            color*=0.2;
+            for(int k=0;k<4;k++){
+                float angle=float(k)*0.785398;
+                vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);
+                color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
+            }
         }
         frag=vec4(color,strength*confidence*mask*weight*(1.-0.28*blur));
         return;
