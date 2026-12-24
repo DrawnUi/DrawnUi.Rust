@@ -1323,7 +1323,7 @@ pub(crate) fn batches_at(
         int!("billboard", m.billboard as i32);
         set("baseColor", Uniform::Vec4(m.color));
         set("alphaCutoff", Uniform::Float(m.alpha_cutoff));
-        int!("opaqueMask", (m.alpha_cutoff>0. && m.blend==Blend::Opaque) as i32);
+        int!("opaqueMask", (m.blend==Blend::Opaque) as i32);
         int!("hasBase", m.textures.contains_key("baseMap") as i32);
         if m.textures.len() > 6 {
             return Err("maximum six material textures".into());
@@ -2181,6 +2181,28 @@ mod tests {
                 Ok(())
             }).unwrap();
             assert_eq!(seen, [expected]);
+        }
+    }
+    #[test]
+    fn an_opaque_material_covers_the_frame_whatever_its_tint_alpha() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).color = Vec4::new(1., 0.5, 0.2, 0.4);
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let mut stats = Stats::default();
+        for (blend, expected) in [(Blend::Opaque, 1), (Blend::Alpha, 0)] {
+            w.material_mut(mat).blend = blend;
+            let (draws, _) = collect(&w, vp, None, &mut stats);
+            let mut seen = Vec::new();
+            batches(&w, &draws, vp, Mat4::IDENTITY, false, false, &mut stats, |batch, _| {
+                for (name, value) in batch.values {
+                    if let ("opaqueMask", Uniform::Int(v)) = (*name, value) {
+                        seen.push(*v);
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(seen, [expected], "{blend:?}");
         }
     }
     #[test]

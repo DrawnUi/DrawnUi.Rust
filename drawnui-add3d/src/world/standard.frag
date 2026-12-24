@@ -137,7 +137,8 @@ void main(){
         diffuse.rgb=mix(diffuse.rgb,ink.rgb,ink.a);
     }
     if(diffuse.a<alphaCutoff)discard;
-    // Accepted cutout texels cover opaque surfaces, including their atmospheric radiance.
+    // Opaque materials cover the frame whatever their tint alpha (accepted cutout texels
+    // included, with their atmospheric radiance): alpha only blends with Blend::Alpha.
     if(opaqueMask)diffuse.a=1.;
     vec3 n=normalize(N)*(gl_FrontFacing?1.:-1.);
     vec3 coatNormal=n;
