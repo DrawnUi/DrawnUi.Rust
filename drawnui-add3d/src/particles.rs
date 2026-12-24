@@ -452,7 +452,7 @@ pub(super) fn build_sets(built: &mut Vec<BuiltParticles>, p: &Particles3D, bound
     // every frame: nothing allocated once `built` has its sets
     let n = p.sets().count();
     if p.more.len() + 1 > MAX_PARTICLE_KINDS && built.len() != n {
-        crate::log_line(&format!("add3d: {} particle kinds on one control, {MAX_PARTICLE_KINDS} are drawn", p.more.len() + 1));
+        fail!("add3d: {} particle kinds on one control, {MAX_PARTICLE_KINDS} are drawn", p.more.len() + 1);
     }
     built.truncate(n);
     for (i, s) in p.sets().enumerate() {

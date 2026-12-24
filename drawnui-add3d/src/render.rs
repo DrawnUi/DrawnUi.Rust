@@ -705,7 +705,7 @@ fn over_joints(scene: &crate::scene::Scene, skin: &crate::scene::Skin, cap: usiz
     thread_local!(static TOLD: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default());
     let first = TOLD.with_borrow_mut(|told| told.insert(skin as *const _ as usize));
     if first {
-        log!("add3d: {} has a skin of {} joints, this GPU moves {}: the joints past them stay at rest", scene.name, skin.joints.len(), cap);
+        fail!("add3d: {} has a skin of {} joints, this GPU moves {}: the joints past them stay at rest", scene.name, skin.joints.len(), cap);
     }
     first
 }
@@ -721,6 +721,14 @@ mod over_joints_tests {
         assert!(!super::over_joints(&scene, &scene.skins[0], 256), "told once");
         assert!(!super::over_joints(&scene, &scene.skins[1], 256), "under the cap: nothing to tell");
     }
+}
+
+/// Whether a frame of `items` may draw a seen-through surface (glTF transmission): its main view's
+/// blended pass then starts with a copy of the frame drawn so far.
+fn has_glass(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        item.materials.iter().any(|m| m.transmission.is_some_and(|t| t[0] > 0.0)) || item.scene.materials.iter().any(|m| m.maps.transmission[0] > 0.0)
+    })
 }
 
 fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
@@ -808,7 +816,7 @@ pub(super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], s
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if image.is_some() && debug_flag("firstlog") && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let ms = FIRST_CONTROL.get().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
-        log!("SkiaModel3D: first 3D image {ms:.0} ms after the first 3D control");
+        measure!("SkiaModel3D: first 3D image {ms:.0} ms after the first 3D control");
     }
     image
 }
@@ -1009,7 +1017,7 @@ impl GpuTimes {
             // Per draw: a pass drawn several times (the chain's levels) sums.
             let total: f64 = self.sums.iter().map(|s| s.1).sum::<f64>() / 120.0 / 1e6;
             let parts: Vec<String> = self.sums.iter().map(|s| format!("{} {:.2}", s.0, s.1 / 120.0 / 1e6)).collect();
-            log!("SkiaModel3D gpu ms per draw: {} | total {total:.2}", parts.join(" | "));
+            measure!("SkiaModel3D gpu ms per draw: {} | total {total:.2}", parts.join(" | "));
             *self = Self::default();
         }
     }
@@ -1480,7 +1488,7 @@ mod gl {
             for d in scales {
                 p.extra.push(half_float_level(size(*d)));
                 if glCheckFramebufferStatus(FRAMEBUFFER) != 0x8CD5 {
-                    log!("Add3D: incomplete post target, skipping custom passes");
+                    fail!("Add3D: incomplete post target, skipping custom passes");
                     for l in p.extra.drain(..) {
                         glDeleteFramebuffers(1,&l.frame);
                         glDeleteTextures(1,&l.texture);
@@ -1581,7 +1589,7 @@ mod gl {
             let dof = dof.then(|| half_float_level(half));
             let post = Post { extra: Vec::new(), size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao, shafts, dof };
             if !complete {
-                log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
+                fail!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
                 free_post(post);
                 return None;
@@ -1762,7 +1770,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         $( $name: {
                             let at = gpu.gl_proc_address(stringify!($name));
                             if at.is_null() {
-                                log!("SkiaModel3D: no GL function {}", stringify!($name));
+                                fail!("SkiaModel3D: no GL function {}", stringify!($name));
                                 return None;
                             }
                             // SAFETY: the context's own function of that name, with the GL signature.
@@ -1953,7 +1961,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     fn load_timer(gpu: &Gpu) {
         let at = gpu.gl_proc_address("glFinish");
         let timer = (super::gpu_times_on() && !at.is_null()).then(|| {
-            log!("SkiaModel3D gpu times: each pass between glFinish calls (slower frames while on)");
+            measure!("SkiaModel3D gpu times: each pass between glFinish calls (slower frames while on)");
             Timer {
                 // SAFETY: the context's glFinish.
                 finish: unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn()>(at) },
@@ -2331,7 +2339,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     /// Logs a shader that did not compile.
     fn check(s: u32) -> u32 {
         if let Some(log) = failed(s) {
-            log!("SkiaModel3D shader: {log}");
+            fail!("SkiaModel3D shader: {log}");
         }
         s
     }
@@ -2472,7 +2480,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
         if images as u32 > fit {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log!("SkiaModel3D: a shader slot reads {images} images; {fit} fit with OpenGL (iMaterialImage takes one), the others read nothing");
+                fail!("SkiaModel3D: a shader slot reads {images} images; {fit} fit with OpenGL (iMaterialImage takes one), the others read nothing");
             }
         }
         (images as u32).min(fit)
@@ -2748,7 +2756,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 let mut l = vec![0u8; 2048];
                 let mut n = 0;
                 glGetProgramInfoLog(program, 2048, &mut n, l.as_mut_ptr());
-                log!("SkiaModel3D: the shader program did not link: {}", String::from_utf8_lossy(&l[..n.max(0) as usize]));
+                fail!("SkiaModel3D: the shader program did not link: {}", String::from_utf8_lossy(&l[..n.max(0) as usize]));
             }
             (program, uniforms(program))
         }
@@ -2884,7 +2892,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             let mut ok = 0;
             glGetProgramiv(program, 0x8B82, &mut ok);
             if let Some(log) = failed(vs).or_else(|| failed(fs)).or_else(|| (ok == 0).then(|| "the slots' program did not link".to_string())) {
-                log!("SkiaModel3D SkSL: {log}");
+                fail!("SkiaModel3D SkSL: {log}");
                 return Err(log);
             }
             Ok(slot_finish(program, &decls, slots))
@@ -3031,7 +3039,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             };
             let program = built.map(|p| slot_finish(p, &b.decls, &slots));
             if let Err(log) = &program {
-                log!("SkiaModel3D SkSL: {log}");
+                fail!("SkiaModel3D SkSL: {log}");
             }
             context.slotted.insert(slots, program);
         }
@@ -3171,7 +3179,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             if let Some(why) = failed(f) {
                 glDeleteShader(vs);
                 glDeleteShader(f);
-                log!("SkiaModel3D post shader: {why}");
+                fail!("SkiaModel3D post shader: {why}");
                 None
             } else {
                 let program = glCreateProgram();
@@ -3186,7 +3194,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                 }
                 if ok == 0 {
                     glDeleteProgram(program);
-                    log!("SkiaModel3D post shader: the program did not link");
+                    fail!("SkiaModel3D post shader: the program did not link");
                     None
                 } else {
                     let locs: [i32; 20] = LAST_NAMES.iter().map(|n| location(program, n)).collect::<Vec<_>>().try_into().expect("20");
@@ -4289,7 +4297,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                 };
                 let mut joints = vec![0f32; max_joints() * 16];
-                // The frame behind seen-through surfaces is copied once, at the first of them.
+                // The frame behind seen-through surfaces is copied once a frame.
                 let mut behind_copied = false;
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
                 let passes: &[(bool, bool)] = if pick == 3 {
@@ -4310,6 +4318,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     if pass_blend && pick == 0 {
                         glEnable(BLEND);
                         glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+                        // As DrawnUi.Net: the frame behind seen-through surfaces is copied at the start of
+                        // the main view's blended pass, before any blended surface.
+                        if mirror.is_none() && !behind_copied && has_glass(items) {
+                            behind_copied = true;
+                            copy_behind(&context.behind, frame, (size.width, size.height), post.is_some());
+                        }
                         glDepthMask(0);
                     }
                     // Equal surfaces of several objects (same model, primitive, program and material
@@ -4492,10 +4506,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 let mut trans = changed.and_then(|c| c.transmission).unwrap_or(maps.transmission);
                                 // The mirror floor's pass and picks draw glass as clear as its alpha says.
                                 if mirror.is_some() || pick != 0 || !pass_blend { trans[0] = 0.0; }
-                                if trans[0] > 0.0 && !behind_copied {
-                                    behind_copied = true;
-                                    copy_behind(&context.behind, frame, (size.width, size.height), post.is_some());
-                                }
                                 if u.transmission >= 0 && seen.transmission != Some(trans) { seen.transmission = Some(trans); glUniform3fv(u.transmission, 1, trans.as_ptr()); }
                                 let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(maps.anisotropy);
                                 if u.anisotropy >= 0 && seen.anisotropy != Some(aniso) { seen.anisotropy = Some(aniso); glUniform3fv(u.anisotropy, 1, [aniso[0], aniso[1].cos(), aniso[1].sin()].as_ptr()); }

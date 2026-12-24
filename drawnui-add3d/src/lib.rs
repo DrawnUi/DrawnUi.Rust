@@ -13,10 +13,59 @@
 // metallic-roughness or emissive maps), no morph targets, 64 joints per skin, alpha blend drawn in
 // tree order. Add them when a delivered model needs them.
 
-/// A line for the developer (load times, GPU times, shader errors): stderr, or logcat (tag
-/// `drawnui`) on Android, where stderr goes nowhere.
+// Lines for the developer go to stderr, or logcat (tag `drawnui`) on Android, where stderr goes
+// nowhere. Three kinds; the text is formatted only when the line is written.
+
+/// A detail (load times, a device ready): written only with `set_log_enabled(true)`.
 macro_rules! log {
+    ($($arg:tt)*) => { if $crate::log_enabled() { $crate::log_line(&format!($($arg)*)) } };
+}
+
+/// A failure (a shader that does not compile, a file that cannot be read, a GPU limit hit): written
+/// once per cause, always in debug builds, in release builds only with `set_log_enabled(true)`.
+macro_rules! fail {
+    ($($arg:tt)*) => { if cfg!(debug_assertions) || $crate::log_enabled() { $crate::log_failure(&format!($($arg)*)) } };
+}
+
+/// A measurement asked for with a `DRAWNUI_3D_DEBUG` flag: the flag already decides, always written.
+macro_rules! measure {
     ($($arg:tt)*) => { $crate::log_line(&format!($($arg)*)) };
+}
+
+static LOG_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the add-on's log on or off (off by default), as `Add3dSettings.LogEnabled` in DrawnUI for
+/// .NET: details are written only while it is on, failures always in debug builds. Any thread,
+/// any time, before the first control too.
+pub fn set_log_enabled(on: bool) {
+    LOG_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the add-on's log is on (`set_log_enabled`).
+pub fn log_enabled() -> bool {
+    LOG_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `set_log_enabled` for DrawnUI for .NET's bridge: `on` non-zero turns the log on.
+#[cfg(feature = "net-world")]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_add3d_log_enabled_v1(on: i32) {
+    set_log_enabled(on != 0);
+}
+
+/// Writes a failure the first time its text is seen.
+pub(crate) fn log_failure(line: &str) {
+    use std::hash::{Hash, Hasher};
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut h);
+    let key = h.finish();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&key) {
+        seen.push(key);
+        drop(seen);
+        log_line(line);
+    }
 }
 
 pub(crate) fn log_line(line: &str) {
@@ -74,7 +123,7 @@ pub mod prelude {
     pub use crate::world::{World3D,WorldFeatures3D,AdaptiveTiming3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D};
     pub use crate::{PostChain3D, PostPass3D};
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
-    pub use crate::{GltfAsset3D, Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, DepthOfField, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, StudioPanel, prepare_shaders, ParticleKind};
+    pub use crate::{GltfAsset3D, Antialias3D, Camera3D, LoadState3D, Look, Mesh3D, Model3D, Model3DBuild, Model3DSet, ModelHit, Particles3D, PointOnScreen, Scene3DBuild, Scene3DSet, SceneHit, ShadowQuality3D, ShaderSet, ShaderWarmup, SkiaModel3D, SkiaScene3D, Texture3D, ToneMapping, Fog, Bloom, DepthOfField, MotionBlur, AmbientOcclusion, LightShafts, MirrorFloor, Environment, EnvironmentImage, StudioPanel, prepare_shaders, ParticleKind, set_log_enabled, log_enabled};
 }
 
 /// How 3D is drawn (`look` on `SkiaModel3D` and `SkiaScene3D`).

@@ -162,6 +162,9 @@ struct Object {
     /// glTF KHR_materials_anisotropy: strength (0 = none), the cosine and sine of its direction's
     /// turn, as `u_anisotropy` on GL.
     float4 aniso;
+    /// glTF KHR_materials_transmission, ior and volume: amount (0 = none), index of refraction,
+    /// thickness, as `u_transmission` on GL.
+    float4 trans;
 };
 
 /// One object of a draw, read by its instance: a draw of one reads one row, an instanced draw one
@@ -201,6 +204,9 @@ constant int dui_shadow_grid [[function_constant(2)]];
 /// Set in the pipelines of surfaces with a finish (clear coat or brushed metal, `Object::coat` /
 /// `aniso`): the others keep the program without either, so a model without finishes costs the same.
 constant bool dui_finish [[function_constant(3)]];
+/// Glass (glTF transmission): the frame drawn so far is read through `behind`. Only surfaces with
+/// glass draw through these pipelines.
+constant bool dui_glass [[function_constant(4)]];
 
 struct FsOut {
     float4 color [[color(0)]];
@@ -576,7 +582,9 @@ fragment FsOut fs(VOut in [[stage_in]],
                    sampler shadow_smp [[sampler(2)]],
                    texture2d<float> env [[texture(22)]],
                    texture2d<float> env_rough [[texture(23)]],
-                   sampler env_smp [[sampler(3)]]
+                   sampler env_smp [[sampler(3)]],
+                   texture2d<float> behind [[texture(30), function_constant(dui_glass)]],
+                   sampler behind_smp [[sampler(4), function_constant(dui_glass)]]
                    DUI_FS_ARGS) {
     // The mirror floor's pass: what lies below the floor is not reflected.
     if (f.mirror_fade.x > 0.0 && dot(f.mirror.xyz, in.pos) + f.mirror.w < 0.0) discard_fragment();
@@ -712,6 +720,36 @@ fragment FsOut fs(VOut in [[stage_in]],
             if (g > 0.01 && key > 0.0) coat += float3(0.55 * g * g * key * pow(max(dot(dui_coat_n, normalize(light + v)), 0.0), mix(6.0, 90.0, g * g)));
         }
         lit = lit * (1.0 - fc) + coat * o.coat.x;
+    }
+    if (dui_glass && o.trans.x > 0.0 && !dui_unlit && f.look == 0) {
+        // Seen through, as main_fs.glsl: what is behind, where the refracted ray comes out, blurred
+        // as the surface is rough; the surface's color tints it and the glass mirrors on top.
+        float3 v = dui_view;
+        float3 r = refract(-v, n, 1.0 / max(o.trans.y, 1.0));
+        float4 out_ = f.view_proj * float4(in.pos + r * o.trans.z, 1.0);
+        // Metal's texture rows run down where GL's run up.
+        float2 uv = clamp(float2(0.5, -0.5) * out_.xy / max(out_.w, 1e-4) + 0.5, 0.0, 1.0);
+        // The frame is premultiplied: where nothing is drawn behind (alpha 0) the page shows through.
+        float4 behind_p = behind.sample(behind_smp, uv, level(clamp(rough, 0.0, 1.0) * 6.0));
+        float3 seen = behind_p.rgb / max(behind_p.a, 1e-4);
+        if (f.hdr == 0) seen = pow(seen, float3(2.2));
+        float nv = clamp(dot(n, v), 0.0, 1.0);
+        float fr = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+        float t = o.trans.x * (1.0 - fr);
+        float3 shine;
+        if (f.env_on != 0) {
+            float2 ab = dui_env_ab(n, v, rough);
+            shine = dui_env_mirror(f, env, env_rough, env_smp, n, v, rough) * (0.04 * ab.x + ab.y);
+        } else {
+            float3 rr = reflect(-v, n);
+            shine = dui_reflect(mix(float3(0.16), float3(0.62, 0.66, 0.72), 0.5 + 0.5 * rr.y), nv, float3(1.0), 0.0, rough);
+        }
+        float a0 = c.a;
+        float3 sum = seen * behind_p.a * c.rgb * t + lit * a0 * (1.0 - t) + shine * o.trans.x;
+        float a = t * behind_p.a + (1.0 - t) * a0;
+        a += min(dot(shine, float3(0.2126, 0.7152, 0.0722)) * o.trans.x, 1.0) * (1.0 - a);
+        c.a = clamp(a, 0.0, 1.0);
+        lit = sum / max(c.a, 1e-4);
     }
     lit = f.hdr != 0 ? lit + glow : dui_tone(f, lit + glow);
     if (f.fog != 0 && f.eye.w > 0.5) {
@@ -944,7 +982,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Object, emissive) == 192);
     assert!(std::mem::offset_of!(Object, before) == 240);
     assert!(std::mem::offset_of!(Object, coat) == 304);
-    assert!(std::mem::size_of::<Object>() == 336);
+    assert!(std::mem::size_of::<Object>() == 352);
 };
 
 /// `Object` of the shaders: one primitive's place and material.
@@ -973,6 +1011,7 @@ struct Object {
     before: [f32; 16],
     coat: [f32; 4],
     aniso: [f32; 4],
+    trans: [f32; 4],
 }
 
 /// Where a slot program's uniforms and children go, and what its surfaces need.
@@ -993,6 +1032,7 @@ type Device = ProtocolObject<dyn MTLDevice>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 
 /// The compiled shaders: the library, and the pipelines made from it as each sample count is
 /// first asked for.
@@ -1016,7 +1056,7 @@ struct Pipelines {
     /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
     /// (`render::shadow_grid`) and finish (`dui_finish`): [opaque, blended, pick, shadow map]; a
     /// finish set has only the first two, made the first time a surface with a finish draws.
-    sets: RefCell<HashMap<(usize, bool, u8, u8, bool), [Option<Pipeline>; 4]>>,
+    sets: RefCell<HashMap<(usize, bool, u8, u8, u8), [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -1047,17 +1087,20 @@ fn second_format(second: u8) -> MTLPixelFormat {
 }
 
 /// The fragment function with its constants: a second target, blended.
-fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8, finish: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+/// `finish`: 1 clear coat or brushed metal (`dui_finish`), 2 glass (`dui_glass`), or both.
+fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8, finish: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
     let grid = grid.clamp(1, 4) as i32;
+    let (coat, glass) = (finish & 1 != 0, finish & 2 != 0);
     // SAFETY: two bools at indices 0 and 1, an int at 2 and a bool at 3, as the shader declares them.
     unsafe {
         constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
         constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
         constants.setConstantValue_type_atIndex(NonNull::from(&grid).cast(), MTLDataType::Int, 2);
-        constants.setConstantValue_type_atIndex(NonNull::from(&finish).cast(), MTLDataType::Bool, 3);
+        constants.setConstantValue_type_atIndex(NonNull::from(&coat).cast(), MTLDataType::Bool, 3);
+        constants.setConstantValue_type_atIndex(NonNull::from(&glass).cast(), MTLDataType::Bool, 4);
     }
-    library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
+    library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| fail!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
 
 /// Blending as every blended surface draws, premultiplied.
@@ -1089,11 +1132,11 @@ impl Pipelines {
             return Err("the shaders have no vs".to_string());
         };
         let me = Pipelines { library, vs, sets: RefCell::new(HashMap::new()) };
-        match me.make(device, 1, false, 0, super::shadow_grid(None), false) {
+        match me.make(device, 1, false, 0, super::shadow_grid(None), 0) {
             // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
             Some(set) if set[0].is_some() => {
                 for g in super::SHADOW_GRIDS_AHEAD {
-                    me.make(device, 1, false, 0, g, false);
+                    me.make(device, 1, false, 0, g, 0);
                 }
                 Ok(me)
             }
@@ -1102,7 +1145,7 @@ impl Pipelines {
     }
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
-    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8, finish: bool) -> Option<[Option<Pipeline>; 4]> {
+    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8, finish: u8) -> Option<[Option<Pipeline>; 4]> {
         if let Some(set) = self.sets.borrow().get(&(samples, hdr, second, grid, finish)) {
             return Some(set.clone());
         }
@@ -1145,34 +1188,34 @@ impl Pipelines {
             d.setRasterSampleCount(if pick || shadow { 1 } else { samples });
             device
                 .newRenderPipelineStateWithDescriptor_error(&d)
-                .map_err(|e| log!("SkiaModel3D pipeline: {}", e.localizedDescription()))
+                .map_err(|e| fail!("SkiaModel3D pipeline: {}", e.localizedDescription()))
                 .ok()
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
-        let plain = samples == 1 && !finish;
+        let plain = samples == 1 && finish == 0;
         let set = [one(false, false, false), one(true, false, false), plain.then(|| one(false, true, false)).flatten(), plain.then(|| one(false, false, true)).flatten()];
         self.sets.borrow_mut().insert((samples, hdr, second, grid, finish), set.clone());
         Some(set)
     }
 
     /// The pipeline for this pass, at this sample count.
-    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8, grid: u8, finish: bool) -> Option<Pipeline> {
+    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8, grid: u8, finish: u8) -> Option<Pipeline> {
         self.make(device, samples, hdr, second, grid, finish)?[pipeline_index(blend)].clone()
     }
 
     fn pick(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, false)?[PICK_PIPELINE].clone()
+        self.make(device, 1, false, 0, grid, 0)?[PICK_PIPELINE].clone()
     }
 
     fn shadow(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, false)?[SHADOW_PIPELINE].clone()
+        self.make(device, 1, false, 0, grid, 0)?[SHADOW_PIPELINE].clone()
     }
 }
 
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
-        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| log!("SkiaModel3D shader: {e}")).ok()?;
+        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
         Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
     }
 
@@ -1204,7 +1247,7 @@ impl Program {
         let library = &self.pipelines.library;
         let made = (|| {
             let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
-            let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid, false)?;
+            let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid, 0)?;
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             d.setFragmentFunction(Some(&fs));
@@ -1220,7 +1263,7 @@ impl Program {
             blend(&color, under);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
-            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
+            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| fail!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
         })();
         made_ones.borrow_mut().insert((samples, hdr, second, grid), made.clone());
         made
@@ -1325,7 +1368,7 @@ fn worker() -> &'static Worker {
                 let built = match Pipelines::new(&job.device, &job.source) {
                     Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
                     Err(log) => {
-                        log!("SkiaModel3D SkSL: {log}");
+                        fail!("SkiaModel3D SkSL: {log}");
                         Err(log)
                     }
                 };
@@ -1451,6 +1494,8 @@ struct Context {
     post_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// The environment panorama's sampler: around repeats, top and bottom clamp, mipmaps linear.
     env_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    /// The copy of the frame behind glass: linear between its mipmaps, clamped.
+    behind_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// Programs with SkSL slots, by their texts; `Err` = why they did not compile.
     slotted: HashMap<Slots, Result<SlotProgram, String>>,
     /// Programs the worker is still compiling, by the number it will answer with.
@@ -1492,6 +1537,11 @@ pub(in super::super) struct Target {
     shadow_size: i32,
     /// What the depth maps show (`super::shadow_key`); `None` = to draw.
     shadow_key: Option<u64>,
+    /// Made for frames with glass: the multisampled textures in memory (stored and loaded around
+    /// the copy of the frame) instead of tile memory only.
+    glass: bool,
+    /// The copy of the frame behind glass, with its mipmaps; made at the first frame with glass.
+    behind: Option<Texture>,
 }
 
 /// With bloom: the half-float frame the scene draws into (its own depth, and the multisampled
@@ -1501,6 +1551,8 @@ pub(in super::super) struct Target {
 struct Hdr {
     size: ISize,
     samples: usize,
+    /// Made for a target with glass (`Target::glass`).
+    glass: bool,
     scene: Texture,
     depth: Texture,
     msaa: Option<(Texture, Texture)>,
@@ -1669,6 +1721,8 @@ impl Context {
         e.setSAddressMode(MTLSamplerAddressMode::Repeat);
         e.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let env_sampler = device.newSamplerStateWithDescriptor(&e)?;
+        e.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let behind_sampler = device.newSamplerStateWithDescriptor(&e)?;
         Some(Self {
             world_images: Vec::new(),
             epoch,
@@ -1685,6 +1739,7 @@ impl Context {
             post: std::cell::OnceCell::new(),
             post_sampler,
             env_sampler,
+            behind_sampler,
             slotted: HashMap::new(),
             building: HashMap::new(),
             next_job: 0,
@@ -1822,14 +1877,14 @@ impl Context {
 
     /// The control's frame at `size` with `samples` a pixel for this context, made again when any
     /// of them changed: the level the app asks for can change while it runs.
-    fn target<'a>(&self, slot: &'a mut Option<Target>, size: ISize, samples: usize) -> Option<&'a Target> {
-        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.samples == samples;
+    fn target<'a>(&self, slot: &'a mut Option<Target>, size: ISize, samples: usize, glass: bool) -> Option<&'a Target> {
+        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.samples == samples && t.glass == glass;
         if !slot.as_ref().is_some_and(fits) {
             let device = self.device();
             let msaa = match samples > 1 {
                 true => Some((
-                    render_texture(device, MTLPixelFormat::RGBA8Unorm, size, samples, false)?,
-                    render_texture(device, MTLPixelFormat::Depth32Float, size, samples, false)?,
+                    render_texture_in(device, MTLPixelFormat::RGBA8Unorm, size, samples, false, !glass)?,
+                    render_texture_in(device, MTLPixelFormat::Depth32Float, size, samples, false, !glass)?,
                 )),
                 false => None,
             };
@@ -1847,6 +1902,8 @@ impl Context {
                 shadow_maps: Vec::new(),
                 shadow_size: 0,
                 shadow_key: None,
+                glass,
+                behind: None,
             });
         }
         slot.as_ref()
@@ -1857,13 +1914,14 @@ impl Context {
     /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
     fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool, shafts_on: bool) -> Option<()> {
         let second = super::second_format(motion_on, ao_on || shafts_on, 1u8, 2u8);
-        let same = |h: &Hdr| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on && h.ao.is_some() == ao_on && h.shafts.is_some() == shafts_on;
+        let glass = t.glass;
+        let same = |h: &Hdr| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on && h.ao.is_some() == ao_on && h.shafts.is_some() == shafts_on && h.glass == glass;
         if t.hdr.as_ref().is_some_and(same) {
             return Some(());
         }
         let device = self.device();
         let msaa = match samples > 1 {
-            true => Some((render_texture(device, HDR_FORMAT, size, samples, false)?, render_texture(device, DEPTH_FORMAT, size, samples, false)?)),
+            true => Some((render_texture_in(device, HDR_FORMAT, size, samples, false, !glass)?, render_texture_in(device, DEPTH_FORMAT, size, samples, false, !glass)?)),
             false => None,
         };
         // The chain starts at a quarter of the frame and halves until a level would be too small
@@ -1884,7 +1942,7 @@ impl Context {
             _ => (
                 Some(render_texture(device, second_format(second), size, 1, true)?),
                 match samples > 1 {
-                    true => Some(render_texture(device, second_format(second), size, samples, false)?),
+                    true => Some(render_texture_in(device, second_format(second), size, samples, false, !glass)?),
                     false => None,
                 },
             ),
@@ -1912,6 +1970,7 @@ impl Context {
         t.hdr = Some(Hdr {
             size,
             samples,
+            glass,
             scene: render_texture(device, HDR_FORMAT, size, 1, true)?,
             depth: render_texture(device, DEPTH_FORMAT, size, 1, false)?,
             msaa,
@@ -2169,7 +2228,11 @@ impl<'a> Pass<'a> {
     /// reads (see `fs`), through `vp`, with the surfaces numbered into `ids` in pass 1; 3 = a
     /// shadow map, `vp` from field space. `maps` are the shadow maps the frame reads.
     /// `mirrored`: the mirror floor's pass (`vp` mirrored across the floor), its winding flipped.
-    fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, maps: [&Texture; 2], mirrored: bool) {
+    /// `glass`: the frame has glass; its blended pass starts in the encoder this gives after it
+    /// ended `encoder` and copied the frame drawn so far, returned for what follows.
+    fn run(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &mut Frame, vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, maps: [&Texture; 2], mirrored: bool, glass: Option<&dyn Fn(&ProtocolObject<dyn MTLRenderCommandEncoder>) -> Option<Encoder>>) -> Option<Encoder> {
+        let mut after: Option<Encoder> = None;
+        let mut encoder = encoder;
         let context = self.context;
         let style = self.style;
         let device = context.device();
@@ -2178,10 +2241,11 @@ impl<'a> Pass<'a> {
         frame.pick = pick;
         // Only the frame reads the shadow maps (GL: a shadow map or a pick has no shadows).
         frame.shadow_light[2] = if pick == 0 { self.casting } else { 0 };
-        encoder.setFrontFacingWinding(if mirrored { MTLWinding::Clockwise } else { MTLWinding::CounterClockwise });
         let identity = Mat4::IDENTITY.to_cols_array();
         let mut joints = vec![identity; MAX_JOINTS];
         let planes = super::frustum(vp);
+        let setup = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>| {
+        encoder.setFrontFacingWinding(if mirrored { MTLWinding::Clockwise } else { MTLWinding::CounterClockwise });
         // SAFETY: the bound objects outlive the encoder; indices match the shaders.
         unsafe {
             encoder.setFragmentSamplerState_atIndex(Some(&context.sampler), 0);
@@ -2199,6 +2263,9 @@ impl<'a> Pass<'a> {
             // A shadow map keeps the surfaces' depth a little behind (GL's glPolygonOffset(1.5, 4)).
             encoder.setDepthBias_slopeScale_clamp(4.0, 1.5, 0.0);
         }
+        };
+        setup(encoder);
+        let mut behind_bound = false;
         // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
         // A pick draws neither the outline nor anything blended apart; a shadow map what blocks the
         // light, opaque surfaces only.
@@ -2209,14 +2276,22 @@ impl<'a> Pass<'a> {
         };
         // The shadow filter of this frame (`Frame::shadow.w`): its function constant.
         let grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
-        let pipeline_of = |set: &Pipelines, blend: bool, finish: bool| match pick {
+        let pipeline_of = |set: &Pipelines, blend: bool, finish: u8| match pick {
             3 => set.shadow(device, grid),
             1 | 2 => set.pick(device, grid),
             _ => set.get(device, blend, samples, self.hdr, self.second, grid, finish),
         };
         for &(outline_pass, pass_blend) in passes {
+            if pass_blend && pick == 0 && !mirrored && let Some(next) = glass {
+                // As DrawnUi.Net: the frame behind glass is copied before any blended surface.
+                after = next(encoder);
+                let Some(e) = after.as_deref() else { return None };
+                encoder = e;
+                setup(encoder);
+                behind_bound = true;
+            }
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
-            let plain = pipeline_of(&context.program.pipelines, pass_blend, false);
+            let plain = pipeline_of(&context.program.pipelines, pass_blend, 0);
             if plain.is_none() {
                 continue;
             }
@@ -2250,7 +2325,7 @@ impl<'a> Pass<'a> {
                             let material = p.material.and_then(|i| scene.materials.get(i));
                             let changed = p.material.and_then(|i| item.materials.get(i));
                             let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
-                            let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                            let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                             if changed.is_some_and(|c| c.hidden) || blend {
                                 continue;
                             }
@@ -2293,7 +2368,7 @@ impl<'a> Pass<'a> {
             }
             // The first surface of the pass puts its program in use.
             let mut current: Option<*const SlotProgram> = None;
-            let mut current_finish = false;
+            let mut current_finish = 0;
             let mut started = false;
             for (n, (item, gpu_model)) in self.items.iter().zip(self.models).enumerate() {
                 if self.waiting.get(n).copied().unwrap_or(false) {
@@ -2329,7 +2404,7 @@ impl<'a> Pass<'a> {
                         let changed = p.material.and_then(|i| item.materials.get(i));
                         let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
                         // An alpha slot makes the surface see-through: it draws with the blended ones.
-                        let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                        let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                             continue;
                         }
@@ -2364,7 +2439,13 @@ impl<'a> Pass<'a> {
                         let finish_maps = material.map(|m| (m.maps.clearcoat, m.maps.anisotropy));
                         let coat = changed.and_then(|c| c.clearcoat).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.0));
                         let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.1));
-                        let finish = pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0);
+                        // Glass, as GL: only in the frame's blended pass once the frame behind is copied;
+                        // the mirror floor's pass and picks draw it as clear as its alpha says.
+                        let mut trans = changed.and_then(|c| c.transmission).unwrap_or(material.map_or([0.0, 1.5, 0.0], |m| m.maps.transmission));
+                        if pick != 0 || mirrored || !pass_blend || !behind_bound {
+                            trans[0] = 0.0;
+                        }
+                        let finish = (pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0)) as u8 | ((trans[0] > 0.0) as u8) << 1;
                         if !started || current != at || current_finish != finish {
                             started = true;
                             current = at;
@@ -2426,6 +2507,7 @@ impl<'a> Pass<'a> {
                             maps: on,
                             coat: [coat[0], coat[1], 0.0, 0.0],
                             aniso: [aniso[0], aniso[1].cos(), aniso[1].sin(), 0.0],
+                            trans: [trans[0], trans[1], trans[2], 0.0],
                         };
                         let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => MTLCullMode::Front,
@@ -2489,6 +2571,7 @@ impl<'a> Pass<'a> {
                 }
             }
         }
+        after
     }
 }
 
@@ -2539,6 +2622,25 @@ fn render_pass(color_texture: &Texture, depth_texture: &Texture, msaa: Option<&(
     pass
 }
 
+/// A frame with glass: before the copy of the frame (`load` false) every attachment is stored as
+/// well as resolved; after it (`load` true) every attachment loads what was drawn.
+fn glass_pass(pass: &MTLRenderPassDescriptor, load: bool) {
+    let depth = pass.depthAttachment();
+    // SAFETY: indices 0 and 1 are within the eight Metal allows.
+    let colors = unsafe { [pass.colorAttachments().objectAtIndexedSubscript(0), pass.colorAttachments().objectAtIndexedSubscript(1)] };
+    if load {
+        depth.setLoadAction(MTLLoadAction::Load);
+        for c in colors.iter().filter(|c| c.texture().is_some()) {
+            c.setLoadAction(MTLLoadAction::Load);
+        }
+        return;
+    }
+    depth.setStoreAction(MTLStoreAction::Store);
+    for c in colors.iter().filter(|c| c.texture().is_some()) {
+        c.setStoreAction(if c.resolveTexture().is_some() { MTLStoreAction::StoreAndMultisampleResolve } else { MTLStoreAction::Store });
+    }
+}
+
 /// Draws the objects into the control's texture in one pass and hands it to Skia as an image.
 pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
     if size.width <= 0 || size.height <= 0 {
@@ -2577,14 +2679,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             // Once: the scene is lit with the sky instead, which would otherwise pass unnoticed.
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log!("SkiaModel3D env: the panorama could not be put on the GPU; lit with the sky instead");
+                fail!("SkiaModel3D env: the panorama could not be put on the GPU; lit with the sky instead");
             }
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
         let env = style.environment.as_ref().filter(|_| env_ready);
         let samples = super::msaa_level(style.samples.0, context.program.max as i32) as usize;
-        context.target(target, size, samples)?;
+        let glass = super::has_glass(items);
+        context.target(target, size, samples, glass)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
         // frame cannot be made the control still draws, without the glow.
         let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some();
@@ -2611,6 +2714,26 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let (scene_color, scene_depth, scene_msaa) = match &scene {
             Some((c, d, m)) => (c, d, m),
             None => (&color_texture, &depth_texture, &msaa_pair),
+        };
+        // The copy of the frame behind glass, as GL's: the frame's format, mipmaps down to the 7
+        // levels the shader reads.
+        let behind: Option<Texture> = match glass {
+            false => None,
+            true => {
+                let t = target.as_mut()?;
+                let format = scene_color.pixelFormat();
+                if !t.behind.as_ref().is_some_and(|b| b.pixelFormat() == format) {
+                    let levels = (u32::BITS - (size.width.max(size.height).max(1) as u32).leading_zeros()).min(7) as usize;
+                    // SAFETY: a valid format and a size above zero.
+                    let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, size.width as usize, size.height as usize, true) };
+                    // SAFETY: at most the levels the size has.
+                    unsafe { d.setMipmapLevelCount(levels) };
+                    d.setUsage(MTLTextureUsage::ShaderRead);
+                    d.setStorageMode(MTLStorageMode::Private);
+                    t.behind = context.device().newTextureWithDescriptor(&d);
+                }
+                Some(t.behind.clone()?)
+            }
         };
         let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
         let base = slotted(&slots);
@@ -2711,7 +2834,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 depth.setStoreAction(MTLStoreAction::Store);
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
-                pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false);
+                pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false, None);
                 encoder.endEncoding();
             }
         }
@@ -2720,7 +2843,32 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             _ => None,
         };
         let descriptor = render_pass(scene_color, scene_depth, scene_msaa.as_ref(), velocity_pair);
+        if behind.is_some() {
+            glass_pass(&descriptor, false);
+        }
         let encoder = commands.renderCommandEncoderWithDescriptor(&descriptor)?;
+        // Glass: the scene's encoder ends before its blended pass, the frame drawn so far is copied
+        // with its mipmaps, and the scene goes on in an encoder that loads what was drawn.
+        let next = |old: &ProtocolObject<dyn MTLRenderCommandEncoder>| -> Option<Encoder> {
+            old.endEncoding();
+            let behind = behind.as_ref()?;
+            let blit = commands.blitCommandEncoder()?;
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            let whole = MTLSize { width: size.width as usize, height: size.height as usize, depth: 1 };
+            // SAFETY: same format, level 0 of both the size of the frame.
+            unsafe { blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(scene_color, 0, 0, origin, whole, behind, 0, 0, origin) };
+            blit.generateMipmapsForTexture(behind);
+            blit.endEncoding();
+            let d = render_pass(scene_color, scene_depth, scene_msaa.as_ref(), velocity_pair);
+            glass_pass(&d, true);
+            let e = commands.renderCommandEncoderWithDescriptor(&d)?;
+            // SAFETY: the texture and sampler outlive the encoder; indices match `fs`.
+            unsafe {
+                e.setFragmentTexture_atIndex(Some(behind), 30);
+                e.setFragmentSamplerState_atIndex(Some(&context.behind_sampler), 4);
+            }
+            Some(e)
+        };
         // The mirror floor first: the scene mirrored across the floor, faded, over nothing (GL's).
         let mirror = style.mirror.as_ref().and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp)));
         if let Some((m, vp)) = mirror {
@@ -2729,7 +2877,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             frame.before_vp = style.before.map_or(vp, |b| b * m.matrix).to_cols_array();
             frame.mirror = m.plane;
             frame.mirror_fade = [m.fade[0], m.fade[1], 0.0, 0.0];
-            pass.run(&encoder, &mut frame, vp, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], true);
+            pass.run(&encoder, &mut frame, vp, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], true, None);
             (frame.eye, frame.before_vp, frame.mirror_fade) = (eye, before, [0.0; 4]);
         }
         // The environment behind everything: first in the frame, no depth written (under the
@@ -2750,7 +2898,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
             }
         }
-        pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], false);
+        let after = pass.run(&encoder, &mut frame, view_proj, 0, &mut Vec::new(), [map_or_blank(0), map_or_blank(1)], false, behind.as_ref().map(|_| &next as &dyn Fn(&ProtocolObject<dyn MTLRenderCommandEncoder>) -> Option<Encoder>));
+        if behind.is_some() && after.is_none() {
+            return None;
+        }
+        let encoder = after.unwrap_or(encoder);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
             && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second, shadows.map_or(4, |s| s.grid))
@@ -2846,7 +2998,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 let descriptor = render_pass(color, depth, None, None);
                                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                                 let blank = &context.blank_depth;
-                                pass.run(&encoder, &mut frame, vp, mode + 1, &mut surfaces, [blank, blank], false);
+                                pass.run(&encoder, &mut frame, vp, mode + 1, &mut surfaces, [blank, blank], false, None);
                                 encoder.endEncoding();
                                 if let Some(blit) = commands.blitCommandEncoder() {
                                     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
@@ -3104,7 +3256,7 @@ impl Post {
 
 impl PostProgram {
     fn new(device: &Device, vs_src: &str, fs_src: &str, uniforms: &'static [PostUniform], textures: &'static [PostTexture]) -> Option<PostProgram> {
-        let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| log!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
+        let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| fail!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
         let (vs_lib, fs_lib) = (library(vs_src)?, library(fs_src)?);
         // Both stages are called `main_`: naga names every entry point that way.
         let name = NSString::from_str("main_");
@@ -3128,7 +3280,7 @@ impl PostProgram {
             // SAFETY: index 0 always exists.
             unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
             d.setRasterSampleCount(1);
-            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| log!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
+            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| fail!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
         })();
         self.pipelines.borrow_mut().insert(key, made.clone());
         made

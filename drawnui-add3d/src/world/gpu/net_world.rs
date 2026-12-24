@@ -250,7 +250,7 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
                 unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
                 if s.complete {2}else{1}
             }
-            Err(e)=>{crate::log_line(&format!("World3D shader warm-up: {e}"));0}
+            Err(e)=>{fail!("World3D shader warm-up: {e}");0}
         }
     })
 }
@@ -498,7 +498,7 @@ unsafe fn frame(
             let result = h.r.render(&h.w, size, &mut stats);
             h.w.stats.set(stats);
             match result {
-                Err(e) => { crate::log_line(&format!("World3D Vulkan: {e}")); h.r.failed=true; 0 },
+                Err(e) => { fail!("World3D Vulkan: {e}"); h.r.failed=true; 0 },
                 Ok(_) if mode == 1 => {
                     let Some(Ok(status)) = h.w.shader_warmup() else {return 0};
                     unsafe { *out = [status.ready as u64,status.total as u64,status.parallel as u64,0]; }
@@ -531,7 +531,7 @@ unsafe fn frame(
             }
             Err(e) => {
                 h.r.failed = true;
-                crate::log_line(&format!("World3D frame: {e}"));
+                fail!("World3D frame: {e}");
                 0
             }
         }
