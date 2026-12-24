@@ -10,3 +10,21 @@ date line.
 Left:
 - Fly-to moves in a straight line; a zoom-out-then-in arc for long jumps (skipped for now).
 - iOS run.
+
+Parity with DrawnUi.Net SkiaMap (drawnui-smart 2026-12-24; .NET on DrawnUi.Net branch `maps`,
+src/SharedMaps, drawnui-cross 6dt):
+- Check: pinch start. In .NET the first moves of two fingers came as plain panning, one finger
+  after the other, so the delta jumped by the finger distance and the map slid sideways; .NET now
+  ignores panning with 2+ touches. Rust treats `touches_count > 1` as pinch (lib.rs on_gesture), but
+  a one-finger Panning carrying the second finger's jump before that is not ruled out: test on a
+  phone.
+- Check: refused OpenStreetMap tiles come as status 200 with an "Access blocked" picture (header
+  x-blocked, Cache-Control: no-cache). Rust's disk cache gives no-cache an age of 0
+  (host_desktop.rs max_age), but the picture is still shown, kept in memory and counted as loaded.
+  It must be neither cached nor counted as loaded; in the browser x-blocked is hidden, so no-cache
+  on the OSM host is the sign there.
+- .NET has, Rust not yet: TilesColorFilter for all tiles; Fit(places, padding) that holds through
+  resizes until the user moves the map; TilesLoaded (true = all here, false = some failed); a
+  tappable credit that opens the licence page.
+- Rust has, .NET not yet (drawnui-smart's list): PinIcon, a control as a pin, the pin address,
+  render_tile.
