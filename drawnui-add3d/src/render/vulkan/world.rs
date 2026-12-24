@@ -760,8 +760,6 @@ struct Draw {
     count: u32,
     alpha: f32,
     bias: (f32, f32),
-    /// A scissor of its own (what the planar mirror draws behind its selected objects).
-    scissor: Option<vk::Rect2D>,
 }
 // Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
 fn color_only(c: &Context, id: usize) -> bool {
@@ -894,13 +892,13 @@ impl Resources {
         let ssr = gpu::ssr::active(w, &draws);
         let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
             let matrix = gpu::mirror_projection(vp, plane.y);
-            let (objects, mask, behind) = gpu::ssr::subjects(w, plane, vp, matrix);
+            let (objects, mask) = gpu::ssr::subjects(w, plane, vp, matrix);
             let dims = ISize::new(
                 (size.width / plane.divisor).max(1),
                 (size.height / plane.divisor).max(1),
             );
             (!objects.is_empty() || !mask.is_empty())
-                .then_some((plane.y, matrix, objects, mask, dims, behind))
+                .then_some((plane.y, matrix, objects, mask, dims))
         });
         let moving = gpu::object_motion::History::requested(w);
         if !w.warming_shaders() {
@@ -1082,7 +1080,6 @@ impl Resources {
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
-            let scissor_now: std::cell::Cell<Option<vk::Rect2D>> = std::cell::Cell::new(None);
             let mut emit = |key: Key,
                             values: &[(&str, Uniform)],
                             mat: Option<usize>,
@@ -1130,9 +1127,6 @@ impl Resources {
                 // Each moving root has its own prior matrix, even with shared material.
                 let unique = if id == OVERLAY || id == MASK {
                     pass.draws.len()
-                } else if scissor_now.get().is_some() {
-                    // Behind draws carry their own uniforms (mirrorBehind).
-                    usize::MAX
                 } else {
                     0
                 };
@@ -1213,7 +1207,6 @@ impl Resources {
                     count: instances.len() as u32,
                     alpha: opacity as f32 / 255.,
                     bias: bias.unwrap_or_default(),
-                    scissor: scissor_now.get(),
                 });
                 Ok(())
             };
@@ -1410,22 +1403,6 @@ impl Resources {
                     (&draws, vp)
                 };
                 let mut extra = Stats::default();
-                if id == SELECTED {
-                    // What lies behind the selected objects first, each group in its own scissor;
-                    // the shared depth test hides whatever stands behind something nearer.
-                    let p = selected.as_ref().unwrap();
-                    for b in &p.5 {
-                        let (x, y, width, height) = b.pixels(dim.width, dim.height);
-                        scissor_now.set(Some(vk::Rect2D {
-                            offset: vk::Offset2D { x, y },
-                            extent: vk::Extent2D { width: width as u32, height: height as u32 },
-                        }));
-                        gpu::batches_at(w, &b.draws, matrix, light.unwrap_or_default(), depth, Some(p.0), &mut extra, |b, _| {
-                            emit(b.key, b.values, Some(b.mat.0), b.mesh.0, b.opacity, b.instances)
-                        })?;
-                    }
-                    scissor_now.set(None);
-                }
                 gpu::batches_at(
                     w,
                     list,
@@ -1638,12 +1615,7 @@ impl Resources {
                 let mut bias = None;
                 let mut alpha = None;
                 let mut mesh = None;
-                let mut scissor = None;
                 for draw in pass.draws {
-                    if scissor != Some(draw.scissor) {
-                        d.cmd_set_scissor(cmd, 0, &[draw.scissor.unwrap_or(rect)]);
-                        scissor = Some(draw.scissor);
-                    }
                     if pipeline != Some(draw.pipe) {
                         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, draw.pipe);
                         pipeline = Some(draw.pipe);

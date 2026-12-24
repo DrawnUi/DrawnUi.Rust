@@ -939,9 +939,6 @@ pub(crate) struct Draw {
     pub(crate) instance: Instance,
     distance: f32,
     pub(crate) opacity: u8,
-    /// Drawn into the planar mirror behind its selected objects: alpha 1/255 there, so the
-    /// reflection pass tells "something behind" from "the selected object" (ssr.frag).
-    pub(crate) behind: bool,
 }
 // Reflect world about Y=h, then make water plane near clip plane.
 // X/Y stay unchanged for projective lookup in main pass.
@@ -1101,7 +1098,6 @@ fn collect_with(
             instance: data,
             distance,
             opacity,
-            behind: false,
         };
         // Preserve existing range and fade distances. Vertex displacement and billboards
         // can move outside model-space bounds, so retain their original sphere test.
@@ -1283,14 +1279,13 @@ pub(crate) fn batches_at(
     let mut i = 0;
     while i < draws.len() {
         let Draw {
-            mesh, mat, opacity, behind, ..
+            mesh, mat, opacity, ..
         } = draws[i];
         data.clear();
         while i < draws.len()
             && draws[i].mesh == mesh
             && draws[i].mat == mat
             && draws[i].opacity == opacity
-            && draws[i].behind == behind
         {
             data.push(draws[i].instance);
             i += 1;
@@ -1340,7 +1335,6 @@ pub(crate) fn batches_at(
                     && w.shutter > 0.
                     && w.camera.ortho_height.is_none()) as i32,
             );
-            int!("mirrorBehind", behind as i32);
             int!("planarMap", 8);
             int!(
                 "hasPlanar",

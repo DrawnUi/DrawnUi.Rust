@@ -104,7 +104,6 @@ impl Selection {
                 instance,
                 distance,
                 opacity: 255,
-                behind: false,
             },
             center,
             radius,

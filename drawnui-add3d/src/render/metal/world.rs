@@ -10,7 +10,7 @@ use crate::world::{
 };
 use drawnui::skia;
 use glam::Vec4;
-use objc2_metal::{MTLFunction, MTLScissorRect, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};
+use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};
 
 #[cfg(feature = "metal-bench")]
 mod bench;
@@ -463,13 +463,13 @@ impl Renderer {
         let ssr = gpu::ssr::active(w, &draws);
         let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
             let matrix = gpu::mirror_projection(vp, plane.y);
-            let (objects, mask, behind) = gpu::ssr::subjects(w, plane, vp, matrix);
+            let (objects, mask) = gpu::ssr::subjects(w, plane, vp, matrix);
             let dims = ISize::new(
                 (size.width / plane.divisor).max(1),
                 (size.height / plane.divisor).max(1),
             );
             (!objects.is_empty() || !mask.is_empty())
-                .then_some((plane.y, matrix, objects, mask, dims, behind))
+                .then_some((plane.y, matrix, objects, mask, dims))
         });
 
         self.objects
@@ -1086,21 +1086,6 @@ impl Renderer {
                     };
 
                     let mut extra = Stats::default();
-                    if pass == Selected {
-                        // What lies behind the selected objects first, each group in its own
-                        // scissor; the shared depth test hides whatever stands behind something nearer.
-                        let p = selected.as_ref().unwrap();
-                        for b in &p.5 {
-                            let (x, y, width, height) = b.pixels(p.4.width, p.4.height);
-                            enc.setScissorRect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
-                            gpu::batches_at(w, &b.draws, matrix, light.unwrap_or_default(), false, Some(p.0), &mut extra, |b, _| {
-                                emit(b.key, b.values, Some(b.mat.0), b.mesh.0, b.opacity, b.instances)
-                            })?;
-                        }
-                        if !p.5.is_empty() {
-                            enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: p.4.width as usize, height: p.4.height as usize });
-                        }
-                    }
                     let special = camera_depth || pass == Selected || camera.is_some();
                     gpu::batches_at(
                         w,
@@ -1419,13 +1404,10 @@ mod tests {
             let pixels = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
             let covered = pixels().filter(|&(x, y)| alpha(x, y) > 250).count();
             let partial = pixels().filter(|&(x, y)| (8..248).contains(&alpha(x, y))).count();
-            // Alpha 1 of 255: what lies behind the sign (mirrorBehind), drawn only around it.
-            let behind = pixels().filter(|&(x, y)| alpha(x, y) == 1).count();
-            let empty = pixels().filter(|&(x, y)| alpha(x, y) <= 1).count();
+            let empty = pixels().filter(|&(x, y)| alpha(x, y) == 0).count();
             assert!(covered > 50, "{case}: the sign is in the mirror image ({covered} pixels)");
             assert!(partial > 10, "{case}: edge pixels with partial coverage: {partial}");
-            assert!(behind > 50, "{case}: the wall behind the sign is in the mirror image ({behind} pixels)");
-            assert!(empty > w * h / 2, "{case}: no sign where nothing is ({empty} pixels)");
+            assert!(empty > w * h / 2, "{case}: the mirror target is transparent where nothing is ({empty} pixels)");
 
             let (bytes, w, h) = texture_bytes(&device, &queue, output.as_ref().unwrap());
             let at = |x: usize, y: usize| {

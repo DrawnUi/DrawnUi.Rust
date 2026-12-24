@@ -131,98 +131,12 @@ void main(){
     frag=vec4(1.);
 }");
 
-/// What the planar mirror draws behind one group of selected objects, scissored to `rect`:
-/// the walls and other opaque things a reflected ray finds behind them.
-pub(crate) struct Behind {
-    /// Target fraction `[x0, y0, x1, y1]`, rows counted as the target stores them (the same
-    /// on GL, Vulkan and Metal: Metal's translated vertex stage flips clip Y).
-    pub(crate) rect: [f32; 4],
-    pub(crate) draws: Vec<Draw>,
-}
-
-/// How far past a selected object's own mirrored rectangle the mirror also draws what lies behind
-/// it, in parts of that rectangle's larger side: rays that pass beside it reach the floor there.
-const BEHIND_MARGIN: f32 = 0.5;
-
-impl Behind {
-    /// The scissor of `rect` on a `x` by `y` target: (x, y, width, height), at least one pixel.
-    pub(crate) fn pixels(&self, x: i32, y: i32) -> (i32, i32, i32, i32) {
-        let [x0, y0, x1, y1] = self.rect;
-        let (a, b) = ((x0 * x as f32).floor() as i32, (y0 * y as f32).floor() as i32);
-        let (c, d) = ((x1 * x as f32).ceil() as i32, (y1 * y as f32).ceil() as i32);
-        (a.clamp(0, x), b.clamp(0, y), (c.min(x) - a.max(0)).max(1), (d.min(y) - b.max(0)).max(1))
-    }
-}
-
-/// The rectangle a draw covers in `view`, as target fractions; the whole target when part of it
-/// lies behind the camera.
-fn screen_rect(w: &World3D, d: &Draw, view: Mat4) -> [f32; 4] {
-    let m = &w.meshes[d.mesh.0];
-    let matrix = Mat4::from_cols_array(d.instance[..16].try_into().unwrap());
-    let center = matrix.transform_point3(m.center);
-    let r = m.radius
-        * (matrix.x_axis.length_squared() + matrix.y_axis.length_squared() + matrix.z_axis.length_squared()).sqrt();
-    let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for i in 0..8 {
-        let corner = center + Vec3::new(if i & 1 == 0 { -r } else { r }, if i & 2 == 0 { -r } else { r }, if i & 4 == 0 { -r } else { r });
-        let c = view * corner.extend(1.);
-        if c.w <= 1e-4 {
-            return [0., 0., 1., 1.];
-        }
-        let (x, y) = (0.5 + 0.5 * c.x / c.w, 0.5 + 0.5 * c.y / c.w);
-        rect = [rect[0].min(x), rect[1].min(y), rect[2].max(x), rect[3].max(y)];
-    }
-    [rect[0].max(0.), rect[1].max(0.), rect[2].min(1.), rect[3].min(1.)]
-}
-
-fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
-}
-
-/// One rectangle per group of selected objects whose widened rectangles touch, and the opaque
-/// draws behind each. One rectangle around all of them would make the walls' draws grow.
-fn behind(w: &World3D, objects: &[Draw], others: &[Draw], view: Mat4) -> Vec<Behind> {
-    let mut groups: Vec<[f32; 4]> = Vec::new();
-    for o in objects {
-        let [x0, y0, x1, y1] = screen_rect(w, o, view);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let m = BEHIND_MARGIN * (x1 - x0).max(y1 - y0);
-        let mut rect = [(x0 - m).max(0.), (y0 - m).max(0.), (x1 + m).min(1.), (y1 + m).min(1.)];
-        // Merge with every group it touches, until none is left to merge.
-        while let Some(i) = groups.iter().position(|g| overlap(*g, rect)) {
-            let g = groups.swap_remove(i);
-            rect = [rect[0].min(g[0]), rect[1].min(g[1]), rect[2].max(g[2]), rect[3].max(g[3])];
-        }
-        groups.push(rect);
-    }
-    if groups.is_empty() {
-        return Vec::new();
-    }
-    let bounds: Vec<[f32; 4]> = others.iter().map(|d| screen_rect(w, d, view)).collect();
-    groups
-        .into_iter()
-        .map(|rect| {
-            let mut draws: Vec<Draw> = others
-                .iter()
-                .zip(&bounds)
-                .filter(|(_, b)| overlap(**b, rect))
-                .map(|(d, _)| Draw { behind: true, ..*d })
-                .collect();
-            draws.sort_unstable_by_key(|d| (d.mat, d.mesh));
-            Behind { rect, draws }
-        })
-        .filter(|b| !b.draws.is_empty())
-        .collect()
-}
-
 pub(crate) fn subjects(
     w: &World3D,
     plane: &PlanarReflection,
     vp: Mat4,
     reflected: Mat4,
-) -> (Vec<Draw>, Vec<Draw>, Vec<Behind>) {
+) -> (Vec<Draw>, Vec<Draw>) {
     let mut selected = vec![false; w.nodes.len()];
     for id in &plane.roots {
         if let Some(v) = selected.get_mut(id.0) {
@@ -240,8 +154,7 @@ pub(crate) fn subjects(
             if n.parent.is_some_and(|p| selected[p.0]) {
                 selected[i] = true;
             }
-            // Every node: what is not selected is what the mirror shows behind the selected.
-            true
+            selected[i]
         },
     );
     let eligible = |o: &Draw| {
@@ -254,18 +167,15 @@ pub(crate) fn subjects(
             && o.opacity == 255
     };
     objects.retain(eligible);
-    mask.retain(|d| selected[d.node.0] && eligible(d));
+    mask.retain(eligible);
     mask.sort_unstable_by_key(|d| (d.mat, d.mesh));
-    let (objects, others): (Vec<Draw>, Vec<Draw>) = objects.into_iter().partition(|d| selected[d.node.0]);
-    let behind = behind(w, &objects, &others, reflected);
-    (objects, mask, behind)
+    (objects, mask)
 }
 
 #[cfg(not(world_metal))]
 pub(super) struct PlanarPass {
     objects: Vec<Draw>,
     mask: Vec<Draw>,
-    behind: Vec<Behind>,
     reflected: Mat4,
     height: f32,
 }
@@ -292,7 +202,7 @@ impl Resources {
                 return Ok(None);
             };
             let reflected = mirror_projection(vp, plane.y);
-            let (objects, mask, behind) = subjects(w, plane, vp, reflected);
+            let (objects, mask) = subjects(w, plane, vp, reflected);
             if objects.is_empty() && mask.is_empty() {
                 return Ok(None);
             }
@@ -306,14 +216,14 @@ impl Resources {
                 self.planar = Some(Target::new(g, dims)?);
                 g.bind_texture(gl::TEXTURE_2D, None);
             }
-            Ok(Some(PlanarPass { objects, mask, behind, reflected, height: plane.y }))
+            Ok(Some(PlanarPass { objects, mask, reflected, height: plane.y }))
         }
     }
 
     pub(super) unsafe fn capture_planar(
         &mut self, g: &Context, w: &World3D, pass: Option<PlanarPass>, light: Mat4, s: &mut Stats,
     ) -> Result<Option<Vec<Draw>>, String> {
-        let Some(PlanarPass { objects, mask, behind, reflected, height }) = pass else { return Ok(None) };
+        let Some(PlanarPass { objects, mask, reflected, height }) = pass else { return Ok(None) };
         unsafe {
             let target = self.planar.as_ref().unwrap();
             let dims = target.size;
@@ -325,20 +235,7 @@ impl Resources {
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             g.front_face(gl::CW);
             let before = s.reflection_batches;
-            // What lies behind the selected objects first, each group in its own scissor; the
-            // shared depth test then hides whatever stands behind something nearer.
-            let mut result = Ok(());
-            for b in &behind {
-                let (bx, by, bw, bh) = b.pixels(dims.0, dims.1);
-                g.enable(gl::SCISSOR_TEST);
-                g.scissor(bx, by, bw, bh);
-                result = self.pass(g, w, &b.draws, reflected, light, false, Some(height), s);
-                g.disable(gl::SCISSOR_TEST);
-                if result.is_err() {
-                    break;
-                }
-            }
-            let result = result.and_then(|_| self.pass(g, w, &objects, reflected, light, false, Some(height), s));
+            let result = self.pass(g, w, &objects, reflected, light, false, Some(height), s);
             g.front_face(gl::CCW);
             s.planar_batches += s.reflection_batches - before;
             s.reflection_batches = before;
@@ -611,9 +508,9 @@ mod tests {
         p.include(child);
         assert_eq!(count(&w, &p), 1);
         let far = Mat4::from_translation(Vec3::X * 100.);
-        let (mirrored, mask, _) = subjects(&w, &p, far, Mat4::IDENTITY);
+        let (mirrored, mask) = subjects(&w, &p, far, Mat4::IDENTITY);
         assert_eq!((mirrored.len(), mask.len()), (1, 0));
-        let (mirrored, mask, _) = subjects(&w, &p, Mat4::IDENTITY, far);
+        let (mirrored, mask) = subjects(&w, &p, Mat4::IDENTITY, far);
         assert_eq!((mirrored.len(), mask.len()), (0, 1));
         w.node(root).visible = false;
         assert_eq!(count(&w, &p), 0);
