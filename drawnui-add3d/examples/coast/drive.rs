@@ -581,8 +581,11 @@ impl Drive {
         }
     }
     pub(super) fn standing_start(c: &Controls) -> Self {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_nanos() as u64;
+        // Bench builds start every run on the same grid (cars, liveries, rivals).
+        let seed = if option_env!("COAST_BENCH") == Some("1") { 0x5eed } else {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_nanos() as u64
+        };
         Self::draw_grid(c, seed)
     }
     fn draw_grid(c: &Controls, mut seed: u64) -> Self {

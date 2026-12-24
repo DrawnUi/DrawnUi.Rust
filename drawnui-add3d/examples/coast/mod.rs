@@ -2549,7 +2549,8 @@ fn pedal_targets_keep_point_size() {
     }
 }
 
-/// The antialiasing asked for comparisons: `msaa4`, `msaa2`, `smaa` or `none` (Android
+/// The antialiasing asked for comparisons: `msaa4`, `msaa2`, `smaa`, `msaa4+smaa` or `none`, and
+/// optionally a graphics level, comma separated (`ultra,msaa4+smaa`) (Android
 /// `adb shell setprop debug.drawnui.aa ...`, elsewhere `DRAWNUI_AA`); empty = the preset's own.
 fn aa_mode() -> String {
     #[cfg(target_os = "android")]
@@ -2568,11 +2569,12 @@ fn aa_mode() -> String {
 
 /// Puts the asked antialiasing over the preset's; nothing when none was asked.
 fn apply_aa(w: &mut World3D, aa: &str) {
-    match aa {
+    for t in aa.split(',') { match t.trim() {
         "msaa4" => (w.msaa, w.msaa_samples, w.smaa) = (true, 4, false),
         "msaa2" => (w.msaa, w.msaa_samples, w.smaa) = (true, 2, false),
         "smaa" => (w.msaa, w.smaa) = (false, true),
+        "msaa4+smaa" => (w.msaa, w.msaa_samples, w.smaa) = (true, 4, true),
         "none" => (w.msaa, w.smaa) = (false, false),
         _ => {}
-    }
+    } }
 }
