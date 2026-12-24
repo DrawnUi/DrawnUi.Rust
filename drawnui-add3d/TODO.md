@@ -38,3 +38,8 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
   the phone's Crowd view takes 2048. Arm advises 512 to 1024 on phones; pixel_ratio lowers it too.
 - R11G11B10F has no alpha: the 3D frame is composited over the app's 2D background, so it fits
   only scenes that cover the whole frame (sky or environment behind). Not a general tier step.
+
+## After the preview
+
+- Traced reflections: an environment colour (sky / environment map) where the ray misses, instead of a hole. Expected GPU cost: about none, one extra read only on pixels that miss today (estimate from the shader, not measured).
+- Traced reflections: trace step length set in screen pixels instead of a fixed step count, so thin poles and wires stop reflecting in stair steps. Expected GPU cost: not estimated yet; long rays take more steps, short rays fewer, so it has to be measured on the BV8800 and the iPhone 16 Pro.
