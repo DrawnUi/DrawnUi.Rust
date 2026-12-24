@@ -4,6 +4,9 @@ in vec4 C,D,A;
 uniform vec4 baseColor,surfaceParams;
 uniform sampler2D decalMap,normalMap,metalRoughMap;
 uniform bool opaqueMask,scenery,hasLightField,hasDetail;
+// Drawn into the planar mirror behind its selected objects: alpha 1/255 marks "something behind",
+// so the reflection pass can tell it from the selected object itself (ssr.frag).
+uniform bool mirrorBehind;
 uniform sampler2D detailMap,wearMap;
 uniform bool hasWear;
 uniform vec2 wearRepeat;
@@ -279,4 +282,5 @@ void main(){
     else if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
     outputColor=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2))*diffuse.a,diffuse.a);
     if(scenery)outputColor.a=1.-min(.99,gl_FragCoord.w*3.);
+    if(mirrorBehind)outputColor.a=1./255.;
 }
