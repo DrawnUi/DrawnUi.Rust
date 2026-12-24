@@ -224,6 +224,8 @@ struct App {
     graphics: Rc<Cell<Graphics>>,
     /// Step of the "Shadow softness" slider (graphics::SHADOW_TAPS).
     shadows: Rc<Cell<usize>>,
+    /// The settings panel was opened once: the Shadow softness steps not built ahead get warmed.
+    settings_seen: Rc<Cell<bool>>,
     air: u8,
     weather: Rc<Cell<Weather>>,
     time_of_day: Rc<Cell<TimeOfDay>>,
@@ -771,6 +773,8 @@ fn animate(
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     #[cfg(target_os="android")]
     let loading = app.loading.clone();
+    #[cfg(target_os="android")]
+    let settings_seen = app.settings_seen.clone();
     let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
         let preset = app.graphics.get();
@@ -1652,19 +1656,15 @@ fn animate(
         let mut last = clock;
         let mut worst = 0;
         // The Shadow softness steps the library does not build ahead (1 and 16 taps): warmed
-        // too while loading, so the slider never builds a shader in a frame.
+        // when the settings panel first opens (not while loading: the race shows sooner), so
+        // the slider never builds a shader in a frame.
         let mut extra_taps = vec![16u8, 1];
+        let mut warming_taps = None;
         return SkiaWorld3D::animated_observed(w, move |w, dt| {
             if loading.get().is_some() {
                 ticks += 1;
                 if ticks > 2 { worst = worst.max(last.elapsed().as_millis()); }
                 last = std::time::Instant::now();
-                if matches!(w.shader_warmup(), Some(Ok(s)) if s.complete) {
-                    if let Some(taps) = extra_taps.pop() {
-                        w.shadow_samples = Some(taps);
-                        w.warm_up_shaders();
-                    }
-                }
                 if let Some(Ok(status)) = w.shader_warmup() {
                     if !status.complete {
                         let pair = Some((status.ready, status.total));
@@ -1684,7 +1684,16 @@ fn animate(
                 step(w, 0.);
                 return true;
             }
-            step(w, dt)
+            let redraw = step(w, dt);
+            if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
+                if !w.warming_shaders() {
+                    warming_taps = extra_taps.pop();
+                    if warming_taps.is_some() { w.warm_up_shaders(); }
+                }
+                // The warm-up builds for the step asked; the 3D picture holds meanwhile.
+                if let Some(taps) = warming_taps { w.shadow_samples = Some(taps); }
+            }
+            redraw
         });
     }
     #[cfg(not(target_os="android"))]
@@ -2062,6 +2071,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .accessibility_label("Settings")
                     .on_tapped(|_, a: &mut App, _| {
                         a.settings = !a.settings;
+                        a.settings_seen.set(true);
                         a.controls.clear();
                     })
                     .children(SkiaSvg::from_string(gear).width_request(23).height_request(23)
@@ -2154,6 +2164,7 @@ fn ui() -> Ui<App> {
         depth_focus: true,
         graphics: Rc::new(Cell::new(Graphics::load())),
         shadows: Rc::new(Cell::new(graphics::load_shadows())),
+        settings_seen: Rc::new(Cell::new(false)),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
         hidden: view != 0 && view < 58,
@@ -2351,6 +2362,7 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
                 } else {
                     a.hidden = false;
                     a.settings = true;
+                    a.settings_seen.set(true);
                     a.controls.clear();
                 }
                 return true;
@@ -2633,4 +2645,45 @@ fn apply_aa(w: &mut World3D, aa: &str) {
         "none" => (w.msaa, w.smaa) = (false, false),
         _ => {}
     } }
+}
+
+/// Fingerprint of every GLSL file the Vulkan shader pack is built from (the add-on's and the
+/// app's), FNV-1a over path and bytes in path order, line ends normalized.
+#[cfg(test)]
+fn shader_sources_hash() -> u64 {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "glsl" || x == "vert" || x == "frag") {
+                out.push(p);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    walk(&root.join("src"), &mut files);
+    walk(&root.join("examples/coast"), &mut files);
+    let mut names: Vec<_> = files.iter().map(|p| (p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), p)).collect();
+    names.sort();
+    let mut h = 0xcbf29ce484222325u64;
+    for (name, p) in names {
+        let text = std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
+        for b in name.bytes().chain([0]).chain(text.bytes()) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Fails when a shader source changed after `shared/coast.vkpack` was made: regenerate the pack
+/// (dev/coast-shaders/README.md), then write the hash this test prints into
+/// `shared/coast.vkpack.sources`.
+#[cfg(test)]
+#[test]
+fn vulkan_shader_pack_is_current() {
+    let stamp = include_str!("shared/coast.vkpack.sources").trim();
+    let now = format!("{:016x}", shader_sources_hash());
+    assert_eq!(stamp, now, "coast.vkpack is older than its shader sources: regenerate it, then put {now} in shared/coast.vkpack.sources");
 }
