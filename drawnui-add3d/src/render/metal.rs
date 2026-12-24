@@ -177,6 +177,10 @@ struct Row {
     float4 field_w;
 };
 
+// Declared before VOut, whose members use it.
+/// Set in the vertex function of surfaces with vertex colors or maps' own texture points (glTF
+/// COLOR_0, TEXCOORD_1), as DUI_MAP_UV on GL.
+constant bool dui_extra [[function_constant(6)]];
 struct VOut {
     float4 position [[position]];
     float4 icolor [[flat]];
@@ -185,6 +189,12 @@ struct VOut {
     float3 pos;
     float2 uv;
     float4 tan;
+    /// glTF COLOR_0 and the maps' own texture points: normal, metal-roughness (`uv_nm`), emissive,
+    /// occlusion (`uv_ea`), as v_color / v_uv_nm / v_uv_ea on GL. Only in the `dui_extra` variant:
+    /// the other pipelines pass nothing more between the stages.
+    float4 color [[function_constant(dui_extra)]];
+    float4 uv_nm [[function_constant(dui_extra)]];
+    float4 uv_ea [[function_constant(dui_extra)]];
     /// Where this point is now and where it was last frame, in clip space: their difference is
     /// the move motion blur smears along. Only read when `dui_velocity` is on.
     float4 clip;
@@ -501,7 +511,10 @@ vertex VOut vs(uint vid [[vertex_id]],
                const device float4* tangents [[buffer(10)]],
                const device Row* rows [[buffer(11)]],
                const device float4* morph_data [[buffer(14), function_constant(dui_morph)]],
-               constant Morph& morph [[buffer(15), function_constant(dui_morph)]]
+               constant Morph& morph [[buffer(15), function_constant(dui_morph)]],
+               const device float4* colors [[buffer(12), function_constant(dui_extra)]],
+               const device float4* uvs_nm [[buffer(13), function_constant(dui_extra)]],
+               const device float4* uvs_ea [[buffer(16), function_constant(dui_extra)]]
                DUI_VS_ARGS) {
     Row r = rows[iid];
     // The object's field space: the turn all of the draw's objects share, its own place.
@@ -541,6 +554,11 @@ vertex VOut vs(uint vid [[vertex_id]],
     out.nrm = m3 * dui_n;
     out.tan = float4(m3 * tangent.xyz, tangent.w);
     out.uv = uvs[vid];
+    if (dui_extra) {
+        out.color = colors[vid];
+        out.uv_nm = uvs_nm[vid];
+        out.uv_ea = uvs_ea[vid];
+    }
     float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
     float4 p = f.view_proj * world;
@@ -633,6 +651,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float4 c = float4(pow(dui_c.rgb / max(dui_c.a, 1e-5), float3(2.2)), dui_c.a);
 #else
     float4 c = in.icolor;
+    if (dui_extra) c *= in.color;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (o.textured != 0) { float4 t = image.sample(smp, in.uv); c *= float4(pow(t.rgb, float3(2.2)), t.a); }
 #endif
@@ -655,10 +674,13 @@ fragment FsOut fs(VOut in [[stage_in]],
     // glTF KHR_materials_unlit (map bit 16): the color as it is, toned and fogged as the rest.
     bool dui_unlit = (o.maps & 16) != 0;
     float3 glow = dui_unlit ? float3(0.0) : o.emissive.rgb;
-    if ((o.maps & 1) != 0) n = dui_normal_map(n, normal_map.sample(smp, in.uv).rgb, o.normal_scale, in.tan, in.pos, in.uv);
-    if ((o.maps & 2) != 0) { float4 mr = mr_map.sample(smp, in.uv); rough *= mr.g; metal *= mr.b; }
-    if ((o.maps & 4) != 0) glow *= pow(emissive_map.sample(smp, in.uv).rgb, float3(2.2));
-    if ((o.maps & 8) != 0) ao = 1.0 + o.occlusion_strength * (occlusion_map.sample(smp, in.uv).r - 1.0);
+    // Bit 32: the maps read their own texture points.
+    float4 uv_nm = in.uv.xyxy, uv_ea = in.uv.xyxy;
+    if (dui_extra && (o.maps & 32) != 0) { uv_nm = in.uv_nm; uv_ea = in.uv_ea; }
+    if ((o.maps & 1) != 0) n = dui_normal_map(n, normal_map.sample(smp, uv_nm.xy).rgb, o.normal_scale, in.tan, in.pos, uv_nm.xy);
+    if ((o.maps & 2) != 0) { float4 mr = mr_map.sample(smp, uv_nm.zw); rough *= mr.g; metal *= mr.b; }
+    if ((o.maps & 4) != 0) glow *= pow(emissive_map.sample(smp, uv_ea.xy).rgb, float3(2.2));
+    if ((o.maps & 8) != 0) ao = 1.0 + o.occlusion_strength * (occlusion_map.sample(smp, uv_ea.zw).r - 1.0);
 #ifdef DUI_NORMAL
     n = dui_perturb(n, dui.dui_normal(in.uv * f.shader_size).rgb, in.pos, in.uv);
 #endif
@@ -1075,9 +1097,10 @@ struct Program {
 /// carries the one a pick reads too, 2 and 4 are made the first time the app asks for them.
 struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    /// The vertex function without shapes, and with them (`dui_morph`) once a surface has some.
+    /// The vertex function without variants, and its variants by `finish` bits 4 (`dui_morph`) and
+    /// 8 (`dui_extra`), made once a surface needs one.
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
-    vs_morph: RefCell<Option<Retained<ProtocolObject<dyn MTLFunction>>>>,
+    vs_variants: RefCell<HashMap<u8, Retained<ProtocolObject<dyn MTLFunction>>>>,
     /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
     /// (`render::shadow_grid`) and finish (`dui_finish`): [opaque, blended, pick, shadow map]; a
     /// finish set has only the first two, made the first time a surface with a finish draws.
@@ -1116,23 +1139,30 @@ fn second_format(second: u8) -> MTLPixelFormat {
 fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8, finish: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
     let grid = grid.clamp(1, 4) as i32;
-    let (coat, glass) = (finish & 1 != 0, finish & 2 != 0);
-    // SAFETY: two bools at indices 0 and 1, an int at 2 and a bool at 3, as the shader declares them.
+    let (coat, glass, extra) = (finish & 1 != 0, finish & 2 != 0, finish & 8 != 0);
+    // SAFETY: two bools at indices 0 and 1, an int at 2, bools at 3, 4 and 6, as the shader declares them.
     unsafe {
         constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
         constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
         constants.setConstantValue_type_atIndex(NonNull::from(&grid).cast(), MTLDataType::Int, 2);
         constants.setConstantValue_type_atIndex(NonNull::from(&coat).cast(), MTLDataType::Bool, 3);
         constants.setConstantValue_type_atIndex(NonNull::from(&glass).cast(), MTLDataType::Bool, 4);
+        // The vertex variant's extra inputs (`dui_extra`), read by the fragment only in its pipelines.
+        constants.setConstantValue_type_atIndex(NonNull::from(&extra).cast(), MTLDataType::Bool, 6);
     }
     library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| fail!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
 
-/// The vertex function, with shapes (`dui_morph`) or without.
-fn vertex(library: &ProtocolObject<dyn MTLLibrary>, morph: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+/// The vertex function with the variants of `finish` bits 4 (shapes, `dui_morph`) and 8 (vertex
+/// colors and map points, `dui_extra`).
+fn vertex(library: &ProtocolObject<dyn MTLLibrary>, bits: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
-    // SAFETY: a bool at index 5, as the shader declares it.
-    unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&morph).cast(), MTLDataType::Bool, 5) };
+    let (morph, extra) = (bits & 4 != 0, bits & 8 != 0);
+    // SAFETY: bools at indices 5 and 6, as the shader declares them.
+    unsafe {
+        constants.setConstantValue_type_atIndex(NonNull::from(&morph).cast(), MTLDataType::Bool, 5);
+        constants.setConstantValue_type_atIndex(NonNull::from(&extra).cast(), MTLDataType::Bool, 6);
+    }
     library.newFunctionWithName_constantValues_error(&NSString::from_str("vs"), &constants).map_err(|e| fail!("SkiaModel3D vertex: {}", e.localizedDescription())).ok()
 }
 
@@ -1161,10 +1191,10 @@ impl Pipelines {
     /// said, as the GL path hands back its log.
     fn new(device: &Device, source: &str) -> Result<Self, String> {
         let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
-        let Some(vs) = vertex(&library, false) else {
+        let Some(vs) = vertex(&library, 0) else {
             return Err("the shaders have no vs".to_string());
         };
-        let me = Pipelines { library, vs, vs_morph: RefCell::new(None), sets: RefCell::new(HashMap::new()) };
+        let me = Pipelines { library, vs, vs_variants: RefCell::new(HashMap::new()), sets: RefCell::new(HashMap::new()) };
         match me.make(device, 1, false, 0, super::shadow_grid(None), 0) {
             // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
             Some(set) if set[0].is_some() => {
@@ -1187,16 +1217,17 @@ impl Pipelines {
         // compiled again.
         let on = second != 0;
         let (fs, fs_blend) = (specialised(&self.library, "fs", on, false, grid, finish)?, specialised(&self.library, "fs", on, true, grid, finish)?);
-        // Bit 4 of `finish`: the surface has shapes.
-        let vs = match finish & 4 != 0 {
-            false => self.vs.clone(),
-            true => {
-                let made = self.vs_morph.borrow().clone();
+        // Bits 4 and 8 of `finish`: the surface has shapes, vertex colors or map points.
+        let bits = finish & 12;
+        let vs = match bits {
+            0 => self.vs.clone(),
+            _ => {
+                let made = self.vs_variants.borrow().get(&bits).cloned();
                 let vs = match made {
                     Some(vs) => vs,
-                    None => vertex(&self.library, true)?,
+                    None => vertex(&self.library, bits)?,
                 };
-                *self.vs_morph.borrow_mut() = Some(vs.clone());
+                self.vs_variants.borrow_mut().insert(bits, vs.clone());
                 vs
             }
         };
@@ -1249,13 +1280,13 @@ impl Pipelines {
         self.make(device, samples, hdr, second, grid, finish)?[pipeline_index(blend)].clone()
     }
 
-    /// `morph`: the surface has shapes.
-    fn pick(&self, device: &Device, grid: u8, morph: bool) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, (morph as u8) << 2)?[PICK_PIPELINE].clone()
+    /// `vertex`: the vertex variant bits of `finish` (4 shapes, 8 vertex colors / map points).
+    fn pick(&self, device: &Device, grid: u8, vertex: u8) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid, vertex & 12)?[PICK_PIPELINE].clone()
     }
 
-    fn shadow(&self, device: &Device, grid: u8, morph: bool) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, (morph as u8) << 2)?[SHADOW_PIPELINE].clone()
+    fn shadow(&self, device: &Device, grid: u8, vertex: u8) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid, vertex & 12)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -1464,7 +1495,7 @@ pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
             // Also where a control that is not drawing takes in what the worker finished: a
@@ -1496,6 +1527,8 @@ fn program(device: &Retained<Device>) -> Option<Program> {
 /// weights, outline normals, tangents), its indices and their count.
 struct Primitive {
     vertices: [Buffer; 7],
+    /// glTF COLOR_0 and the maps' own texture points, only on surfaces that have any (`dui_extra`).
+    extra: Option<[Buffer; 3]>,
     indices: Buffer,
     count: usize,
     /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
@@ -1561,6 +1594,9 @@ struct Context {
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// The GPU epoch whose context could not be made (its shaders did not compile): not tried
+    /// again on every frame, only on a new GPU context.
+    static FAILED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// A control's frame: the texture it draws into and its depth buffer, and with `antialias` the
@@ -1714,6 +1750,14 @@ fn render_texture_in(device: &Device, format: MTLPixelFormat, size: ISize, sampl
 }
 
 impl Context {
+    /// The context for this GPU epoch, None without trying again when it failed before.
+    fn made(gpu: &Gpu, epoch: u32) -> Option<Self> {
+        if FAILED.get() == Some(epoch) {
+            return None;
+        }
+        Self::new(gpu, epoch)
+    }
+
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let (device, queue) = gpu.metal_handles()?;
         // SAFETY: Skia owns the handles for the lifetime of this call.
@@ -1725,7 +1769,10 @@ impl Context {
         // retaining keeps them for this context.
         let device: Retained<Device> = unsafe { Retained::retain(device as *mut Device) }?;
         let queue: Retained<ProtocolObject<dyn MTLCommandQueue>> = unsafe { Retained::retain(queue as *mut ProtocolObject<dyn MTLCommandQueue>) }?;
-        let program = program(&device)?;
+        let Some(program) = program(&device) else {
+            FAILED.set(Some(epoch));
+            return None;
+        };
         let depth_state = |write: bool, test: MTLCompareFunction| {
             let d = MTLDepthStencilDescriptor::new();
             d.setDepthCompareFunction(test);
@@ -1903,7 +1950,14 @@ impl Context {
                             buffer(device, bytes(&outline))?,
                             buffer(device, &tangents)?,
                         ];
-                        Some(Primitive { vertices, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
+                        // Vertex colors and map points: white and 0 where only the other is in the file.
+                        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
+                            None
+                        } else {
+                            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
+                            Some([buffer(device, &four(&p.colors, [1.0; 4]))?, buffer(device, &four(&p.map_uvs[0], [0.0; 4]))?, buffer(device, &four(&p.map_uvs[1], [0.0; 4]))?])
+                        };
+                        Some(Primitive { vertices, extra, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
                     })
                     .collect()
             })
@@ -2327,8 +2381,8 @@ impl<'a> Pass<'a> {
         // The shadow filter of this frame (`Frame::shadow.w`): its function constant.
         let grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
         let pipeline_of = |set: &Pipelines, blend: bool, finish: u8| match pick {
-            3 => set.shadow(device, grid, finish & 4 != 0),
-            1 | 2 => set.pick(device, grid, finish & 4 != 0),
+            3 => set.shadow(device, grid, finish),
+            1 | 2 => set.pick(device, grid, finish),
             _ => set.get(device, blend, samples, self.hdr, self.second, grid, finish),
         };
         for &(outline_pass, pass_blend) in passes {
@@ -2370,7 +2424,8 @@ impl<'a> Pass<'a> {
                             continue;
                         }
                         for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
-                            if gpu_p.is_none() {
+                            // Surfaces with vertex colors or map points draw alone.
+                            if gpu_p.as_ref().is_none_or(|g| g.extra.is_some()) {
                                 continue;
                             }
                             let material = p.material.and_then(|i| scene.materials.get(i));
@@ -2498,7 +2553,7 @@ impl<'a> Pass<'a> {
                         }
                         // Shapes (morph targets): the node's weights and the surface's deltas.
                         let morph = item.morphs.get(&i).zip(gpu_model.morphs.get(&(m, pi)));
-                        let finish = (pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0)) as u8 | ((trans[0] > 0.0) as u8) << 1 | (morph.is_some() as u8) << 2;
+                        let finish = (pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0)) as u8 | ((trans[0] > 0.0) as u8) << 1 | (morph.is_some() as u8) << 2 | (gpu_p.extra.is_some() as u8) << 3;
                         if !started || current != at || current_finish != finish {
                             started = true;
                             current = at;
@@ -2535,7 +2590,8 @@ impl<'a> Pass<'a> {
                         let map = |image: Option<usize>| image.and_then(|i| gpu_model.textures.get(i));
                         let map_textures = [map(maps.normal.map(|n| n.0)), map(maps.metal_rough), map(maps.emissive_map), map(maps.occlusion.map(|o| o.0))];
                         let on = match pick {
-                            0 => map_textures.iter().enumerate().fold((maps.unlit as i32) << 4, |on, (unit, t)| on | ((t.is_some() as i32) << unit)),
+                            // Bit 32: the maps read their own texture points.
+                            0 => map_textures.iter().enumerate().fold((maps.unlit as i32) << 4 | ((gpu_p.extra.is_some() && !p.map_uvs[0].is_empty()) as i32) << 5, |on, (unit, t)| on | ((t.is_some() as i32) << unit)),
                             _ => 0,
                         };
                         let object = Object {
@@ -2609,6 +2665,11 @@ impl<'a> Pass<'a> {
                                     &one
                                 }
                             };
+                            if let Some(extra) = &gpu_p.extra {
+                                for (b, index) in extra.iter().zip([12, 13, 16]) {
+                                    encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                                }
+                            }
                             if let Some((weights, data)) = morph {
                                 let mut values = [0f32; 12];
                                 values[..8].copy_from_slice(&crate::morph::eight(weights));
@@ -3175,7 +3236,7 @@ mod tests {
         let grid = crate::render::shadow_grid(None);
         let ahead = 1 + crate::render::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
         assert_eq!(pipelines.sets.borrow().len(), ahead, "only the single-sampled sets until another is asked for");
-        assert!(pipelines.pick(&device, grid, false).is_some(), "a pick draws through the single-sampled set");
+        assert!(pipelines.pick(&device, grid, 0).is_some(), "a pick draws through the single-sampled set");
         for samples in [2, 4] {
             if samples > max {
                 continue;
@@ -3610,7 +3671,7 @@ fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> O
     let epoch = gpu.epoch();
     CONTEXT.with_borrow_mut(|slot| {
         if slot.as_ref().is_none_or(|c| c.epoch != epoch) {
-            *slot = Context::new(gpu, epoch);
+            *slot = Context::made(gpu, epoch);
         }
         let context = slot.as_mut()?;
         if !context.world_images.is_empty() {
