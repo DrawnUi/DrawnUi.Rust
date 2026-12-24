@@ -73,7 +73,8 @@ mat4 dui_row(int i) {
 // Vertex-major RGB deltas: position, normal and tangent for each target.
 uniform highp sampler2D u_morph_data;
 uniform highp int u_morph_count;
-uniform highp float u_morph_weights[8];
+// Up to 8 weights as two vec4: a float[8] is laid out differently in the Vulkan and Metal texts.
+uniform highp vec4 u_morph_weights[2];
 vec3 dui_delta(int i) {
     return texelFetch(u_morph_data, ivec2(i % 2048, i / 2048), 0).xyz;
 }
@@ -86,8 +87,8 @@ void main() {
     vec3 dui_o = a_outline_nrm;
 #ifdef DUI_MORPH
     for (int j = 0; j < u_morph_count; ++j) {
-        int idx = 3 * (gl_VertexID * u_morph_count + j);
-        float weight = u_morph_weights[j];
+        int idx = 3 * (int(gl_VertexID) * u_morph_count + j);
+        float weight = u_morph_weights[j / 4][j % 4];
         dui_p += weight * dui_delta(idx);
         vec3 normalDelta = weight * dui_delta(idx + 1);
         dui_n += normalDelta;

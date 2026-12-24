@@ -666,7 +666,8 @@ pub(super) fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
 /// map takes one level simpler. `on` = the control's `lod` and no `nolod` flag.
 pub(super) fn lod_level(on: bool, item: &Item, node: usize, mesh: usize, prim: usize, camera: (Mat4, ISize), shadow: bool) -> u8 {
     let levels = item.scene.lods.of(mesh, prim);
-    if !on || levels.is_empty() || item.scene.nodes[node].skin.is_some() {
+    // A shape-changing (morph) surface draws whole: its texture is read by the vertex index.
+    if !on || levels.is_empty() || item.scene.nodes[node].skin.is_some() || item.morphs.contains_key(&node) {
         return 0;
     }
     let (vp, size) = camera;
@@ -4139,7 +4140,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         })
                 })
                 .collect();
-            WAITING.set(waiting.contains(&true));
+            // The mirror floor's programs still building: the frame without the reflection asks
+            // for another one, so a still control draws it once they are ready.
+            let mirror_wait = style.mirror.is_some()
+                && (building(&shaders.slots.variant(false, mirror_maps))
+                    || building(&shaders.slots.variant(true, mirror_maps))
+                    || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| building(&k.variant(false, mirror_maps)) || building(&k.variant(true, mirror_maps)))));
+            WAITING.set(waiting.contains(&true) || mirror_wait);
             // Per object, per material: the program of its slots (a material's over the control's)
             // and its cut. Empty when every surface takes the control's program.
             // The skinned variant beside each: `None` where no object has skinned meshes.
@@ -4527,8 +4534,8 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                     unbind_sampler(MORPH_UNIT);
                                     glBindTexture(TEXTURE_2D,*tex);
                                     glActiveTexture(TEXTURE0);
-                                    glUniform1i(u.morph_count,weights.len() as i32);
-                                    glUniform1fv(u.morph_weights,weights.len() as i32,weights.as_ptr());
+                                    glUniform1i(u.morph_count,weights.len().min(8) as i32);
+                                    glUniform4fv(u.morph_weights, 2, crate::morph::eight(weights).as_ptr());
 
                                 }
                                 let new_vao = seen.vao != Some(*vao);

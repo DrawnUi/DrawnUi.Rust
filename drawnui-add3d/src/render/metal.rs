@@ -207,6 +207,13 @@ constant bool dui_finish [[function_constant(3)]];
 /// Glass (glTF transmission): the frame drawn so far is read through `behind`. Only surfaces with
 /// glass draw through these pipelines.
 constant bool dui_glass [[function_constant(4)]];
+/// Set in the vertex function of surfaces with shapes (glTF morph targets), as DUI_MORPH on GL.
+constant bool dui_morph [[function_constant(5)]];
+/// A surface's shape weights (up to 8) and how many it has, as `u_morph_weights` / `u_morph_count`.
+struct Morph {
+    float4 weights[2];
+    int count;
+};
 
 struct FsOut {
     float4 color [[color(0)]];
@@ -492,16 +499,33 @@ vertex VOut vs(uint vid [[vertex_id]],
                constant Object& o [[buffer(7)]],
                constant float4x4* joint_matrices [[buffer(8)]],
                const device float4* tangents [[buffer(10)]],
-               const device Row* rows [[buffer(11)]]
+               const device Row* rows [[buffer(11)]],
+               const device float4* morph_data [[buffer(14), function_constant(dui_morph)]],
+               constant Morph& morph [[buffer(15), function_constant(dui_morph)]]
                DUI_VS_ARGS) {
     Row r = rows[iid];
     // The object's field space: the turn all of the draw's objects share, its own place.
     float4x4 field = o.field;
     field[3] = float4(r.field_w.xyz, 1.0);
     float3 dui_p = float3(positions[vid]);
+    float3 dui_n = float3(normals[vid]);
+    float4 tangent = tangents[vid];
+    float3 dui_o = float3(outline_normals[vid]);
+    if (dui_morph) {
+        // Each shape's change of position, normal and tangent, three texels per vertex and shape.
+        for (int j = 0; j < morph.count; ++j) {
+            int idx = 3 * (int(vid) * morph.count + j);
+            float weight = morph.weights[j / 4][j % 4];
+            dui_p += weight * morph_data[idx].xyz;
+            float3 normal_delta = weight * morph_data[idx + 1].xyz;
+            dui_n += normal_delta;
+            dui_o += normal_delta;
+            tangent.xyz += weight * morph_data[idx + 2].xyz;
+        }
+    }
 #ifdef DUI_MOVEMENT
     // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
-    DuiCtx dui = DUI_CTX(dui_p, float3(normals[vid]), float3(0.0), float3(0.0));
+    DuiCtx dui = DUI_CTX(dui_p, dui_n, float3(0.0), float3(0.0));
     dui_p += dui.dui_movement(uvs[vid] * f.shader_size).xyz;
 #endif
     float4x4 skin = float4x4(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
@@ -514,8 +538,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     float4x4 m = r.model * skin;
     float3x3 m3 = float3x3(m[0].xyz, m[1].xyz, m[2].xyz);
     VOut out;
-    out.nrm = m3 * float3(normals[vid]);
-    float4 tangent = tangents[vid];
+    out.nrm = m3 * dui_n;
     out.tan = float4(m3 * tangent.xyz, tangent.w);
     out.uv = uvs[vid];
     float4 world = m * float4(dui_p, 1.0);
@@ -527,7 +550,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     } else if (f.outline > 0.0) {
         // The outline pass: the back faces pushed out along their smoothed normals, a fixed
         // number of pixels on screen, a little behind.
-        float4 n = f.view_proj * float4(m3 * float3(outline_normals[vid]), 0.0);
+        float4 n = f.view_proj * float4(m3 * dui_o, 0.0);
         float2 dir = normalize(n.xy + float2(1e-6));
         p.xy += dir * f.outline * 2.0 / f.viewport * p.w;
         p.z += 0.002 * p.w;
@@ -1052,7 +1075,9 @@ struct Program {
 /// carries the one a pick reads too, 2 and 4 are made the first time the app asks for them.
 struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    /// The vertex function without shapes, and with them (`dui_morph`) once a surface has some.
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
+    vs_morph: RefCell<Option<Retained<ProtocolObject<dyn MTLFunction>>>>,
     /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
     /// (`render::shadow_grid`) and finish (`dui_finish`): [opaque, blended, pick, shadow map]; a
     /// finish set has only the first two, made the first time a surface with a finish draws.
@@ -1103,6 +1128,14 @@ fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: boo
     library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| fail!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
 
+/// The vertex function, with shapes (`dui_morph`) or without.
+fn vertex(library: &ProtocolObject<dyn MTLLibrary>, morph: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+    let constants = MTLFunctionConstantValues::new();
+    // SAFETY: a bool at index 5, as the shader declares it.
+    unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&morph).cast(), MTLDataType::Bool, 5) };
+    library.newFunctionWithName_constantValues_error(&NSString::from_str("vs"), &constants).map_err(|e| fail!("SkiaModel3D vertex: {}", e.localizedDescription())).ok()
+}
+
 /// Blending as every blended surface draws, premultiplied.
 /// `blend_over`, or with `under` drawn under what is there (only where it is not covered).
 fn blend(a: &MTLRenderPipelineColorAttachmentDescriptor, under: bool) {
@@ -1128,10 +1161,10 @@ impl Pipelines {
     /// said, as the GL path hands back its log.
     fn new(device: &Device, source: &str) -> Result<Self, String> {
         let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
-        let Some(vs) = library.newFunctionWithName(&NSString::from_str("vs")) else {
+        let Some(vs) = vertex(&library, false) else {
             return Err("the shaders have no vs".to_string());
         };
-        let me = Pipelines { library, vs, sets: RefCell::new(HashMap::new()) };
+        let me = Pipelines { library, vs, vs_morph: RefCell::new(None), sets: RefCell::new(HashMap::new()) };
         match me.make(device, 1, false, 0, super::shadow_grid(None), 0) {
             // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
             Some(set) if set[0].is_some() => {
@@ -1154,9 +1187,22 @@ impl Pipelines {
         // compiled again.
         let on = second != 0;
         let (fs, fs_blend) = (specialised(&self.library, "fs", on, false, grid, finish)?, specialised(&self.library, "fs", on, true, grid, finish)?);
+        // Bit 4 of `finish`: the surface has shapes.
+        let vs = match finish & 4 != 0 {
+            false => self.vs.clone(),
+            true => {
+                let made = self.vs_morph.borrow().clone();
+                let vs = match made {
+                    Some(vs) => vs,
+                    None => vertex(&self.library, true)?,
+                };
+                *self.vs_morph.borrow_mut() = Some(vs.clone());
+                vs
+            }
+        };
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
             let d = MTLRenderPipelineDescriptor::new();
-            d.setVertexFunction(Some(&self.vs));
+            d.setVertexFunction(Some(&vs));
             // A shadow map keeps the fragment stage for what cut slots and masks cut away; it
             // writes no color.
             d.setFragmentFunction(Some(if blend { &fs_blend } else { &fs }));
@@ -1192,7 +1238,7 @@ impl Pipelines {
                 .ok()
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
-        let plain = samples == 1 && finish == 0;
+        let plain = samples == 1 && finish & 3 == 0;
         let set = [one(false, false, false), one(true, false, false), plain.then(|| one(false, true, false)).flatten(), plain.then(|| one(false, false, true)).flatten()];
         self.sets.borrow_mut().insert((samples, hdr, second, grid, finish), set.clone());
         Some(set)
@@ -1203,12 +1249,13 @@ impl Pipelines {
         self.make(device, samples, hdr, second, grid, finish)?[pipeline_index(blend)].clone()
     }
 
-    fn pick(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, 0)?[PICK_PIPELINE].clone()
+    /// `morph`: the surface has shapes.
+    fn pick(&self, device: &Device, grid: u8, morph: bool) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid, (morph as u8) << 2)?[PICK_PIPELINE].clone()
     }
 
-    fn shadow(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid, 0)?[SHADOW_PIPELINE].clone()
+    fn shadow(&self, device: &Device, grid: u8, morph: bool) -> Option<Pipeline> {
+        self.make(device, 1, false, 0, grid, (morph as u8) << 2)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -1460,6 +1507,8 @@ struct Primitive {
 struct Model {
     meshes: Vec<Vec<Option<Primitive>>>,
     textures: Vec<Texture>,
+    /// Per surface (mesh, primitive) with shapes: its deltas, read by the vertex index.
+    morphs: HashMap<(usize, usize), Buffer>,
 }
 
 /// The Metal objects of one context: the device, the queue, the program, the states and the models
@@ -1859,7 +1908,8 @@ impl Context {
                     .collect()
             })
             .collect();
-        Model { meshes, textures }
+        let morphs = scene.morphs.surfaces.iter().filter_map(|(&key, data)| Some((key, buffer(device, bytes(data))?))).collect();
+        Model { meshes, textures, morphs }
     }
 
     /// The texture of an image put on a material, uploaded the first time it is drawn.
@@ -2277,8 +2327,8 @@ impl<'a> Pass<'a> {
         // The shadow filter of this frame (`Frame::shadow.w`): its function constant.
         let grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
         let pipeline_of = |set: &Pipelines, blend: bool, finish: u8| match pick {
-            3 => set.shadow(device, grid),
-            1 | 2 => set.pick(device, grid),
+            3 => set.shadow(device, grid, finish & 4 != 0),
+            1 | 2 => set.pick(device, grid, finish & 4 != 0),
             _ => set.get(device, blend, samples, self.hdr, self.second, grid, finish),
         };
         for &(outline_pass, pass_blend) in passes {
@@ -2315,7 +2365,8 @@ impl<'a> Pass<'a> {
                     let scene = item.scene;
                     for (i, node) in scene.nodes.iter().enumerate() {
                         let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| gpu_model.meshes.get(m))) else { continue };
-                        if node.skin.is_some() || item.hidden.get(i).copied().unwrap_or(false) {
+                        // Skinned and shape-changing (morph) nodes draw alone.
+                        if node.skin.is_some() || item.morphs.contains_key(&i) || item.hidden.get(i).copied().unwrap_or(false) {
                             continue;
                         }
                         for (pi, (p, gpu_p)) in scene.meshes[m].iter().zip(primitives).enumerate() {
@@ -2445,7 +2496,9 @@ impl<'a> Pass<'a> {
                         if pick != 0 || mirrored || !pass_blend || !behind_bound {
                             trans[0] = 0.0;
                         }
-                        let finish = (pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0)) as u8 | ((trans[0] > 0.0) as u8) << 1;
+                        // Shapes (morph targets): the node's weights and the surface's deltas.
+                        let morph = item.morphs.get(&i).zip(gpu_model.morphs.get(&(m, pi)));
+                        let finish = (pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0)) as u8 | ((trans[0] > 0.0) as u8) << 1 | (morph.is_some() as u8) << 2;
                         if !started || current != at || current_finish != finish {
                             started = true;
                             current = at;
@@ -2556,6 +2609,14 @@ impl<'a> Pass<'a> {
                                     &one
                                 }
                             };
+                            if let Some((weights, data)) = morph {
+                                let mut values = [0f32; 12];
+                                values[..8].copy_from_slice(&crate::morph::eight(weights));
+                                values[8] = f32::from_bits(weights.len().min(8) as u32);
+                                encoder.setVertexBuffer_offset_atIndex(Some(data), 0, 14);
+                                // SAFETY: `values` lives through the call, which copies it: Morph's 48 bytes.
+                                encoder.setVertexBytes_length_atIndex(NonNull::from(&values).cast(), std::mem::size_of_val(&values), 15);
+                            }
                             let row_bytes = bytes(rows);
                             // ponytail: a group over 4 KB of rows makes a buffer per draw; a ring buffer if that shows.
                             let big = (row_bytes.len() > MAX_SET_BYTES).then(|| buffer(context.device(), row_bytes)).flatten();
@@ -3114,7 +3175,7 @@ mod tests {
         let grid = crate::render::shadow_grid(None);
         let ahead = 1 + crate::render::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
         assert_eq!(pipelines.sets.borrow().len(), ahead, "only the single-sampled sets until another is asked for");
-        assert!(pipelines.pick(&device, grid).is_some(), "a pick draws through the single-sampled set");
+        assert!(pipelines.pick(&device, grid, false).is_some(), "a pick draws through the single-sampled set");
         for samples in [2, 4] {
             if samples > max {
                 continue;

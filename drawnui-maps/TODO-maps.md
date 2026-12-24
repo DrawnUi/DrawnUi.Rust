@@ -28,3 +28,10 @@ src/SharedMaps, drawnui-cross 6dt):
   tappable credit that opens the licence page.
 - Rust has, .NET not yet (drawnui-smart's list): PinIcon, a control as a pin, the pin address,
   render_tile.
+
+## Parity with DrawnUi.Net SkiaMap (drawnui-cross 6dt, 2026-12-24; .NET per code, not run)
+
+- Pin controls (`MapPin.View`) drawn in the pins' z-order; Rust draws every control under all other pins.
+- `TileSource.RenderTile` hook also draws the coarser stand-in tiles, clipped to the missing tile, so a recolored map never flashes plain.
+- A pin picture that fails to load shows the dot instead of nothing.
+- `TilesLoaded` (fires once the visible tiles and pin pictures are in).
