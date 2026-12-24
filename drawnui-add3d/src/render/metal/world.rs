@@ -413,12 +413,14 @@ impl Renderer {
             &mut self.targets[0],
             size,
             world_samples(c, w),
+            false,
         ))?;
         if w.active_mirror().is_some() {
             alloc(c.target(
                 &mut self.targets[1],
                 ISize::new((size.width / 3).max(1), (size.height / 3).max(1)),
                 1,
+                false,
             ))?;
         } else if w.mirror_y.is_none() {
             self.targets[1] = None;
@@ -478,7 +480,7 @@ impl Renderer {
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
         let d = c.device();
         if let Some(p) = &selected {
-            alloc(c.target(&mut self.selected, p.4, world_samples(c, w)))?;
+            alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
         } else {
             self.selected = None;
         }
