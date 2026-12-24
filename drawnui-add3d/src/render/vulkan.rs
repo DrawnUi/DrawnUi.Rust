@@ -366,7 +366,7 @@ impl Program {
             .render_pass(render_pass)];
         // SAFETY: valid descriptions on the live device; the pipeline cache is internally synchronized.
         let pipeline = unsafe { dev.device.create_graphics_pipelines(dev.cache, &info, None) }
-            .map_err(|(_, e)| log!("SkiaModel3D pipeline: {e}"))
+            .map_err(|(_, e)| fail!("SkiaModel3D pipeline: {e}"))
             .ok()?[0];
         self.pipelines.borrow_mut().insert(key, pipeline);
         Some(pipeline)
@@ -584,7 +584,7 @@ impl Context {
             for grid in super::SHADOW_GRIDS_AHEAD {
                 let slot = &mut g[grid as usize - 1];
                 if slot.is_none() {
-                    *slot = Program::build(&prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(grid), false, true).map(Rc::new).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
+                    *slot = Program::build(&prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(grid), false, true).map(Rc::new).map_err(|e| fail!("SkiaModel3D shaders: {e}")).ok();
                 }
             }
             g
@@ -626,7 +626,7 @@ impl Context {
         };
         if super::gpu_times_on() {
             let (period, bits) = context.prep.timestamps;
-            log!("SkiaModel3D gpu times: {period} ns per tick, {bits} valid bits");
+            measure!("SkiaModel3D gpu times: {period} ns per tick, {bits} valid bits");
         }
         context.blank = context.texture(&(vec![255; 4], 1, 1))?;
         context.blank_depth = context.depth_map(1)?;
@@ -692,7 +692,7 @@ impl Context {
             let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
             let lazy = transient.then(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED)).flatten();
             if transient && super::gpu_times_on() {
-                log!("SkiaModel3D attachment {format:?} x{} {}x{}: {}", samples.as_raw(), size.width, size.height, if lazy.is_some() { "lazily allocated" } else { "ordinary memory" });
+                measure!("SkiaModel3D attachment {format:?} x{} {}x{}: {}", samples.as_raw(), size.width, size.height, if lazy.is_some() { "lazily allocated" } else { "ordinary memory" });
             }
             let kind = lazy.or_else(|| self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
             let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
@@ -877,7 +877,7 @@ impl Context {
         let dev = &self.prep.dev;
         self.env_background
             .get_or_insert_with(|| {
-                Program::build(dev, super::gl::ENV_BACKGROUND_VS, super::gl::ENV_BACKGROUND_FS, false, true).map(Rc::new).map_err(|e| log!("SkiaModel3D environment: {e}")).ok()
+                Program::build(dev, super::gl::ENV_BACKGROUND_VS, super::gl::ENV_BACKGROUND_FS, false, true).map(Rc::new).map_err(|e| fail!("SkiaModel3D environment: {e}")).ok()
             })
             .clone()
     }
@@ -1161,7 +1161,7 @@ impl Context {
             .get_or_insert_with(|| {
                 // ponytail: a program built before one that fails stays until the context goes.
                 let built = |fs: &str, level: bool| -> Option<Rc<Program>> {
-                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D bloom: {e}")).ok()?;
+                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| fail!("SkiaModel3D bloom: {e}")).ok()?;
                     p.pipeline(dev, Pass::Post(level), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
@@ -1178,7 +1178,7 @@ impl Context {
         self.motion
             .get_or_insert_with(|| {
                 let built = |fs: &str| -> Option<Rc<Program>> {
-                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D motion blur: {e}")).ok()?;
+                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| fail!("SkiaModel3D motion blur: {e}")).ok()?;
                     p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
@@ -1194,7 +1194,7 @@ impl Context {
         self.ao
             .get_or_insert_with(|| {
                 let built = |fs: &str| -> Option<Rc<Program>> {
-                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D ambient occlusion: {e}")).ok()?;
+                    let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| fail!("SkiaModel3D ambient occlusion: {e}")).ok()?;
                     p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
@@ -1209,7 +1209,7 @@ impl Context {
         let dev = &self.prep.dev;
         self.shafts
             .get_or_insert_with(|| {
-                let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_SHAFTS_FS, false).map_err(|e| log!("SkiaModel3D light shafts: {e}")).ok()?;
+                let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_SHAFTS_FS, false).map_err(|e| fail!("SkiaModel3D light shafts: {e}")).ok()?;
                 p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                 Some(Rc::new(p))
             })
@@ -1409,7 +1409,7 @@ impl Context {
             let Some(job) = self.building.remove(&slots) else { continue };
             let program = job.join().unwrap_or_else(|_| Err("the shader build failed".to_string()));
             if let Err(log) = &program {
-                log!("SkiaModel3D SkSL: {log}");
+                fail!("SkiaModel3D SkSL: {log}");
             }
             self.programs.insert(slots, program.map(Rc::new));
         }
@@ -1840,7 +1840,7 @@ impl Prepared {
             let sample_count = |asked: u32| sample_count(samples, asked, false);
             dev.level = sample_count(crate::antialias_level().samples());
             let (vs, fs, _) = super::gl::slot_texts(&Slots::default());
-            let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
+            let built = |vs: &str, fs: &str, ground: bool| Program::build(&dev, vs, fs, false, ground).map_err(|e| fail!("SkiaModel3D shaders: {e}")).ok();
             let plain = built(&vs, &fs, false)?;
             let grid = super::shadow_grid(None);
             let ground = (grid, built(super::gl::GROUND_VS, &super::gl::ground_fs(grid), true)?);
@@ -1945,10 +1945,10 @@ unsafe fn wait_fence(device: &ash::Device, fence: vk::Fence, what: &str) -> bool
             }
             Err(vk::Result::TIMEOUT) => {
                 waited += WAIT_STEP_S;
-                log!("Add3D Vulkan {what} still running on the GPU after {waited} s; the view waits for it");
+                fail!("Add3D Vulkan {what} still running on the GPU after {waited} s; the view waits for it");
             }
             Err(e) => {
-                log!("Add3D Vulkan {what} wait failed: {e:?}");
+                fail!("Add3D Vulkan {what} wait failed: {e:?}");
                 return false;
             }
         }
@@ -1969,10 +1969,10 @@ fn prepared(handles: drawnui::VulkanHandles) -> Option<Prepared> {
                 if next >= EARLY_START_LIMIT_S {
                     // The late thread's objects, if they ever arrive, are left alone (a few
                     // device objects, once): destroying them would race this thread's device use.
-                    log!("Add3D Vulkan early device start still running after {waited} s; preparing the device on the render thread instead");
+                    fail!("Add3D Vulkan early device start still running after {waited} s; preparing the device on the render thread instead");
                     return None;
                 }
-                log!("Add3D Vulkan early device start still running after {waited} s");
+                fail!("Add3D Vulkan early device start still running after {waited} s");
                 next += WAIT_STEP_S;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2536,7 +2536,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let post_on = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some();
         let post_programs = post_on.then(|| context.post_programs()).flatten();
         if post_on && post_programs.is_none() && !NO_BLOOM.replace(true) {
-            log!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom, motion blur and ambient occlusion are off");
+            fail!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom, motion blur and ambient occlusion are off");
         }
         let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
         let ao_programs = style.ambient_occlusion.and_then(|_| context.ao_programs());
@@ -3021,7 +3021,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let ground = shadows.filter(|s| s.ground > 0.0).and_then(|s| {
             let slot = &mut context.ground[s.grid as usize - 1];
             if slot.is_none() {
-                *slot = Program::build(&context.prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(s.grid), false, true).map(Rc::new).map_err(|e| log!("SkiaModel3D shaders: {e}")).ok();
+                *slot = Program::build(&context.prep.dev, super::gl::GROUND_VS, &super::gl::ground_fs(s.grid), false, true).map(Rc::new).map_err(|e| fail!("SkiaModel3D shaders: {e}")).ok();
             }
             Some((s, slot.clone()?))
         });

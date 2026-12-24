@@ -1745,7 +1745,7 @@ pub(crate) fn draw(
             match r.frame(c, w, size, aspect, s, gpu.frame_serial(), false) {
                 Ok(image) => image,
                 Err(e) => {
-                    crate::log_line(&format!("Add3D Vulkan World3D: {e}"));
+                    fail!("Add3D Vulkan World3D: {e}");
                     if w.warming_shaders() {
                         *w.warmup.borrow_mut() = Some(Err(e));
                     } else {

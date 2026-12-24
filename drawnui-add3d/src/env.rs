@@ -195,7 +195,7 @@ fn finish(shared: &Shared, done: Result<EnvData, String>) {
     };
     match done {
         Ok(data) => *state = State::Ready(Arc::new(data)),
-        Err(why) => log!("SkiaModel3D: the environment could not be read: {why}"),
+        Err(why) => fail!("SkiaModel3D: the environment could not be read: {why}"),
     }
     drop(state);
     for (id, waker) in watchers {
