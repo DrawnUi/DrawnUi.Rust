@@ -115,7 +115,7 @@ impl Graphics {
 
     pub fn limit_downstep(self, w: &mut World3D, quality: Quality3D) {
         if quality == Quality3D::Mobile && matches!(self, Self::Low | Self::Medium) {
-            // Allow one 5-point drop per 16-frame window, down to 50%.
+            // Allow one 5-point drop per slow window (World3D's adaptive timing), down to 50%.
             let r = &mut w.resolution;
             r.minimum = (r.scale - 0.05).max(0.50);
         }
@@ -192,7 +192,12 @@ fn leaving_ultra_restarts_adaptation_from_preset_scale() {
             assert_eq!(w.resolution.scale, 1.);
             preset.configure(&mut w, preset.quality(platform, true));
             assert!(w.resolution.target_ms.is_some());
-            for _ in 0..15 { w.resolution.sample(75.); }
+            assert_eq!(w.resolution.scale, start);
+            // Slow frames shorter than one downshift window keep the preset scale; the window
+            // that completes it steps down.
+            let window = w.resolution.adaptive_timing().downshift_ms;
+            let frames = (window / 75.).ceil() as usize;
+            for _ in 0..frames - 1 { w.resolution.sample(75.); }
             assert_eq!(w.resolution.scale, start);
             w.resolution.sample(75.);
             assert!(w.resolution.scale < start);
@@ -205,19 +210,24 @@ fn mobile_adaptation_steps_down_holds_and_recovers() {
     let mut w = World3D::new(Camera3D::perspective(57., 0.15, 850.));
     for preset in [Graphics::Low, Graphics::Medium] {
         preset.configure(&mut w, Quality3D::Mobile);
-        let mut run = |fps: f32, frames: usize, expected: f32| {
-            for _ in 0..frames {
+        let target = w.resolution.target_ms.unwrap();
+        let timing = w.resolution.adaptive_timing();
+        // Frames at `load` times the target for `ms` milliseconds.
+        let mut run = |load: f32, ms: f32, expected: f32| {
+            let frame = target * load;
+            w.resolution.sample(0.); // each run starts a fresh timing window
+            for _ in 0..(ms / frame).ceil() as usize {
                 preset.limit_downstep(&mut w, Quality3D::Mobile);
-                w.resolution.sample(1000. / fps);
+                w.resolution.sample(frame);
             }
-            assert!((w.resolution.scale - expected).abs() < 0.0001);
+            assert!((w.resolution.scale - expected).abs() < 0.0001, "{load} {ms}: {}", w.resolution.scale);
         };
-        run(30., 32, 0.65);
-        run(25., 16, 0.60);
-        run(25., 16, 0.55);
-        run(25., 16, 0.50);
-        run(20., 32, 0.50);
-        run(45., 96, 0.55);
+        run(1., 1000., 0.65); // on target: holds
+        run(1.2, timing.downshift_ms, 0.60); // one slow window: one 5-point step
+        run(1.2, timing.downshift_ms, 0.55);
+        run(1.2, timing.downshift_ms, 0.50);
+        run(1.5, 1000., 0.50); // floor
+        run(0.67, timing.upshift_ms, 0.55); // fast long enough: one step back up
     }
 }
 
