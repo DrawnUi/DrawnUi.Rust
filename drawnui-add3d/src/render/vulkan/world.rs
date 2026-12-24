@@ -632,6 +632,7 @@ impl Resources {
                 false,
                 false,
                 false,
+                false,
             ))?;
             self.targets[i].as_mut().unwrap().serial = serial;
         }

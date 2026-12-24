@@ -723,6 +723,14 @@ mod over_joints_tests {
     }
 }
 
+/// Whether a frame of `items` may draw a seen-through surface (glTF transmission): its main view's
+/// blended pass then starts with a copy of the frame drawn so far.
+fn has_glass(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        item.materials.iter().any(|m| m.transmission.is_some_and(|t| t[0] > 0.0)) || item.scene.materials.iter().any(|m| m.maps.transmission[0] > 0.0)
+    })
+}
+
 fn may_show(planes: &[glam::Vec4; 6], item: &Item, node: usize, mesh: usize, prim: usize, shadow: bool) -> bool {
     if item.morphs.contains_key(&node) {return true;}
     let ((center, radius), pose) = if item.scene.nodes[node].skin.is_some() {
@@ -4289,7 +4297,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     }
                 };
                 let mut joints = vec![0f32; max_joints() * 16];
-                // The frame behind seen-through surfaces is copied once, at the first of them.
+                // The frame behind seen-through surfaces is copied once a frame.
                 let mut behind_copied = false;
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
                 let passes: &[(bool, bool)] = if pick == 3 {
@@ -4310,6 +4318,12 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                     if pass_blend && pick == 0 {
                         glEnable(BLEND);
                         glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+                        // As DrawnUi.Net: the frame behind seen-through surfaces is copied at the start of
+                        // the main view's blended pass, before any blended surface.
+                        if mirror.is_none() && !behind_copied && has_glass(items) {
+                            behind_copied = true;
+                            copy_behind(&context.behind, frame, (size.width, size.height), post.is_some());
+                        }
                         glDepthMask(0);
                     }
                     // Equal surfaces of several objects (same model, primitive, program and material
@@ -4492,10 +4506,6 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                                 let mut trans = changed.and_then(|c| c.transmission).unwrap_or(maps.transmission);
                                 // The mirror floor's pass and picks draw glass as clear as its alpha says.
                                 if mirror.is_some() || pick != 0 || !pass_blend { trans[0] = 0.0; }
-                                if trans[0] > 0.0 && !behind_copied {
-                                    behind_copied = true;
-                                    copy_behind(&context.behind, frame, (size.width, size.height), post.is_some());
-                                }
                                 if u.transmission >= 0 && seen.transmission != Some(trans) { seen.transmission = Some(trans); glUniform3fv(u.transmission, 1, trans.as_ptr()); }
                                 let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(maps.anisotropy);
                                 if u.anisotropy >= 0 && seen.anisotropy != Some(aniso) { seen.anisotropy = Some(aniso); glUniform3fv(u.anisotropy, 1, [aniso[0], aniso[1].cos(), aniso[1].sin()].as_ptr()); }
