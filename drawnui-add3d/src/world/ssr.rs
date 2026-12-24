@@ -179,9 +179,9 @@ fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
-/// One rectangle per group of selected objects whose widened rectangles touch, and the opaque
-/// draws behind each. One rectangle around all of them would make the walls' draws grow.
-fn behind(w: &World3D, objects: &[Draw], others: &[Draw], view: Mat4) -> Vec<Behind> {
+/// The groups: one rectangle per group of selected objects whose widened rectangles touch.
+/// One rectangle around all of them would make the walls' draws grow.
+fn groups(w: &World3D, objects: &[Draw], view: Mat4) -> Vec<[f32; 4]> {
     let mut groups: Vec<[f32; 4]> = Vec::new();
     for o in objects {
         let [x0, y0, x1, y1] = screen_rect(w, o, view);
@@ -197,24 +197,24 @@ fn behind(w: &World3D, objects: &[Draw], others: &[Draw], view: Mat4) -> Vec<Beh
         }
         groups.push(rect);
     }
-    if groups.is_empty() {
-        return Vec::new();
-    }
-    let bounds: Vec<[f32; 4]> = others.iter().map(|d| screen_rect(w, d, view)).collect();
     groups
-        .into_iter()
-        .map(|rect| {
-            let mut draws: Vec<Draw> = others
-                .iter()
-                .zip(&bounds)
-                .filter(|(_, b)| overlap(**b, rect))
-                .map(|(d, _)| Draw { behind: true, ..*d })
-                .collect();
-            draws.sort_unstable_by_key(|d| (d.mat, d.mesh));
-            Behind { rect, draws }
-        })
-        .filter(|b| !b.draws.is_empty())
-        .collect()
+}
+
+/// The four side planes of the part of `view` a group's rectangle covers (inside: >= 0).
+fn group_planes(view: Mat4, [x0, y0, x1, y1]: [f32; 4]) -> [Vec4; 4] {
+    let row = |i| view.row(i);
+    let (u0, u1, v0, v1) = (2. * x0 - 1., 2. * x1 - 1., 2. * y0 - 1., 2. * y1 - 1.);
+    [row(0) - row(3) * u0, row(3) * u1 - row(0), row(1) - row(3) * v0, row(3) * v1 - row(1)]
+}
+
+/// Whether a sphere may reach into a group's part of the view.
+fn sphere_in(planes: &[Vec4; 4], center: Vec3, radius: f32) -> bool {
+    planes.iter().all(|p| p.truncate().dot(center) + p.w >= -radius * p.truncate().length())
+}
+
+/// The draws a planar pass adds behind its selected objects, and their triangles.
+pub(crate) fn behind_cost(w: &World3D, behind: &[Behind]) -> (usize, usize) {
+    behind.iter().flat_map(|b| &b.draws).fold((0, 0), |(n, t), d| (n + 1, t + w.meshes[d.mesh.0].range.len() / 3))
 }
 
 pub(crate) fn subjects(
@@ -240,8 +240,7 @@ pub(crate) fn subjects(
             if n.parent.is_some_and(|p| selected[p.0]) {
                 selected[i] = true;
             }
-            // Every node: what is not selected is what the mirror shows behind the selected.
-            true
+            selected[i]
         },
     );
     let eligible = |o: &Draw| {
@@ -254,10 +253,47 @@ pub(crate) fn subjects(
             && o.opacity == 255
     };
     objects.retain(eligible);
-    mask.retain(|d| selected[d.node.0] && eligible(d));
+    mask.retain(eligible);
     mask.sort_unstable_by_key(|d| (d.mat, d.mesh));
-    let (objects, others): (Vec<Draw>, Vec<Draw>) = objects.into_iter().partition(|d| selected[d.node.0]);
-    let behind = behind(w, &objects, &others, reflected);
+    let groups = groups(w, &objects, reflected);
+    if groups.is_empty() {
+        return (objects, mask, Vec::new());
+    }
+    // A second walk only for what lies behind: nodes whose sphere reaches into a group's part of
+    // the mirrored view, everything else is turned away before any bounds or draw is made.
+    let planes: Vec<[Vec4; 4]> = groups.iter().map(|g| group_planes(reflected, *g)).collect();
+    let (mut others, _) = collect_with(w, reflected, None, &mut Stats::default(), None, |i, n, matrix, _| {
+        if selected[i] {
+            return false;
+        }
+        let Some((mesh, _)) = n.geometry else { return false };
+        let m = &w.meshes[mesh.0];
+        let center = matrix.transform_point3(m.center);
+        let radius = m.radius
+            * (matrix.x_axis.length_squared() + matrix.y_axis.length_squared() + matrix.z_axis.length_squared()).sqrt();
+        planes.iter().any(|p| sphere_in(p, center, radius))
+    });
+    others.retain(eligible);
+    let behind = groups
+        .into_iter()
+        .zip(&planes)
+        .map(|(rect, p)| {
+            let mut draws: Vec<Draw> = others
+                .iter()
+                .filter(|d| {
+                    let m = &w.meshes[d.mesh.0];
+                    let matrix = Mat4::from_cols_array(d.instance[..16].try_into().unwrap());
+                    let r = m.radius
+                        * (matrix.x_axis.length_squared() + matrix.y_axis.length_squared() + matrix.z_axis.length_squared()).sqrt();
+                    sphere_in(p, matrix.transform_point3(m.center), r)
+                })
+                .map(|d| Draw { behind: true, ..*d })
+                .collect();
+            draws.sort_unstable_by_key(|d| (d.mat, d.mesh));
+            Behind { rect, draws }
+        })
+        .filter(|b| !b.draws.is_empty())
+        .collect();
     (objects, mask, behind)
 }
 
@@ -328,6 +364,7 @@ impl Resources {
             // What lies behind the selected objects first, each group in its own scissor; the
             // shared depth test then hides whatever stands behind something nearer.
             let mut result = Ok(());
+            { let (n, t) = behind_cost(w, &behind); s.planar_behind_draws += n; s.planar_behind_triangles += t; }
             for b in &behind {
                 let (bx, by, bw, bh) = b.pixels(dims.0, dims.1);
                 g.enable(gl::SCISSOR_TEST);
@@ -586,6 +623,32 @@ mod tests {
         w.screen_reflections = Some(ScreenReflections::default());
         w.set_planar_reflection(None);
         assert!(!keep_planar_target(&w));
+    }
+
+    #[test]
+    fn the_mirror_draws_behind_a_sign_only_what_lies_behind_it() {
+        let mut w = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        w.camera.eye = Vec3::new(0., 1., 0.);
+        w.camera.target = Vec3::new(0., 1., -10.);
+        let vp = w.camera.view_projection(1.);
+        let mesh = w.mesh(Mesh3D::cuboid(1., 1., 1.));
+        let mat = w.material(Material3D::default());
+        let mut p = PlanarReflection::new(0., 2).unwrap();
+        let sign = w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 1., -10.)));
+        p.include(sign);
+        let wall = |x: f32| Mat4::from_translation(Vec3::new(x, 1., -20.)) * Mat4::from_scale(Vec3::new(4., 4., 1.));
+        let behind_it = w.add(None, mesh, mat, wall(0.));
+        w.add(None, mesh, mat, wall(18.));
+        let (objects, _, behind) = subjects(&w, &p, vp, vp);
+        assert_eq!(objects.len(), 1);
+        assert_eq!(behind.len(), 1);
+        let nodes: Vec<_> = behind[0].draws.iter().map(|d| (d.node, d.behind)).collect();
+        assert_eq!(nodes, [(behind_it, true)]);
+        assert_eq!(behind_cost(&w, &behind), (1, w.meshes[mesh.0].range.len() / 3));
+        // Nothing selected on screen: no second walk, nothing behind.
+        w.node(sign).visible = false;
+        let (objects, _, behind) = subjects(&w, &p, vp, vp);
+        assert!(objects.is_empty() && behind.is_empty());
     }
 
     #[test]
