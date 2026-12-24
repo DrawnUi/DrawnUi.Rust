@@ -185,11 +185,12 @@ struct VOut {
     float3 pos;
     float2 uv;
     float4 tan;
-    /// glTF COLOR_0 (white without one) and the maps' own texture points: normal, metal-roughness
-    /// (`uv_nm`), emissive, occlusion (`uv_ea`), as v_color / v_uv_nm / v_uv_ea on GL.
-    float4 color;
-    float4 uv_nm;
-    float4 uv_ea;
+    /// glTF COLOR_0 and the maps' own texture points: normal, metal-roughness (`uv_nm`), emissive,
+    /// occlusion (`uv_ea`), as v_color / v_uv_nm / v_uv_ea on GL. Only in the `dui_extra` variant:
+    /// the other pipelines pass nothing more between the stages.
+    float4 color [[function_constant(dui_extra)]];
+    float4 uv_nm [[function_constant(dui_extra)]];
+    float4 uv_ea [[function_constant(dui_extra)]];
     /// Where this point is now and where it was last frame, in clip space: their difference is
     /// the move motion blur smears along. Only read when `dui_velocity` is on.
     float4 clip;
@@ -552,9 +553,11 @@ vertex VOut vs(uint vid [[vertex_id]],
     out.nrm = m3 * dui_n;
     out.tan = float4(m3 * tangent.xyz, tangent.w);
     out.uv = uvs[vid];
-    out.color = dui_extra ? colors[vid] : float4(1.0);
-    out.uv_nm = dui_extra ? uvs_nm[vid] : float4(0.0);
-    out.uv_ea = dui_extra ? uvs_ea[vid] : float4(0.0);
+    if (dui_extra) {
+        out.color = colors[vid];
+        out.uv_nm = uvs_nm[vid];
+        out.uv_ea = uvs_ea[vid];
+    }
     float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
     float4 p = f.view_proj * world;
@@ -646,7 +649,8 @@ fragment FsOut fs(VOut in [[stage_in]],
     float4 dui_c = dui.dui_color(in.uv * f.shader_size);
     float4 c = float4(pow(dui_c.rgb / max(dui_c.a, 1e-5), float3(2.2)), dui_c.a);
 #else
-    float4 c = in.icolor * in.color;
+    float4 c = in.icolor;
+    if (dui_extra) c *= in.color;
     // glTF colors are linear; textures are sRGB: light in linear, show in sRGB.
     if (o.textured != 0) { float4 t = image.sample(smp, in.uv); c *= float4(pow(t.rgb, float3(2.2)), t.a); }
 #endif
@@ -670,12 +674,12 @@ fragment FsOut fs(VOut in [[stage_in]],
     bool dui_unlit = (o.maps & 16) != 0;
     float3 glow = dui_unlit ? float3(0.0) : o.emissive.rgb;
     // Bit 32: the maps read their own texture points.
-    bool own = (o.maps & 32) != 0;
-    float2 uv_n = own ? in.uv_nm.xy : in.uv;
-    if ((o.maps & 1) != 0) n = dui_normal_map(n, normal_map.sample(smp, uv_n).rgb, o.normal_scale, in.tan, in.pos, uv_n);
-    if ((o.maps & 2) != 0) { float4 mr = mr_map.sample(smp, own ? in.uv_nm.zw : in.uv); rough *= mr.g; metal *= mr.b; }
-    if ((o.maps & 4) != 0) glow *= pow(emissive_map.sample(smp, own ? in.uv_ea.xy : in.uv).rgb, float3(2.2));
-    if ((o.maps & 8) != 0) ao = 1.0 + o.occlusion_strength * (occlusion_map.sample(smp, own ? in.uv_ea.zw : in.uv).r - 1.0);
+    float4 uv_nm = in.uv.xyxy, uv_ea = in.uv.xyxy;
+    if (dui_extra && (o.maps & 32) != 0) { uv_nm = in.uv_nm; uv_ea = in.uv_ea; }
+    if ((o.maps & 1) != 0) n = dui_normal_map(n, normal_map.sample(smp, uv_nm.xy).rgb, o.normal_scale, in.tan, in.pos, uv_nm.xy);
+    if ((o.maps & 2) != 0) { float4 mr = mr_map.sample(smp, uv_nm.zw); rough *= mr.g; metal *= mr.b; }
+    if ((o.maps & 4) != 0) glow *= pow(emissive_map.sample(smp, uv_ea.xy).rgb, float3(2.2));
+    if ((o.maps & 8) != 0) ao = 1.0 + o.occlusion_strength * (occlusion_map.sample(smp, uv_ea.zw).r - 1.0);
 #ifdef DUI_NORMAL
     n = dui_perturb(n, dui.dui_normal(in.uv * f.shader_size).rgb, in.pos, in.uv);
 #endif
@@ -1134,14 +1138,16 @@ fn second_format(second: u8) -> MTLPixelFormat {
 fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8, finish: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
     let grid = grid.clamp(1, 4) as i32;
-    let (coat, glass) = (finish & 1 != 0, finish & 2 != 0);
-    // SAFETY: two bools at indices 0 and 1, an int at 2 and a bool at 3, as the shader declares them.
+    let (coat, glass, extra) = (finish & 1 != 0, finish & 2 != 0, finish & 8 != 0);
+    // SAFETY: two bools at indices 0 and 1, an int at 2, bools at 3, 4 and 6, as the shader declares them.
     unsafe {
         constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
         constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
         constants.setConstantValue_type_atIndex(NonNull::from(&grid).cast(), MTLDataType::Int, 2);
         constants.setConstantValue_type_atIndex(NonNull::from(&coat).cast(), MTLDataType::Bool, 3);
         constants.setConstantValue_type_atIndex(NonNull::from(&glass).cast(), MTLDataType::Bool, 4);
+        // The vertex variant's extra inputs (`dui_extra`), read by the fragment only in its pipelines.
+        constants.setConstantValue_type_atIndex(NonNull::from(&extra).cast(), MTLDataType::Bool, 6);
     }
     library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| fail!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
