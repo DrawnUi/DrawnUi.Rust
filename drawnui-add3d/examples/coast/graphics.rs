@@ -297,12 +297,47 @@ pub(super) struct GraphicsDial(pub Rc<Cell<Graphics>>);
 
 impl drawnui::Control for GraphicsDial {
     fn paint(&self, cx: &mut drawnui::PaintCx) {
+        let level = self.0.get();
+        paint_dial(cx, "Graphics", level.label(), level as usize);
+    }
+}
+
+/// Soft shadow filter taps per pixel, the steps of the "Shadow softness" slider.
+pub(super) const SHADOW_TAPS: [u8; 4] = [1, 4, 9, 16];
+/// The slider's start: 4 taps.
+const SHADOW_DEFAULT: usize = 1;
+
+pub(super) struct ShadowDial(pub Rc<Cell<usize>>);
+
+impl drawnui::Control for ShadowDial {
+    fn paint(&self, cx: &mut drawnui::PaintCx) {
+        let step = self.0.get();
+        paint_dial(cx, "Shadow softness", &SHADOW_TAPS[step].to_string(), step);
+    }
+}
+
+/// The saved shadow softness step (the web page keeps it as it keeps the graphics level).
+pub(super) fn load_shadows() -> usize {
+    #[cfg(target_os = "emscripten")]
+    unsafe {
+        unsafe extern "C" {
+            fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+        }
+        let step = emscripten_run_script_int(c"globalThis.coastShadows ?? -1".as_ptr());
+        if (0..4).contains(&step) {
+            return step as usize;
+        }
+    }
+    SHADOW_DEFAULT
+}
+
+/// One of four steps: a title on the left, the current value on the right, a track with four stops.
+fn paint_dial(cx: &mut drawnui::PaintCx, title: &str, value: &str, level: usize) {
         use drawnui::skia::{Paint, PathBuilder, Rect};
         let c = cx.canvas;
         let s = cx.scale;
         let w = cx.rect.width() / s;
         let h = cx.rect.height() / s;
-        let level = self.0.get();
         let gold = Color::from_rgb(255, 204, 66);
         let navy = Color::from_rgb(13, 26, 40);
         let mut p = Paint::default();
@@ -317,13 +352,12 @@ impl drawnui::Control for GraphicsDial {
         );
         if let Some(mut font) = cx.fonts.font("", 13. * s) {
             c.draw_str(
-                "Graphics",
+                title,
                 (11. * s, 17. * s),
                 &font,
                 p.set_color(Color::from_rgb(230, 238, 247)),
             );
             font.set_skew_x(-0.16).set_embolden(true);
-            let value = level.label();
             let right = (w - 11.) * s - font.measure_str(value, None).0;
             c.draw_str(value, (right, 17. * s), &font, p.set_color(gold));
         }
@@ -331,7 +365,7 @@ impl drawnui::Control for GraphicsDial {
         let inset = DIAL_HEIGHT * 0.5;
         let y = h - inset;
         let step = (w - DIAL_HEIGHT) / 3.;
-        let x = inset + level as usize as f32 * step;
+        let x = inset + level as f32 * step;
         let end = w - inset;
         p.set_stroke_width(3.);
         c.draw_line(
@@ -362,5 +396,4 @@ impl drawnui::Control for GraphicsDial {
             c.draw_line((x + dx + 1., y - 4.), (x + dx - 1., y + 4.), &p);
         }
         c.restore();
-    }
 }

@@ -57,6 +57,9 @@ globalThis.coastMobile = query.has("quality")
   : /Android/i.test(navigator.userAgent) || (matchMedia("(pointer: coarse)").matches && devicePixelRatio >= 2);
 const preset = levels.indexOf(requested);
 globalThis.coastGraphics = preset >= 0 ? preset : levels.indexOf(globalThis.coastMobile ? "medium" : "high");
+const shadows = Number(query.get("shadows") ?? savedSetting("shadows") ?? -1);
+globalThis.coastShadows = shadows >= 0 && shadows <= 3 ? shadows : -1;
+globalThis.saveCoastShadows = step => saveSetting("shadows", String(step));
 globalThis.saveCoastGraphics = level => {
   globalThis.coastGraphics = level;
   saveSetting("graphics", levels[level]);

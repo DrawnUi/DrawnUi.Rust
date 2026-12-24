@@ -221,6 +221,8 @@ struct App {
     hold_grid: bool,
     planar_rivals: Option<usize>,
     graphics: Rc<Cell<Graphics>>,
+    /// Step of the "Shadow softness" slider (graphics::SHADOW_TAPS).
+    shadows: Rc<Cell<usize>>,
     air: u8,
     weather: Rc<Cell<Weather>>,
     time_of_day: Rc<Cell<TimeOfDay>>,
@@ -781,6 +783,8 @@ fn animate(
     let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
         let preset = app.graphics.get();
+        // Independent of the graphics level: its changes keep the chosen softness.
+        w.shadow_samples = Some(graphics::SHADOW_TAPS[app.shadows.get()]);
         let first_frame = graphics.is_none();
         let changed = graphics != Some(preset);
         let lightweight = preset == Graphics::Low;
@@ -2011,6 +2015,26 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                                 }),
                             Build::new(graphics::GraphicsDial(a.graphics.clone())).fill().input_transparent(true),
                         )),
+                        SkiaLayout::new().width_request(198).height_request(50)
+                            .observe(|me, a: &App| me.set_height_request(if a.canvas_height < 299. { 44. } else { 50. }))
+                            .children((
+                            SkiaSlider::new().fill_x().height_request(32).vertical_options(LayoutOptions::End)
+                                .slider_height(graphics::DIAL_HEIGHT)
+                                .thumb_color(Some(Color::TRANSPARENT))
+                                .track_color(Some(Color::TRANSPARENT))
+                                .track_selected_color(Some(Color::TRANSPARENT))
+                                .min(0).max(3).step(1).end(a.shadows.get() as f32)
+                                .observe(|me, a: &App| me.set_accessibility_label(format!(
+                                    "Shadow softness, {} samples", graphics::SHADOW_TAPS[a.shadows.get()])))
+                                .on_end_changed(|_, a: &mut App, _, value| {
+                                    let step = (value.round() as usize).min(3);
+                                    if a.shadows.replace(step) != step {
+                                        #[cfg(target_os = "emscripten")]
+                                        App::save_choice("saveCoastShadows", step);
+                                    }
+                                }),
+                            Build::new(graphics::ShadowDial(a.shadows.clone())).fill().input_transparent(true),
+                        )),
                         SkiaLabel::new("Build 4")
                             .observe(move |me, a: &App| {
                                 me.set_is_visible(a.canvas_height >= 239.);
@@ -2121,9 +2145,12 @@ fn ui() -> Ui<App> {
         planar_rivals: None,
         depth_focus: true,
         graphics: Rc::new(Cell::new(Graphics::load())),
+        shadows: Rc::new(Cell::new(graphics::load_shadows())),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
         hidden: view != 0 && view < 58,
+        // Captures of the open panel (`COAST_SETTINGS`).
+        settings: std::env::var_os("COAST_SETTINGS").is_some(),
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
         sound: if cfg!(test) || view != 0 { None } else { sound::Sound::open().map(Rc::new) },
         ..App::default()
@@ -2316,7 +2343,11 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
         )
 }
 pub fn run() {
-    drawnui::run_sized("Coast / DrawnUI World3D", 1152., 648., || Box::new(ui()));
+    // `COAST_WINDOW=915x412` opens the window at a phone's size, for captures.
+    let size = std::env::var("COAST_WINDOW").ok()
+        .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+        .unwrap_or((1152., 648.));
+    drawnui::run_sized("Coast / DrawnUI World3D", size.0, size.1, || Box::new(ui()));
 }
 
 #[cfg(test)]
