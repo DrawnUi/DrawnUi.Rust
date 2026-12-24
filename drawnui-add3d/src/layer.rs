@@ -931,6 +931,16 @@ impl SkiaScene3D {
         }
         let image = image?;
         self.left_out.set(render::waiting());
+        // Left out with no idle pass queued (the program was asked for by a change that drew
+        // without a layout, such as the mirror floor turned on): draw again next frame, until
+        // the programs are in.
+        if self.left_out.get()
+            && !self.prefetch_queued
+            && let Some(waker) = &self.waker
+        {
+            self.last.stale();
+            waker.invalidate(self.id, Dirty::DRAW);
+        }
         self.gpu_ready.set(true);
         Some(image)
     }

@@ -4140,7 +4140,13 @@ vec4 dui_eval(sampler2D s, vec2 p) {
                         })
                 })
                 .collect();
-            WAITING.set(waiting.contains(&true));
+            // The mirror floor's programs still building: the frame without the reflection asks
+            // for another one, so a still control draws it once they are ready.
+            let mirror_wait = style.mirror.is_some()
+                && (building(&shaders.slots.variant(false, mirror_maps))
+                    || building(&shaders.slots.variant(true, mirror_maps))
+                    || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| building(&k.variant(false, mirror_maps)) || building(&k.variant(true, mirror_maps)))));
+            WAITING.set(waiting.contains(&true) || mirror_wait);
             // Per object, per material: the program of its slots (a material's over the control's)
             // and its cut. Empty when every surface takes the control's program.
             // The skinned variant beside each: `None` where no object has skinned meshes.
