@@ -14,9 +14,10 @@ pub(super) fn parse_images(
 ) -> Result<(gltf::Gltf, Vec<super::basis::ImageKind>), String> {
     let mut file = gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| e.to_string())?;
     let mut root = file.document.into_json();
-    // gltf-rs doesn't recognize this extension. Validate all core fields and other requirements.
-    root.extensions_required
-        .retain(|ext| ext != EXT && ext != KHR && ext != "KHR_materials_variants" && ext != "KHR_texture_transform");
+    // Extensions gltf-rs doesn't recognize but this crate reads itself. Validate all core fields
+    // and other requirements.
+    const OWN: [&str; 4] = ["KHR_materials_variants", "KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_anisotropy"];
+    root.extensions_required.retain(|ext| ext != EXT && ext != KHR && !OWN.contains(&ext.as_str()));
     let plan = super::basis::select(&mut root)?;
     file.document = gltf::Document::from_json(root).map_err(|e| e.to_string())?;
     Ok((file, plan))
@@ -197,6 +198,13 @@ mod tests {
                 .unwrap_err()
                 .contains("decoded range")
         );
+    }
+    #[test]
+    fn required_finishes_load() {
+        for ext in ["KHR_materials_clearcoat", "KHR_materials_anisotropy"] {
+            let doc = format!(r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["{ext}"],"extensionsRequired":["{ext}"]}}"#);
+            assert!(parse(doc.as_bytes()).is_ok(), "{ext}");
+        }
     }
     #[test]
     fn unknown_requirements_still_fail_validation() {
