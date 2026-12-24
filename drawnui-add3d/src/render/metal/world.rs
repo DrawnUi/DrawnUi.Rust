@@ -517,6 +517,10 @@ impl Renderer {
             .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
         let overlay = ssr.is_some() || self.objects.enabled();
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // SMAA's depth predication reads the main pass's depth where it is kept at one sample.
+        let smaa_depth = w.smaa
+            && w.feature_enabled(crate::world::WorldFeatures3D::SMAA)
+            && world_samples(c, w) == 1;
         let d = c.device();
         if let Some(p) = &selected {
             alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
@@ -542,7 +546,7 @@ impl Renderer {
             Ok(())
         };
         use self::Pass::*;
-        if need_depth {
+        if need_depth || smaa_depth {
             target(CameraDepth, size, MTLPixelFormat::R32Float)?;
             if self.camera_depth.as_ref().is_none_or(|t| {
                 t.width() != size.width as usize || t.height() != size.height as usize
@@ -622,7 +626,7 @@ impl Renderer {
         passes.push(Main);
         // Without MSAA the main pass keeps its depth for the post passes (as Vulkan): one draw of
         // the scene instead of two. With MSAA its depth is multisampled, so it is drawn again.
-        let keep_depth = need_depth && world_samples(c, w) == 1;
+        let keep_depth = (need_depth || smaa_depth) && world_samples(c, w) == 1;
         if need_depth && !keep_depth {
             passes.push(CameraDepth);
         }
@@ -880,6 +884,8 @@ impl Renderer {
                             // SMAA: the finished image, then the edges, then the weights.
                             "sourceTex" if matches!(pass, SmaaEdge | SmaaBlend) => (finished, &self.clamp),
                             "sourceTex" if pass == SmaaWeight => (&self.post[&SmaaEdge], &self.clamp),
+                            // Predicated edges: the main pass's kept depth (R32Float copy).
+                            "tableA" if pass == SmaaEdge => (self.post.get(&CameraDepth).unwrap_or(&c.blank), &self.nearest),
                             "tableA" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[0], &self.clamp),
                             "tableA" if pass == SmaaBlend => (&self.post[&SmaaWeight], &self.clamp),
                             "tableB" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[1], &self.clamp),
@@ -1112,7 +1118,12 @@ impl Renderer {
                 } else if matches!(pass, SmaaEdge | SmaaWeight | SmaaBlend) {
                     let stage = match pass { SmaaEdge => 0, SmaaWeight => 1, _ => 2 };
                     let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
-                    emit(gpu::smaa::STAGES[stage], &[("metrics", metrics)], None, 0, 255, &[])?;
+                    if stage == 0 && keep_depth && !crate::render::debug_flag("smaaluma") {
+                        let range = gpu::smaa::depth_range(&w.camera);
+                        emit(gpu::smaa::EDGE_DEPTH, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
+                    } else {
+                        emit(gpu::smaa::STAGES[stage], &[("metrics", metrics)], None, 0, 255, &[])?;
+                    }
                     s.batches += 1;
                 } else if pass == Bloom || pass == Finish {
                     let mut args = vec![];
