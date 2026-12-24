@@ -721,6 +721,9 @@ fn animate(
     };
     let mut quality = app.graphics.get().quality(adaptive, app.adaptive.get());
     app.graphics.get().configure(&mut w, quality);
+    let aa = aa_mode();
+    apply_aa(&mut w, &aa);
+    eprintln!("Coast antialiasing {aa:?}: msaa {} ({}), smaa {}", w.msaa, w.msaa_samples, w.smaa);
     let embers = sparks::Sparks::nodes(&mut w);
     let mut afterfire = sparks::Afterfire::default();
     let contacts = tunnel::contact_shadows(&mut w);
@@ -1246,6 +1249,7 @@ fn animate(
         if changed || quality != requested {
             quality = requested;
             preset.configure(w, quality);
+            apply_aa(w, &aa);
             // Discard transition costs from resizing render targets and
             // activating passes before sampling steady frame intervals.
             settling_frames = if first_frame { 0 } else { 2 };
@@ -2534,5 +2538,32 @@ fn pedal_targets_keep_point_size() {
         let [left, top, width, height] = host.ui.state.controls.pedal_bounds.get().unwrap();
         assert_eq!([left / scale, top / scale, width / scale, height / scale],
                    [8., h as f32 - 182., 72., 84.]);
+    }
+}
+
+/// The antialiasing asked for comparisons: `msaa4`, `smaa` or `none` (Android
+/// `adb shell setprop debug.drawnui.aa ...`, elsewhere `DRAWNUI_AA`); empty = the preset's own.
+fn aa_mode() -> String {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+        }
+        let mut value = [0u8; 92];
+        // SAFETY: the value buffer is PROP_VALUE_MAX (92) bytes.
+        let n = unsafe { __system_property_get(c"debug.drawnui.aa".as_ptr(), value.as_mut_ptr().cast()) };
+        String::from_utf8_lossy(&value[..n.max(0) as usize]).trim().to_string()
+    }
+    #[cfg(not(target_os = "android"))]
+    std::env::var("DRAWNUI_AA").unwrap_or_default()
+}
+
+/// Puts the asked antialiasing over the preset's; nothing when none was asked.
+fn apply_aa(w: &mut World3D, aa: &str) {
+    match aa {
+        "msaa4" => (w.msaa, w.msaa_samples, w.smaa) = (true, 4, false),
+        "smaa" => (w.msaa, w.smaa) = (false, true),
+        "none" => (w.msaa, w.smaa) = (false, false),
+        _ => {}
     }
 }

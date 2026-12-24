@@ -1,12 +1,37 @@
-//! Matches net.drawnui.worldsmoke --ez combined true on BV8800 at 3x.
-#![cfg(target_os = "android")]
+//! Matches net.drawnui.worldsmoke --ez combined true on BV8800 at 3x. Runs on Android and as an
+//! iOS app (`dev/ios/run-device.sh --example worldcheck-android`).
+//!
+//! Antialiasing for comparisons: Android `adb shell setprop debug.drawnui.aa msaa4|smaa|none`,
+//! elsewhere the `DRAWNUI_AA` environment variable; unset = MSAA as before.
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: drawnui::AndroidApp) {
     drawnui::set_android_app(app);
+    run();
+}
+
+/// The antialiasing asked for: `msaa4`, `smaa` or `none`; empty when not set.
+fn aa_mode() -> String {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+        }
+        let mut value = [0u8; 92];
+        // SAFETY: the value buffer is PROP_VALUE_MAX (92) bytes.
+        let n = unsafe { __system_property_get(c"debug.drawnui.aa".as_ptr(), value.as_mut_ptr().cast()) };
+        String::from_utf8_lossy(&value[..n.max(0) as usize]).trim().to_string()
+    }
+    #[cfg(not(target_os = "android"))]
+    std::env::var("DRAWNUI_AA").unwrap_or_default()
+}
+
+pub fn run() {
+    drawnui_add3d::set_log_enabled(true);
     drawnui::run_sized("WorldCheck", 360., 715., || {
         Box::new(Ui::new((), |_| {
             let mut camera = Camera3D::perspective(45., 0.05, 100.);
@@ -16,6 +41,13 @@ fn android_main(app: drawnui::AndroidApp) {
             w.resolution.target_ms = None;
             w.resolution.scale = 1.;
             w.msaa = true;
+            match aa_mode().as_str() {
+                "msaa4" => w.msaa_samples = 4,
+                "smaa" => (w.msaa, w.smaa) = (false, true),
+                "none" => w.msaa = false,
+                _ => {}
+            }
+            eprintln!("WorldCheck antialiasing: msaa {} ({}), smaa {}", w.msaa, w.msaa_samples, w.smaa);
             let mut dial = Material3D {
                 shading: Shading::MetallicRoughness,
                 color: Vec3::new(0.46, 0.49, 0.52).extend(1.),
