@@ -45,6 +45,8 @@ mod player;
 mod render;
 mod meshopt;
 mod codecs;
+#[cfg(feature = "net-world")]
+mod net_codecs;
 mod morph;
 mod post;
 pub use post::{PostChain3D, PostPass3D};
