@@ -26,9 +26,10 @@ float gap(vec3 point){
     return worldEyeDepth(point.z,trace.x,trace.y)-worldEyeDepth(z,trace.x,trace.y);
 }
 // How sure a hit at `hi` (bisected from `lo`) is. At a depth step the nearest depth texel can
-// belong to the nearer surface while the ray meets the farther one at its edge: then the texel
-// one step either way along the ray decides, and the hit moves there (its colour is read there).
-// Only hits that are not sure already pay the reads.
+// belong to the nearer surface while the ray meets the farther one at its edge. The ray was in
+// front of the depth one step before, so the farther surface is the texel one step back along
+// the ray: that one texel decides, and the hit moves there (its colour is read there). Only hits
+// that are not sure already pay the read.
 float hitConfidence(vec3 lo,inout vec3 hi,vec3 path){
     float rayEye=worldEyeDepth(hi.z,trace.x,trace.y);
     float interval=rayEye-worldEyeDepth(lo.z,trace.x,trace.y);
@@ -38,14 +39,10 @@ float hitConfidence(vec3 lo,inout vec3 hi,vec3 path){
     vec2 dir=path.xy*size;
     if(confidence>=1. || dot(dir,dir)<1e-6)return confidence;
     vec2 texel=normalize(dir)/size;
-    vec2 at=hi.xy;
-    for(int k=-1;k<=1;k+=2){
-        vec2 uv=hi.xy+float(k)*texel;
-        float r=rayEye-worldEyeDepth(textureLod(sceneDepth,uv,0.).r,trace.x,trace.y);
-        float c=r>=0. && r<=trace.w ? worldHitConfidence(r,interval,trace.w) : 0.;
-        if(c>confidence){confidence=c;at=uv;}
-    }
-    hi.xy=at;
+    vec2 uv=hi.xy-texel;
+    float r=rayEye-worldEyeDepth(textureLod(sceneDepth,uv,0.).r,trace.x,trace.y);
+    float c=r>=0. && r<=trace.w ? worldHitConfidence(r,interval,trace.w) : 0.;
+    if(c>confidence){confidence=c;hi.xy=uv;}
     return confidence;
 }
 uniform int matchDepth;
