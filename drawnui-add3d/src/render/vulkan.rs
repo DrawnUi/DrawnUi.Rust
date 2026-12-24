@@ -704,7 +704,12 @@ impl Context {
             let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
             let list = [commands];
             let submit = [vk::SubmitInfo::default().command_buffers(&list)];
-            let done = device.queue_submit(self.prep.queue, &submit, fence).is_ok() && device.wait_for_fences(&[fence], true, u64::MAX).is_ok();
+            if device.queue_submit(self.prep.queue, &submit, fence).is_err() {
+                device.destroy_fence(fence, None);
+                device.free_command_buffers(self.pool, &list);
+                return None;
+            }
+            let done = wait_fence(device, fence, "upload");
             device.destroy_fence(fence, None);
             device.free_command_buffers(self.pool, &list);
             done.then_some(())
@@ -1860,10 +1865,61 @@ pub(in super::super) fn start_program() {
     });
 }
 
+/// Seconds between the log lines of a long GPU wait.
+const WAIT_STEP_S: u64 = 5;
+/// The early device start is given up after this many seconds: the render thread makes its own.
+const EARLY_START_LIMIT_S: u64 = 10;
+
+/// Waits for `fence`, with a line in the log every `WAIT_STEP_S` seconds; false on a device error.
+/// It never stops waiting while the GPU job runs: the callers free the job's image and staging
+/// buffer when it fails, which the GPU must no longer use. A device that never finishes is lost,
+/// and a lost device ends the wait with an error.
+unsafe fn wait_fence(device: &ash::Device, fence: vk::Fence, what: &str) -> bool {
+    let mut waited = 0;
+    loop {
+        match unsafe { device.wait_for_fences(&[fence], true, WAIT_STEP_S * 1_000_000_000) } {
+            Ok(()) => {
+                if waited > 0 {
+                    log!("Add3D Vulkan {what} finished after more than {waited} s");
+                }
+                return true;
+            }
+            Err(vk::Result::TIMEOUT) => {
+                waited += WAIT_STEP_S;
+                log!("Add3D Vulkan {what} still running on the GPU after {waited} s; the view waits for it");
+            }
+            Err(e) => {
+                log!("Add3D Vulkan {what} wait failed: {e:?}");
+                return false;
+            }
+        }
+    }
+}
+
 /// The device-level objects for `handles`: the ones started early when they were made on that
 /// device, else made now.
 fn prepared(handles: drawnui::VulkanHandles) -> Option<Prepared> {
-    let started = STARTED.lock().ok().and_then(|mut slot| slot.take()).and_then(|job| job.join().ok()).flatten();
+    let started = STARTED.lock().ok().and_then(|mut slot| slot.take()).and_then(|job| {
+        // The early start runs on its own thread; a driver that never returns would block the
+        // first frame for good. Wait with a deadline, say so, then make it on this thread.
+        let at = std::time::Instant::now();
+        let mut next = WAIT_STEP_S;
+        while !job.is_finished() {
+            let waited = at.elapsed().as_secs();
+            if waited >= next {
+                if next >= EARLY_START_LIMIT_S {
+                    // The late thread's objects, if they ever arrive, are left alone (a few
+                    // device objects, once): destroying them would race this thread's device use.
+                    log!("Add3D Vulkan early device start still running after {waited} s; preparing the device on the render thread instead");
+                    return None;
+                }
+                log!("Add3D Vulkan early device start still running after {waited} s");
+                next += WAIT_STEP_S;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        job.join().ok().flatten()
+    });
     match started {
         Some(p) if p.device_handle == handles.device => Some(p),
         _ => {
