@@ -28,6 +28,29 @@ float gap(vec3 point){
     float z = textureLod(sceneDepth,point.xy,0.).r;
     return worldEyeDepth(point.z,trace.x,trace.y)-worldEyeDepth(z,trace.x,trace.y);
 }
+// How sure a hit at `hi` (bisected from `lo`) is. At a depth step the nearest depth texel can
+// belong to the nearer surface while the ray meets the farther one at its edge: then the texel
+// one step either way along the ray decides, and the hit moves there (its colour is read there).
+// Only hits that are not sure already pay the reads.
+float hitConfidence(vec3 lo,inout vec3 hi,vec3 path){
+    float rayEye=worldEyeDepth(hi.z,trace.x,trace.y);
+    float interval=rayEye-worldEyeDepth(lo.z,trace.x,trace.y);
+    float residual=gap(hi);
+    float confidence=residual>trace.w?0.:worldHitConfidence(residual,interval,trace.w);
+    vec2 size=vec2(textureSize(sceneDepth,0));
+    vec2 dir=path.xy*size;
+    if(confidence>=1. || dot(dir,dir)<1e-6)return confidence;
+    vec2 texel=normalize(dir)/size;
+    vec2 at=hi.xy;
+    for(int k=-1;k<=1;k+=2){
+        vec2 uv=hi.xy+float(k)*texel;
+        float r=rayEye-worldEyeDepth(textureLod(sceneDepth,uv,0.).r,trace.x,trace.y);
+        float c=r>=0. && r<=trace.w ? worldHitConfidence(r,interval,trace.w) : 0.;
+        if(c>confidence){confidence=c;at=uv;}
+    }
+    hi.xy=at;
+    return confidence;
+}
 uniform int matchDepth;
 //!include world/receiver_depth.sksl
 void main(){
@@ -108,10 +131,7 @@ void main(){
             vec3 mid=0.5*(lo+hi);
             if(mid.z<textureLod(sceneDepth,mid.xy,0.).r)lo=mid;else hi=mid;
         }
-        float residual=gap(hi);
-        if(residual>trace.w)return;
-        float interval=worldEyeDepth(hi.z,trace.x,trace.y)-worldEyeDepth(lo.z,trace.x,trace.y);
-        float confidence=worldHitConfidence(residual,interval,trace.w);
+        float confidence=hitConfidence(lo,hi,endPoint-start);
         if(confidence<=0.)return;
         vec2 edge=min(hi.xy,1.-hi.xy);
         float travel=length((hi-start).xy)/max(length((endPoint-start).xy),0.00001);
