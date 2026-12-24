@@ -640,6 +640,7 @@ impl Resources {
                 slot.as_mut().unwrap().serial = serial;
                 continue;
             }
+            let had = self.targets[i].as_ref().map(|t| t.samples);
             ok(c.target(
                 &mut self.targets[i],
                 dim,
@@ -655,7 +656,11 @@ impl Resources {
                 false,
                 false,
             ))?;
-            self.targets[i].as_mut().unwrap().serial = serial;
+            let t = self.targets[i].as_mut().unwrap();
+            if i == MAIN && had != Some(t.samples) {
+                log!("Add3D Vulkan World3D: main pass {}x{}, {} samples (asked {})", dim.width, dim.height, t.samples.as_raw(), w.requested_samples());
+            }
+            t.serial = serial;
         }
         // Keep the main pass's depth for the post passes (one draw of the scene instead of two).
         let main_key = keep_main_depth

@@ -2,7 +2,8 @@
 //! iOS app (`dev/ios/run-device.sh --example worldcheck-android`).
 //!
 //! Antialiasing for comparisons: Android `adb shell setprop debug.drawnui.aa msaa4|smaa|none`,
-//! elsewhere the `DRAWNUI_AA` environment variable; unset = MSAA as before.
+//! elsewhere the `DRAWNUI_AA` environment variable; unset = MSAA as before. Effects can be turned
+//! off after it, comma separated: `msaa4,nofog,nossr,noblur,nopost,nomotion`. Modes: msaa4, msaa2, smaa, none.
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
@@ -41,8 +42,11 @@ pub fn run() {
             w.resolution.target_ms = None;
             w.resolution.scale = 1.;
             w.msaa = true;
-            match aa_mode().as_str() {
+            let mode = aa_mode();
+            let has = |f: &str| mode.split(',').any(|m| m.trim() == f);
+            match mode.split(',').next().unwrap_or("").trim() {
                 "msaa4" => w.msaa_samples = 4,
+                "msaa2" => w.msaa_samples = 2,
                 "smaa" => (w.msaa, w.smaa) = (false, true),
                 "none" => w.msaa = false,
                 _ => {}
@@ -113,6 +117,23 @@ pub fn run() {
                 divisor: 3,
                 ..Default::default()
             });
+            // Effects off one at a time, to see which one changes the antialiased edges.
+            if has("nofog") {
+                w.volumetric_fog = None;
+            }
+            if has("nossr") {
+                w.screen_reflections = None;
+            }
+            if has("noblur") && let Some(p) = w.post_processing.as_mut() {
+                p.blur_pixels = 0.;
+            }
+            if has("nopost") {
+                w.post_processing = None;
+            }
+            if has("nomotion") {
+                w.shutter = 0.;
+            }
+            eprintln!("WorldCheck effects: fog {}, ssr {}, blur {:?}, shutter {}", w.volumetric_fog.is_some(), w.screen_reflections.is_some(), w.post_processing.as_ref().map(|p| p.blur_pixels), w.shutter);
             w.warm_up_shaders();
             let mut i = 0;
             let dial = SkiaWorld3D::animated(w, move |w, _| {

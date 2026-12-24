@@ -770,6 +770,9 @@ fn animate(
     let mut costs = vec![];
     // Optional fixed route for like-for-like backend measurements on Android.
     let bench = cfg!(target_os = "android") && option_env!("COAST_BENCH") == Some("1");
+    if bench {
+        drawnui_add3d::set_log_enabled(true);
+    }
     let mut frame_mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
@@ -917,6 +920,11 @@ fn animate(
                 eprintln!("CoastSample {} {:.3} {:.3}", frame, elapsed, s.cpu_ms);
             }
             app.adaptive.set(frame <= 210 || frame > 300);
+            // The same moment of the route in every run, held for pictures.
+            if frame == 1300 {
+                app.pause.set(true);
+                eprintln!("CoastBench paused at frame {frame}");
+            }
             1. / 30.
         } else {
             dt
@@ -2541,7 +2549,7 @@ fn pedal_targets_keep_point_size() {
     }
 }
 
-/// The antialiasing asked for comparisons: `msaa4`, `smaa` or `none` (Android
+/// The antialiasing asked for comparisons: `msaa4`, `msaa2`, `smaa` or `none` (Android
 /// `adb shell setprop debug.drawnui.aa ...`, elsewhere `DRAWNUI_AA`); empty = the preset's own.
 fn aa_mode() -> String {
     #[cfg(target_os = "android")]
@@ -2562,6 +2570,7 @@ fn aa_mode() -> String {
 fn apply_aa(w: &mut World3D, aa: &str) {
     match aa {
         "msaa4" => (w.msaa, w.msaa_samples, w.smaa) = (true, 4, false),
+        "msaa2" => (w.msaa, w.msaa_samples, w.smaa) = (true, 2, false),
         "smaa" => (w.msaa, w.smaa) = (false, true),
         "none" => (w.msaa, w.smaa) = (false, false),
         _ => {}
