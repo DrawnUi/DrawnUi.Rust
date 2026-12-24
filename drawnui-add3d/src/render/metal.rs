@@ -157,6 +157,11 @@ struct Object {
     /// Where this node stood last frame, for the velocity image. Last so that adding it moves no
     /// other member: MSL pads it out to its own 16-byte alignment and the Rust mirror says so.
     float4x4 before;
+    /// glTF KHR_materials_clearcoat: strength, roughness (x 0 = none), as `u_clearcoat` on GL.
+    float4 coat;
+    /// glTF KHR_materials_anisotropy: strength (0 = none), the cosine and sine of its direction's
+    /// turn, as `u_anisotropy` on GL.
+    float4 aniso;
 };
 
 /// One object of a draw, read by its instance: a draw of one reads one row, an instanced draw one
@@ -193,6 +198,9 @@ constant bool dui_blend [[function_constant(1)]];
 /// The shadow filter's taps per side (`render::shadow_grid`: 1 to 4): one pipeline per value, so
 /// `dui_shadow_map` takes one filter, its loops unrolled.
 constant int dui_shadow_grid [[function_constant(2)]];
+/// Set in the pipelines of surfaces with a finish (clear coat or brushed metal, `Object::coat` /
+/// `aniso`): the others keep the program without either, so a model without finishes costs the same.
+constant bool dui_finish [[function_constant(3)]];
 
 struct FsOut {
     float4 color [[color(0)]];
@@ -301,19 +309,15 @@ static float3 dui_env_diffuse(constant Frame& f, float3 n) {
     return max(e, 0.0) * f.env_look.x;
 }
 
-/// The environment's light on a surface seen from `v`, as GL's `dui_env_light` (three.js'
-/// MeshStandardMaterial): what it mirrors from a level as blurred as it is rough, Karis' analytic
-/// environment BRDF, the light bounced inside rough metal, and the diffuse light.
-static float3 dui_env_light(constant Frame& f, texture2d<float> env, texture2d<float> env_rough, sampler s, float3 n, float3 v, float3 albedo, float metal, float rough) {
+/// Karis' analytic environment BRDF (scale, bias of f0) for a surface of `rough` seen from `v`, as GL.
+static float2 dui_env_ab(float3 n, float3 v, float rough) {
     float4 k = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
     float a004 = min(k.x * k.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * k.x + k.y;
-    float2 ab = float2(-1.04, 1.04) * a004 + k.zw;
-    float3 f0 = mix(float3(0.04), albedo, metal);
-    float3 single = f0 * ab.x + ab.y;
-    float ems = 1.0 - (ab.x + ab.y);
-    float3 favg = f0 + (1.0 - f0) * 0.047619;
-    float3 multi = single * favg / (1.0 - ems * favg) * ems;
-    float3 diffuse = dui_env_diffuse(f, n);
+    return float2(-1.04, 1.04) * a004 + k.zw;
+}
+
+/// What a surface of `rough` mirrors along the reflected ray, as GL's `dui_env_mirror`.
+static float3 dui_env_mirror(constant Frame& f, texture2d<float> env, texture2d<float> env_rough, sampler s, float3 n, float3 v, float rough) {
     float2 uv = dui_env_uv(dui_env_dir(f, reflect(-v, n)));
     float3 mirrored;
     if (rough <= 0.21552) {
@@ -326,9 +330,49 @@ static float3 dui_env_light(constant Frame& f, texture2d<float> env, texture2d<f
         float3 hi = env_rough.sample(s, float2(uv.x, (b * 32.0 + 32.0 + y) / 224.0), level(0.0)).rgb;
         mirrored = mix(lo, hi, t - b);
     }
-    mirrored *= f.env_look.x;
+    return mirrored * f.env_look.x;
+}
+
+/// The environment's light on a surface seen from `v`, as GL's `dui_env_light` (three.js'
+/// MeshStandardMaterial): what it mirrors from a level as blurred as it is rough, Karis' analytic
+/// environment BRDF, the light bounced inside rough metal, and the diffuse light. `ns`: the normal
+/// it mirrors along (bent on brushed metal), `n` the one its diffuse light comes to.
+static float3 dui_env_light(constant Frame& f, texture2d<float> env, texture2d<float> env_rough, sampler s, float3 n, float3 ns, float3 v, float3 albedo, float metal, float rough) {
+    float2 ab = dui_env_ab(ns, v, rough);
+    float3 f0 = mix(float3(0.04), albedo, metal);
+    float3 single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    float3 favg = f0 + (1.0 - f0) * 0.047619;
+    float3 multi = single * favg / (1.0 - ems * favg) * ems;
+    float3 diffuse = dui_env_diffuse(f, n);
+    float3 mirrored = dui_env_mirror(f, env, env_rough, s, ns, v, rough);
     float3 all_ = single + multi;
     return mirrored * single + multi * diffuse + albedo * (1.0 - metal) * (1.0 - max(max(all_.r, all_.g), all_.b)) * diffuse;
+}
+
+/// The direction brushed metal is drawn along (glTF KHR_materials_anisotropy), as GL's
+/// `dui_aniso_dir`: the file's tangents, else the texture's u along the surface, else around the
+/// up axis; turned by the material's rotation (`aniso.yz`).
+static float3 dui_aniso_dir(float3 n, float4 tan, float3 pos, float2 uv, float4 aniso) {
+    float3 t;
+    if (tan.w != 0.0) t = tan.xyz;
+    else {
+        float3 dp1 = dfdx(pos), dp2 = dfdy(pos);
+        float2 duv1 = dfdx(uv), duv2 = dfdy(uv);
+        t = cross(dp2, n) * duv1.x + cross(n, dp1) * duv2.x;
+    }
+    t -= n * dot(n, t);
+    if (dot(t, t) < 1e-12) t = cross(abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), n);
+    t = normalize(t);
+    return t * aniso.y + cross(n, t) * aniso.z;
+}
+
+/// The normal an anisotropic surface mirrors along, as GL's `dui_aniso_bent` (three.js).
+static float3 dui_aniso_bent(float3 n, float3 v, float3 dir, float rough, float strength) {
+    float3 across = cross(n, dir);
+    float3 bent = normalize(cross(cross(across, v), across));
+    float k = 1.0 - strength * (1.0 - rough);
+    return normalize(mix(bent, n, k * k * k * k));
 }
 
 /// The floor under a control's objects that shows only their shadows: field-space corners in.
@@ -538,6 +582,8 @@ fragment FsOut fs(VOut in [[stage_in]],
     if (f.mirror_fade.x > 0.0 && dot(f.mirror.xyz, in.pos) + f.mirror.w < 0.0) discard_fragment();
     if (f.outline_pass != 0) { return dui_out(f, in, float4(f.outline_color.rgb * f.outline_color.a, f.outline_color.a)); }
     float3 n = normalize(front ? in.nrm : -in.nrm);
+    // The lacquer lies on the surface as built: the normal maps and the normal slot stay under it.
+    float3 dui_coat_n = n;
     float4x4 field = o.field;
     field[3] = float4(in.ifield, 1.0);
     float3x3 f3 = float3x3(field[0].xyz, field[1].xyz, field[2].xyz);
@@ -585,6 +631,11 @@ fragment FsOut fs(VOut in [[stage_in]],
 #ifdef DUI_NORMAL
     n = dui_perturb(n, dui.dui_normal(in.uv * f.shader_size).rgb, in.pos, in.uv);
 #endif
+    float3 dui_view = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
+    float3 dui_aniso = float3(0.0);
+    float3 ns = n;
+    bool dui_brushed = dui_finish && o.aniso.x > 0.0;
+    if (dui_brushed) { dui_aniso = dui_aniso_dir(n, in.tan, in.pos, in.uv, o.aniso); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0), o.aniso.x); }
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
     if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
@@ -603,9 +654,9 @@ fragment FsOut fs(VOut in [[stage_in]],
         if (f.env_on != 0) {
             // The environment in place of the sky: its light from all around, what it mirrors.
             float3 v = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
-            lit += dui_env_light(f, env, env_rough, env_smp, n, v, c.rgb, metal, rough) * ao;
+            lit += dui_env_light(f, env, env_rough, env_smp, n, ns, v, c.rgb, metal, rough) * ao;
         } else {
-            float3 dui_r = reflect(-dui_eye, dui_fn);
+            float3 dui_r = reflect(-dui_eye, normalize(f3 * ns));
             lit += dui_reflect(mix(float3(dui.u.iSkyBottom), float3(dui.u.iSkyTop), 0.5 + 0.5 * dui_r.z), dot(dui_fn, dui_eye), c.rgb, metal, rough) * ao;
         }
     }
@@ -617,7 +668,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     } else if (f.env_on != 0) {
         // The environment alone lights it, as three.js with `scene.environment` and no lights.
         float3 v = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
-        lit = dui_env_light(f, env, env_rough, env_smp, n, v, c.rgb, metal, rough) * ao;
+        lit = dui_env_light(f, env, env_rough, env_smp, n, ns, v, c.rgb, metal, rough) * ao;
     } else {
         // A key light, a soft fill from the other side, the sky; a highlight as glossy as the
         // material is smooth. Metal: little diffuse light, the sky and the highlight in its own color.
@@ -626,14 +677,42 @@ fragment FsOut fs(VOut in [[stage_in]],
         float gloss = 1.0 - clamp(rough, 0.0, 1.0);
         float3 v = f.eye.w > 0.5 ? normalize(f.eye.xyz - in.pos) : normalize(f.eye.xyz);
         if (gloss > 0.01 && sun > 0.0) {
-            float s = pow(max(dot(n, normalize(light + v)), 0.0), mix(6.0, 90.0, gloss * gloss));
+            float3 h = normalize(light + v);
+            float e = mix(6.0, 90.0, gloss * gloss);
+            float s;
+            if (dui_brushed) {
+                // Brushed (Ashikhmin-Shirley): the highlight stretched across the brushing.
+                float ht = dot(h, dui_aniso), hb = dot(h, cross(n, dui_aniso)), hn = max(dot(n, h), 0.0);
+                float et = e * (1.0 - 0.95 * o.aniso.x);
+                s = pow(hn, (et * ht * ht + e * hb * hb) / max(1.0 - hn * hn, 1e-4));
+            } else s = pow(max(dot(n, h), 0.0), e);
             lit += mix(float3(1.0), c.rgb, metal) * ((0.55 + 0.45 * metal) * gloss * gloss * s);
         }
         // Smooth surfaces mirror a neutral sky: ground below, light above.
-        float3 r = reflect(-v, n);
-        lit += dui_reflect(mix(float3(0.16), float3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(n, v), c.rgb, metal, rough) * ao;
+        float3 r = reflect(-v, ns);
+        lit += dui_reflect(mix(float3(0.16), float3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), dot(ns, v), c.rgb, metal, rough) * ao;
     }
 #endif
+    if (dui_finish && o.coat.x > 0.0 && !dui_unlit && f.look == 0) {
+        // The lacquer (glTF KHR_materials_clearcoat, as GL and three.js' MeshPhysicalMaterial): it
+        // mirrors as glass does (4% head-on), the surface under it gets what the lacquer lets through.
+        float3 v = dui_view;
+        float cr = clamp(o.coat.y, 0.0, 1.0);
+        float nv = clamp(dot(dui_coat_n, v), 0.0, 1.0);
+        float fc = o.coat.x * (0.04 + 0.96 * pow(1.0 - nv, 5.0));
+        float3 coat;
+        if (f.env_on != 0) {
+            float2 ab = dui_env_ab(dui_coat_n, v, cr);
+            coat = dui_env_mirror(f, env, env_rough, env_smp, dui_coat_n, v, cr) * (0.04 * ab.x + ab.y) * ao;
+        } else {
+            float3 r = reflect(-v, dui_coat_n);
+            coat = dui_reflect(mix(float3(0.16), float3(0.62, 0.66, 0.72), 0.5 + 0.5 * r.y), nv, float3(1.0), 0.0, cr) * ao;
+            float g = 1.0 - cr;
+            float key = max(dot(dui_coat_n, light), 0.0);
+            if (g > 0.01 && key > 0.0) coat += float3(0.55 * g * g * key * pow(max(dot(dui_coat_n, normalize(light + v)), 0.0), mix(6.0, 90.0, g * g)));
+        }
+        lit = lit * (1.0 - fc) + coat * o.coat.x;
+    }
     lit = f.hdr != 0 ? lit + glow : dui_tone(f, lit + glow);
     if (f.fog != 0 && f.eye.w > 0.5) {
         // Distance fog, after tone mapping as three.js: 1 linear (near, far), 2 exp2 (density).
@@ -864,7 +943,8 @@ const _: () = {
     assert!(std::mem::size_of::<Frame>() == 608);
     assert!(std::mem::offset_of!(Object, emissive) == 192);
     assert!(std::mem::offset_of!(Object, before) == 240);
-    assert!(std::mem::size_of::<Object>() == 304);
+    assert!(std::mem::offset_of!(Object, coat) == 304);
+    assert!(std::mem::size_of::<Object>() == 336);
 };
 
 /// `Object` of the shaders: one primitive's place and material.
@@ -891,6 +971,8 @@ struct Object {
     /// `before` is 16-byte aligned and `maps`/`moved` leave the struct at 228 bytes.
     _pad: [i32; 3],
     before: [f32; 16],
+    coat: [f32; 4],
+    aniso: [f32; 4],
 }
 
 /// Where a slot program's uniforms and children go, and what its surfaces need.
@@ -932,8 +1014,9 @@ struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
     /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
-    /// (`render::shadow_grid`): [opaque, blended, pick, shadow map].
-    sets: RefCell<HashMap<(usize, bool, u8, u8), [Option<Pipeline>; 4]>>,
+    /// (`render::shadow_grid`) and finish (`dui_finish`): [opaque, blended, pick, shadow map]; a
+    /// finish set has only the first two, made the first time a surface with a finish draws.
+    sets: RefCell<HashMap<(usize, bool, u8, u8, bool), [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -964,14 +1047,15 @@ fn second_format(second: u8) -> MTLPixelFormat {
 }
 
 /// The fragment function with its constants: a second target, blended.
-fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+fn specialised(library: &ProtocolObject<dyn MTLLibrary>, name: &str, second: bool, blend: bool, grid: u8, finish: bool) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
     let constants = MTLFunctionConstantValues::new();
     let grid = grid.clamp(1, 4) as i32;
-    // SAFETY: two bools at indices 0 and 1 and an int at 2, as the shader declares them.
+    // SAFETY: two bools at indices 0 and 1, an int at 2 and a bool at 3, as the shader declares them.
     unsafe {
         constants.setConstantValue_type_atIndex(NonNull::from(&second).cast(), MTLDataType::Bool, 0);
         constants.setConstantValue_type_atIndex(NonNull::from(&blend).cast(), MTLDataType::Bool, 1);
         constants.setConstantValue_type_atIndex(NonNull::from(&grid).cast(), MTLDataType::Int, 2);
+        constants.setConstantValue_type_atIndex(NonNull::from(&finish).cast(), MTLDataType::Bool, 3);
     }
     library.newFunctionWithName_constantValues_error(&NSString::from_str(name), &constants).map_err(|e| log!("SkiaModel3D fragment: {}", e.localizedDescription())).ok()
 }
@@ -1005,11 +1089,11 @@ impl Pipelines {
             return Err("the shaders have no vs".to_string());
         };
         let me = Pipelines { library, vs, sets: RefCell::new(HashMap::new()) };
-        match me.make(device, 1, false, 0, super::shadow_grid(None)) {
+        match me.make(device, 1, false, 0, super::shadow_grid(None), false) {
             // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
             Some(set) if set[0].is_some() => {
                 for g in super::SHADOW_GRIDS_AHEAD {
-                    me.make(device, 1, false, 0, g);
+                    me.make(device, 1, false, 0, g, false);
                 }
                 Ok(me)
             }
@@ -1018,15 +1102,15 @@ impl Pipelines {
     }
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
-    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<[Option<Pipeline>; 4]> {
-        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second, grid)) {
+    fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8, finish: bool) -> Option<[Option<Pipeline>; 4]> {
+        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second, grid, finish)) {
             return Some(set.clone());
         }
         // `dui_velocity` decides whether the fragment declares its second output at all and
         // `dui_blend` whether it writes it, so the function is specialised rather than the source
         // compiled again.
         let on = second != 0;
-        let (fs, fs_blend) = (specialised(&self.library, "fs", on, false, grid)?, specialised(&self.library, "fs", on, true, grid)?);
+        let (fs, fs_blend) = (specialised(&self.library, "fs", on, false, grid, finish)?, specialised(&self.library, "fs", on, true, grid, finish)?);
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&self.vs));
@@ -1065,22 +1149,23 @@ impl Pipelines {
                 .ok()
         };
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
-        let set = [one(false, false, false), one(true, false, false), (samples == 1).then(|| one(false, true, false)).flatten(), (samples == 1).then(|| one(false, false, true)).flatten()];
-        self.sets.borrow_mut().insert((samples, hdr, second, grid), set.clone());
+        let plain = samples == 1 && !finish;
+        let set = [one(false, false, false), one(true, false, false), plain.then(|| one(false, true, false)).flatten(), plain.then(|| one(false, false, true)).flatten()];
+        self.sets.borrow_mut().insert((samples, hdr, second, grid, finish), set.clone());
         Some(set)
     }
 
     /// The pipeline for this pass, at this sample count.
-    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<Pipeline> {
-        self.make(device, samples, hdr, second, grid)?[pipeline_index(blend)].clone()
+    fn get(&self, device: &Device, blend: bool, samples: usize, hdr: bool, second: u8, grid: u8, finish: bool) -> Option<Pipeline> {
+        self.make(device, samples, hdr, second, grid, finish)?[pipeline_index(blend)].clone()
     }
 
     fn pick(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid)?[PICK_PIPELINE].clone()
+        self.make(device, 1, false, 0, grid, false)?[PICK_PIPELINE].clone()
     }
 
     fn shadow(&self, device: &Device, grid: u8) -> Option<Pipeline> {
-        self.make(device, 1, false, 0, grid)?[SHADOW_PIPELINE].clone()
+        self.make(device, 1, false, 0, grid, false)?[SHADOW_PIPELINE].clone()
     }
 }
 
@@ -1119,7 +1204,7 @@ impl Program {
         let library = &self.pipelines.library;
         let made = (|| {
             let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
-            let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid)?;
+            let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid, false)?;
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             d.setFragmentFunction(Some(&fs));
@@ -2124,14 +2209,14 @@ impl<'a> Pass<'a> {
         };
         // The shadow filter of this frame (`Frame::shadow.w`): its function constant.
         let grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
-        let pipeline_of = |set: &Pipelines, blend: bool| match pick {
+        let pipeline_of = |set: &Pipelines, blend: bool, finish: bool| match pick {
             3 => set.shadow(device, grid),
             1 | 2 => set.pick(device, grid),
-            _ => set.get(device, blend, samples, self.hdr, self.second, grid),
+            _ => set.get(device, blend, samples, self.hdr, self.second, grid, finish),
         };
         for &(outline_pass, pass_blend) in passes {
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
-            let plain = pipeline_of(&context.program.pipelines, pass_blend);
+            let plain = pipeline_of(&context.program.pipelines, pass_blend, false);
             if plain.is_none() {
                 continue;
             }
@@ -2208,6 +2293,7 @@ impl<'a> Pass<'a> {
             }
             // The first surface of the pass puts its program in use.
             let mut current: Option<*const SlotProgram> = None;
+            let mut current_finish = false;
             let mut started = false;
             for (n, (item, gpu_model)) in self.items.iter().zip(self.models).enumerate() {
                 if self.waiting.get(n).copied().unwrap_or(false) {
@@ -2273,11 +2359,18 @@ impl<'a> Pass<'a> {
                         // The program in use, and what it reads for the surfaces that follow: only
                         // when it changes.
                         let at = program.map(|p| p as *const SlotProgram);
-                        if !started || current != at {
+                        // Clear coat and brushed metal, as GL: the app's change, else the file's. Only
+                        // surfaces with one draw through the finish pipelines.
+                        let finish_maps = material.map(|m| (m.maps.clearcoat, m.maps.anisotropy));
+                        let coat = changed.and_then(|c| c.clearcoat).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.0));
+                        let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.1));
+                        let finish = pick == 0 && (coat[0] > 0.0 || aniso[0] > 0.0);
+                        if !started || current != at || current_finish != finish {
                             started = true;
                             current = at;
+                            current_finish = finish;
                             let set = program.map_or(&context.program.pipelines, |p| &p.pipelines);
-                            let pipeline = pipeline_of(set, pass_blend);
+                            let pipeline = pipeline_of(set, pass_blend, finish);
                             let Some(pipeline) = pipeline else { continue };
                             encoder.setRenderPipelineState(&pipeline);
                             if let Some(program) = program {
@@ -2331,6 +2424,8 @@ impl<'a> Pass<'a> {
                             metal: maps.metallic,
                             occlusion_strength: maps.occlusion.map_or(1.0, |o| o.1),
                             maps: on,
+                            coat: [coat[0], coat[1], 0.0, 0.0],
+                            aniso: [aniso[0], aniso[1].cos(), aniso[1].sin(), 0.0],
                         };
                         let cull = match (outline_pass, material.is_some_and(|m| m.double_sided)) {
                             (true, _) => MTLCullMode::Front,
@@ -2873,19 +2968,19 @@ mod tests {
                 continue;
             }
             for blend in [false, true] {
-                assert!(pipelines.get(&device, blend, samples, false, 0, grid).is_some(), "{samples} samples, blend {blend}");
+                assert!(pipelines.get(&device, blend, samples, false, 0, grid, false).is_some(), "{samples} samples, blend {blend}");
             }
         }
         // Each count once: asking again hands back what was made.
         let made = pipelines.sets.borrow().len();
         assert_eq!(made, ahead + [2, 4].iter().filter(|n| **n <= max).count());
-        pipelines.get(&device, false, 2, false, 0, grid);
+        pipelines.get(&device, false, 2, false, 0, grid, false);
         assert_eq!(pipelines.sets.borrow().len(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.
-        assert!(pipelines.get(&device, false, 1, true, 0, grid).is_some(), "a half-float pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 0, grid, false).is_some(), "a half-float pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
-        assert!(pipelines.get(&device, false, 1, true, 1, grid).is_some(), "a velocity pipeline");
+        assert!(pipelines.get(&device, false, 1, true, 1, grid, false).is_some(), "a velocity pipeline");
         assert_eq!(pipelines.sets.borrow().len(), made + 2, "the velocity set is kept apart too");
     }
 
