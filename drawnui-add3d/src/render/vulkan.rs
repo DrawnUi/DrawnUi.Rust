@@ -215,23 +215,24 @@ impl Program {
         let counts: &[vk::SampleCountFlags] = if dev.level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, dev.level] } else { &[vk::SampleCountFlags::TYPE_1] };
         for &samples in counts {
             if ground {
-                program.pipeline(dev, Pass::Ground(samples.as_raw(), 0), true, vk::CullModeFlags::NONE);
+                program.pipeline(dev, Pass::Ground(samples.as_raw(), 0), true, vk::CullModeFlags::NONE, false);
                 continue;
             }
-            for blend in [false, true] {
+            // The mirror floor's pass too: its pipelines ready before the first mirrored frame.
+            for (blend, mirrored) in [(false, false), (true, false), (false, true), (true, true)] {
                 for cull in CULLS {
-                    program.pipeline(dev, Pass::Main(samples.as_raw(), 0), blend, cull);
+                    program.pipeline(dev, Pass::Main(samples.as_raw(), 0), blend, cull, mirrored);
                 }
             }
             if prepass() {
                 for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
-                    program.pipeline(dev, Pass::Depth(samples.as_raw(), 0), false, cull);
+                    program.pipeline(dev, Pass::Depth(samples.as_raw(), 0), false, cull, false);
                 }
             }
         }
         if !ground {
             for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
-                program.pipeline(dev, Pass::Shadow, false, cull);
+                program.pipeline(dev, Pass::Shadow, false, cull, false);
             }
         }
         Ok(program)
@@ -272,9 +273,11 @@ impl Program {
         Ok(program)
     }
 
-    /// The pipeline of this program for a pass, blended or not, with a cull mode.
-    fn pipeline(&self, dev: &Dev, pass: Pass, blend: bool, cull: vk::CullModeFlags) -> Option<vk::Pipeline> {
-        let key = (pass, blend, cull.as_raw() as i32);
+    /// The pipeline of this program for a pass, blended or not, with a cull mode; `mirrored`: the
+    /// mirror floor's pass, whose reflected triangles turn the other way (front face switched, as GL's
+    /// glFrontFace and Metal's winding), so gl_FrontFacing stays true on the visible side.
+    fn pipeline(&self, dev: &Dev, pass: Pass, blend: bool, cull: vk::CullModeFlags, mirrored: bool) -> Option<vk::Pipeline> {
+        let key = (pass, blend, cull.as_raw() as i32 | (mirrored as i32) << 8);
         if let Some(p) = self.pipelines.borrow().get(&key) {
             return Some(*p);
         }
@@ -306,7 +309,7 @@ impl Program {
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(cull)
-            .front_face(vk::FrontFace::CLOCKWISE)
+            .front_face(if mirrored { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
             .depth_bias_enable(shadow)
             .depth_bias_constant_factor(4.0)
             .depth_bias_slope_factor(1.5)
@@ -1159,7 +1162,7 @@ impl Context {
                 // ponytail: a program built before one that fails stays until the context goes.
                 let built = |fs: &str, level: bool| -> Option<Rc<Program>> {
                     let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D bloom: {e}")).ok()?;
-                    p.pipeline(dev, Pass::Post(level), false, vk::CullModeFlags::NONE)?;
+                    p.pipeline(dev, Pass::Post(level), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
                 Some([built(super::gl::POST_DOWN_FS, true)?, built(super::gl::POST_UP_FS, true)?, built(super::gl::POST_LAST_FS, false)?])
@@ -1176,7 +1179,7 @@ impl Context {
             .get_or_insert_with(|| {
                 let built = |fs: &str| -> Option<Rc<Program>> {
                     let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D motion blur: {e}")).ok()?;
-                    p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE)?;
+                    p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
                 Some([built(super::gl::POST_TILES_FS)?, built(super::gl::POST_NEAR_FS)?, built(super::gl::POST_BLUR_FS)?])
@@ -1192,7 +1195,7 @@ impl Context {
             .get_or_insert_with(|| {
                 let built = |fs: &str| -> Option<Rc<Program>> {
                     let p = Program::compile(dev, super::gl::POST_VS, fs, false).map_err(|e| log!("SkiaModel3D ambient occlusion: {e}")).ok()?;
-                    p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE)?;
+                    p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                     Some(Rc::new(p))
                 };
                 Some([built(super::gl::POST_AO_FS)?, built(super::gl::POST_AO_BLUR_FS)?])
@@ -1207,7 +1210,7 @@ impl Context {
         self.shafts
             .get_or_insert_with(|| {
                 let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_SHAFTS_FS, false).map_err(|e| log!("SkiaModel3D light shafts: {e}")).ok()?;
-                p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE)?;
+                p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                 Some(Rc::new(p))
             })
             .clone()
@@ -1222,20 +1225,20 @@ impl Context {
         let dev = &self.prep.dev;
         let counts: &[vk::SampleCountFlags] = if dev.level != vk::SampleCountFlags::TYPE_1 { &[vk::SampleCountFlags::TYPE_1, dev.level] } else { &[vk::SampleCountFlags::TYPE_1] };
         for &samples in counts {
-            for blend in [false, true] {
+            for (blend, mirrored) in [(false, false), (true, false), (false, true), (true, true)] {
                 for cull in CULLS {
-                    self.plain.pipeline(dev, Pass::Main(samples.as_raw(), 1), blend, cull);
+                    self.plain.pipeline(dev, Pass::Main(samples.as_raw(), 1), blend, cull, mirrored);
                 }
             }
             if prepass() {
                 for cull in [vk::CullModeFlags::BACK, vk::CullModeFlags::NONE] {
-                    self.plain.pipeline(dev, Pass::Depth(samples.as_raw(), 1), false, cull);
+                    self.plain.pipeline(dev, Pass::Depth(samples.as_raw(), 1), false, cull, false);
                 }
             }
             for g in self.ground.iter().flatten() {
-                g.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
+                g.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE, false);
             }
-            self.blob.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE);
+            self.blob.pipeline(dev, Pass::Ground(samples.as_raw(), 1), true, vk::CullModeFlags::NONE, false);
         }
         save_pipelines(dev);
     }
@@ -2187,6 +2190,8 @@ struct Draw<'a> {
     pass: Pass,
     blend: bool,
     cull: vk::CullModeFlags,
+    /// Drawn in the mirror floor's pass (front face switched).
+    mirrored: bool,
     offsets: [u32; 4],
     /// Its textures: `(view, layout, sampler)` per texture of the program, in its order.
     textures: std::ops::Range<usize>,
@@ -2351,7 +2356,7 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
         let draw_all = |map: Option<usize>, pick: i32, range: std::ops::Range<usize>| {
             let mut bound = vk::Pipeline::null();
             for (d, set) in draws[range.clone()].iter().zip(&sets[range]).filter(|(d, _)| d.map == map && d.pick == pick) {
-                let Some(pipeline) = d.program.pipeline(&c.prep.dev, d.pass, d.blend, d.cull) else { continue };
+                let Some(pipeline) = d.program.pipeline(&c.prep.dev, d.pass, d.blend, d.cull, d.mirrored) else { continue };
                 if pipeline != bound {
                     device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
                     bound = pipeline;
@@ -2422,7 +2427,7 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
         }
         stamp(if msaa { "scene + resolve" } else { "scene" });
         for (d, set) in post.iter().zip(&post_sets) {
-            let Some(pipeline) = d.program.pipeline(&c.prep.dev, Pass::Post(d.level), false, vk::CullModeFlags::NONE) else { continue };
+            let Some(pipeline) = d.program.pipeline(&c.prep.dev, Pass::Post(d.level), false, vk::CullModeFlags::NONE, false) else { continue };
             begin(c.prep.dev.post_passes[if d.level { 0 } else { 1 }], d.frame, d.size, &[]);
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
             device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, d.program.layout, 0, &[slot.set], &d.offsets);
@@ -2801,12 +2806,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         if !kept[n] && !super::may_show(&planes, item, i, m, pi, render.pick == 3) {
                             continue;
                         }
-                        // The mirror's pass turns the triangles' winding: the other side is culled.
-                        let (front, back) = if render.mirror { (vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT) } else { (vk::CullModeFlags::FRONT, vk::CullModeFlags::BACK) };
                         let cull = match (render.outline, material.is_some_and(|m| m.double_sided)) {
-                            (true, _) => front,
+                            (true, _) => vk::CullModeFlags::FRONT,
                             (false, true) => vk::CullModeFlags::NONE,
-                            (false, false) => back,
+                            (false, false) => vk::CullModeFlags::BACK,
                         };
                         let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
@@ -2990,7 +2993,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             row(&mut data);
                             groups.insert(g, (draws.len(), data));
                         }
-                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices, cut: cut > 0.0, twin: None });
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, mirrored: render.mirror, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices, cut: cut > 0.0, twin: None });
                     }
                 }
             }
@@ -3039,7 +3042,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
         }
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty()) {
@@ -3051,7 +3054,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let offsets = push_blocks(&mut staging, &v, no_joints, align_to);
             let corners = push(&mut staging, bytes(&b.strip), 16);
             let start = images.len();
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -3070,7 +3073,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.env_sampler));
             }
             let pass = if mirror_end > 0 { Pass::Under(samples.as_raw(), kind) } else { Pass::Ground(samples.as_raw(), kind) };
-            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
             if let Some(k) = glass_from.as_mut() {
                 *k += 1;
             }

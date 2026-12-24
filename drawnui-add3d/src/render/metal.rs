@@ -2325,7 +2325,7 @@ impl<'a> Pass<'a> {
                             let material = p.material.and_then(|i| scene.materials.get(i));
                             let changed = p.material.and_then(|i| item.materials.get(i));
                             let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
-                            let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                            let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                             if changed.is_some_and(|c| c.hidden) || blend {
                                 continue;
                             }
@@ -2404,7 +2404,7 @@ impl<'a> Pass<'a> {
                         let changed = p.material.and_then(|i| item.materials.get(i));
                         let (program, cut) = p.material.and_then(|at| self.programs.get(self.starts.get(n)? + at).copied()).unwrap_or((self.base, 0.0));
                         // An alpha slot makes the surface see-through: it draws with the blended ones.
-                        let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend);
+                        let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.layout.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                         if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
                             continue;
                         }
