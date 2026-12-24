@@ -82,6 +82,17 @@ impl Graphics {
 
     pub fn configure(self, w: &mut World3D, quality: Quality3D) {
         w.set_quality(quality);
+        // Edge smoothing. Low none; Medium and High SMAA (cheaper than MSAA, and it also smooths
+        // edges that fog and the finish pass harden again); Ultra MSAA 4x and SMAA together on
+        // computers, SMAA only on phones and tablets.
+        let phone = quality == Quality3D::Mobile || super::mobile_profile() || cfg!(target_os = "ios");
+        match (self, phone) {
+            (Self::Medium | Self::High, _) => (w.msaa, w.smaa) = (false, true),
+            (Self::Ultra, false) => (w.msaa, w.msaa_samples, w.smaa) = (true, 4, true),
+            (Self::Ultra, true) => (w.msaa, w.smaa) = (false, true),
+            // Leaving Ultra must not keep its SMAA.
+            _ => w.smaa = false,
+        }
         if quality == Quality3D::Full { return; }
 
         // Medium retains High car detail and platform antialiasing.
@@ -120,8 +131,15 @@ impl Graphics {
                 emscripten_run_script_int(c"globalThis.coastGraphics ?? 1".as_ptr()) as usize,
             );
         }
+        // A level asked for comparisons with the antialiasing switch (`ultra,msaa4`).
         #[cfg(not(target_os = "emscripten"))]
-        Self::default()
+        {
+            let aa = super::aa_mode();
+            ["low", "medium", "high", "ultra"]
+                .iter()
+                .position(|l| aa.split(',').any(|t| t.trim() == *l))
+                .map_or_else(Self::default, Self::level)
+        }
     }
 
     pub fn save(self) {
@@ -235,8 +253,10 @@ fn medium_matches_high_detail_on_both_platforms() {
         let high_msaa = w.msaa;
         let high_scale = w.resolution.scale;
         let high_budget = w.resolution.reference_pixels;
+        assert!(!high_msaa && w.smaa);
         Graphics::Medium.configure(&mut w, platform);
         assert_eq!(w.msaa, high_msaa);
+        assert!(w.smaa);
         if platform == Quality3D::Desktop {
             assert_eq!(w.resolution.maximum, 0.92);
             assert_eq!(w.resolution.scale, 0.92);
