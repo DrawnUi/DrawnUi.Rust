@@ -1791,7 +1791,9 @@ fn mobile_profile() -> bool {
         unsafe { emscripten_run_script_int(c"globalThis.coastMobile ? 1 : 0".as_ptr()) != 0 }
     };
     #[cfg(not(all(feature = "coast-tuned", target_os = "emscripten")))]
-    let mobile = cfg!(all(feature = "coast-tuned", target_os = "android"));
+    // `COAST_MOBILE` runs the phone profile on a computer, for comparisons.
+    let mobile = cfg!(all(feature = "coast-tuned", target_os = "android"))
+        || std::env::var_os("COAST_MOBILE").is_some();
     mobile
 }
 

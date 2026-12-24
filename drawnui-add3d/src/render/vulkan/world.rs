@@ -942,7 +942,8 @@ impl Resources {
         let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
         let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
         // Without MSAA the post passes read the main pass's own depth: no second draw of the scene.
-        let reuse_depth = (depth_needed || moving)
+        // SMAA's depth predication reads it too (kept, never drawn again for it).
+        let reuse_depth = (depth_needed || moving || smaa)
             && c.prep.dev.keep_depth_pass != vk::RenderPass::null()
             && w.requested_samples() == 1;
         let input = if overlay { OVERLAY } else { MAIN };
@@ -1222,6 +1223,8 @@ impl Resources {
                             // SMAA: the finished image, then the edges, then the weights.
                             "sourceTex" if id == SMAA_EDGE || id == SMAA_BLEND => (view(finished), 0),
                             "sourceTex" if id == SMAA_WEIGHT => (view(SMAA_EDGE), 0),
+                            // Predicated edges: the main pass's own one-sample depth.
+                            "tableA" if id == SMAA_EDGE => (self.main_depth.as_ref().map_or(c.blank.view, |m| m.0.img.view), 3),
                             "tableA" if id == SMAA_WEIGHT => (self.smaa_tables.as_ref().unwrap()[0].view, 0),
                             "tableA" if id == SMAA_BLEND => (view(SMAA_WEIGHT), 0),
                             "tableB" if id == SMAA_WEIGHT => (self.smaa_tables.as_ref().unwrap()[1].view, 0),
@@ -1403,7 +1406,12 @@ impl Resources {
                 s.batches += 1;
             } else if matches!(id, SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND) {
                 let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
-                emit(gpu::smaa::STAGES[id - SMAA_EDGE], &[("metrics", metrics)], None, 0, 255, &[])?;
+                if id == SMAA_EDGE && self.main_depth.is_some() && !crate::render::debug_flag("smaaluma") {
+                    let range = gpu::smaa::depth_range(&w.camera);
+                    emit(gpu::smaa::EDGE_DEPTH, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
+                } else {
+                    emit(gpu::smaa::STAGES[id - SMAA_EDGE], &[("metrics", metrics)], None, 0, 255, &[])?;
+                }
                 s.batches += 1;
             } else if id == BLOOM || id == FINISH {
                 let mut args = vec![];

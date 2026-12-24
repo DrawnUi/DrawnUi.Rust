@@ -137,6 +137,12 @@ fn smaa_textures(src: &str) -> String {
         ("previousColorTex", "sourceTex"), ("areaTex", "tableA"), ("blendTex", "tableA"),
     ];
     let mut roles: HashMap<String, String> = ROLES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    // The predicated edge pass reads the depth as its second texture: its neighbour gather is
+    // used only on the depth there.
+    if src.contains("#define SMAA_PREDICATION 1") {
+        roles.insert("predicationTex".into(), "tableA".into());
+        roles.insert("gatherTex".into(), "tableA".into());
+    }
     roles.insert("searchTex".into(), "tableB".into());
     // Empty hints (HLSL's [flatten] / [branch]): the flag defines never reach the compiler.
     roles.insert("SMAA_FLATTEN".into(), String::new());
@@ -921,11 +927,14 @@ mod tests {
 
     #[test]
     fn smaa_passes_translate_for_vulkan_and_metal() {
-        let vs = include_str!("../world/motion.vert");
-        for pass in [include_str!("../world/smaa/edge.glsl"), include_str!("../world/smaa/weight.glsl"), include_str!("../world/smaa/blend.glsl")] {
-            let fs = format!("#version 330 core\n{}\n{pass}", include_str!("../world/smaa/kernel.glsl"));
-            translate(vs, &fs).unwrap_or_else(|e| panic!("Vulkan {pass}: {e}"));
-            translate_msl(vs, &fs).unwrap_or_else(|e| panic!("Metal {pass}: {e}"));
+        use crate::world::gpu::smaa::{EDGE_DEPTH, STAGES};
+        for (i, (vs, fs)) in STAGES.into_iter().chain([EDGE_DEPTH]).enumerate() {
+            let vk = translate(vs, fs).unwrap_or_else(|e| panic!("Vulkan pass {i}: {e}"));
+            translate_msl(vs, fs).unwrap_or_else(|e| panic!("Metal pass {i}: {e}"));
+            if i == 3 {
+                // The predicated edge pass reads the depth in its second texture role.
+                assert!(vk.textures.iter().any(|t| t.name == "tableA"), "edge depth roles");
+            }
         }
     }
 

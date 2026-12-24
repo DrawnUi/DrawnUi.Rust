@@ -49,6 +49,7 @@ fn variants(w: &World3D) -> Vec<Variant> {
     }
     if w.smaa && w.feature_enabled(WorldFeatures3D::SMAA) {
         for key in smaa::STAGES { add(key, false) }
+        add(smaa::EDGE_DEPTH, false)
     }
     if w.volume_settings().is_some() || w.enabled_post().is_some() {
         add(finish::FINISH, false)

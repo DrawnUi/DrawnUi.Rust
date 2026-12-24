@@ -1,10 +1,12 @@
 use super::*;
 macro_rules! pass {
-    ($p:literal) => {
+    ($p:literal) => { pass!("", $p) };
+    ($head:expr, $p:literal) => {
         (
             include_str!("motion.vert"),
             concat!(
                 "#version 330 core\n",
+                $head,
                 include_str!("smaa/kernel.glsl"),
                 "\n",
                 include_str!($p)
@@ -17,6 +19,30 @@ pub(crate) static STAGES: [Key; 3] = [
     pass!("smaa/weight.glsl"),
     pass!("smaa/blend.glsl"),
 ];
+/// The edge pass with depth predication (SMAA's own): the luma threshold is raised where the depth
+/// does not step and lowered where it does, so texture detail on one surface (a crowd, letters)
+/// keeps its pixels while geometry edges are smoothed. Used where a one-sample depth texture of
+/// the main pass exists anyway; plain luma edges elsewhere. The depth is compared as the logarithm
+/// of the view distance, so steps far away count as much as near ones. `depthRange` = near, far,
+/// 1 for an orthographic camera. Threshold, scale and strength are SMAA's reference values.
+pub(crate) static EDGE_DEPTH: Key = pass!(
+    concat!(
+        "#define SMAA_PREDICATION 1\n",
+        "#define SMAA_PREDICATION_THRESHOLD 0.01\n",
+        "#define SMAA_PREDICATION_SCALE 2.0\n",
+        "#define SMAA_PREDICATION_STRENGTH 0.4\n",
+        "uniform vec3 depthRange;\n",
+        "vec3 SMAAPredicationDepth(vec3 d){float n=depthRange.x,f=depthRange.y;",
+        "vec3 z=depthRange.z>0.5?n+d*(f-n):2.*n*f/(f+n-(2.*d-1.)*(f-n));",
+        "return log(max(z,vec3(1e-6)));}\n",
+        "#define SMAA_PREDICATION_DEPTH 1\n"
+    ),
+    "smaa/edge_depth.glsl"
+);
+/// `depthRange` for [`EDGE_DEPTH`].
+pub(crate) fn depth_range(c: &Camera3D) -> Uniform {
+    Uniform::Vec3(Vec3::new(c.near, c.far, if c.ortho_height.is_some() { 1. } else { 0. }))
+}
 /// SMAA's precomputed area (160x560, RG) and search (64x16, R) tables.
 pub(crate) static AREA: &[u8] = include_bytes!("smaa/Area.bin");
 pub(crate) static SEARCH: &[u8] = include_bytes!("smaa/Search.bin");
@@ -122,6 +148,8 @@ impl Buffers {
         g: &Context,
         programs: &mut HashMap<ProgramId, Program>,
         input: gl::Texture,
+        depth: Option<gl::Texture>,
+        camera: &Camera3D,
         x: i32,
         y: i32,
         s: &mut Stats,
@@ -134,15 +162,17 @@ impl Buffers {
             let metrics =
                 Uniform::Vec4(Vec4::new(1. / x as f32, 1. / y as f32, x as f32, y as f32));
             // Final blend reads weights only, so edge storage can hold final color.
+            // With the main pass's one-sample depth: the predicated edge pass.
+            let edge = depth.map_or((STAGES[0], self.area), |d| (EDGE_DEPTH, d));
             for (i, (target, textures)) in [
-                (&self.edge, [input, self.area, self.search]),
+                (&self.edge, [input, edge.1, self.search]),
                 (&self.weight, [self.edge.texture, self.area, self.search]),
                 (&self.edge, [input, self.weight.texture, self.search]),
             ]
             .into_iter()
             .enumerate()
             {
-                let key = STAGES[i];
+                let key = if i == 0 { edge.0 } else { STAGES[i] };
                 let p = match programs.entry(key.into()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
@@ -155,6 +185,9 @@ impl Buffers {
                 }
                 g.use_program(Some(p.0));
                 uniform(g, p, "metrics", &metrics);
+                if i == 0 && depth.is_some() {
+                    uniform(g, p, "depthRange", &depth_range(camera));
+                }
                 for (unit, (name, tex)) in ["sourceTex", "tableA", "tableB"]
                     .into_iter()
                     .zip(textures)
