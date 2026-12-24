@@ -188,6 +188,34 @@ impl Shader {
     }
 }
 
+/// The pipeline that writes a depth texture into an R32Float image, pixel for pixel.
+fn depth_copy(d: &Device) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    const SOURCE: &str = "#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; };
+vertex V dui_depth_vs(uint vid [[vertex_id]]) {
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    V o;
+    o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+fragment float dui_depth_fs(V in [[stage_in]], depth2d<float> depth [[texture(0)]]) {
+    return depth.read(uint2(in.pos.xy));
+}
+";
+    let lib = d
+        .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let function = |name: &str| lib.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("missing Metal function {name}"));
+    let desc = MTLRenderPipelineDescriptor::new();
+    let (vs, fs) = (function("dui_depth_vs")?, function("dui_depth_fs")?);
+    desc.setVertexFunction(Some(&vs));
+    desc.setFragmentFunction(Some(&fs));
+    // SAFETY: attachment zero of a new descriptor.
+    unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::R32Float);
+    d.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| e.localizedDescription().to_string())
+}
+
 // GL and Vulkan use sampler2D for camera depth. Keep that shader contract with
 // a single-channel color attachment and the shared alpha-cutout fragment.
 fn depth_key(key: Key) -> Key {
@@ -243,6 +271,9 @@ pub(crate) struct Renderer {
     clamp: Sampler,
     compare: Sampler,
     depth: Vec<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// Copies the main pass's kept depth into the post passes' R32Float depth image, made the first
+    /// time a frame keeps it.
+    depth_copy: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
 }
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
@@ -287,6 +318,7 @@ impl Renderer {
             clamp,
             compare,
             depth,
+            depth_copy: None,
         })
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
@@ -513,7 +545,7 @@ impl Renderer {
                     MTLPixelFormat::Depth32Float,
                     size,
                     1,
-                    false,
+                    true,
                 ))?);
             }
         }
@@ -581,8 +613,14 @@ impl Renderer {
             passes.push(Selected);
         }
         passes.push(Main);
-        if need_depth {
+        // Without MSAA the main pass keeps its depth for the post passes (as Vulkan): one draw of
+        // the scene instead of two. With MSAA its depth is multisampled, so it is drawn again.
+        let keep_depth = need_depth && world_samples(c, w) == 1;
+        if need_depth && !keep_depth {
             passes.push(CameraDepth);
+        }
+        if keep_depth && self.depth_copy.is_none() {
+            self.depth_copy = Some(depth_copy(d)?);
         }
         let mut add = |id, dim| -> Result<()> {
             target(id, dim, MTLPixelFormat::RGBA8Unorm)?;
@@ -694,6 +732,10 @@ impl Renderer {
                         color.setResolveTexture(Some(&t.color));
                         color.setStoreAction(MTLStoreAction::MultisampleResolve);
                         depth.setTexture(Some(dep));
+                    } else if pass == Main && keep_depth {
+                        color.setTexture(Some(&t.color));
+                        depth.setTexture(self.camera_depth.as_deref());
+                        depth.setStoreAction(MTLStoreAction::Store);
                     } else {
                         color.setTexture(Some(&t.color));
                         depth.setTexture(Some(&t.depth));
@@ -1123,6 +1165,21 @@ impl Renderer {
             })();
             enc.endEncoding();
             result?;
+            if pass == Main && keep_depth {
+                let desc = MTLRenderPassDescriptor::renderPassDescriptor();
+                let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+                color.setTexture(Some(&self.post[&CameraDepth]));
+                color.setLoadAction(MTLLoadAction::DontCare);
+                color.setStoreAction(MTLStoreAction::Store);
+                let enc = alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?;
+                enc.setRenderPipelineState(self.depth_copy.as_ref().unwrap());
+                // SAFETY: the kept depth texture, alive until the command buffer completes.
+                unsafe {
+                    enc.setFragmentTexture_atIndex(self.camera_depth.as_deref(), 0);
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
+                enc.endEncoding();
+            }
             if camera.is_some() {
                 s.probe_faces += 1;
                 s.probe_batches += count;
