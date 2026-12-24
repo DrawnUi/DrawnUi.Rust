@@ -109,6 +109,11 @@ pub(super) fn bake(
 // Dynamic deltas are packed like GPU texels. Only nodes with weight tracks allocate storage.
 use super::scene::{Animation, Path, Track, sample};
 pub(super) type Weights = std::collections::HashMap<usize, Vec<f32>>;
+
+/// A surface's weights as the shaders take them: 8 values (two vec4), zeros past its targets.
+pub(super) fn eight(weights: &[f32]) -> [f32; 8] {
+    std::array::from_fn(|k| weights.get(k).copied().unwrap_or(0.0))
+}
 #[derive(Default)]
 pub(super) struct Clips {
     pub rest: Weights,

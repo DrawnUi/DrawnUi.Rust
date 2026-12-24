@@ -117,6 +117,8 @@ struct Primitive {
 struct Model {
     meshes: Vec<Vec<Option<Primitive>>>,
     textures: Vec<Option<Img>>,
+    /// Per surface (mesh, primitive) with shapes (morph targets): its deltas, read by the vertex index.
+    morphs: HashMap<(usize, usize), Img>,
 }
 
 /// What a pipeline draws into: the control's frame (its sample count; half float with bloom), a
@@ -529,6 +531,11 @@ struct Context {
     /// The plain program, the shadow floor's per filter (`grid` - 1; the platform's made with the
     /// device, the others when a control asks) and the blob shadows'.
     plain: Rc<Program>,
+    /// The programs of surfaces with shapes (morph targets, DUI_MORPH), by the program they vary;
+    /// asked for only when a drawn model has shapes, built on threads as `programs`. Until one is
+    /// ready its surfaces draw at rest with the program they vary.
+    morph_programs: HashMap<Slots, Result<Rc<Program>, String>>,
+    morph_building: HashMap<Slots, std::thread::JoinHandle<Result<Program, String>>>,
     ground: [Option<Rc<Program>>; 4],
     blob: Rc<Program>,
     /// Bloom's programs (down, up, last) once asked for; `Some(None)` = they cannot be built here.
@@ -607,6 +614,8 @@ impl Context {
             blank_depth: null(),
             programs: HashMap::new(),
             plain: Rc::new(plain),
+            morph_programs: HashMap::new(),
+            morph_building: HashMap::new(),
             ground,
             blob: Rc::new(blob),
             post: None,
@@ -740,6 +749,42 @@ impl Context {
     }
 
     /// Upload one RGBA map or six cubemap faces and generate all mip levels.
+    /// Four floats per texel, `width` texels a row, one level, read by the vertex stage (a shape's
+    /// deltas: `texelFetch`, no filtering).
+    fn upload_floats(&self, texels: &[[f32; 4]], width: u32) -> Option<Img> {
+        let height = (texels.len() as u32).div_ceil(width.max(1)).max(1);
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let img = self.image(vk::Format::R32G32B32A32_SFLOAT, ISize::new(width as i32, height as i32), 1, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
+        let Some(staging) = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, bytes(texels)) else {
+            self.free_image(&img);
+            return None;
+        };
+        let (image, device) = (img.image, self.device());
+        let barrier = |commands, from, to, src, dst, src_stage, dst_stage| {
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let b = [vk::ImageMemoryBarrier::default().image(image).old_layout(from).new_layout(to).src_access_mask(src).dst_access_mask(dst)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).subresource_range(range)];
+            // SAFETY: recording into `commands`.
+            unsafe { device.cmd_pipeline_barrier(commands, src_stage, dst_stage, vk::DependencyFlags::empty(), &[], &[], &b) };
+        };
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width, height, depth: 1 })];
+        let uploaded = self.once(|commands| {
+            let transfer = vk::PipelineStageFlags::TRANSFER;
+            barrier(commands, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
+            // SAFETY: the staging buffer holds exactly width x height texels.
+            unsafe { device.cmd_copy_buffer_to_image(commands, staging.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy) };
+            barrier(commands, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::VERTEX_SHADER);
+        });
+        self.free_buffer(&staging);
+        if uploaded.is_none() {
+            self.free_image(&img);
+            return None;
+        }
+        Some(img)
+    }
+
     fn upload_rgba(&self,rgba:&[u8],w:u32,h:u32,layers:u32)->Option<Img>{
         self.upload_levels(rgba,w,h,layers,false)
     }
@@ -957,7 +1002,16 @@ impl Context {
                     .collect()
             })
             .collect();
-        let model = Rc::new(Model { meshes, textures });
+        let mut morphs = HashMap::new();
+        for (&key, data) in &scene.morphs.surfaces {
+            let width = data.len().clamp(1, 2048);
+            let mut rows = data.clone();
+            rows.resize(width * data.len().div_ceil(width).max(1), [0.0; 4]);
+            if let Some(img) = self.upload_floats(&rows, width as u32) {
+                morphs.insert(key, img);
+            }
+        }
+        let model = Rc::new(Model { meshes, textures, morphs });
         self.models.retain(|_, (weak, _)| weak.strong_count() > 0);
         self.models.insert(key, (Rc::downgrade(scene), model.clone()));
         Some(model)
@@ -1402,8 +1456,36 @@ impl Context {
         );
     }
 
+    /// The program `slots` with shapes (DUI_MORPH), started on a thread the first time.
+    fn request_morph(&mut self, slots: &Slots) {
+        if self.morph_programs.contains_key(slots) || self.morph_building.contains_key(slots) {
+            return;
+        }
+        let (vs, fs, _) = super::gl::slot_texts(slots);
+        let vs = vs.replacen("#version 300 es", "#version 300 es\n#define DUI_MORPH", 1);
+        let dev = self.prep.dev.clone();
+        let blend = slots.get(Slot::Alpha).is_some();
+        self.morph_building.insert(
+            slots.clone(),
+            std::thread::spawn(move || {
+                let program = Program::build(&dev, &vs, &fs, blend, false);
+                save_pipelines(&dev);
+                program
+            }),
+        );
+    }
+
     /// Takes the programs the threads finished.
     fn poll(&mut self) {
+        let finished: Vec<Slots> = self.morph_building.iter().filter(|(_, job)| job.is_finished()).map(|(s, _)| s.clone()).collect();
+        for slots in finished {
+            let Some(job) = self.morph_building.remove(&slots) else { continue };
+            let program = job.join().unwrap_or_else(|_| Err("the shader build failed".to_string()));
+            if let Err(log) = &program {
+                fail!("SkiaModel3D shapes: {log}");
+            }
+            self.morph_programs.insert(slots, program.map(Rc::new));
+        }
         let finished: Vec<Slots> = self.building.iter().filter(|(_, job)| job.is_finished()).map(|(s, _)| s.clone()).collect();
         for slots in finished {
             let Some(job) = self.building.remove(&slots) else { continue };
@@ -2022,7 +2104,7 @@ impl Drop for Context {
                         self.free_buffer(b);
                     }
                 }
-                for t in model.textures.iter().flatten() {
+                for t in model.textures.iter().flatten().chain(model.morphs.values()) {
                     self.free_image(t);
                 }
             }
@@ -2047,7 +2129,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
+            for p in self.programs.values().flatten().chain(self.morph_programs.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -2521,6 +2603,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             }
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
+        // Surfaces with shapes: the programs they vary, with DUI_MORPH (asked for only here).
+        if models.iter().any(|m| !m.morphs.is_empty()) {
+            for keys in std::iter::once(&base_keys).chain(&own_keys) {
+                context.request_morph(&keys[0]);
+                if any_skins {
+                    context.request_morph(&keys[1]);
+                }
+            }
+        }
         // The environment's panorama, uploaded the first time a control draws with it.
         if let Some(e) = &style.environment
             && !context.envs.contains_key(&e.data.id)
@@ -2607,7 +2698,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
             })
             .collect();
-        WAITING.set(waiting.contains(&true));
+        // Shapes still building: their surfaces draw at rest meanwhile, and a frame is asked for after.
+        WAITING.set(waiting.contains(&true) || !context.morph_building.is_empty());
         let program_of = |s: &Slots| -> Option<Rc<Program>> {
             match s.is_empty() {
                 true => Some(context.plain.clone()),
@@ -2799,6 +2891,11 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let key = &keys[(skin.is_some() && !prim.joints.is_empty()) as usize];
                         // A cutting program that did not compile: the surface draws uncut.
                         let Some(program) = program_of(key).or_else(|| program_of(&key.cut(false))) else { continue };
+                        // Shapes (morph targets): the program with DUI_MORPH once built, its deltas and weights.
+                        let morph = item.morphs.get(&i).zip(gpu_model.morphs.get(&(m, pi))).and_then(|(w, img)| {
+                            context.morph_programs.get(key).and_then(|p| p.as_ref().ok()).map(|p| (w, img.view, p.clone()))
+                        });
+                        let program = morph.as_ref().map_or(program, |(_, _, p)| p.clone());
                         let blend = material.is_some_and(|m| m.blend) || program.blend || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
                         if changed.is_some_and(|c| c.hidden) || blend != render.blend {
                             continue;
@@ -2814,7 +2911,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         let color = changed.and_then(|c| c.color).unwrap_or(material.map_or([0.8, 0.8, 0.8, 1.0], |m| m.color));
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
                         // shadow map (a pick numbers each surface; many lights pick per surface).
-                        let instanced = instancing && skin.is_none() && !many && matches!(render.pick, 0 | 3);
+                        let instanced = instancing && skin.is_none() && morph.is_none() && !many && matches!(render.pick, 0 | 3);
                         // Its level of detail: the same indices for every object it is drawn with.
                         let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.is_some());
                         let levels = scene.lods.of(m, pi);
@@ -2886,6 +2983,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             }
                         };
                         set("u_instanced", &[instanced as i32 as f32]);
+                        if let Some((weights, _, _)) = &morph {
+                            set("u_morph_count", &[weights.len().min(8) as f32]);
+                            set("u_morph_weights", &crate::morph::eight(weights));
+                        }
                         let texture = match changed.and_then(|c| c.image.as_ref()) {
                             Some(image) => view_of(image),
                             None => material.and_then(|m| m.texture).and_then(|t| gpu_model.textures.get(t)).and_then(Option::as_ref).map(|t| t.view),
@@ -2967,6 +3068,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                                 "u_mr_map" => (map_views[1].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_emissive_map" => (map_views[2].unwrap_or(blank.0), blank.1, context.prep.sampler),
                                 "u_occlusion_map" => (map_views[3].unwrap_or(blank.0), blank.1, context.prep.sampler),
+                                "u_morph_data" => (morph.as_ref().map_or(blank.0, |m| m.1), blank.1, context.prep.sampler),
                                 "u_transmit_map" => (behind_view.filter(|_| trans[0] > 0.0).unwrap_or(blank.0), blank.1, context.prep.behind_sampler),
                                 "u_shadow0" => (if render.map.is_none() && render.pick == 0 { shadow_view(0) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
                                 "u_shadow1" => (if render.map.is_none() && render.pick == 0 { shadow_view(1) } else { context.blank_depth.view }, read_only_depth, context.prep.shadow_sampler),
