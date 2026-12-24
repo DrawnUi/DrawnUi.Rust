@@ -41,6 +41,9 @@ struct Host {
     particles: Vec<NodeId>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
+    /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
+    /// every frame builds its camera anew.
+    ortho: Option<f32>,
 }
 thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -85,6 +88,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     particles: vec![],
                     rain: vec![],
                     ribbons: vec![],
+                    ortho: None,
                 },
             );
         });
@@ -145,7 +149,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![] }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -212,6 +216,7 @@ fn create(_angle:bool) -> u64 {
                     particles: Vec::new(),
                     rain: Vec::new(),
                     ribbons: Vec::new(),
+                    ortho: None,
                 },
             )
         });
@@ -457,6 +462,7 @@ unsafe fn frame(
             return 0;
         }
         let mut cam = Camera3D::perspective(a[6], a[7], a[8]);
+        cam.ortho_height = h.ortho;
         cam.eye = Vec3::new(a[0], a[1], a[2]);
         cam.target = Vec3::new(a[3], a[4], a[5]);
         if (cam.eye - cam.target).cross(cam.up).length_squared() < 1e-12 {
@@ -942,6 +948,17 @@ pub extern "C" fn dui_world_visibility_v1(id: u64, distance: f32) -> u32 {
     if !distance.is_finite() || distance < 0. { return 0; }
     access(id, |h| {
         h.w.visibility_distance = (distance > 0.).then_some(distance);
+        1
+    })
+}
+
+/// Orthographic camera: `height` > 0 is the view height in world units, 0 goes back to
+/// perspective; negative or non-finite returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_ortho_height_v1(id: u64, height: f32) -> u32 {
+    if !height.is_finite() || height < 0. { return 0; }
+    access(id, |h| {
+        h.ortho = (height > 0.).then_some(height);
         1
     })
 }
