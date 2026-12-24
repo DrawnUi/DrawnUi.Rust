@@ -14,9 +14,6 @@ precision highp sampler2D;
 uniform sampler2D sceneColor,sceneDepth,normalMap;
 uniform sampler2D selectedMirror;
 uniform int useSelected;
-// The planar mirror's alpha: 1 on the selected objects, 1/255 where it drew what lies behind them
-// (standard.frag mirrorBehind), 0 where it drew nothing.
-const float MIRROR_BEHIND=1./255.;
 uniform vec3 bumpParams;
 vec3 sceneTap(vec2 uv,vec3 center){
     vec4 tap=textureLod(sceneColor,uv,0.);
@@ -76,13 +73,12 @@ void main(){
     if(mask<=0.)return;
     vec3 ray=reflect(incident,normal);
     if(dot(ray,geometric)<=0.)return;
-    vec4 layer=vec4(0.);
     if(useSelected!=0){
         vec4 shift=vp*vec4(ray-reflect(incident,geometric),0.);
         vec2 screen=gl_FragCoord.xy/vec2(textureSize(sceneColor,0));
         vec2 uv=screen+worldMirrorSlope(blur)*(shift.xy-(2.*screen-1.)*shift.w);
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,.2);
-        layer=textureLod(selectedMirror,uv,0.);
+        vec4 layer=textureLod(selectedMirror,uv,0.);
         // Within one bilinear cell, symmetric taps cancel linear and xy terms.
         vec2 sizePx=vec2(textureSize(selectedMirror,0));
         vec2 phase=fract(uv*sizePx-.5);
@@ -94,21 +90,9 @@ void main(){
                 layer+=.075*(textureLod(selectedMirror,uv+tap,0.)+textureLod(selectedMirror,uv-tap,0.));
             }
         }
-        if(layer.a>MIRROR_BEHIND+.001){
+        if(layer.a>.001){
             float f=worldHitWeight(dot(-incident,normal),0.,1.);
-            float opacity=strength*mask*f*(1.-.28*blur);
-            if(layer.a<.999){
-                // Edge of a selected object. Where the mirror drew what lies behind it (a pixel
-                // two texels away holds only that), the edge is a whole picture: object over wall.
-                bool behind=false;
-                for(int k=0;k<4;k++){
-                    vec2 o=vec2(k==0?2.:k==1?-2.:0.,k==2?2.:k==3?-2.:0.)/sizePx;
-                    float b=textureLod(selectedMirror,uv+o,0.).a;
-                    behind=behind||(b>MIRROR_BEHIND*.5&&b<MIRROR_BEHIND*1.5+.002);
-                }
-                if(behind){frag=vec4(layer.rgb,opacity);return;}
-            }
-            frag=vec4(layer.rgb/layer.a,opacity*layer.a);
+            frag=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
             return;
         }
     }
@@ -137,11 +121,7 @@ void main(){
         // Widen footprint with projected path length and material roughness.
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,length(hi.xy-start.xy));
         vec4 source=textureLod(sceneColor,hi.xy,0.);
-        if(useSelected!=0 && source.a>.5){
-            // The ray met a selected object on screen; the mirror holds what lies behind it.
-            if(layer.a>MIRROR_BEHIND*.5)frag=vec4(layer.rgb/(layer.a*(1./MIRROR_BEHIND)),strength*confidence*mask*weight*(1.-0.28*blur));
-            return;
-        }
+        if(useSelected!=0 && source.a>.5)return;
         vec3 color=source.rgb*0.2;
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;
