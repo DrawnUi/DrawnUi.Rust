@@ -626,7 +626,7 @@ impl drawnui::Control for Instruments {
 /// probe `nopanel` hides it for timed runs and pictures. Released builds have none.
 pub const PANEL: bool = option_env!("COAST_BENCH").is_some() || option_env!("COAST_PANEL").is_some();
 
-/// The measurement panel: left, 30 % from the top, text made once a second by the scene.
+/// The measurement panel: left, a quarter from the top (between the map and the pedals), text made once a second by the scene.
 pub struct Panel(pub std::rc::Rc<std::cell::RefCell<(Vec<String>, (i32, i32))>>);
 
 impl drawnui::Control for Panel {
@@ -637,9 +637,9 @@ impl drawnui::Control for Panel {
         }
         let unit = cx.scale;
         let Some(font) = cx.fonts.font("", 8. * unit) else { return };
-        let row = 10. * unit;
+        let row = 9.5 * unit;
         let left = cx.rect.left + 8. * unit;
-        let top = cx.rect.top + cx.rect.height() * 0.3;
+        let top = cx.rect.top + cx.rect.height() * 0.25;
         let size = format!("3D {w}x{h}  {:.0}% of canvas {:.0}x{:.0}", *w as f32 * 100. / cx.rect.width().max(1.), cx.rect.width(), cx.rect.height());
         let text: Vec<&str> = lines.iter().map(|l| if l.is_empty() { size.as_str() } else { l.as_str() }).collect();
         let width = text.iter().map(|t| font.measure_str(t, None).0).fold(0., f32::max) + 12. * unit;
