@@ -356,6 +356,18 @@ pub struct Geometry {
     radius: f32,
 }
 impl Geometry {
+    /// Ranges and bounds without vertex or index data (`World3D::prepare_state`'s copy).
+    pub(crate) fn shape_copy(&self) -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            range: self.range.clone(),
+            dirty: Cell::new(None),
+            center: self.center,
+            half_extents: self.half_extents,
+            radius: self.radius,
+        }
+    }
     pub(crate) fn from_parts(
         pos: Vec<[f32; 3]>,
         norm: Vec<[f32; 3]>,
@@ -436,6 +448,10 @@ pub struct Texture {
     pub(crate) coverage: Option<u8>,
 }
 impl Texture {
+    /// Size and switches without pixels (`World3D::prepare_state`'s copy).
+    pub(crate) fn size_copy(&self) -> Self {
+        Self { w: self.w, h: self.h, rgba: Vec::new(), dirty: Cell::new(None), repeat: self.repeat, coverage: self.coverage }
+    }
     /// Decode embedded image data using same Skia path as glTF textures.
     pub fn decode(encoded: &[u8], repeat: bool) -> Option<Self> {
         let (rgba, w, h) = crate::scene::decode_image(encoded)?;
@@ -846,7 +862,136 @@ impl World3D {
     pub fn warming_shaders(&self)->bool{matches!(&*self.warmup.borrow(),Some(Ok(s)) if !s.complete)}
     /// Abandon outstanding links on next render. Already prepared programs remain cached.
     pub fn cancel_shader_warmup(&mut self){ self.warmup.take(); }
+
+    /// Prepares, in the background, what the world will need after `change`, so that applying the
+    /// same change later draws its first frame without building anything: shader programs,
+    /// pipelines and render targets. The game keeps drawing at full rate meanwhile; the live world
+    /// is not touched (`change` runs on a copy of its settings, materials, lights and nodes).
+    ///
+    /// `change` may set switches, materials and their uniforms, lights, effects (fog, reflections,
+    /// post processing, shadows) and which nodes are visible. It must not add meshes or textures:
+    /// those are not part of the copy. A fade between two states can need both at once: prepare
+    /// the fade (the mix) as well as its end.
+    ///
+    /// Check with `is_state_ready`; states are prepared in the order asked. What is built stays
+    /// built when the `PreparedState` is dropped. Vulkan prepares; on other backends the state is
+    /// ready at once.
+    pub fn prepare_state(&mut self, change: impl FnOnce(&mut World3D)) -> PreparedState {
+        let started = std::time::Instant::now();
+        let mut copy = self.state_copy();
+        change(&mut copy);
+        log!("Add3D World3D: state copy and change in {:.2} ms", started.elapsed().as_secs_f32() * 1000.);
+        self.push_prepared(copy)
+    }
+
+    /// Queues a changed copy (`state_copy`) for preparation.
+    pub(crate) fn push_prepared(&self, copy: World3D) -> PreparedState {
+        let mut list = self.prepared.borrow_mut();
+        list.push(Prepared {
+            copy: Some(Box::new(copy)),
+            asked: std::time::Instant::now(),
+            stage: PreparedStage::Listing,
+            key: None,
+        });
+        PreparedState(list.len())
+    }
+
+    /// Whether everything a state asked for with `prepare_state` needs is built. True as well on
+    /// backends that do not prepare, and `PREPARE_LIMIT` after the call (logged), so the app
+    /// never waits forever.
+    pub fn is_state_ready(&self, state: PreparedState) -> bool {
+        if self.prepares_states.get() == Some(false) {
+            return true;
+        }
+        let mut list = self.prepared.borrow_mut();
+        let Some(p) = state.0.checked_sub(1).and_then(|i| list.get_mut(i)) else { return true };
+        match p.stage {
+            PreparedStage::Ready | PreparedStage::Late => true,
+            _ if p.asked.elapsed() >= PREPARE_LIMIT => {
+                fail!("Add3D World3D: a prepared state was not ready after {} s, it is used as it is", PREPARE_LIMIT.as_secs());
+                p.stage = PreparedStage::Late;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The copy `prepare_state` changes: everything the frame reads to decide programs, pipelines
+    /// and targets. Meshes keep their ranges and bounds without vertex data; textures their size
+    /// without pixels (neither is uploaded from a copy).
+    pub(crate) fn state_copy(&self) -> World3D {
+        let mut copy = World3D::new(self.camera.clone());
+        copy.disabled_features = self.disabled_features;
+        // A copy is listed the way warm-up lists: every program its frame would ask for.
+        *copy.warmup.get_mut() = Some(Ok(ShaderWarmup::default()));
+        copy.visibility_distance = self.visibility_distance;
+        copy.sun_direction = self.sun_direction;
+        copy.sun_color = self.sun_color;
+        copy.sky_light = self.sky_light;
+        copy.ground_light = self.ground_light;
+        copy.fog = self.fog;
+        copy.atmosphere = self.atmosphere.clone();
+        copy.volumetric_fog = self.volumetric_fog.clone();
+        copy.clear = self.clear;
+        copy.shadow = self.shadow;
+        copy.msaa = self.msaa;
+        copy.msaa_samples = self.msaa_samples;
+        copy.shutter = self.shutter;
+        copy.motion_roots = self.motion_roots.clone();
+        copy.motion_epoch = self.motion_epoch;
+        copy.post_processing = self.post_processing.clone();
+        copy.heat_haze = self.heat_haze.clone();
+        copy.scene_uniforms = self.scene_uniforms.clone();
+        copy.smaa = self.smaa;
+        copy.specialized_shaders = self.specialized_shaders;
+        copy.shadow_samples = self.shadow_samples;
+        copy.mirror_y = self.mirror_y;
+        copy.time = self.time;
+        copy.nodes = self.nodes.clone();
+        copy.meshes = self.meshes.iter().map(Geometry::shape_copy).collect();
+        copy.materials = self.materials.clone();
+        copy.textures = self.textures.iter().map(Texture::size_copy).collect();
+        copy.cube_version = self.cube_version;
+        copy.environment_intensity = self.environment_intensity;
+        copy.cube_range = self.cube_range;
+        copy.lighting = self.lighting.clone();
+        copy.local_environment = self.local_environment.clone();
+        copy.screen_reflections = self.screen_reflections.clone();
+        copy.reflection_probe = self.reflection_probe.clone();
+        copy.planar_reflection = self.planar_reflection.clone();
+        #[cfg(target_os = "android")]
+        { copy.vulkan_pack = self.vulkan_pack; }
+        copy
+    }
 }
+
+/// A state asked for with `World3D::prepare_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreparedState(pub(crate) usize);
+
+/// How long `World3D::is_state_ready` waits for a prepared state at most.
+pub const PREPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(crate) struct Prepared {
+    /// The changed copy; `None` while the backend lists it (taken out for that frame).
+    pub(crate) copy: Option<Box<World3D>>,
+    pub(crate) asked: std::time::Instant,
+    pub(crate) stage: PreparedStage,
+    /// What the list was made for (samples, SMAA, device epoch, size): listed again when it changes.
+    pub(crate) key: Option<(u32, bool, u32, i32, i32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedStage {
+    /// Targets being made (one per frame), then the programs listed.
+    Listing,
+    /// Programs and pipelines building in the background.
+    Building,
+    Ready,
+    /// Past `PREPARE_LIMIT`: reported ready.
+    Late,
+}
+
 pub struct World3D {
     disabled_features: WorldFeatures3D,
     pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
@@ -916,6 +1061,10 @@ pub struct World3D {
     #[cfg(target_os = "android")]
     pub(crate) vulkan_pack: &'static [u8],
     pub(crate) renderer: RefCell<Option<gpu::Renderer>>,
+    /// States asked for with `prepare_state`, in the order asked.
+    pub(crate) prepared: RefCell<Vec<Prepared>>,
+    /// Whether the backend that draws this world prepares states (`None` before its first frame).
+    pub(crate) prepares_states: Cell<Option<bool>>,
 }
 impl World3D {
     pub(crate) fn requested_samples(&self) -> u32 {
@@ -1006,6 +1155,8 @@ impl World3D {
             #[cfg(target_os = "android")]
             vulkan_pack: &[],
             renderer: RefCell::default(),
+            prepared: RefCell::new(Vec::new()),
+            prepares_states: Cell::new(None),
             warmup: RefCell::default(),
         }
     }
