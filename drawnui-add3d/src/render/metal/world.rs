@@ -1546,6 +1546,96 @@ mod tests {
         }
     }
 
+    /// SMAA on the finished image. A tilted box stands in front of a wall of nearly the same color;
+    /// beside it lies an equally tilted plate of the box's color, almost flush with the wall. The
+    /// color step is between SMAA's two depth-aided thresholds (0.12 where the depth steps, 0.2
+    /// where it does not), so without MSAA only the box's edges may change, and nothing away from
+    /// them. With MSAA there is no one-sample depth: the plain luma edge pass must run instead.
+    #[test]
+    fn smaa_smooths_depth_edges_on_metal() {
+        use crate::world::{Camera3D, Material3D, Shading};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe {
+            Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0)
+        }
+        .unwrap();
+        let draw = |smaa: bool, msaa: bool| {
+            let mut renderer = Renderer::new(&c).unwrap();
+            let mut world = World3D::new(Camera3D::perspective(50., 0.1, 100.));
+            world.camera.eye = Vec3::new(0., 0., 6.);
+            world.camera.target = Vec3::ZERO;
+            let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+            let unlit = |v: f32| {
+                let mut m = Material3D::default();
+                m.shading = Shading::Unlit;
+                m.color = Vec4::new(v, v, v, 1.);
+                m
+            };
+            let wall = world.material(unlit(0.2));
+            let front = world.material(unlit(0.36));
+            let tilt = glam::Quat::from_rotation_z(0.2);
+            // The wall's face is at z = -2.
+            world.add(None, mesh, wall, Mat4::from_scale_rotation_translation(Vec3::new(30., 30., 1.), glam::Quat::IDENTITY, Vec3::new(0., 0., -2.5)));
+            world.add(None, mesh, front, Mat4::from_scale_rotation_translation(Vec3::new(1.2, 1.2, 0.1), tilt, Vec3::new(-1.3, 0., 0.)));
+            world.add(None, mesh, front, Mat4::from_scale_rotation_translation(Vec3::new(1.6, 1.6, 0.04), tilt, Vec3::new(1.7, 0., -2.)));
+            world.msaa = msaa;
+            world.msaa_samples = 4;
+            world.smaa = smaa;
+            let mut output = None;
+            for _ in 0..2 {
+                let mut stats = Stats::default();
+                output = Some(renderer.frame(&c, &world, ISize::new(480, 320), 1.5, &mut stats).unwrap());
+            }
+            let fence = queue.commandBuffer().unwrap();
+            fence.commit();
+            fence.waitUntilCompleted();
+            assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
+            let used = |key: Key| renderer.shaders.contains_key(&(ProgramId::from(key), false));
+            assert_eq!(used(gpu::smaa::EDGE_DEPTH), smaa && !msaa, "the depth-aided edge pass");
+            assert_eq!(used(gpu::smaa::STAGES[0]), smaa && msaa, "the plain edge pass");
+            assert_eq!(used(gpu::smaa::STAGES[1]), smaa, "the weight pass");
+            assert_eq!(used(gpu::smaa::STAGES[2]), smaa, "the blend pass");
+            texture_bytes(&device, &queue, output.as_ref().unwrap())
+        };
+
+        let (plain, w, h) = draw(false, false);
+        let (smooth, ..) = draw(true, false);
+        let at = |b: &[u8], x: usize, y: usize| b[(y * w + x) * 4 + 1] as i32;
+        let (wall, front) = (at(&plain, 2, 2), at(&plain, w * 3 / 10, h / 2));
+        let step = (front - wall) as f32 / 255.;
+        assert!((0.13..0.19).contains(&step), "the color step is between the two thresholds: {step}");
+        assert_eq!(at(&plain, w * 7 / 10, h / 2), front, "the plate has the box's color");
+        let is_front = |x: usize, y: usize| at(&plain, x, y) * 2 > wall + front;
+        // [box, plate]
+        let (mut edges, mut changed, mut stray) = ([0; 2], [0; 2], 0);
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let side = (x >= w / 2) as usize;
+                let inside = is_front(x, y);
+                let edge = is_front(x - 1, y) != inside || is_front(x + 1, y) != inside || is_front(x, y - 1) != inside || is_front(x, y + 1) != inside;
+                edges[side] += edge as usize;
+                let v = at(&smooth, x, y);
+                if (v - at(&plain, x, y)).abs() > 1 {
+                    changed[side] += 1;
+                    stray += (!edge || v < wall - 1 || v > front + 1) as usize;
+                }
+            }
+        }
+        eprintln!("SMAA on Metal: step {step:.3}, edge pixels {edges:?}, changed {changed:?}, stray {stray}");
+        assert!(edges[0] > 200 && edges[1] > 200, "both shapes are in view: {edges:?}");
+        assert!(changed[0] > edges[0] / 4, "SMAA smooths the box's edges: {} of {}", changed[0], edges[0]);
+        assert_eq!(changed[1], 0, "without a depth step this color step is left alone");
+        assert_eq!(stray, 0, "only edge pixels change, to colors between the two");
+
+        // With MSAA the plain edge pass runs; it only has to draw.
+        draw(false, true);
+        draw(true, true);
+    }
+
     #[test]
     fn world_pipelines_compile_on_metal() {
         let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
