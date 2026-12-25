@@ -1606,7 +1606,6 @@ fn animate(
             } else if pending.as_ref().is_none_or(|p| p.0 != asked) {
                 let started = std::time::Instant::now();
                 let target = weather::WeatherMix::new(asked.0);
-                let next_air = asked.1.light(app.air);
                 // Rain layers are made on the live world first; a copy only shows or hides them.
                 if target.weight(Weather::Rain) > 0. {
                     let drops = [320, 500, if mobile { 800 } else { 1560 }][density];
@@ -1620,14 +1619,24 @@ fn animate(
                 if [Weather::Wet, Weather::Rain, Weather::Snow].iter().any(|&m| target.weight(m) > 0.) {
                     spray.prepare(w);
                 }
+                eprintln!("CoastSwitch frame {frame} {asked:?} asked");
+                pending = Some((asked, Vec::new(), started));
+            }
+            if let Some((asked, states, _)) = pending.as_mut().filter(|p| p.1.len() < 4) {
+                let copied = std::time::Instant::now();
+                let asked = *asked;
+                let target = weather::WeatherMix::new(asked.0);
+                let next_air = asked.1.light(app.air);
                 let velocity = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * drive.speed;
                 let mobile_quality = quality == Quality3D::Mobile;
                 let reflect_bits = app.reflections.get();
                 let (rain, lamps, spray) = (&rain, &lamps, &spray);
-                let mut states = Vec::new();
-                // The fade's middle (both weathers at once) and its end, on the road and in the tunnel.
-                for mix in [blend.toward(asked.0, 2.), target] {
-                    for inside in [false, true] {
+                // The fade's middle (both weathers at once) and its end, on the road and in the tunnel:
+                // one copy per frame.
+                let n = states.len();
+                let (mix, inside) = (if n < 2 { blend.toward(asked.0, 2.) } else { target }, n % 2 == 1);
+                {
+                    {
                         states.push(w.prepare_state(|c| {
                             asked.0.lighting(c, next_air, skies, mix);
                             let rainfall = mix.weight(Weather::Rain);
@@ -1673,12 +1682,13 @@ fn animate(
                         }));
                     }
                 }
-                eprintln!("CoastSwitch frame {frame} {asked:?} asked, {} states copied in {:.1} ms",
-                    states.len(), started.elapsed().as_secs_f32() * 1000.);
-                pending = Some((asked, states, started));
+                if states.len() == 4 {
+                    eprintln!("CoastSwitch frame {frame} {asked:?} 4 states copied, the last in {:.1} ms",
+                        copied.elapsed().as_secs_f32() * 1000.);
+                }
             }
             if let Some((target, states, started)) = &pending {
-                if states.iter().all(|s| w.is_state_ready(s)) {
+                if states.len() == 4 && states.iter().all(|s| w.is_state_ready(s)) {
                     eprintln!("CoastSwitch frame {frame} {target:?} prepared in {:.0} ms", started.elapsed().as_secs_f32() * 1000.);
                     shown = *target;
                     pending = None;

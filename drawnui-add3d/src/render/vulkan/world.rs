@@ -58,6 +58,9 @@ impl State {
 type Programs = HashMap<(ProgramId, bool), Program>;
 type Request = (Key, State);
 
+/// Milliseconds of a frame spent listing a prepared state (a slice of its nodes per frame).
+const LIST_MS: f32 = 3.;
+
 /// A short name of a program and its state for logs: a hash of each shader text and the state's switches.
 fn describe(k: Key, st: &State) -> String {
     use std::hash::{Hash, Hasher};
@@ -570,6 +573,8 @@ pub(super) struct Resources {
     /// The prepared state whose programs build in the background (its number), the job and what
     /// it was asked to build.
     building: Option<(u64, Warm, Vec<Request>)>,
+    /// The state being listed over several frames: its id, the next node, nodes per frame, what was found.
+    partial: Option<(u64, usize, usize, Vec<Request>, std::collections::HashSet<(ProgramId, State)>)>,
 }
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
@@ -721,6 +726,13 @@ impl Resources {
             let Some(copy) = p.copy.take() else { return };
             (p.id, copy)
         };
+        let mut copy = copy;
+        // A state is listed a slice of its nodes per frame, sized to take about LIST_MS.
+        let (cursor, chunk, mut found, mut seen) = match self.partial.take() {
+            Some((pid, cursor, chunk, found, seen)) if pid == id => (cursor, chunk, found, seen),
+            _ => (0, 1024, Vec::new(), Default::default()),
+        };
+        copy.list_range = Some(cursor..cursor + chunk);
         let started = std::time::Instant::now();
         self.budget = Some(1);
         self.short = false;
@@ -734,7 +746,28 @@ impl Resources {
             self.spare_probes.push(p);
         }
         self.budget = None;
-        let requests = self.listed.take().unwrap_or_default();
+        let ms = started.elapsed().as_secs_f32() * 1000.;
+        for r in self.listed.take().unwrap_or_default() {
+            if seen.insert((ProgramId::from(r.0), r.1)) {
+                found.push(r);
+            }
+        }
+        copy.list_range = None;
+        let nodes = copy.node_total();
+        if result.is_ok() && (self.short || cursor + chunk < nodes) {
+            // A target still to make lists the same slice again; otherwise the next slice.
+            let next = if self.short { cursor } else { cursor + chunk };
+            if crate::render::debug_flag("listdump") {
+                log!("Add3D World3D: state {id} slice {cursor}+{chunk} of {nodes} in {ms:.2} ms");
+            }
+            let chunk = ((chunk as f32 * LIST_MS / ms.max(0.05)) as usize).clamp(64, 1 << 16);
+            self.partial = Some((id, next, chunk, found, seen));
+            if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
+                p.copy = Some(copy);
+            }
+            return;
+        }
+        let requests = found;
         if crate::render::debug_flag("listdump") {
             let per = copy.material_visibility();
             log!("Add3D World3D: state {id} copy: {} materials, {} meshes; per material (visible, hidden) from 100: {:?}",
@@ -750,11 +783,7 @@ impl Resources {
             drop(list);
             return late(w, id, "could not be listed", e);
         }
-        log!("Add3D World3D: prepared state listed in {:.2} ms ({} programs asked{})",
-            started.elapsed().as_secs_f32() * 1000., requests.len(), if self.short { ", a target still to make" } else { "" });
-        if self.short {
-            return;
-        }
+        log!("Add3D World3D: prepared state listed, last slice {ms:.2} ms ({} programs asked)", requests.len());
         p.key = Some(key);
         let missing = if std::mem::take(&mut p.targets_only) { Vec::new() } else { self.missing(requests) };
         if missing.is_empty() {
