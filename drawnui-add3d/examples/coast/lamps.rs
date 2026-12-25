@@ -85,6 +85,11 @@ impl Lamps {
         w.set_point_lights(&lights);
     }
 
+    /// Point lights sent to the shaders this frame (each lit pixel evaluates all of them).
+    pub fn count(&self) -> usize {
+        if self.enabled { self.sources.len() } else { 0 }
+    }
+
     pub fn update(
         &mut self,
         w: &mut World3D,

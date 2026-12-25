@@ -933,20 +933,6 @@ impl World3D {
     /// The copy `prepare_state` changes: everything the frame reads to decide programs, pipelines
     /// and targets. Meshes keep their ranges and bounds without vertex data; textures their size
     /// without pixels (neither is uploaded from a copy).
-    pub(crate) fn node_total(&self) -> usize { self.nodes.len() }
-
-    /// Nodes per material: (visible, hidden). For listing logs.
-    pub(crate) fn material_visibility(&self) -> BTreeMap<usize, (usize, usize)> {
-        let mut per = BTreeMap::<usize, (usize, usize)>::new();
-        for n in &self.nodes {
-            if let Some((_, m)) = n.geometry {
-                let e = per.entry(m.0).or_default();
-                if n.visible { e.0 += 1 } else { e.1 += 1 }
-            }
-        }
-        per
-    }
-
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;
@@ -1024,6 +1010,39 @@ pub(crate) struct Prepared {
     pub(crate) key: Option<(u32, bool, u32, i32, i32)>,
     /// Listed again for a new size only: its programs are built, only targets are made.
     pub(crate) targets_only: bool,
+}
+
+impl World3D {
+    pub(crate) fn node_total(&self) -> usize { self.nodes.len() }
+
+    /// Nodes per material: (visible, hidden). For listing logs.
+    pub(crate) fn material_visibility(&self) -> BTreeMap<usize, (usize, usize)> {
+        let mut per = BTreeMap::<usize, (usize, usize)>::new();
+        for n in &self.nodes {
+            if let Some((_, m)) = n.geometry {
+                let e = per.entry(m.0).or_default();
+                if n.visible { e.0 += 1 } else { e.1 += 1 }
+            }
+        }
+        per
+    }
+
+    /// Whether a visible node (its parents visible too) draws with a material that passes `test`:
+    /// a listed copy decides "is there a receiver" for the whole copy, not one slice.
+    pub(crate) fn any_drawn(&self, test: impl Fn(&Material3D) -> bool) -> bool {
+        let mut shown = Vec::with_capacity(self.nodes.len());
+        let mut found = false;
+        for n in &self.nodes {
+            let on = n.visible && n.parent.is_none_or(|p| shown.get(p.0).copied().unwrap_or(false));
+            shown.push(on);
+            if on && self.feature_enabled(n.effect) {
+                if let Some((_, m)) = n.geometry {
+                    found |= test(&self.materials[m.0]);
+                }
+            }
+        }
+        found
+    }
 }
 
 impl Prepared {

@@ -1924,6 +1924,9 @@ fn animate(
             probe.center = poses[0].0 + Vec3::Y * 0.85;
         }
         lamps.update(w, air >= 5, reduced_fx, weather == Weather::Fog && w.volumetric_fog.is_none(), &poses, &braking_time);
+        if bench && frame % 25 == 0 {
+            eprintln!("CoastLights {frame} {}", lamps.count());
+        }
         let beam_budget = match (mobile, preset) {
             (true, Graphics::Low) => 2,
             (true, Graphics::Medium) => 4,
