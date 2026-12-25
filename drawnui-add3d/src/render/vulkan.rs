@@ -1104,13 +1104,14 @@ impl Context {
         }
     }
 
+    /// Whether `target` would keep `t` as it is (no bloom, motion, AO, shafts or glass).
+    fn target_fits(&self, t: &Target, size: ISize, (samples, down): (u32, bool)) -> bool {
+        let samples = sample_count(self.prep.samples, samples, down);
+        t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_none() && !t.glass
+    }
+
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
-    /// Whether `target` would keep `slot` as it is (no bloom, motion, AO, shafts or glass).
-    fn target_fits(&self, slot: &Option<Target>, size: ISize, (samples, down): (u32, bool)) -> bool {
-        let samples = sample_count(self.prep.samples, samples, down);
-        slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_none() && !t.glass)
-    }
     fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, glass: bool) -> Option<()> {
         let samples = sample_count(self.prep.samples, samples, down);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;

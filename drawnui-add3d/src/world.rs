@@ -896,36 +896,38 @@ impl World3D {
         self.push_prepared(copy)
     }
 
-    /// Queues a changed copy (`state_copy`) for preparation.
+    /// Queues a changed copy (`state_copy`) for preparation. Entries of dropped states go.
     pub(crate) fn push_prepared(&self, copy: World3D) -> PreparedState {
         let mut list = self.prepared.borrow_mut();
+        list.retain(|p| p.owner.strong_count() > 0);
+        let id = self.next_state.get() + 1;
+        self.next_state.set(id);
+        let owner = std::rc::Rc::new(id);
         list.push(Prepared {
+            id,
+            owner: std::rc::Rc::downgrade(&owner),
             copy: Some(Box::new(copy)),
             asked: std::time::Instant::now(),
             stage: PreparedStage::Listing,
             key: None,
+            targets_only: false,
         });
-        PreparedState(list.len())
+        PreparedState(owner)
     }
 
     /// Whether everything a state asked for with `prepare_state` needs is built. True as well on
     /// backends that do not prepare, and `PREPARE_LIMIT` after the call (logged), so the app
     /// never waits forever.
-    pub fn is_state_ready(&self, state: PreparedState) -> bool {
-        if self.prepares_states.get() == Some(false) {
-            return true;
-        }
+    pub fn is_state_ready(&self, state: &PreparedState) -> bool {
+        self.prepares_states.get() == Some(false) || self.state_ready(*state.0)
+    }
+
+    /// `is_state_ready` by the state's number (the .NET bridge keeps the `PreparedState`).
+    pub(crate) fn state_ready(&self, id: u64) -> bool {
         let mut list = self.prepared.borrow_mut();
-        let Some(p) = state.0.checked_sub(1).and_then(|i| list.get_mut(i)) else { return true };
-        match p.stage {
-            PreparedStage::Ready | PreparedStage::Late => true,
-            _ if p.asked.elapsed() >= PREPARE_LIMIT => {
-                fail!("Add3D World3D: a prepared state was not ready after {} s, it is used as it is", PREPARE_LIMIT.as_secs());
-                p.stage = PreparedStage::Late;
-                true
-            }
-            _ => false,
-        }
+        let Some(p) = list.iter_mut().find(|p| p.id == id) else { return true };
+        p.check_limit();
+        matches!(p.stage, PreparedStage::Ready | PreparedStage::Late)
     }
 
     /// The copy `prepare_state` changes: everything the frame reads to decide programs, pipelines
@@ -934,7 +936,9 @@ impl World3D {
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;
-        // A copy is listed the way warm-up lists: every program its frame would ask for.
+        // A copy is listed the way warm-up lists: every program its frame would ask for, for
+        // every visible node, in view or not.
+        copy.list_all = true;
         *copy.warmup.get_mut() = Some(Ok(ShaderWarmup::default()));
         copy.visibility_distance = self.visibility_distance;
         copy.sun_direction = self.sun_direction;
@@ -977,20 +981,44 @@ impl World3D {
     }
 }
 
-/// A state asked for with `World3D::prepare_state`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PreparedState(pub(crate) usize);
+/// A state asked for with `World3D::prepare_state`. Dropping it ends its preparation; what was
+/// built stays built.
+#[derive(Debug)]
+pub struct PreparedState(pub(crate) std::rc::Rc<u64>);
+
+impl PreparedState {
+    /// The state's number (unique in its world).
+    pub fn id(&self) -> u64 {
+        *self.0
+    }
+}
 
 /// How long `World3D::is_state_ready` waits for a prepared state at most.
 pub const PREPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) struct Prepared {
+    pub(crate) id: u64,
+    /// The app's `PreparedState`: the entry goes when it is dropped.
+    pub(crate) owner: std::rc::Weak<u64>,
     /// The changed copy; `None` while the backend lists it (taken out for that frame).
     pub(crate) copy: Option<Box<World3D>>,
+    /// When it was asked for, or listed again: `PREPARE_LIMIT` counts from here.
     pub(crate) asked: std::time::Instant,
     pub(crate) stage: PreparedStage,
     /// What the list was made for (samples, SMAA, device epoch, size): listed again when it changes.
     pub(crate) key: Option<(u32, bool, u32, i32, i32)>,
+    /// Listed again for a new size only: its programs are built, only targets are made.
+    pub(crate) targets_only: bool,
+}
+
+impl Prepared {
+    /// Past `PREPARE_LIMIT` and not ready: logged once, then reported ready.
+    pub(crate) fn check_limit(&mut self) {
+        if matches!(self.stage, PreparedStage::Listing | PreparedStage::Building) && self.asked.elapsed() >= PREPARE_LIMIT {
+            fail!("Add3D World3D: a prepared state was not ready after {} s, it is used as it is", PREPARE_LIMIT.as_secs());
+            self.stage = PreparedStage::Late;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,6 +1112,10 @@ pub struct World3D {
     pub(crate) prepared: RefCell<Vec<Prepared>>,
     /// Whether the backend that draws this world prepares states (`None` before its first frame).
     pub(crate) prepares_states: Cell<Option<bool>>,
+    /// The last `PreparedState` number given.
+    next_state: Cell<u64>,
+    /// A `prepare_state` copy: culling by view and distance is off, so every visible node is listed.
+    pub(crate) list_all: bool,
 }
 impl World3D {
     pub(crate) fn requested_samples(&self) -> u32 {
@@ -1178,6 +1210,8 @@ impl World3D {
             renderer: RefCell::default(),
             prepared: RefCell::new(Vec::new()),
             prepares_states: Cell::new(None),
+            next_state: Cell::new(0),
+            list_all: false,
             warmup: RefCell::default(),
         }
     }

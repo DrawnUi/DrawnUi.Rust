@@ -443,6 +443,38 @@ struct Shadow {
     img: Img,
     fb: vk::Framebuffer,
 }
+/// A depth image of `size` with its frame for `pass`.
+fn depth_frame(c: &Context, pass: vk::RenderPass, format: vk::Format, size: ISize) -> Result<Shadow> {
+    let img = ok(c.image(
+        format,
+        size,
+        1,
+        ONE,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::DEPTH,
+    ))?;
+    let fb = check(unsafe {
+        c.prep.dev.device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(pass)
+                .attachments(&[img.view])
+                .width(size.width as u32)
+                .height(size.height as u32)
+                .layers(1),
+            None,
+        )
+    })?;
+    Ok(Shadow { size, img, fb })
+}
+/// Frees a depth image once the GPU is done with it.
+fn free_depth(c: &Context, s: Shadow) -> Result<()> {
+    unsafe {
+        check(c.prep.dev.device.queue_wait_idle(c.prep.queue))?;
+        c.prep.dev.device.destroy_framebuffer(s.fb, None)
+    }
+    c.free_image(&s.img);
+    Ok(())
+}
 fn shadow_pass(d: &ash::Device) -> Result<vk::RenderPass> {
     let a = [vk::AttachmentDescription::default()
         .format(vk::Format::D16_UNORM)
@@ -511,18 +543,24 @@ pub(super) struct Resources {
     objects: gpu::object_motion::History,
     previous: Option<(Mat4, Vec3, f32)>,
     failed: bool,
-    /// Targets, scene depth and kept main depth no longer drawn: kept (not freed) so a state that
-    /// turns them on again draws without making them. Memory for speed.
-    stash: [Option<Target>; 13],
-    stash_depth: Option<Shadow>,
-    stash_main: Option<(Shadow, (vk::ImageView, ISize, u32))>,
-    /// While a prepared state is listed (`World3D::prepare_state`): targets that may still be made
-    /// in this frame, whether one had to wait, and the programs its frame asked for.
+    /// Targets, shadow maps, depths and probes a state no longer draws: kept (not freed) for the
+    /// next state that draws them again (`World3D::prepare_state` switches both ways). Memory
+    /// for speed. Emptied when the frame size changes (probes stay).
+    stash: Vec<(usize, Target)>,
+    stash_shadows: Vec<(Shadow, Option<u64>)>,
+    stash_depths: Vec<Shadow>,
+    stash_main: Vec<(Shadow, (vk::ImageView, ISize, u32))>,
+    spare_probes: Vec<probe::Probe>,
+    stash_size: ISize,
+    /// While a prepared state is listed: targets that may still be made in this frame, whether
+    /// one had to wait, the programs its frame asked for, and its own probe selection.
     budget: Option<u32>,
     short: bool,
     listed: Option<Vec<Request>>,
-    /// The prepared state whose programs build in the background (its index) and the job.
-    building: Option<(usize, Warm)>,
+    list_selection: gpu::probe_selection::Selection,
+    /// The prepared state whose programs build in the background (its number), the job and what
+    /// it was asked to build.
+    building: Option<(u64, Warm, Vec<Request>)>,
 }
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
@@ -531,7 +569,7 @@ impl Resources {
         if let Some(job) = self.warm.take() {
             let _ = job.finish(&mut self.programs, d, true);
         }
-        if let Some((_, job)) = self.building.take() {
+        if let Some((_, job, _)) = self.building.take() {
             let _ = job.finish(&mut self.programs, d, true);
         }
         self.spec.stop(d);
@@ -554,7 +592,10 @@ impl Resources {
             for t in self.smaa_tables.into_iter().flatten() {
                 c.free_image(&t);
             }
-            for s in [self.shadow, self.scene_depth, self.main_depth.map(|m| m.0)].into_iter().flatten() {
+            let stashed = self.stash_shadows.into_iter().map(|m| m.0)
+                .chain(self.stash_depths)
+                .chain(self.stash_main.into_iter().map(|m| m.0));
+            for s in [self.shadow, self.scene_depth, self.main_depth.map(|m| m.0)].into_iter().flatten().chain(stashed) {
                 d.destroy_framebuffer(s.fb, None);
                 c.free_image(&s.img)
             }
@@ -567,91 +608,156 @@ impl Resources {
         for img in self.textures {
             c.free_image(&img)
         }
-        if let Some(p) = self.probe {
+        for p in self.probe.into_iter().chain(self.spare_probes) {
             c.free_image(&p.image);
         }
         if let Some((_, img)) = self.cube {
             c.free_image(&img)
         }
     }
+    /// While a state is listed: whether one more target may be made in this frame (else it waits).
+    fn spend(&mut self) -> bool {
+        match &mut self.budget {
+            Some(0) => {
+                self.short = true;
+                false
+            }
+            Some(b) => {
+                *b -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+    fn clear_stash(&mut self, c: &Context) -> Result<()> {
+        self.stash.clear();
+        let depths: Vec<_> = self.stash_depths.drain(..)
+            .chain(self.stash_main.drain(..).map(|m| m.0))
+            .chain(self.stash_shadows.drain(..).map(|m| m.0))
+            .collect();
+        for s in depths {
+            free_depth(c, s)?;
+        }
+        Ok(())
+    }
     /// `World3D::prepare_state`: the first state not listed yet is listed with this frame's own
     /// code on its copy (targets made at most one per frame, then the programs its frame asks
     /// for), and its missing programs and pipelines build on a worker while the live world draws.
     /// One state at a time, in the order asked.
-    fn prepare_states(&mut self, c: &mut Context, w: &World3D, size: ISize, aspect: f32, serial: u64) -> Result<()> {
+    fn prepare_states(&mut self, c: &mut Context, w: &World3D, size: ISize, aspect: f32, serial: u64) {
         w.prepares_states.set(Some(true));
-        if let Some((_, job)) = &self.building {
-            if !job.job.is_finished() {
-                return Ok(());
+        let late = |w: &World3D, id: u64, what: &str, e: String| {
+            fail!("Add3D World3D: a prepared state {what}: {e}");
+            if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
+                p.stage = PreparedStage::Late;
             }
-            let (i, job) = self.building.take().unwrap();
-            job.finish(&mut self.programs, &c.prep.dev.device, false)?;
-            if let Some(p) = w.prepared.borrow_mut().get_mut(i) {
+        };
+        if self.building.as_ref().is_some_and(|b| b.1.job.is_finished()) {
+            let (id, job, asked) = self.building.take().unwrap();
+            if let Err(e) = job.finish(&mut self.programs, &c.prep.dev.device, false) {
+                return late(w, id, "could not be built", e);
+            }
+            // A program the render thread made meanwhile kept its own pipelines and the
+            // worker's went: build what is still missing against the program that stayed.
+            let missing = self.missing(asked);
+            if !missing.is_empty() {
+                match Warm::start(c, w, &self.programs, missing.clone()) {
+                    Ok(job) => self.building = Some((id, job, missing)),
+                    Err(e) => late(w, id, "could not be built", e),
+                }
+                return;
+            }
+            if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
                 if p.stage == PreparedStage::Building {
                     p.stage = PreparedStage::Ready;
                 }
             }
         }
+        if self.building.is_some() {
+            return;
+        }
         let key = (w.requested_samples(), w.smaa, c.epoch, size.width, size.height);
-        let (i, copy) = {
+        let (id, copy) = {
             let mut list = w.prepared.borrow_mut();
+            list.retain(|p| p.owner.strong_count() > 0);
+            for p in list.iter_mut() {
+                // Building without a job: the device was lost and these Resources are new.
+                if p.stage == PreparedStage::Building {
+                    p.stage = PreparedStage::Listing;
+                    p.asked = std::time::Instant::now();
+                }
+                p.check_limit();
+            }
             // A state listed for other samples, smoothing, device or size is listed again.
-            let Some(i) = list.iter().position(|p| p.stage == PreparedStage::Listing
+            let Some(p) = list.iter_mut().find(|p| p.stage == PreparedStage::Listing
                 || (matches!(p.stage, PreparedStage::Ready | PreparedStage::Late) && p.key.is_some_and(|k| k != key)))
             else {
-                return Ok(());
+                return;
             };
-            let p = &mut list[i];
-            if p.stage != PreparedStage::Late {
+            // Listing reads the live meshes and textures: they must be uploaded first.
+            if p.copy.as_ref().is_some_and(|copy| copy.meshes.len() > self.meshes.len() || copy.textures.len() > self.textures.len()) {
+                return;
+            }
+            if p.stage != PreparedStage::Listing {
+                // Programs do not depend on the size: a new size only needs its targets.
+                p.targets_only = p.stage == PreparedStage::Ready
+                    && p.key.is_some_and(|k| (k.0, k.1, k.2) == (key.0, key.1, key.2));
                 p.stage = PreparedStage::Listing;
+                p.asked = std::time::Instant::now();
             }
             p.key = None;
-            let Some(copy) = p.copy.take() else { return Ok(()) };
-            (i, copy)
+            let Some(copy) = p.copy.take() else { return };
+            (p.id, copy)
         };
         let started = std::time::Instant::now();
         self.budget = Some(1);
         self.short = false;
         self.listed = Some(Vec::new());
-        // The copy's sun must not make the live world's shadow map count as stale.
-        let shadow_key = self.shadow_key;
+        // The listed state has its own probe and probe selection; the live ones wait aside.
+        let live_probe = self.probe.take();
+        std::mem::swap(&mut self.selection, &mut self.list_selection);
         let result = self.frame(c, &copy, size, aspect, &mut Stats::default(), serial, true);
-        self.shadow_key = shadow_key;
+        std::mem::swap(&mut self.selection, &mut self.list_selection);
+        if let Some(p) = std::mem::replace(&mut self.probe, live_probe) {
+            self.spare_probes.push(p);
+        }
         self.budget = None;
         let requests = self.listed.take().unwrap_or_default();
         let mut list = w.prepared.borrow_mut();
-        let p = &mut list[i];
+        let Some(p) = list.iter_mut().find(|p| p.id == id) else { return };
         p.copy = Some(copy);
         if let Err(e) = result {
-            fail!("Add3D World3D: a prepared state could not be listed: {e}");
-            p.stage = PreparedStage::Late;
-            return Ok(());
+            drop(list);
+            return late(w, id, "could not be listed", e);
         }
         log!("Add3D World3D: prepared state listed in {:.2} ms ({} programs asked{})",
             started.elapsed().as_secs_f32() * 1000., requests.len(), if self.short { ", a target still to make" } else { "" });
         if self.short {
-            return Ok(());
+            return;
         }
         p.key = Some(key);
-        let missing: Vec<_> = requests
-            .into_iter()
-            .filter(|(k, st)| !self.programs.get(&(ProgramId::from(*k), st.receive)).is_some_and(|q| q.pipelines.contains_key(st)))
-            .collect();
+        let missing = if std::mem::take(&mut p.targets_only) { Vec::new() } else { self.missing(requests) };
         if missing.is_empty() {
-            if p.stage == PreparedStage::Listing {
-                p.stage = PreparedStage::Ready;
-            }
-            return Ok(());
+            p.stage = PreparedStage::Ready;
+            return;
         }
         drop(list);
-        let job = Warm::start(c, w, &self.programs, missing)?;
-        if let Some(p) = w.prepared.borrow_mut().get_mut(i) {
-            if p.stage == PreparedStage::Listing {
-                p.stage = PreparedStage::Building;
+        match Warm::start(c, w, &self.programs, missing.clone()) {
+            Ok(job) => {
+                if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
+                    p.stage = PreparedStage::Building;
+                }
+                self.building = Some((id, job, missing));
             }
+            Err(e) => late(w, id, "could not be built", e),
         }
-        self.building = Some((i, job));
-        Ok(())
+    }
+    /// What of `requests` is not built yet.
+    fn missing(&self, requests: Vec<Request>) -> Vec<Request> {
+        requests
+            .into_iter()
+            .filter(|(k, st)| !self.programs.get(&(ProgramId::from(*k), st.receive)).is_some_and(|q| q.pipelines.contains_key(st)))
+            .collect()
     }
     fn prepare(
         &mut self,
@@ -722,58 +828,56 @@ impl Resources {
                 1,
             ))?);
         }
-        if self.shadow.as_ref().map(|s| s.size) != Some(ISize::new(n, n)) {
-            self.shadow_key = None;
+        // Targets and depths a state no longer draws wait in the stash for the next state that
+        // draws them again (speed before memory); a new frame size empties it.
+        if self.stash_size != size {
+            self.clear_stash(c)?;
+            self.stash_size = size;
+        }
+        let want = ISize::new(n, n);
+        if self.shadow.as_ref().map(|s| s.size) != Some(want) {
+            if let Some(k) = self.stash_shadows.iter().position(|(s, _)| s.size == want) {
+                let (map, key) = self.stash_shadows.swap_remove(k);
+                if let Some(old) = self.shadow.replace(map) {
+                    self.stash_shadows.push((old, self.shadow_key));
+                }
+                self.shadow_key = key;
+            } else if self.spend() {
+                let map = depth_frame(c, self.pass, vk::Format::D16_UNORM, want)?;
+                if let Some(old) = self.shadow.replace(map) {
+                    self.stash_shadows.push((old, self.shadow_key));
+                }
+                self.shadow_key = None;
+            }
         }
         if !need_depth {
             if let Some(old) = self.scene_depth.take() {
-                self.stash_depth = Some(old);
+                self.stash_depths.push(old);
             }
-        } else if self.scene_depth.is_none() {
-            self.scene_depth = self.stash_depth.take();
+        } else if self.scene_depth.as_ref().map(|s| s.size) != Some(size) {
+            if let Some(old) = self.scene_depth.take() {
+                free_depth(c, old)?;
+            }
+            if let Some(k) = self.stash_depths.iter().position(|s| s.size == size) {
+                self.scene_depth = Some(self.stash_depths.swap_remove(k));
+            } else if self.spend() {
+                self.scene_depth = Some(depth_frame(c, self.pass, vk::Format::D16_UNORM, size)?);
+            }
         }
-        for (slot, dim) in [
-            (&mut self.shadow, Some(ISize::new(n, n))),
-            (&mut self.scene_depth, need_depth.then_some(size)),
-        ] {
-            if slot.as_ref().map(|s| s.size) == dim {
-                continue;
+        // The probe: a listed state works on its own (the live one is put aside meanwhile).
+        let want = w.active_probe().map(|p| p.size);
+        if self.probe.as_ref().map(|p| p.size) != want {
+            if let Some(old) = self.probe.take() {
+                self.spare_probes.push(old);
             }
-            if dim.is_some() && self.budget == Some(0) {
-                self.short = true;
-                continue;
-            }
-            if let Some(b) = self.budget.as_mut() { *b -= 1; }
-            if let Some(old) = slot.take() {
-                unsafe {
-                    check(d.queue_wait_idle(c.prep.queue))?;
-                    d.destroy_framebuffer(old.fb, None)
+            if let Some(n) = want {
+                if let Some(k) = self.spare_probes.iter().position(|p| p.size == n) {
+                    self.probe = Some(self.spare_probes.swap_remove(k));
+                } else if self.spend() {
+                    probe::Probe::prepare(&mut self.probe, c, w.active_probe())?;
                 }
-                c.free_image(&old.img)
             }
-            let Some(dim) = dim else { continue };
-            let img = ok(c.image(
-                vk::Format::D16_UNORM,
-                dim,
-                1,
-                ONE,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                vk::ImageAspectFlags::DEPTH,
-            ))?;
-            let fb = check(unsafe {
-                d.create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(self.pass)
-                        .attachments(&[img.view])
-                        .width(dim.width as u32)
-                        .height(dim.height as u32)
-                        .layers(1),
-                    None,
-                )
-            })?;
-            *slot = Some(Shadow { size: dim, img, fb });
         }
-        probe::Probe::prepare(&mut self.probe, c, w.active_probe())?;
         for (i, enabled) in [
             true,
             mirror,
@@ -796,12 +900,9 @@ impl Resources {
                 // Retain last capture allocation across temporary occlusion, never sample it.
                 if i == MIRROR && w.mirror_y.is_some() { continue; }
                 if let Some(t) = self.targets[i].take() {
-                    self.stash[i] = Some(t);
+                    self.stash.push((i, t));
                 }
                 continue;
-            }
-            if self.targets[i].is_none() {
-                self.targets[i] = self.stash[i].take();
             }
             let dim = if i == PROBE_FACE {
                 let n = self.probe.as_ref().unwrap().size;
@@ -819,43 +920,33 @@ impl Resources {
             };
             // These passes begin with a full-screen write and never test depth.
             // Use same RGBA8 render pass for allocation and pipeline selection.
-            if color_only(c, i) {
-                let slot = &mut self.targets[i];
-                if !slot.as_ref().is_some_and(|t| t.epoch == c.epoch && t.size == dim) {
-                    if self.budget == Some(0) {
-                        self.short = true;
-                        continue;
-                    }
-                    if let Some(b) = self.budget.as_mut() { *b -= 1; }
-                    *slot = Some(ok(c.color_target(dim, ONE, serial, None))?);
-                }
-                slot.as_mut().unwrap().serial = serial;
-                continue;
-            }
+            let color = color_only(c, i);
             let had = self.targets[i].as_ref().map(|t| t.samples);
             let samples = (match i {
                 MAIN => w.requested_samples(),
                 SELECTED => w.requested_samples(),
                 _ => 1,
             }, true);
-            if !c.target_fits(&self.targets[i], dim, samples) {
-                if self.budget == Some(0) {
-                    self.short = true;
+            let fits = |t: &Target| if color { t.epoch == c.epoch && t.size == dim } else { c.target_fits(t, dim, samples) };
+            if !self.targets[i].as_ref().is_some_and(fits) {
+                if let Some(k) = self.stash.iter().position(|(j, t)| *j == i && fits(t)) {
+                    let (_, t) = self.stash.swap_remove(k);
+                    if let Some(old) = self.targets[i].replace(t) {
+                        self.stash.push((i, old));
+                    }
+                } else if !self.spend() {
                     continue;
+                } else if let Some(old) = self.targets[i].take() {
+                    self.stash.push((i, old));
                 }
-                if let Some(b) = self.budget.as_mut() { *b -= 1; }
             }
-            ok(c.target(
-                &mut self.targets[i],
-                dim,
-                samples,
-                serial,
-                false,
-                false,
-                false,
-                false,
-                false,
-            ))?;
+            if color {
+                if self.targets[i].is_none() {
+                    self.targets[i] = Some(ok(c.color_target(dim, ONE, serial, None))?);
+                }
+            } else {
+                ok(c.target(&mut self.targets[i], dim, samples, serial, false, false, false, false, false))?;
+            }
             let t = self.targets[i].as_mut().unwrap();
             if i == MAIN && had != Some(t.samples) {
                 log!("Add3D Vulkan World3D: main pass {}x{}, {} samples (asked {})", dim.width, dim.height, t.samples.as_raw(), w.requested_samples());
@@ -869,48 +960,46 @@ impl Resources {
             .filter(|t| t.samples == ONE)
             .map(|t| (t.images[0].view, t.size, t.epoch));
         if self.main_depth.as_ref().map(|m| m.1) != main_key {
-            if main_key.is_none() {
-                self.stash_main = self.main_depth.take();
-            } else if self.stash_main.as_ref().map(|m| m.1) == main_key {
-                if let Some(old) = std::mem::replace(&mut self.main_depth, self.stash_main.take()) {
-                    self.stash_main = Some(old);
+            if let Some(old) = self.main_depth.take() {
+                self.stash_main.push(old);
+            }
+            if let Some(key @ (color, dim, _)) = main_key {
+                if let Some(k) = self.stash_main.iter().position(|m| m.1 == key) {
+                    self.main_depth = Some(self.stash_main.swap_remove(k));
+                } else if self.spend() {
+                    let img = ok(c.image(
+                        c.prep.depth_format,
+                        dim,
+                        1,
+                        ONE,
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                        vk::ImageAspectFlags::DEPTH,
+                    ))?;
+                    let fb = check(unsafe {
+                        d.create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(c.prep.dev.keep_depth_pass)
+                                .attachments(&[color, img.view])
+                                .width(dim.width as u32)
+                                .height(dim.height as u32)
+                                .layers(1),
+                            None,
+                        )
+                    })?;
+                    self.main_depth = Some((Shadow { size: dim, img, fb }, key));
                 }
             }
         }
-        if self.main_depth.as_ref().map(|m| m.1) != main_key && main_key.is_some() && self.budget == Some(0) {
-            self.short = true;
-        } else if self.main_depth.as_ref().map(|m| m.1) != main_key {
-            if main_key.is_some() {
-                if let Some(b) = self.budget.as_mut() { *b -= 1; }
-            }
-            if let Some((old, _)) = self.main_depth.take() {
-                unsafe {
-                    check(d.queue_wait_idle(c.prep.queue))?;
-                    d.destroy_framebuffer(old.fb, None)
-                }
-                c.free_image(&old.img)
-            }
-            if let Some(key @ (color, dim, _)) = main_key {
-                let img = ok(c.image(
-                    c.prep.depth_format,
-                    dim,
-                    1,
-                    ONE,
-                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageAspectFlags::DEPTH,
-                ))?;
-                let fb = check(unsafe {
-                    d.create_framebuffer(
-                        &vk::FramebufferCreateInfo::default()
-                            .render_pass(c.prep.dev.keep_depth_pass)
-                            .attachments(&[color, img.view])
-                            .width(dim.width as u32)
-                            .height(dim.height as u32)
-                            .layers(1),
-                        None,
-                    )
-                })?;
-                self.main_depth = Some((Shadow { size: dim, img, fb }, key));
+        // A kept depth's framebuffer holds its MAIN color view: it goes with that target, before
+        // the view's handle can be given out again.
+        let mains: Vec<_> = self.targets[MAIN]
+            .iter()
+            .chain(self.stash.iter().filter(|(j, _)| *j == MAIN).map(|(_, t)| t))
+            .map(|t| (t.images[0].view, t.size, t.epoch))
+            .collect();
+        if self.stash_main.iter().any(|m| !mains.contains(&m.1)) {
+            for (m, _) in self.stash_main.extract_if(.., |m| !mains.contains(&m.1)).collect::<Vec<_>>() {
+                free_depth(c, m)?;
             }
         }
         // A listed copy has no vertex data or pixels: nothing is uploaded from it.
@@ -1106,7 +1195,7 @@ impl Resources {
         }
         if !w.warming_shaders() && !prepare_only {
             self.spec.frame(&mut self.programs, c, w);
-            self.prepare_states(c, w, size, aspect, serial)?;
+            self.prepare_states(c, w, size, aspect, serial);
         }
         let mut pending = w
             .warming_shaders()
@@ -1222,7 +1311,10 @@ impl Resources {
         // A still sun over still casters: last frame's map is this frame's.
         let sun_key = light.and_then(|l| gpu::sun_shadow_key(w, l, &casters, |m| self.meshes[m].2));
         let keep_sun = !w.warming_shaders() && sun_key.is_some() && sun_key == self.shadow_key;
-        self.shadow_key = sun_key;
+        // A listed state draws nothing: the map still shows what it showed.
+        if self.listed.is_none() {
+            self.shadow_key = sun_key;
+        }
         let mut passes = Vec::new();
         let shadow = self.shadow.as_ref().unwrap();
         let view = |i: usize| {
@@ -1323,7 +1415,14 @@ impl Resources {
             };
             // First use of Vulkan constant-alpha pipelines can block for hundreds
             // of milliseconds. Prepare only variants requested by distance fades.
-            if id == MAIN && self.previous.is_none() {
+            if id == MAIN && self.listed.is_some() {
+                // Distant LODs of every visible node, whichever one the camera picked.
+                for mat in gpu::distant_materials(w) {
+                    let m = &w.materials[mat.0];
+                    request(gpu::material_key(w, m, false), state.material(m, false));
+                }
+            }
+            if id == MAIN && (self.previous.is_none() || self.listed.is_some()) {
                 for mat in gpu::fade_materials(w) {
                     let m = &w.materials[mat.0];
                     let source = gpu::material_key(w, m, false);
