@@ -127,7 +127,80 @@ pub(super) fn write(out: &mut [u8], m: &Member, values: &[f32]) {
 }
 
 // Adapt World3D matrix attributes and filtered material sampling for Naga.
+/// SMAA passes its textures to its functions; naga takes no sampler parameters. Each pass binds
+/// them in fixed roles (`sourceTex`, `tableA`, `tableB`), so the parameters and arguments are taken
+/// out and the functions read those uniforms directly.
+fn smaa_textures(src: &str) -> String {
+    const ROLES: [(&str, &str); 10] = [
+        ("colorTex", "sourceTex"), ("edgesTex", "sourceTex"), ("gatherTex", "sourceTex"), ("depthTex", "sourceTex"),
+        ("predicationTex", "sourceTex"), ("velocityTex", "sourceTex"), ("currentColorTex", "sourceTex"),
+        ("previousColorTex", "sourceTex"), ("areaTex", "tableA"), ("blendTex", "tableA"),
+    ];
+    let mut roles: HashMap<String, String> = ROLES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    // The predicated edge pass reads the depth as its second texture: its neighbour gather is
+    // used only on the depth there.
+    if src.contains("#define SMAA_PREDICATION 1") {
+        roles.insert("predicationTex".into(), "tableA".into());
+        roles.insert("gatherTex".into(), "tableA".into());
+    }
+    roles.insert("searchTex".into(), "tableB".into());
+    // Empty hints (HLSL's [flatten] / [branch]): the flag defines never reach the compiler.
+    roles.insert("SMAA_FLATTEN".into(), String::new());
+    roles.insert("SMAA_BRANCH".into(), String::new());
+    // HLSL's type names, which the translator's own macro pass would leave in macro bodies.
+    for n in 2..=4 {
+        roles.insert(format!("float{n}"), format!("vec{n}"));
+        roles.insert(format!("int{n}"), format!("ivec{n}"));
+        roles.insert(format!("bool{n}"), format!("bvec{n}"));
+    }
+    let mut out = String::new();
+    // Parameter lists over several lines become one line, so `out float4 offset[3])` is not
+    // read as a stage output.
+    let mut joined = Vec::new();
+    let mut open = String::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if !open.is_empty() {
+            open.push(' ');
+            open.push_str(t);
+        } else {
+            open.push_str(line);
+        }
+        if !(t.ends_with(',') && !t.starts_with('#')) {
+            joined.push(std::mem::take(&mut open));
+        }
+    }
+    for line in joined {
+        let t = line.trim_start();
+        let alias = ["float", "int", "bool"].iter().any(|ty| t.strip_prefix("#define ").and_then(|r| r.strip_prefix(ty)).is_some_and(|r| r.starts_with(['2', '3', '4'])));
+        if alias || t.starts_with("#define SMAATexture") || t.starts_with("#define SMAA_FLATTEN") || t.starts_with("#define SMAA_BRANCH") {
+            continue;
+        }
+        let mut line = line.to_string();
+        for mark in ["SMAATexture2D(", "SMAATexturePass2D("] {
+            while let Some(at) = line.find(mark) {
+                let Some(close) = line[at..].find(')').map(|i| i + at + 1) else { break };
+                // The list separator next to it goes too: the one before, else the one after.
+                let before = line[..at].trim_end();
+                let (start, end) = if before.ends_with(',') {
+                    (before.len() - 1, close)
+                } else {
+                    let after = line[close..].trim_start();
+                    (at, if after.starts_with(',') { line.len() - after.len() + 1 } else { close })
+                };
+                line.replace_range(start..end, "");
+            }
+        }
+        out += &words(&line, &roles);
+        out.push('\n');
+    }
+    out
+}
+
 fn prepare(src: &str) -> String {
+    if src.contains("SMAATexture2D(") {
+        return smaa_textures(src);
+    }
     let mut out = String::new();
     for line in src.lines() {
         let t = line.trim();
@@ -351,24 +424,36 @@ fn spv((module, info): &(naga::Module, naga::valid::ModuleInfo), kind: &str) -> 
 /// `#ifdef` / `#ifndef` / `#else` / `#endif` of names defined without a value resolved; `#version`
 /// and `precision` lines dropped. Other lines (valued macros included) stay.
 fn preprocess(src: &str) -> String {
-    let mut defined: HashSet<&str> = HashSet::new();
-    // Per open block: (the block around it is on, this branch is on).
-    let mut stack: Vec<(bool, bool)> = Vec::new();
+    // Defined names and their values ("" for a flag).
+    let mut defined: HashMap<&str, &str> = HashMap::new();
+    // Per open block: (the block around it is on, this branch is on, a branch was taken).
+    let mut stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut out = String::new();
     for line in src.lines() {
         let t = line.trim();
         let on = stack.last().is_none_or(|s| s.0 && s.1);
-        if let Some(n) = t.strip_prefix("#ifdef ") {
-            stack.push((on, defined.contains(n.trim())));
+        let opened = if let Some(n) = t.strip_prefix("#ifdef ") {
+            Some(defined.contains_key(n.trim()))
+        } else if let Some(n) = t.strip_prefix("#ifndef ") {
+            Some(!defined.contains_key(n.trim()))
+        } else {
+            t.strip_prefix("#if ").map(|e| condition(e, &defined))
+        };
+        if let Some(c) = opened {
+            stack.push((on, c, c));
             continue;
         }
-        if let Some(n) = t.strip_prefix("#ifndef ") {
-            stack.push((on, !defined.contains(n.trim())));
+        if let Some(e) = t.strip_prefix("#elif ") {
+            if let Some(s) = stack.last_mut() {
+                s.1 = !s.2 && condition(e, &defined);
+                s.2 |= s.1;
+            }
             continue;
         }
         if t == "#else" {
             if let Some(s) = stack.last_mut() {
-                s.1 = !s.1;
+                s.1 = !s.2;
+                s.2 = true;
             }
             continue;
         }
@@ -382,9 +467,10 @@ fn preprocess(src: &str) -> String {
         if let Some(d) = t.strip_prefix("#define ") {
             let mut parts = d.split_whitespace();
             if let Some(name) = parts.next().filter(|n| !n.contains('(')) {
-                defined.insert(name);
+                let value = parts.next();
+                defined.insert(name, value.unwrap_or(""));
                 // A flag ends here; a value (`#define DUI_SHADOWS 1`) goes on to the compiler.
-                if parts.next().is_none() {
+                if value.is_none() {
                     continue;
                 }
             }
@@ -405,6 +491,21 @@ fn preprocess(src: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// An `#if` / `#elif` expression: terms joined by `||` or `&&` (not mixed), each `defined(X)`,
+/// `!defined(X)`, a number or a defined name's number (an undefined name is 0).
+fn condition(e: &str, defined: &HashMap<&str, &str>) -> bool {
+    let term = |t: &str| {
+        let t = t.trim();
+        let (not, t) = t.strip_prefix('!').map_or((false, t), |r| (true, r.trim()));
+        let on = match t.strip_prefix("defined").map(|r| r.trim().trim_start_matches('(').trim_end_matches(')').trim()) {
+            Some(name) => defined.contains_key(name),
+            None => defined.get(t).copied().unwrap_or(t).parse::<f64>().is_ok_and(|v| v != 0.0),
+        };
+        on != not
+    };
+    if e.contains("||") { e.split("||").any(term) } else { e.split("&&").all(term) }
 }
 
 /// A declaration line `<qualifier> <type> <name>[n];`: its type and name (without the array).
@@ -822,6 +923,19 @@ mod tests {
         assert!(packed_stage(&data, 0, "test").is_none());
         assert!(packed_stage(&data, 1, "changed").is_none());
         for n in 0..data.len() { assert!(packed_stage(&data[..n], 1, "test").is_none()); }
+    }
+
+    #[test]
+    fn smaa_passes_translate_for_vulkan_and_metal() {
+        use crate::world::gpu::smaa::{EDGE_DEPTH, STAGES};
+        for (i, (vs, fs)) in STAGES.into_iter().chain([EDGE_DEPTH]).enumerate() {
+            let vk = translate(vs, fs).unwrap_or_else(|e| panic!("Vulkan pass {i}: {e}"));
+            translate_msl(vs, fs).unwrap_or_else(|e| panic!("Metal pass {i}: {e}"));
+            if i == 3 {
+                // The predicated edge pass reads the depth in its second texture role.
+                assert!(vk.textures.iter().any(|t| t.name == "tableA"), "edge depth roles");
+            }
+        }
     }
 
     #[test]

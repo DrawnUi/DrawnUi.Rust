@@ -415,11 +415,13 @@ pub(super) struct Resources {
     /// What `shadow` shows (`gpu::sun_shadow_key`); `None` = draw it.
     shadow_key: Option<u64>,
     noise: Option<Img>,
+    /// SMAA's area and search tables (RG / R in RGBA8), made the first time SMAA is on.
+    smaa_tables: Option<[Img; 2]>,
     pass: vk::RenderPass,
     samplers: Vec<vk::Sampler>,
     queries: HashMap<usize, (vk::QueryPool, usize)>,
     pools: HashMap<usize, (usize, vk::DescriptorPool)>,
-    targets: [Option<Target>; 10],
+    targets: [Option<Target>; 13],
     probe: Option<probe::Probe>,
     selection: gpu::probe_selection::Selection,
     objects: gpu::object_motion::History,
@@ -458,6 +460,9 @@ impl Resources {
             if let Some(n) = self.noise {
                 c.free_image(&n);
             }
+            for t in self.smaa_tables.into_iter().flatten() {
+                c.free_image(&t);
+            }
             for s in [self.shadow, self.scene_depth, self.main_depth.map(|m| m.0)].into_iter().flatten() {
                 d.destroy_framebuffer(s.fb, None);
                 c.free_image(&s.img)
@@ -488,6 +493,7 @@ impl Resources {
         post: bool,
         finish: bool,
         bloom: bool,
+        smaa: bool,
         fog: Option<ISize>,
         need_depth: bool,
         keep_main_depth: bool,
@@ -526,6 +532,18 @@ impl Resources {
             }
         }
         let n = w.shadow.map_or(1, |s| s.resolution);
+        if smaa && self.smaa_tables.is_none() {
+            // The tables' red / green channels as RGBA8: SMAA reads .rg and .r.
+            let rgba = |data: &[u8], channels: usize| data.chunks_exact(channels).flat_map(|t| [t[0], if channels > 1 { t[1] } else { 0 }, 0, 0]).collect::<Vec<u8>>();
+            let area = ok(c.upload_rgba(&rgba(gpu::smaa::AREA, 2), 160, 560, 1))?;
+            match c.upload_rgba(&rgba(gpu::smaa::SEARCH, 1), 64, 16, 1) {
+                Some(search) => self.smaa_tables = Some([area, search]),
+                None => {
+                    c.free_image(&area);
+                    return Err("SMAA tables could not be made".into());
+                }
+            }
+        }
         if fog.is_some() && self.noise.is_none() {
             self.noise = Some(ok(c.upload_rgba(
                 &gpu::volume_pass::noise_bytes(),
@@ -585,6 +603,9 @@ impl Resources {
             selected.is_some(),
             selected.is_some(),
             self.probe.is_some(),
+            smaa,
+            smaa,
+            smaa,
         ]
         .into_iter()
         .enumerate()
@@ -764,7 +785,7 @@ struct Draw {
 }
 // Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
 fn color_only(c: &Context, id: usize) -> bool {
-    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK)
+    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND)
         && c.prep.dev.post_passes[1] != vk::RenderPass::null()
 }
 
@@ -778,8 +799,12 @@ const OVERLAY: usize = 6;
 const SELECTED: usize = 7;
 const MASK: usize = 8;
 const PROBE_FACE: usize = 9;
-const CAMERA_DEPTH: usize = 10;
-const SUN_DEPTH: usize = 11;
+/// SMAA's three passes on the finished image: edges, blending weights, the blended image.
+const SMAA_EDGE: usize = 10;
+const SMAA_WEIGHT: usize = 11;
+const SMAA_BLEND: usize = 12;
+const CAMERA_DEPTH: usize = 13;
+const SUN_DEPTH: usize = 14;
 const FIRST_FACE: usize = SUN_DEPTH + 1;
 
 struct Pass {
@@ -889,6 +914,8 @@ impl Resources {
             .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
+        // SMAA on the finished image, the last pass (as GL).
+        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
         let fx = fx.unwrap_or_default();
         let ssr = gpu::ssr::active(w, &draws);
         let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {
@@ -910,7 +937,8 @@ impl Resources {
         let overlay = ssr.is_some() || self.objects.enabled() || (moving && w.warming_shaders());
         let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0.;
         // Without MSAA the post passes read the main pass's own depth: no second draw of the scene.
-        let reuse_depth = (depth_needed || moving)
+        // SMAA's depth predication reads it too (kept, never drawn again for it).
+        let reuse_depth = (depth_needed || moving || smaa)
             && c.prep.dev.keep_depth_pass != vk::RenderPass::null()
             && w.requested_samples() == 1;
         let input = if overlay { OVERLAY } else { MAIN };
@@ -921,6 +949,7 @@ impl Resources {
         let skip_reprojection = post && finish && stationary && !w.warming_shaders()
             && w.heat_haze.iter().all(Option::is_none);
         let output = if post && !skip_reprojection { MOTION_PASS } else { input };
+        let finished = if finish { FINISH } else { output };
         self.prepare(
             c,
             w,
@@ -930,6 +959,7 @@ impl Resources {
             post,
             finish,
             fx.bloom > 0.,
+            smaa,
             fog_size,
             (depth_needed || moving) && !reuse_depth,
             reuse_depth,
@@ -989,6 +1019,9 @@ impl Resources {
                 FOG,
                 BLOOM,
                 FINISH,
+                SMAA_EDGE,
+                SMAA_WEIGHT,
+                SMAA_BLEND,
             ])
         {
             let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
@@ -998,13 +1031,14 @@ impl Resources {
                 || (id == SUN_DEPTH && keep_sun)
                 || (id == OVERLAY && !overlay)
                 || (id == MOTION_PASS && skip_reprojection)
+                || (matches!(id, SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND) && !smaa)
             {
                 continue;
             }
             let camera_depth = id == CAMERA_DEPTH;
             let depth = id == CAMERA_DEPTH || id == SUN_DEPTH;
             let reflected = id == MIRROR || id == SELECTED;
-            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK);
+            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND);
             let (fb, dim, ms, pass) = if depth {
                 let target = if camera_depth {
                     let Some(target) = self.scene_depth.as_ref() else {
@@ -1181,6 +1215,14 @@ impl Resources {
                             "noiseField" if fullscreen => (self.noise.as_ref().unwrap().view, 1),
                             "imageColor" if fullscreen => (view(output), 0),
                             "imageBloom" if id == FINISH => (view(BLOOM), 0),
+                            // SMAA: the finished image, then the edges, then the weights.
+                            "sourceTex" if id == SMAA_EDGE || id == SMAA_BLEND => (view(finished), 0),
+                            "sourceTex" if id == SMAA_WEIGHT => (view(SMAA_EDGE), 0),
+                            // Predicated edges: the main pass's own one-sample depth.
+                            "tableA" if id == SMAA_EDGE => (self.main_depth.as_ref().map_or(c.blank.view, |m| m.0.img.view), 3),
+                            "tableA" if id == SMAA_WEIGHT => (self.smaa_tables.as_ref().unwrap()[0].view, 0),
+                            "tableA" if id == SMAA_BLEND => (view(SMAA_WEIGHT), 0),
+                            "tableB" if id == SMAA_WEIGHT => (self.smaa_tables.as_ref().unwrap()[1].view, 0),
                             "volumeMap" if fullscreen => (view(FOG), 0),
                             name => match m.and_then(|m| m.textures.get(name)) {
                                 Some(id) => {
@@ -1356,6 +1398,15 @@ impl Resources {
                 let mut args = vec![];
                 gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
                 emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                s.batches += 1;
+            } else if matches!(id, SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND) {
+                let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
+                if id == SMAA_EDGE && self.main_depth.is_some() && !crate::render::debug_flag("smaaluma") {
+                    let range = gpu::smaa::depth_range(&w.camera);
+                    emit(gpu::smaa::EDGE_DEPTH, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
+                } else {
+                    emit(gpu::smaa::STAGES[id - SMAA_EDGE], &[("metrics", metrics)], None, 0, 255, &[])?;
+                }
                 s.batches += 1;
             } else if id == BLOOM || id == FINISH {
                 let mut args = vec![];
@@ -1697,7 +1748,7 @@ impl Resources {
         }
         self.previous = Some((vp, w.camera.eye, w.time));
         Ok(Some(
-            self.targets[if finish { FINISH } else { output }]
+            self.targets[if smaa { SMAA_BLEND } else { finished }]
                 .as_ref()
                 .unwrap()
                 .color,

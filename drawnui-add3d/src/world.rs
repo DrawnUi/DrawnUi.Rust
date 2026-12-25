@@ -878,7 +878,10 @@ pub struct World3D {
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
     pub scene_uniforms: BTreeMap<String, Uniform>,
-    /// SMAA edge antialiasing on the finished image (OpenGL / WebGL2). Combines with MSAA; off by default.
+    /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Combines with MSAA; off by default.
+    /// Without MSAA it reads the main pass's depth (no extra draw): edges are found where colour
+    /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
+    /// pixels. With MSAA it finds edges from colour alone.
     pub smaa: bool,
     /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other
     /// numbers take the nearest. `None` (the default) follows the app-wide `set_shadow_samples`.

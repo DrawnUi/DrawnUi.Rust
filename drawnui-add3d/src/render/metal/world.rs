@@ -188,6 +188,34 @@ impl Shader {
     }
 }
 
+/// The pipeline that writes a depth texture into an R32Float image, pixel for pixel.
+fn depth_copy(d: &Device) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    const SOURCE: &str = "#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; };
+vertex V dui_depth_vs(uint vid [[vertex_id]]) {
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    V o;
+    o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+fragment float dui_depth_fs(V in [[stage_in]], depth2d<float> depth [[texture(0)]]) {
+    return depth.read(uint2(in.pos.xy));
+}
+";
+    let lib = d
+        .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let function = |name: &str| lib.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("missing Metal function {name}"));
+    let desc = MTLRenderPipelineDescriptor::new();
+    let (vs, fs) = (function("dui_depth_vs")?, function("dui_depth_fs")?);
+    desc.setVertexFunction(Some(&vs));
+    desc.setFragmentFunction(Some(&fs));
+    // SAFETY: attachment zero of a new descriptor.
+    unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::R32Float);
+    d.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| e.localizedDescription().to_string())
+}
+
 // GL and Vulkan use sampler2D for camera depth. Keep that shader contract with
 // a single-channel color attachment and the shared alpha-cutout fragment.
 fn depth_key(key: Key) -> Key {
@@ -220,6 +248,10 @@ enum Pass {
     Fog,
     Bloom,
     Finish,
+    /// SMAA's three passes on the finished image: edges, blending weights, the blended image.
+    SmaaEdge,
+    SmaaWeight,
+    SmaaBlend,
 }
 
 pub(crate) struct Renderer {
@@ -234,6 +266,8 @@ pub(crate) struct Renderer {
     selected: Option<Target>,
     camera_depth: Option<Texture>,
     noise: Option<Texture>,
+    /// SMAA's area and search tables (RG / R in RGBA8), made the first time SMAA is on.
+    smaa_tables: Option<[Texture; 2]>,
     nearest: Sampler,
     selection: gpu::probe_selection::Selection,
     probe: Option<Probe>,
@@ -243,6 +277,9 @@ pub(crate) struct Renderer {
     clamp: Sampler,
     compare: Sampler,
     depth: Vec<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// Copies the main pass's kept depth into the post passes' R32Float depth image, made the first
+    /// time a frame keeps it.
+    depth_copy: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
 }
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
@@ -278,6 +315,7 @@ impl Renderer {
             selected: None,
             camera_depth: None,
             noise: None,
+            smaa_tables: None,
             nearest: alloc(d.newSamplerStateWithDescriptor(&MTLSamplerDescriptor::new()))?,
             selection: Default::default(),
             probe: None,
@@ -287,6 +325,7 @@ impl Renderer {
             clamp,
             compare,
             depth,
+            depth_copy: None,
         })
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
@@ -478,6 +517,10 @@ impl Renderer {
             .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
         let overlay = ssr.is_some() || self.objects.enabled();
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // SMAA's depth predication reads the main pass's depth where it is kept at one sample.
+        let smaa_depth = w.smaa
+            && w.feature_enabled(crate::world::WorldFeatures3D::SMAA)
+            && world_samples(c, w) == 1;
         let d = c.device();
         if let Some(p) = &selected {
             alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
@@ -503,7 +546,7 @@ impl Renderer {
             Ok(())
         };
         use self::Pass::*;
-        if need_depth {
+        if need_depth || smaa_depth {
             target(CameraDepth, size, MTLPixelFormat::R32Float)?;
             if self.camera_depth.as_ref().is_none_or(|t| {
                 t.width() != size.width as usize || t.height() != size.height as usize
@@ -513,7 +556,7 @@ impl Renderer {
                     MTLPixelFormat::Depth32Float,
                     size,
                     1,
-                    false,
+                    true,
                 ))?);
             }
         }
@@ -581,8 +624,14 @@ impl Renderer {
             passes.push(Selected);
         }
         passes.push(Main);
-        if need_depth {
+        // Without MSAA the main pass keeps its depth for the post passes (as Vulkan): one draw of
+        // the scene instead of two. With MSAA its depth is multisampled, so it is drawn again.
+        let keep_depth = (need_depth || smaa_depth) && world_samples(c, w) == 1;
+        if need_depth && !keep_depth {
             passes.push(CameraDepth);
+        }
+        if keep_depth && self.depth_copy.is_none() {
+            self.depth_copy = Some(depth_copy(d)?);
         }
         let mut add = |id, dim| -> Result<()> {
             target(id, dim, MTLPixelFormat::RGBA8Unorm)?;
@@ -610,6 +659,21 @@ impl Renderer {
         if finish {
             add(Finish, size)?;
         }
+        // SMAA on the finished image, the last pass (as GL).
+        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
+        if smaa {
+            if self.smaa_tables.is_none() {
+                // The tables' red / green channels as RGBA8: SMAA reads .rg and .r.
+                let rgba = |data: &[u8], channels: usize| data.chunks_exact(channels).flat_map(|t| [t[0], if channels > 1 { t[1] } else { 0 }, 0, 0]).collect::<Vec<u8>>();
+                self.smaa_tables = Some([
+                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::AREA, 2), 160, 560))?,
+                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::SEARCH, 1), 64, 16))?,
+                ]);
+            }
+            for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
+                add(pass, size)?;
+            }
+        }
         let scene = self.targets[0].as_ref().unwrap();
         let mirror = self.targets[1].as_ref().filter(|_| plane.is_some());
         let shadow = self.shadow.as_ref().unwrap();
@@ -619,6 +683,7 @@ impl Renderer {
             &scene.color
         };
         let output = if post { &self.post[&Motion] } else { input };
+        let finished = if finish { &self.post[&Finish] } else { output };
         for pass in passes {
             let camera = if let Face(i) = pass {
                 Some(capture.unwrap().camera(i))
@@ -628,7 +693,7 @@ impl Renderer {
             let camera_depth = pass == CameraDepth;
             let is_shadow = pass == Shadow || camera_depth;
             let reflected = matches!(pass, Mirror | Selected);
-            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask);
+            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask | SmaaEdge | SmaaWeight | SmaaBlend);
             if pass == Shadow && light.is_none() {
                 continue;
             }
@@ -694,6 +759,10 @@ impl Renderer {
                         color.setResolveTexture(Some(&t.color));
                         color.setStoreAction(MTLStoreAction::MultisampleResolve);
                         depth.setTexture(Some(dep));
+                    } else if pass == Main && keep_depth {
+                        color.setTexture(Some(&t.color));
+                        depth.setTexture(self.camera_depth.as_deref());
+                        depth.setStoreAction(MTLStoreAction::Store);
                     } else {
                         color.setTexture(Some(&t.color));
                         depth.setTexture(Some(&t.depth));
@@ -812,6 +881,14 @@ impl Renderer {
                             "imageBloom" if pass == Finish && fx.bloom > 0. => {
                                 (&self.post[&Bloom], &self.clamp)
                             }
+                            // SMAA: the finished image, then the edges, then the weights.
+                            "sourceTex" if matches!(pass, SmaaEdge | SmaaBlend) => (finished, &self.clamp),
+                            "sourceTex" if pass == SmaaWeight => (&self.post[&SmaaEdge], &self.clamp),
+                            // Predicated edges: the main pass's kept depth (R32Float copy).
+                            "tableA" if pass == SmaaEdge => (self.post.get(&CameraDepth).unwrap_or(&c.blank), &self.nearest),
+                            "tableA" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[0], &self.clamp),
+                            "tableA" if pass == SmaaBlend => (&self.post[&SmaaWeight], &self.clamp),
+                            "tableB" if pass == SmaaWeight => (&self.smaa_tables.as_ref().unwrap()[1], &self.clamp),
                             name => match m.and_then(|mat| mat.textures.get(name)) {
                                 Some(id) => (
                                     &self.maps[id.0],
@@ -1038,6 +1115,16 @@ impl Renderer {
                     gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
                     emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
                     s.batches += 1;
+                } else if matches!(pass, SmaaEdge | SmaaWeight | SmaaBlend) {
+                    let stage = match pass { SmaaEdge => 0, SmaaWeight => 1, _ => 2 };
+                    let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
+                    if stage == 0 && keep_depth && !crate::render::debug_flag("smaaluma") {
+                        let range = gpu::smaa::depth_range(&w.camera);
+                        emit(gpu::smaa::EDGE_DEPTH, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
+                    } else {
+                        emit(gpu::smaa::STAGES[stage], &[("metrics", metrics)], None, 0, 255, &[])?;
+                    }
+                    s.batches += 1;
                 } else if pass == Bloom || pass == Finish {
                     let mut args = vec![];
                     gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
@@ -1123,6 +1210,21 @@ impl Renderer {
             })();
             enc.endEncoding();
             result?;
+            if pass == Main && keep_depth {
+                let desc = MTLRenderPassDescriptor::renderPassDescriptor();
+                let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+                color.setTexture(Some(&self.post[&CameraDepth]));
+                color.setLoadAction(MTLLoadAction::DontCare);
+                color.setStoreAction(MTLStoreAction::Store);
+                let enc = alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?;
+                enc.setRenderPipelineState(self.depth_copy.as_ref().unwrap());
+                // SAFETY: the kept depth texture, alive until the command buffer completes.
+                unsafe {
+                    enc.setFragmentTexture_atIndex(self.camera_depth.as_deref(), 0);
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
+                enc.endEncoding();
+            }
             if camera.is_some() {
                 s.probe_faces += 1;
                 s.probe_batches += count;
@@ -1146,7 +1248,7 @@ impl Renderer {
             cap.next = (cap.next + p.budget) % 6;
             cap.center = p.center;
         }
-        let output = if finish { &self.post[&Finish] } else { output };
+        let output = if smaa { &self.post[&SmaaBlend] } else { finished };
         #[cfg(feature = "metal-bench")]
         bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
         if let Some(path) = w.capture.take() {

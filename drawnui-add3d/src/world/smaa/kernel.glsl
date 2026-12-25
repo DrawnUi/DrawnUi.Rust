@@ -2,6 +2,10 @@
 #define SMAA_GLSL_3 1
 #define SMAA_PRESET_MEDIUM 1
 uniform vec4 metrics;
+// The pass input and the two tables, in the roles each pass gives them.
+uniform sampler2D sourceTex;
+uniform sampler2D tableA;
+uniform sampler2D tableB;
 #define SMAA_RT_METRICS metrics
 #if defined(SMAA_PRESET_LOW)
 #define SMAA_THRESHOLD 0.15
@@ -151,13 +155,13 @@ SamplerState PointSampler { Filter = MIN_MAG_MIP_POINT; AddressU = Clamp; Addres
 #endif
 float3 SMAAGatherNeighbours(float2 texcoord,
                             float4 offset[3],
-                            SMAATexture2D(tex)) {
+                            SMAATexture2D(gatherTex)) {
     #ifdef SMAAGather
-    return SMAAGather(tex, texcoord + SMAA_RT_METRICS.xy * float2(-0.5, -0.5)).grb;
+    return SMAAGather(gatherTex, texcoord + SMAA_RT_METRICS.xy * float2(-0.5, -0.5)).grb;
     #else
-    float P = SMAASamplePoint(tex, texcoord).r;
-    float Pleft = SMAASamplePoint(tex, offset[0].xy).r;
-    float Ptop  = SMAASamplePoint(tex, offset[0].zw).r;
+    float P = SMAASamplePoint(gatherTex, texcoord).r;
+    float Pleft = SMAASamplePoint(gatherTex, offset[0].xy).r;
+    float Ptop  = SMAASamplePoint(gatherTex, offset[0].zw).r;
     return float3(P, Pleft, Ptop);
     #endif
 }
@@ -165,6 +169,9 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
                                         float4 offset[3],
                                         SMAATexture2D(predicationTex)) {
     float3 neighbours = SMAAGatherNeighbours(texcoord, offset, SMAATexturePass2D(predicationTex));
+    #if defined(SMAA_PREDICATION_DEPTH)
+    neighbours = SMAAPredicationDepth(neighbours);
+    #endif
     float2 delta = abs(neighbours.xx - neighbours.yz);
     float2 edges = step(SMAA_PREDICATION_THRESHOLD, delta);
     return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
@@ -220,7 +227,7 @@ float2 SMAALumaEdgeDetectionPS(float2 texcoord,
     delta.xy = abs(L - float2(Lleft, Ltop));
     float2 edges = step(threshold, delta.xy);
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
-        discard;
+        return float2(0.0, 0.0);
     float Lright = dot(SMAASamplePoint(colorTex, offset[1].xy).rgb, weights);
     float Lbottom  = dot(SMAASamplePoint(colorTex, offset[1].zw).rgb, weights);
     delta.zw = abs(L - float2(Lright, Lbottom));
@@ -241,7 +248,7 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
                                 #endif
                                 ) {
     #if SMAA_PREDICATION
-    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, predicationTex);
+    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, SMAATexturePass2D(predicationTex));
     #else
     float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
     #endif
@@ -255,7 +262,7 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     delta.y = max(max(t.r, t.g), t.b);
     float2 edges = step(threshold, delta.xy);
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
-        discard;
+        return float2(0.0, 0.0);
     float3 Cright = SMAASamplePoint(colorTex, offset[1].xy).rgb;
     t = abs(C - Cright);
     delta.z = max(max(t.r, t.g), t.b);
@@ -281,7 +288,7 @@ float2 SMAADepthEdgeDetectionPS(float2 texcoord,
     float2 delta = abs(neighbours.xx - float2(neighbours.y, neighbours.z));
     float2 edges = step(SMAA_DEPTH_THRESHOLD, delta);
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
-        discard;
+        return float2(0.0, 0.0);
     return edges;
 }
 #if !defined(SMAA_DISABLE_DIAG_DETECTION)

@@ -30,8 +30,7 @@ use probe_capture::Capture;
 #[path = "ssr.rs"]
 pub(crate) mod ssr;
 #[path="finish.rs"] pub(crate) mod finish;
-#[cfg(not(world_metal))]
-#[path="smaa.rs"] mod smaa;
+#[path="smaa.rs"] pub(crate) mod smaa;
 
 static VS: &str = include_str!("standard.vert");
 static FS: &str = concat!("#version 330 core\n", include_str!("standard.frag"));
@@ -284,7 +283,9 @@ struct Target {
     post: Option<Post>,
     fbo: gl::Framebuffer,
     color: gl::Texture,
-    depth: gl::Renderbuffer,
+    /// Multisampled: a renderbuffer. One sample: a texture, so the post passes can read the main
+    /// pass's depth without a copy (SMAA's depth predication).
+    depth: Result<gl::Texture, gl::Renderbuffer>,
     ms: Option<(gl::Framebuffer, gl::Renderbuffer)>,
     size: (i32, i32, i32),
 }
@@ -768,19 +769,32 @@ impl Target {
             } else {
                 None
             };
-            let depth = g.create_renderbuffer()?;
-            g.bind_renderbuffer(gl::RENDERBUFFER, Some(depth));
-            if s > 1 {
-                g.renderbuffer_storage_multisample(gl::RENDERBUFFER, s, gl::DEPTH_COMPONENT24, w, h)
+            let depth = if s > 1 {
+                let depth = g.create_renderbuffer()?;
+                g.bind_renderbuffer(gl::RENDERBUFFER, Some(depth));
+                g.renderbuffer_storage_multisample(gl::RENDERBUFFER, s, gl::DEPTH_COMPONENT24, w, h);
+                g.framebuffer_renderbuffer(
+                    gl::FRAMEBUFFER,
+                    gl::DEPTH_ATTACHMENT,
+                    gl::RENDERBUFFER,
+                    Some(depth),
+                );
+                Err(depth)
             } else {
-                g.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, w, h)
-            }
-            g.framebuffer_renderbuffer(
-                gl::FRAMEBUFFER,
-                gl::DEPTH_ATTACHMENT,
-                gl::RENDERBUFFER,
-                Some(depth),
-            );
+                let depth = texture(g, w, h, gl::DEPTH_COMPONENT24, false, None)?;
+                // Depth textures are not filterable in GLES / WebGL2.
+                for k in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+                    g.tex_parameter_i32(gl::TEXTURE_2D, k, gl::NEAREST as i32);
+                }
+                g.framebuffer_texture_2d(
+                    gl::FRAMEBUFFER,
+                    gl::DEPTH_ATTACHMENT,
+                    gl::TEXTURE_2D,
+                    Some(depth),
+                    0,
+                );
+                Ok(depth)
+            };
             complete(g)?;
             Ok(Self {
                 scene_copy: None,
@@ -811,7 +825,10 @@ impl Target {
             }
             g.delete_framebuffer(self.fbo);
             g.delete_texture(self.color);
-            g.delete_renderbuffer(self.depth);
+            match self.depth {
+                Ok(t) => g.delete_texture(t),
+                Err(r) => g.delete_renderbuffer(r),
+            }
         }
     }
 }
@@ -1900,7 +1917,8 @@ impl Renderer {
             let (output,read)=r.finish_scene(g,w,vp,ssr_settings.is_some()||r.objects.enabled(),(output,read),s)?;
             // SMAA runs on the finished image, after post-processing, as the last pass.
             let (output,read)=if let Some(aa)=r.target.as_ref().unwrap().smaa.as_ref(){
-                aa.draw(g,&mut r.programs,output,x,y,s)?
+                let depth=r.target.as_ref().unwrap().depth.ok().filter(|_|!crate::render::debug_flag("smaaluma"));
+                aa.draw(g,&mut r.programs,output,depth,&w.camera,x,y,s)?
             }else{(output,read)};
             r.previous = Some((vp, w.camera.eye, w.time));
             #[cfg(not(all(feature="net-world",target_os="emscripten")))]
