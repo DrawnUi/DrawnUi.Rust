@@ -174,6 +174,26 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
     #endif
     float2 delta = abs(neighbours.xx - neighbours.yz);
     float2 edges = step(SMAA_PREDICATION_THRESHOLD, delta);
+    #if defined(SMAA_PREDICATION_BEND)
+    // A bend in depth: the depth runs on across the edge but its slope turns (the lit top and the
+    // dark front of a bar meet). The slope on this pixel's side against the slope on the
+    // neighbour's side; a turn by more than SMAA_PREDICATION_BEND of the larger slope counts.
+    float3 far = float3(SMAASamplePoint(predicationTex, offset[1].xy).r,
+                        SMAASamplePoint(predicationTex, offset[1].zw).r,
+                        SMAASamplePoint(predicationTex, offset[2].xy).r);
+    float farTop = SMAASamplePoint(predicationTex, offset[2].zw).r;
+    #if defined(SMAA_PREDICATION_DEPTH)
+    far = SMAAPredicationDepth(far);
+    farTop = SMAAPredicationDepth(float3(farTop)).x;
+    #endif
+    float2 here = far.xy - neighbours.xx;
+    float2 there = neighbours.yz - float2(far.z, farTop);
+    float2 turn = abs(here - there);
+    float2 slope = max(abs(here), abs(there));
+    // Next to a depth step one of the slopes is the step itself: that pixel is not a bend.
+    float2 bend = step(max(SMAA_PREDICATION_BEND * slope, float2(1e-4)), turn) * step(slope, float2(SMAA_PREDICATION_THRESHOLD));
+    edges = max(edges, bend);
+    #endif
     return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
 }
 void SMAAMovc(bool2 cond, inout float2 variable, float2 value) {
