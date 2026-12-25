@@ -221,6 +221,9 @@ struct Desktop {
     /// (`f32::INFINITY`: closed); Android: when the IME inset was last read.
     #[cfg(any(target_os = "ios", target_os = "android"))]
     keyboard_top: f32,
+    /// iOS: the keyboard's top edge as UIKit told it, read again when the canvas changes size.
+    #[cfg(target_os = "ios")]
+    keyboard_edge: f64,
     #[cfg(target_os = "android")]
     ime_read: Option<Instant>,
     #[cfg(target_os = "android")]
@@ -450,6 +453,8 @@ impl Desktop {
             _keyboard: keyboard::Observer::start(&proxy),
             #[cfg(any(target_os = "ios", target_os = "android"))]
             keyboard_top: f32::INFINITY,
+            #[cfg(target_os = "ios")]
+            keyboard_edge: f64::INFINITY,
             #[cfg(target_os = "android")]
             ime_read: None,
             #[cfg(target_os = "android")]
@@ -637,6 +642,7 @@ impl Desktop {
     /// the app hears what part of the canvas stays visible (drawnui-cross 6cj).
     #[cfg(target_os = "ios")]
     fn keyboard_top(&mut self, top: f64) {
+        self.keyboard_edge = top;
         let scale = self.window.scale_factor();
         // The canvas starts at the window's top (edge to edge), not at the safe area's, which
         // is what `inner_position` reports on iOS (62 points lower on an iPhone 16 Pro).
@@ -656,7 +662,8 @@ impl Desktop {
             return;
         }
         self.keyboard_top = bottom;
-        self.app.keyboard_cover(0.0, bottom);
+        // Closed is told as infinite: the app may still be laid out for the size before a turn.
+        self.app.keyboard_cover(0.0, if bottom >= height { f32::INFINITY } else { bottom });
         self.redraw();
     }
 
@@ -2730,6 +2737,10 @@ impl ApplicationHandler<Arrived> for Desktop {
                 {
                     self.insets_read = false;
                 }
+                // The phone turned: UIKit may have told the keyboard's edge while the window still
+                // had its old height, which cut it.
+                #[cfg(target_os = "ios")]
+                self.keyboard_top(self.keyboard_edge);
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 self.report_safe_area();
                 // Windows reports no Occluded: minimizing comes as a resize to 0 x 0, restoring as
