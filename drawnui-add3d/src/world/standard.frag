@@ -3,30 +3,52 @@ in vec2 UV;
 in vec4 C,D,A;
 uniform vec4 baseColor,surfaceParams;
 uniform sampler2D decalMap,normalMap,metalRoughMap;
-uniform bool opaqueMask,scenery,hasLightField,hasDetail;
-uniform sampler2D detailMap,wearMap;
-uniform bool hasWear;
-uniform vec2 wearRepeat;
+uniform bool opaqueMask,scenery;
+// Specialised programs (`gpu::specialise`): what the material and world use, built in, so the
+// compiler drops the rest. The general program reads them as uniforms.
+#ifdef WORLD_SPEC
+const bool hasLightField=WS_LF,hasDetail=WS_DETAIL,hasWear=WS_WEAR,hasDecal=WS_DECAL,hasNormal=WS_NORMAL,hasMR=WS_MR;
+const bool hasBase=WS_BASE,hasAO=WS_AO,hasEmission=WS_EMIT,hasCube=WS_CUBE,hasShadow=WS_SHADOW;
+const int shading=WS_SHADING;
+#if WS_COAT
+uniform vec2 clearcoatParams;
+#else
+const vec2 clearcoatParams=vec2(0.);
+#endif
+#if WS_LIGHTS
+uniform int worldLightCount;
+#else
+const int worldLightCount=0;
+#endif
+#if WS_WET
 uniform vec4 wetParams;
+#else
+const vec4 wetParams=vec4(0.);
+#endif
+#else
+uniform bool hasLightField,hasDetail,hasWear,hasDecal,hasNormal,hasMR;
+uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
+uniform int shading;
+uniform vec2 clearcoatParams;
+uniform int worldLightCount;
+uniform vec4 wetParams;
+#endif
+uniform sampler2D detailMap,wearMap;
+uniform vec2 wearRepeat;
 //!include world/wetness.sksl
 uniform vec4 detailParams;
 uniform sampler2D lightField;
 uniform vec4 lightBounds;
-uniform bool hasDecal,hasNormal,hasMR;
 uniform vec3 eye,sun,sunColor,skyLight,groundLight,fogColor,emissive;
 uniform vec2 fogRange,uvMotion;
-uniform vec2 clearcoatParams;
 //!include world/clearcoat.sksl
 uniform float gloss,reflection,alphaCutoff,shadowAmbient;
-uniform int shading;
-uniform int worldLightCount;
 uniform mat4 worldPos0,worldPos1,worldPos2;
 uniform mat4 worldRgb0,worldRgb1,worldRgb2;
 //!include world/lights.sksl
 uniform sampler2D baseMap,aoMap,emissiveMap;
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
-uniform bool hasBase,hasAO,hasEmission,hasCube,hasShadow;
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
 // Compared taps per side of the shadow filter (`shadow_samples`): 1 to 4, a define so the

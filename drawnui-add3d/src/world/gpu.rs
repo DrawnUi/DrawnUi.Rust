@@ -1250,10 +1250,37 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let plain = m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout");
     let fs = m.fragment.unwrap_or(fs);
     let fs = if plain { no_cutout(fs) } else { fs };
+    let fs = if crate::render::debug_flag("spec") { specialise(w, m, fs) } else { fs };
     if !depth && (m.flat || crate::render::debug_flag("flat") || (m.scenery && crate::render::debug_flag("flatscenery"))) {
         return (m.vertex.unwrap_or(VS), FLAT);
     }
     (m.vertex.unwrap_or(VS), if depth { if plain { no_cutout(DEPTH) } else { DEPTH } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
+}
+
+/// `fs` (texts with `standard.frag`'s `WORLD_SPEC` block) with the material's texture switches,
+/// shading, shadow, cube, clearcoat, point lights and wetness built in as constants (F1, `spec`).
+fn specialise(w: &World3D, m: &Material3D, fs: &'static str) -> &'static str {
+    if !fs.contains("#ifdef WORLD_SPEC") {
+        return fs;
+    }
+    let t = |name: &str| m.textures.contains_key(name);
+    let coat = w.feature_enabled(WorldFeatures3D::CLEARCOAT) && m.clearcoat[0] > 0.;
+    let defines = format!(
+        "#define WORLD_SPEC\n#define WS_LF {}\n#define WS_DETAIL {}\n#define WS_WEAR {}\n#define WS_DECAL {}\n#define WS_NORMAL {}\n#define WS_MR {}\n#define WS_BASE {}\n#define WS_AO {}\n#define WS_EMIT {}\n#define WS_CUBE {}\n#define WS_SHADOW {}\n#define WS_SHADING {}\n#define WS_COAT {}\n#define WS_LIGHTS {}\n#define WS_WET {}\n",
+        t("lightField"), t("detailMap"), t("wearMap"), t("decalMap"), t("normalMap"), t("metalRoughMap"),
+        t("baseMap"), t("aoMap"), t("emissiveMap"), w.cube.is_some(), w.shadow.is_some() && m.receives_shadow,
+        m.shading as i32, coat as i32, (w.active_lights().count > 0) as i32, (w.active_wetness(m) != Vec4::ZERO) as i32,
+    );
+    thread_local! { static MADE: std::cell::RefCell<HashMap<(usize, String), &'static str>> = Default::default(); }
+    MADE.with_borrow_mut(|made| {
+        *made.entry((fs.as_ptr() as usize ^ fs.len(), defines.clone())).or_insert_with(|| {
+            let t = match fs.split_once('\n') {
+                Some((first, rest)) if first.starts_with("#version") => format!("{first}\n{defines}{rest}"),
+                _ => format!("{defines}{fs}"),
+            };
+            Box::leak(t.into_boxed_str())
+        })
+    })
 }
 
 /// Whether `fs` can discard a fragment, the cutout test inside `#ifndef WORLD_NO_CUTOUT` left out.

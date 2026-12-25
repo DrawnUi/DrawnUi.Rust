@@ -448,7 +448,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let asphalt_mat = w.material(m);
     // Bench probes: one group drawn with the flat surface shader.
     for (group, ids) in [("flatroad", vec![asphalt_mat]), ("flatsky", vec![sky, sea]), ("flatcars", vec![paint, glass, lamp, sponsor, mirror])] {
-        if coast_probe().contains(group) {
+        if probe_has(group) {
             for id in ids { w.material_mut(id).flat = true; }
         }
     }
@@ -932,7 +932,7 @@ fn animate(
                 eprintln!("CoastBench paused at frame {frame}");
             }
             // Probe "shots": the route held 60 frames at fixed moments, for pictures.
-            if coast_probe().contains("shots") {
+            if probe_has("shots") {
                 if [120, 250, 500, 800].contains(&frame) {
                     app.pause.set(true);
                     shot_hold = 60;
@@ -1707,10 +1707,10 @@ fn animate(
             // every node past 0.2 m (the frame's fixed cost).
             if !coast_probe().is_empty() {
                 w.resolution.target_ms = None;
-                w.resolution.scale = if coast_probe().contains("scale30") { 0.3 } else { 0.6 };
-                if coast_probe().contains("sky") { w.visibility_distance = Some(0.2); }
-                if coast_probe().contains("noshadow") { w.shadow = None; }
-                if coast_probe().contains("taps1") { w.shadow_samples = Some(1); }
+                w.resolution.scale = if probe_has("scale30") { 0.3 } else { 0.6 };
+                if probe_has("sky") { w.visibility_distance = Some(0.2); }
+                if probe_has("noshadow") { w.shadow = None; }
+                if probe_has("taps1") { w.shadow_samples = Some(1); }
             }
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {
@@ -2197,7 +2197,7 @@ fn ui() -> Ui<App> {
         settings_seen: Rc::new(Cell::new(false)),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
-        hidden: (view != 0 && view < 58) || coast_probe().contains("nohud"),
+        hidden: (view != 0 && view < 58) || probe_has("nohud"),
         // Captures of the open panel (`COAST_SETTINGS`).
         settings: std::env::var_os("COAST_SETTINGS").is_some(),
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
@@ -2716,6 +2716,11 @@ fn vulkan_shader_pack_is_current() {
     let stamp = include_str!("shared/coast.vkpack.sources").trim();
     let now = format!("{:016x}", shader_sources_hash());
     assert_eq!(stamp, now, "coast.vkpack is older than its shader sources: regenerate it, then put {now} in shared/coast.vkpack.sources");
+}
+
+/// Whether the comma-separated bench probe list names `token`.
+fn probe_has(token: &str) -> bool {
+    coast_probe().split(',').any(|t| t.trim() == token)
 }
 
 /// Bench-only probe switch (COAST_BENCH builds, Android `adb shell setprop debug.coast.probe
