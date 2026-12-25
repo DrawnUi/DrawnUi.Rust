@@ -769,6 +769,7 @@ fn animate(
         drawnui_add3d::set_log_enabled(true);
     }
     let mut frame_mark = std::time::Instant::now();
+    let mut shot_hold = 0u32;
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     #[cfg(target_os="android")]
@@ -923,6 +924,17 @@ fn animate(
             if frame == 1300 && cfg!(target_os = "android") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
+            }
+            // Probe "shots": the route held 60 frames at fixed moments, for pictures.
+            if coast_probe().contains("shots") {
+                if [120, 250, 500, 800].contains(&frame) {
+                    app.pause.set(true);
+                    shot_hold = 60;
+                    eprintln!("CoastShot {frame}");
+                } else if shot_hold > 0 {
+                    shot_hold -= 1;
+                    if shot_hold == 0 { app.pause.set(false); }
+                }
             }
             1. / 30.
         } else {
@@ -1689,9 +1701,9 @@ fn animate(
             // every node past 0.2 m (the frame's fixed cost).
             if !coast_probe().is_empty() {
                 w.resolution.target_ms = None;
-                w.resolution.scale = if coast_probe() == "scale30" { 0.3 } else { 0.6 };
-                if coast_probe() == "sky" { w.visibility_distance = Some(0.2); }
-                if coast_probe() == "noshadow" { w.shadow = None; }
+                w.resolution.scale = if coast_probe().contains("scale30") { 0.3 } else { 0.6 };
+                if coast_probe().contains("sky") { w.visibility_distance = Some(0.2); }
+                if coast_probe().contains("noshadow") { w.shadow = None; }
             }
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {
@@ -2178,7 +2190,7 @@ fn ui() -> Ui<App> {
         settings_seen: Rc::new(Cell::new(false)),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
-        hidden: (view != 0 && view < 58) || coast_probe() == "nohud",
+        hidden: (view != 0 && view < 58) || coast_probe().contains("nohud"),
         // Captures of the open panel (`COAST_SETTINGS`).
         settings: std::env::var_os("COAST_SETTINGS").is_some(),
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
