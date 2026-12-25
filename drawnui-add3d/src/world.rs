@@ -883,6 +883,12 @@ pub struct World3D {
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
     /// pixels. With MSAA it finds edges from colour alone.
     pub smaa: bool,
+    /// Specialised shader programs (Vulkan; other backends ignore it): during play, programs of
+    /// the standard material shader with each material's switches (textures, shading, shadow,
+    /// clearcoat, lights, wetness) built in as constants, made one at a time on a worker thread
+    /// and used only once ready, for the exact state they were made for. Start and warm-up use
+    /// the general programs. Off by default.
+    pub specialized_shaders: bool,
     /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other
     /// numbers take the nearest. `None` (the default) follows the app-wide `set_shadow_samples`.
     pub shadow_samples: Option<u8>,
@@ -976,6 +982,7 @@ impl World3D {
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             smaa: false,
+            specialized_shaders: false,
             shadow_samples: None,
             mirror_y: None,
             time: 0.,

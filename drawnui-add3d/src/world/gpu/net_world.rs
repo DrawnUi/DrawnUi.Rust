@@ -943,6 +943,15 @@ pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
     })
 }
 
+/// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan): 1 on, 0 off.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_specialized_shaders_v1(id: u64, on: u32) -> u32 {
+    access(id, |h| {
+        h.w.specialized_shaders = on != 0;
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_visibility_v1(id: u64, distance: f32) -> u32 {
     if !distance.is_finite() || distance < 0. { return 0; }
