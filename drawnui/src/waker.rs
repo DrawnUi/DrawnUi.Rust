@@ -10,8 +10,7 @@ use crate::types::Dirty;
 /// A handle other threads use to ask for a frame (`Cx::waker`, `Ui::waker`). Cheap to clone.
 /// The first call after a frame took the marks calls the host's frame request
 /// (`Host::on_frame_requested`) on the calling thread; later calls only add marks until the next
-/// frame starts. Web: no frame request; the page script that delivered the data calls the host's
-/// `requestFrame`.
+/// frame starts. In the browser too: a timer or callback of the app needs no call from the page.
 #[derive(Clone, Default)]
 pub struct Waker(Arc<Shared>);
 
