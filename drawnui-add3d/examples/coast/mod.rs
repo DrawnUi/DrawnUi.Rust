@@ -976,7 +976,8 @@ fn animate(
                         format!("Triangles {}k  objects {}", stats.triangles / 1000, stats.visible),
                         format!("Draws {}  shadow {}", stats.batches, stats.shadow_batches),
                         format!("CPU {:.1} ms", stats.cpu_ms),
-                        format!("Far versions {}  small shaders off", if graphics::far_versions(preset) { "on" } else { "off" }),
+                        format!("Far versions {}  small shaders {}", if graphics::far_versions(preset) { "on" } else { "off" },
+                            if w.specialized_shaders && cfg!(target_os = "android") { "on" } else { "off" }),
                         format!("Last 3D sizes {history}"),
                     ], size);
                 }

@@ -636,10 +636,10 @@ impl drawnui::Control for Panel {
             return;
         }
         let unit = cx.scale;
-        let Some(font) = cx.fonts.font("", 8. * unit) else { return };
-        let row = 9.5 * unit;
+        let Some(font) = cx.fonts.font("", 7.5 * unit) else { return };
+        let row = 9. * unit;
         let left = cx.rect.left + 8. * unit;
-        let top = cx.rect.top + cx.rect.height() * 0.25;
+        let top = cx.rect.top + cx.rect.height() * 0.24;
         let size = format!("3D {w}x{h}  {:.0}% of canvas {:.0}x{:.0}", *w as f32 * 100. / cx.rect.width().max(1.), cx.rect.width(), cx.rect.height());
         let text: Vec<&str> = lines.iter().map(|l| if l.is_empty() { size.as_str() } else { l.as_str() }).collect();
         let width = text.iter().map(|t| font.measure_str(t, None).0).fold(0., f32::max) + 12. * unit;
