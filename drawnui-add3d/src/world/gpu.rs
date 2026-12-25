@@ -1317,37 +1317,60 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let plain = m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout");
     let fs = m.fragment.unwrap_or(fs);
     let fs = if plain { no_cutout(fs) } else { fs };
-    let fs = if crate::render::debug_flag("spec") { specialise(w, m, fs) } else { fs };
     if !depth && (m.flat || crate::render::debug_flag("flat") || (m.scenery && crate::render::debug_flag("flatscenery"))) {
         return (m.vertex.unwrap_or(VS), FLAT);
     }
     (m.vertex.unwrap_or(VS), if depth { if plain { no_cutout(DEPTH) } else { DEPTH } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
 }
 
-/// `fs` (texts with `standard.frag`'s `WORLD_SPEC` block) with the material's texture switches,
-/// shading, shadow, cube, clearcoat, point lights and wetness built in as constants (F1, `spec`).
-fn specialise(w: &World3D, m: &Material3D, fs: &'static str) -> &'static str {
-    if !fs.contains("#ifdef WORLD_SPEC") {
-        return fs;
+/// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
+/// uploads built in as constants: texture switches, shading, shadow, cube, and whether clearcoat,
+/// point lights and wetness are on. Read from `values` (last value of a name wins, as the uniform
+/// writer), so the constants equal what the general program would read. `None` for texts without
+/// the block or when a switch is not uploaded. Each text is made once per (text, switches).
+pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Option<&'static str> {
+    const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
+        "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+    thread_local! {
+        static BLOCK: std::cell::RefCell<HashMap<(usize, usize), bool>> = Default::default();
+        static MADE: std::cell::RefCell<HashMap<(usize, usize, u32), &'static str>> = Default::default();
     }
-    let t = |name: &str| m.textures.contains_key(name);
-    let coat = w.feature_enabled(WorldFeatures3D::CLEARCOAT) && m.clearcoat[0] > 0.;
-    let defines = format!(
-        "#define WORLD_SPEC\n#define WS_LF {}\n#define WS_DETAIL {}\n#define WS_WEAR {}\n#define WS_DECAL {}\n#define WS_NORMAL {}\n#define WS_MR {}\n#define WS_BASE {}\n#define WS_AO {}\n#define WS_EMIT {}\n#define WS_CUBE {}\n#define WS_SHADOW {}\n#define WS_SHADING {}\n#define WS_COAT {}\n#define WS_LIGHTS {}\n#define WS_WET {}\n",
-        t("lightField"), t("detailMap"), t("wearMap"), t("decalMap"), t("normalMap"), t("metalRoughMap"),
-        t("baseMap"), t("aoMap"), t("emissiveMap"), w.cube.is_some(), w.shadow.is_some() && m.receives_shadow,
-        m.shading as i32, coat as i32, (w.active_lights().count > 0) as i32, (w.active_wetness(m) != Vec4::ZERO) as i32,
-    );
-    thread_local! { static MADE: std::cell::RefCell<HashMap<(usize, String), &'static str>> = Default::default(); }
-    MADE.with_borrow_mut(|made| {
-        *made.entry((fs.as_ptr() as usize ^ fs.len(), defines.clone())).or_insert_with(|| {
+    let id = (fs.as_ptr() as usize, fs.len());
+    if !BLOCK.with_borrow_mut(|b| *b.entry(id).or_insert_with(|| fs.contains("#ifdef WORLD_SPEC"))) {
+        return None;
+    }
+    let mut v = [None; 15];
+    for (name, value) in values {
+        if let Some(i) = NAMES.iter().position(|n| n == name) {
+            v[i] = Some(match value {
+                Uniform::Int(x) if i == 11 => (*x as u32).min(3),
+                Uniform::Int(x) => (*x != 0) as u32,
+                Uniform::Vec2(x) => (*x != [0.; 2]) as u32,
+                Uniform::Vec4(x) => (*x != Vec4::ZERO) as u32,
+                _ => return None,
+            });
+        }
+    }
+    let mut mask = 0u32;
+    for (i, b) in v.iter().enumerate() {
+        let b = (*b)?;
+        mask |= if i == 11 { b << 11 } else if i > 11 { b << (i + 1) } else { b << i };
+    }
+    Some(MADE.with_borrow_mut(|made| {
+        *made.entry((id.0, id.1, mask)).or_insert_with(|| {
+            let bit = |i: u32| (mask >> i) & 1 == 1;
+            let defines = format!(
+                "#define WORLD_SPEC\n#define WS_LF {}\n#define WS_DETAIL {}\n#define WS_WEAR {}\n#define WS_DECAL {}\n#define WS_NORMAL {}\n#define WS_MR {}\n#define WS_BASE {}\n#define WS_AO {}\n#define WS_EMIT {}\n#define WS_CUBE {}\n#define WS_SHADOW {}\n#define WS_SHADING {}\n#define WS_COAT {}\n#define WS_LIGHTS {}\n#define WS_WET {}\n",
+                bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8), bit(9), bit(10),
+                (mask >> 11) & 3, bit(13) as i32, bit(14) as i32, bit(15) as i32,
+            );
             let t = match fs.split_once('\n') {
                 Some((first, rest)) if first.starts_with("#version") => format!("{first}\n{defines}{rest}"),
                 _ => format!("{defines}{fs}"),
             };
             Box::leak(t.into_boxed_str())
         })
-    })
+    }))
 }
 
 /// Whether `fs` can discard a fragment, the cutout test inside `#ifndef WORLD_NO_CUTOUT` left out.
