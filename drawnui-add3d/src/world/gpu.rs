@@ -1118,19 +1118,21 @@ fn collect_with(
         };
         // Preserve existing range and fade distances. Vertex displacement and billboards
         // can move outside model-space bounds, so retain their original sphere test.
+        // A prepare_state copy lists every visible node, in view and range or not.
+        let cull = n.cull && !world.list_all;
         let visible_in = |planes: &[Vec4; 6]| {
-            if !n.cull { return true; }
+            if !cull { return true; }
             if !inside(planes, center, radius) { return false; }
             let material = &world.materials[mat.0];
             if material.vertex.is_some() || material.billboard { return true; }
             box_visible(planes, center, matrix, m.half_extents)
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
-        let in_range = !n.cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
+        let in_range = !cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
         if let Some((v, list, mirror)) = &mut extra {
             let m = &world.materials[mat.0];
             if in_range && (!*mirror || (m.reflected && m.blend == Blend::Opaque))
-                && (!*mirror || !n.cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
+                && (!*mirror || !cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
                 && visible_in(v) {
                 list.push(draw(opacity));
             }
@@ -1200,6 +1202,13 @@ pub(crate) fn batches(
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
 #[cfg(any(target_os = "android", world_metal, test))]
+/// Materials of the distant LODs of visible nodes (a prepared state lists them all).
+pub(crate) fn distant_materials(w: &World3D) -> Vec<MaterialId> {
+    let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible).filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
+    ids.sort_unstable_by_key(|m| m.0);
+    ids.dedup();
+    ids
+}
 pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
     let mut seen = vec![false; w.materials.len()];
     let mut ids = Vec::new();
@@ -2248,9 +2257,49 @@ mod tests {
         drop(list);
         // No backend has drawn yet: not ready until the limit; a backend that does not prepare
         // answers ready at once.
-        assert!(!w.is_state_ready(state));
+        assert!(!w.is_state_ready(&state));
         w.prepares_states.set(Some(false));
-        assert!(w.is_state_ready(state));
+        assert!(w.is_state_ready(&state));
+    }
+
+    #[test]
+    fn a_dropped_prepared_state_leaves_the_list() {
+        let (mut w, _, _) = setup();
+        let kept = w.prepare_state(|_| {});
+        let dropped = w.prepare_state(|c| c.smaa = true);
+        assert_eq!(w.prepared.borrow().len(), 2);
+        drop(dropped);
+        let _third = w.prepare_state(|c| c.fog = Some((Vec3::ONE, 1., 2.)));
+        let ids: Vec<_> = w.prepared.borrow().iter().map(|p| p.id).collect();
+        assert_eq!(ids, [kept.id(), 3]);
+    }
+
+    #[test]
+    fn the_prepare_limit_counts_from_the_last_listing() {
+        let (mut w, _, _) = setup();
+        let state = w.prepare_state(|_| {});
+        let started = std::time::Instant::now();
+        let old = started.checked_sub(crate::world::PREPARE_LIMIT + std::time::Duration::from_secs(1)).unwrap();
+        // Listed again (a resize) just now: still waiting, although asked for long ago.
+        w.prepared.borrow_mut()[0].asked = started;
+        assert!(!w.is_state_ready(&state));
+        w.prepared.borrow_mut()[0].asked = old;
+        assert!(w.is_state_ready(&state));
+        assert_eq!(w.prepared.borrow()[0].stage, crate::world::PreparedStage::Late);
+    }
+
+    #[test]
+    fn a_prepared_copy_lists_nodes_out_of_view() {
+        let (mut w, mesh, mat) = setup();
+        // Behind the camera (it looks down -Z).
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        assert!(collect_scene(&w, vp, None, &mut Stats::default(), None).0.is_empty());
+        let _state = w.prepare_state(|_| {});
+        let list = w.prepared.borrow();
+        let copy = list[0].copy.as_ref().unwrap();
+        assert!(copy.list_all);
+        assert_eq!(collect_scene(copy, vp, None, &mut Stats::default(), None).0.len(), 1);
     }
     #[test]
     fn specialised_texts_follow_the_uploaded_switches() {
