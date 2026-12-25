@@ -44,6 +44,15 @@ define_class!(
 
 fn place(window: &UIWindow, scene: &UIWindowScene) {
     window.setWindowScene(Some(scene));
+    // A window made before its scene keeps the portrait safe area in every orientation (iOS 27.2):
+    // its view controller has to be attached while the window is in the scene.
+    // SAFETY: plain UIWindow property calls on the main thread.
+    unsafe {
+        let controller: Option<Retained<objc2::runtime::AnyObject>> = objc2::msg_send![window, rootViewController];
+        let none: Option<&objc2::runtime::AnyObject> = None;
+        let _: () = objc2::msg_send![window, setRootViewController: none];
+        let _: () = objc2::msg_send![window, setRootViewController: controller.as_deref()];
+    }
     window.makeKeyAndVisible();
 }
 
