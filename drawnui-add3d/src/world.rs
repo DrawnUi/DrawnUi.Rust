@@ -933,6 +933,18 @@ impl World3D {
     /// The copy `prepare_state` changes: everything the frame reads to decide programs, pipelines
     /// and targets. Meshes keep their ranges and bounds without vertex data; textures their size
     /// without pixels (neither is uploaded from a copy).
+    /// Nodes per material: (visible, hidden). For listing logs.
+    pub(crate) fn material_visibility(&self) -> BTreeMap<usize, (usize, usize)> {
+        let mut per = BTreeMap::<usize, (usize, usize)>::new();
+        for n in &self.nodes {
+            if let Some((_, m)) = n.geometry {
+                let e = per.entry(m.0).or_default();
+                if n.visible { e.0 += 1 } else { e.1 += 1 }
+            }
+        }
+        per
+    }
+
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;

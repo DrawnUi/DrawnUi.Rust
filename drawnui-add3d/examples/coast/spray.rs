@@ -61,6 +61,21 @@ fn intensity(weather: Weather, speed: f32, water: f32) -> f32 {
 }
 
 impl Spray {
+    /// Makes the spray's nodes, materials and textures now (they are otherwise made at the first
+    /// wet frame), so a prepared weather state can list their programs.
+    pub(super) fn prepare(&mut self, w: &mut World3D) {
+        if self.nodes.is_empty() {
+            self.allocate(w);
+        }
+    }
+
+    /// One node of each kind shown, for a prepared state's listing only.
+    pub(super) fn show_kinds(&self, w: &mut World3D) {
+        for &id in self.nodes.iter().take(1).flatten().chain(self.drops.iter().step_by(2).take(2)) {
+            w.node(id).visible = true;
+        }
+    }
+
     fn allocate(&mut self, w: &mut World3D) {
         // One emitter per rear tire near camera. Older samples still carry
         // diffuse mist around bends and keep their footprints on pavement.

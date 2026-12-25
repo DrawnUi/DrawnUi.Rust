@@ -58,6 +58,15 @@ impl State {
 type Programs = HashMap<(ProgramId, bool), Program>;
 type Request = (Key, State);
 
+/// A short name of a program and its state for logs: a hash of each shader text and the state's switches.
+fn describe(k: Key, st: &State) -> String {
+    use std::hash::{Hash, Hasher};
+    let h = |t: &str| { let mut x = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut x); x.finish() as u32 };
+    format!("vs {:08x} fs {:08x} ms {} d{} m{} r{} p{} c{} t{} w{} b{} bl{} pre{} pass {:x}", h(k.0), h(k.1), st.ms.as_raw(),
+        st.depth as u8, st.mirror as u8, st.receive as u8, st.post as u8, st.cull as u8, st.test as u8,
+        st.write as u8, st.bias as u8, st.blend, st.prepass as u8, ash::vk::Handle::as_raw(st.pass))
+}
+
 struct Warm {
     total: usize,
     ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -182,7 +191,7 @@ fn pipeline<'a>(
         Entry::Occupied(e) => e.into_mut(),
         Entry::Vacant(e) => {
             let p = e.insert(Program::new(device, source, pack, state.receive)?);
-            log!("Add3D Vulkan program made on the render thread in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+            log!("Add3D Vulkan program made on the render thread in {:.1} ms ({})", t.elapsed().as_secs_f32() * 1000., describe(source, &state));
             p
         }
     };
@@ -190,7 +199,7 @@ fn pipeline<'a>(
     let t = std::time::Instant::now();
     let pipe = program.pipeline(device, cache, state)?;
     if fresh {
-        log!("Add3D Vulkan pipeline made on the render thread in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+        log!("Add3D Vulkan pipeline made on the render thread in {:.1} ms ({})", t.elapsed().as_secs_f32() * 1000., describe(source, &state));
     }
     Ok((program, pipe))
 }
@@ -726,6 +735,14 @@ impl Resources {
         }
         self.budget = None;
         let requests = self.listed.take().unwrap_or_default();
+        if crate::render::debug_flag("listdump") {
+            let per = copy.material_visibility();
+            log!("Add3D World3D: state {id} copy: {} materials, {} meshes; per material (visible, hidden) from 100: {:?}",
+                copy.materials.len(), copy.meshes.len(), per.range(100..).collect::<Vec<_>>());
+            for (k, st) in &requests {
+                log!("Add3D World3D: state {id} lists {}", describe(*k, st));
+            }
+        }
         let mut list = w.prepared.borrow_mut();
         let Some(p) = list.iter_mut().find(|p| p.id == id) else { return };
         p.copy = Some(copy);
@@ -1509,6 +1526,11 @@ impl Resources {
                     if let Some(t) = self.spec.stats.as_mut() {
                         t.entry(mat).or_insert([0; 3])[outcome] += 1;
                     }
+                }
+                if crate::render::debug_flag("listdump")
+                    && !self.programs.get(&(ProgramId::from(key), state.receive)).is_some_and(|q| q.pipelines.contains_key(&state))
+                {
+                    log!("Add3D World3D: drawing material {:?} pass {id} asks a new {}", mat, describe(key, &state));
                 }
                 let (program, pipe) = pipeline(
                     &mut self.programs,

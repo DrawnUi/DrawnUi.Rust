@@ -246,6 +246,14 @@ impl Rain {
         }
     }
 
+    /// Every strip shown, wherever the camera is: a prepared state then lists the rain's programs
+    /// even when the change is asked inside the tunnel or away from the strips.
+    pub(super) fn show_all(&self, w: &mut World3D) {
+        for id in self.0 {
+            w.node(id).visible = true;
+        }
+    }
+
     pub(super) fn update(&self, w: &mut World3D, station: f32, time: f32, velocity: Vec3, air: u8, intensity: f32) {
         let eye = w.camera.eye;
         let station = station.rem_euclid(LAP);

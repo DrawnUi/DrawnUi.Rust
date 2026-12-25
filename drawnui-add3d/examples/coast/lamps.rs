@@ -66,11 +66,23 @@ impl Lamps {
         }
     }
 
-    /// The lamps of a prepared state (World3D::prepare_state's copy): on or off, nothing else.
+    /// The lamps of a prepared state (World3D::prepare_state's copy): on or off, with the stands'
+    /// point lights when on, so the copy asks for the lit programs the night frames use.
     pub fn show(&self, w: &mut World3D, enabled: bool) {
         for &(id, ..) in &self.lights {
             w.node(id).visible = enabled;
         }
+        let lights: Vec<_> = if enabled {
+            self.stands.iter().take(8).map(|&position| PointLight3D {
+                position,
+                color: v(1., 0.81, 0.57),
+                intensity: 1.37,
+                radius: 20.,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        w.set_point_lights(&lights);
     }
 
     pub fn update(

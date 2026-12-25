@@ -799,6 +799,7 @@ fn animate(
     let mut afterfire = sparks::Afterfire::default();
     let contacts = tunnel::contact_shadows(&mut w);
     let shafts = tunnel::shafts(&mut w);
+    let beams = shafts;
     let mut snow = None;
     let mut rain: [Option<weather::Rain>; 3] = [None, None, None];
     let mut spray = spray::Spray::default();
@@ -1104,6 +1105,12 @@ fn animate(
             if frame == if probe_has("switch") { 1450 } else { 1300 } && cfg!(target_os = "android") && !probe_has("shots") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
+            }
+            // A bench run ends by itself 10 s after its pause (no phone left running hot on a lost cable).
+            if bench && cfg!(target_os = "android") && !probe_has("shots")
+                && frame == if probe_has("switch") { 1450 } else { 1300 } + 300 {
+                eprintln!("CoastBench closed at frame {frame}");
+                std::process::exit(0);
             }
             if frame == 275 || frame == 850 {
                 w.dump_draws.set(true);
@@ -1609,10 +1616,14 @@ fn animate(
                         layer
                     });
                 }
+                // Spray too: made at the first wet frame otherwise.
+                if [Weather::Wet, Weather::Rain, Weather::Snow].iter().any(|&m| target.weight(m) > 0.) {
+                    spray.prepare(w);
+                }
                 let velocity = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * drive.speed;
                 let mobile_quality = quality == Quality3D::Mobile;
                 let reflect_bits = app.reflections.get();
-                let (rain, lamps) = (&rain, &lamps);
+                let (rain, lamps, spray) = (&rain, &lamps, &spray);
                 let mut states = Vec::new();
                 // The fade's middle (both weathers at once) and its end, on the road and in the tunnel.
                 for mix in [blend.toward(asked.0, 2.), target] {
@@ -1636,6 +1647,7 @@ fn animate(
                                 if let Some(layer) = layer {
                                     if rainfall > 0. && i == density {
                                         layer.update(c, eye_station, t, velocity, next_air, rainfall);
+                                        layer.show_all(c);
                                     } else {
                                         layer.hide(c);
                                     }
@@ -1647,6 +1659,17 @@ fn animate(
                                 Some(weather::finish(next_air, app.depth_focus))
                             };
                             lamps.show(c, next_air >= 5);
+                            if [Weather::Wet, Weather::Rain, Weather::Snow].iter().any(|&m| mix.weight(m) > 0.) {
+                                spray.show_kinds(c);
+                            }
+                            // Headlight shafts: on at night and in the tunnel.
+                            if next_air >= 5 || inside {
+                                for &id in beams.iter() {
+                                    let n = c.node(id);
+                                    n.visible = true;
+                                    n.tint.w = 1.;
+                                }
+                            }
                         }));
                     }
                 }
