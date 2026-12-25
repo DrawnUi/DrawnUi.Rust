@@ -2180,12 +2180,11 @@ impl Cx<'_> {
             if (room - scroll.keyboard_room).abs() < 0.5 || !scroll.p.orientation.along_y() {
                 return;
             }
-            let shrinking = room < scroll.keyboard_room;
             scroll.keyboard_room = room;
             let scale = scroll.scale.max(0.1);
             scroll.min.y = -(scroll.extent.height + room * scale - scroll.viewport.height).max(0.0) / scale;
             scroll.check_edges = true;
-            if shrinking && scroll.offset.y < scroll.min.y && !scroll.is_user_panning {
+            if scroll.offset.y < scroll.min.y && !scroll.is_user_panning {
                 scroll.order = None;
                 let to = Point::new(scroll.offset.x, scroll.min.y);
                 scroll.scroll_to(to, 250.0);

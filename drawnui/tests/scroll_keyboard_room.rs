@@ -110,3 +110,31 @@ fn between_two_fields_the_room_stays() {
     frames(&mut host, 60);
     assert!((offset(&host) - up).abs() < 1.0, "the page stays risen: {up} -> {}", offset(&host));
 }
+
+/// The phone turns with the keyboard up: the keyboard's new edge arrives before the canvas has its
+/// new size, or after it. The field ends above the keyboard either way, and again after turning back.
+#[test]
+fn the_field_follows_the_keyboard_when_the_phone_turns() {
+    for keyboard_first in [true, false] {
+        let mut host = focused_at_end_keyboard_up(true);
+        for (width, height, keyboard) in [(1600, 800, 350.0), (800, 1600, 1000.0)] {
+            if keyboard_first {
+                host.ui.keyboard_cover(0.0, keyboard);
+                frames(&mut host, 3);
+            }
+            host.resize(width, height);
+            frames(&mut host, 3);
+            if !keyboard_first {
+                host.ui.keyboard_cover(0.0, keyboard);
+            }
+            frames(&mut host, 40);
+            let bottom = field_bottom(&host);
+            assert!((bottom - (keyboard - 32.0)).abs() < 2.0, "{width} x {height}, keyboard first {keyboard_first}: {bottom}");
+        }
+        // Closed while the canvas still has its old size: the room goes with the new one.
+        host.ui.keyboard_cover(0.0, 800.0);
+        host.resize(1600, 800);
+        frames(&mut host, 60);
+        assert!((field_bottom(&host) - 800.0).abs() < 2.0, "the content's end is at the canvas' end: {}", field_bottom(&host));
+    }
+}
