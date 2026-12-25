@@ -814,6 +814,8 @@ fn animate(
     // Probe "occl" (computer, COAST_CAPTURE): at fixed route moments, which drawn nodes change
     // the picture. Each 16 m cluster of one material hidden for one frame and pictured.
     let mut occl_held = 0u32;
+    let mut hide_lists: Option<Vec<(u32, Vec<NodeId>)>> = None;
+    let mut hide_now: Option<usize> = None;
     let mut occl: Option<(u32, usize, Vec<Vec<NodeId>>)> = None;
     // Test builds: frame times of the last 10 s for the panel, its text made once a second.
     let mut panel_times = std::collections::VecDeque::<(std::time::Instant, f32)>::new();
@@ -1008,6 +1010,21 @@ fn animate(
                 eprintln!("CoastSample {} {:.3} {:.3}", frame, elapsed, s.cpu_ms);
             }
             app.adaptive.set(frame <= 210 || frame > 300);
+            // Probe "drive": the weather and the time change on the way (dry midday, rain at 250,
+            // night at 500, dry at 750; the tunnel follows near 1016).
+            if probe_has("drive") {
+                let set_weather = |mode: Weather| {
+                    app.weather.set(mode);
+                    let wet = matches!(mode, Weather::Wet | Weather::Rain);
+                    app.reflections.set((app.reflections.get() & !2) | ((wet as u8) << 1));
+                };
+                match frame {
+                    250 => set_weather(Weather::Rain),
+                    500 => app.time_of_day.set(TimeOfDay::Night),
+                    750 => set_weather(Weather::Dry),
+                    _ => {}
+                }
+            }
             // The same moment of the route in every run, held for pictures.
             if frame == 1300 && cfg!(target_os = "android") && !probe_has("shots") {
                 app.pause.set(true);
@@ -1016,6 +1033,32 @@ fn animate(
             if frame == 275 || frame == 850 {
                 w.dump_draws.set(true);
                 eprintln!("CoastDump frame {frame} {s:?}");
+            }
+            // Probe "hide": frames 800-950 with the nodes the occlusion count found adding no pixel
+            // hidden, from /sdcard/Android/data/<app>/files/hide.txt (lines "<moment> id,id,..."),
+            // each moment's list from halfway to the previous moment to halfway to the next.
+            if probe_has("hide") && (800..=951).contains(&frame) {
+                let lists = hide_lists.get_or_insert_with(|| {
+                    let text = std::fs::read_to_string("/sdcard/Android/data/net.drawnui.coast/files/hide.txt")
+                        .or_else(|_| std::fs::read_to_string("C:/t/alpha1b-checks/try4/hide.txt")).unwrap_or_default();
+                    let lists: Vec<(u32, Vec<NodeId>)> = text.lines().filter_map(|l| {
+                        let (t, ids) = l.split_once(' ')?;
+                        Some((t.parse().ok()?, ids.split(',').filter_map(|i| w.measurement_node(i.parse().ok()?)).collect()))
+                    }).collect();
+                    eprintln!("CoastHide lists {:?}", lists.iter().map(|(t, l)| (*t, l.len())).collect::<Vec<_>>());
+                    lists
+                });
+                let want = if frame > 950 { None } else {
+                    lists.iter().enumerate().min_by_key(|(_, (t, _))| t.abs_diff(frame)).map(|(i, _)| i)
+                };
+                if want != hide_now {
+                    if let Some(i) = hide_now { for &n in &lists[i].1 { w.node(n).visible = true; } }
+                    if let Some(i) = want { for &n in &lists[i].1 { w.node(n).visible = false; } }
+                    hide_now = want;
+                }
+                if [811, 850, 871, 900].contains(&frame) {
+                    w.dump_draws.set(true);
+                }
             }
             if probe_has("occl") && let Some(p) = path.as_ref() {
                 const MOMENTS: [u32; 4] = [811, 850, 871, 900];

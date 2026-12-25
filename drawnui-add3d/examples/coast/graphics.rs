@@ -187,6 +187,8 @@ impl Graphics {
 
     pub fn configure(self, w: &mut World3D, quality: Quality3D) {
         w.set_quality(quality);
+        // Specialised shader programs (Vulkan), made during play; probe "nospec" leaves them off.
+        w.specialized_shaders = !super::probe_has("nospec");
         // Edge smoothing. Low none; Medium and High SMAA (cheaper than MSAA, and it also smooths
         // edges that fog and the finish pass harden again); Ultra MSAA 4x and SMAA together on
         // computers, SMAA only on phones and tablets.
