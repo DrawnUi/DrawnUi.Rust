@@ -195,7 +195,7 @@ const PAINTS: [(&str, u32); 6] = [
 
 #[derive(Default, Clone)]
 struct App {
-    #[cfg(target_os="android")]
+    #[cfg(any(target_os="android",target_os="ios"))]
     loading: Rc<Cell<Option<(usize, usize)>>>,
     garage: Rc<Cell<bool>>,
     azimuth: Rc<Cell<f32>>,
@@ -856,6 +856,8 @@ fn animate(
         drawnui_add3d::set_log_enabled(true);
     }
     let mut frame_mark = std::time::Instant::now();
+    #[cfg(target_os = "ios")]
+    let mut live = (0u32, 0f32, 0f32, std::time::Instant::now());
     let mut shot_hold = 0u32;
     let mut shot_name = 0u32;
     // Probe "occl" (computer, COAST_CAPTURE): at fixed route moments, which drawn nodes change
@@ -871,7 +873,7 @@ fn animate(
     let mut panel_sizes: Vec<(i32, i32)> = Vec::new();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
-    #[cfg(target_os="android")]
+    #[cfg(any(target_os="android",target_os="ios"))]
     let loading = app.loading.clone();
     let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
@@ -1468,6 +1470,27 @@ fn animate(
             let stats = w.stats.get();
             let inside = (tunnel::ENTRY..tunnel::EXIT).contains(&d);
             eprintln!("CoastLive {} {:.3} {} {} {} {} {:.1}", frame, ms, stats.width, stats.height, inside, app.adaptive.get(), d);
+        }
+        // Test builds with the panel: one line a second, and every frame over 30 ms.
+        #[cfg(target_os = "ios")]
+        if hud::PANEL {
+            let now = std::time::Instant::now();
+            let ms = now.duration_since(frame_mark).as_secs_f32() * 1000.;
+            frame_mark = now;
+            let s = w.stats.get();
+            if frame > 1 && ms > 30. {
+                eprintln!("CoastSlow {frame} {ms:.1} ms, cpu {:.1}, at {d:.0}", s.cpu_ms);
+            }
+            live.0 += 1;
+            live.1 = live.1.max(ms);
+            live.2 += s.cpu_ms;
+            let span = now.duration_since(live.3).as_secs_f32();
+            if span >= 1. {
+                eprintln!("CoastLive {frame} fps {:.1} longest {:.1} cpu {:.1} size {}x{} scale {:.2} at {d:.0} tunnel {} {} {}",
+                    live.0 as f32 / span, live.1, live.2 / live.0 as f32, s.width, s.height, w.resolution.scale,
+                    (tunnel::ENTRY..tunnel::EXIT).contains(&d), app.weather.get().label(), app.time_of_day.get().label());
+                live = (0, 0., 0., now);
+            }
         }
         w.time = t;
         let gulls = harbor.update(w, t, air);
@@ -2071,7 +2094,7 @@ fn animate(
             });
         }
     }
-    #[cfg(target_os="android")]
+    #[cfg(any(target_os="android",target_os="ios"))]
     {
         let mut step = step;
         step(&mut w, 0.);
@@ -2119,7 +2142,7 @@ fn animate(
             redraw
         });
     }
-    #[cfg(not(target_os="android"))]
+    #[cfg(not(any(target_os="android",target_os="ios")))]
     SkiaWorld3D::animated_observed(w, step)
 }
 // One finger holds steering until lift or a deliberate reversal. Track
@@ -2236,7 +2259,7 @@ fn mobile_profile() -> bool {
     };
     #[cfg(not(all(feature = "coast-tuned", target_os = "emscripten")))]
     // `COAST_MOBILE` runs the phone profile on a computer, for comparisons.
-    let mobile = cfg!(all(feature = "coast-tuned", target_os = "android"))
+    let mobile = cfg!(all(feature = "coast-tuned", any(target_os = "android", target_os = "ios")))
         || std::env::var_os("COAST_MOBILE").is_some();
     mobile
 }
@@ -2286,7 +2309,7 @@ fn screen_mode() -> ScreenMode {
         };
     }
     #[cfg(not(target_os = "emscripten"))]
-    if cfg!(target_os = "android") { ScreenMode::Standalone } else { ScreenMode::Toggle }
+    if cfg!(any(target_os = "android", target_os = "ios")) { ScreenMode::Standalone } else { ScreenMode::Toggle }
 }
 
 fn build(a: &mut App) -> Build<SkiaLayout> {
@@ -2530,7 +2553,7 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     swatch(0), swatch(1), swatch(2), swatch(3), swatch(4), swatch(5),
                 )),
             ))),
-        #[cfg(target_os="android")]
+        #[cfg(any(target_os="android",target_os="ios"))]
         SkiaLayout::new().fill().z_index(20).background_color(Color::from_rgb(8,17,30))
             .observe(|me,a: &App| me.set_is_visible(a.loading.get().is_some()))
             .children(SkiaLayout::column().spacing(12).center().children((
@@ -2575,7 +2598,7 @@ fn ui() -> Ui<App> {
         std::env::var("COAST_ATMOSPHERE").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3),
         std::env::var("COAST_FOREST").as_deref() != Ok("0"));
     let app = App {
-        #[cfg(target_os="android")]
+        #[cfg(any(target_os="android",target_os="ios"))]
         loading: Rc::new(Cell::new(Some((0,0)))) ,
         air: if matches!(air, 1 | 2) { 3 } else { air },
         time_of_day: Rc::new(Cell::new(if matches!(air, 1 | 2) { TimeOfDay::Sunrise } else { TimeOfDay::Midday })),
@@ -2604,6 +2627,11 @@ fn ui() -> Ui<App> {
         let index = std::env::var("COAST_WEATHER").ok().and_then(|s| s.parse::<usize>().ok());
         if let Some(&mode) = index.and_then(|i| [Weather::Dry, Weather::Wet, Weather::Rain, Weather::Snow, Weather::Fog].get(i)) {
             app.apply_weather(mode);
+        }
+        // `COAST_TIME=2` starts at night (TimeOfDay::ALL).
+        let time = std::env::var("COAST_TIME").ok().and_then(|s| s.parse::<usize>().ok());
+        if let Some(&time) = time.and_then(|i| TimeOfDay::ALL.get(i)) {
+            app.time_of_day.set(time);
         }
         app
     };

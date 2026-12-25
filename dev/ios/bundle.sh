@@ -24,11 +24,13 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$out/$crate" "$app/$crate"
 # The example's own assets (target/<profile>/assets is shared by every example built there).
-cp -R "$root/examples/$crate/assets" "$app/assets"
+cp -R "$root/$assets_dir" "$app/assets"
 
 # The icon from the Windows .ico: its largest image, scaled to the iPhone app icon sizes.
 icon_src="$out/icon-src.png"
-sips -s format png "$root/examples/$crate/icon.ico" --out "$icon_src" >/dev/null
+icon="$root/$example_dir/icon.ico"
+[ -f "$icon" ] || icon="$root/$example_dir/icon.png"
+sips -s format png "$icon" --out "$icon_src" >/dev/null
 sips -z 120 120 "$icon_src" --out "$app/AppIcon60x60@2x.png" >/dev/null
 sips -z 180 180 "$icon_src" --out "$app/AppIcon60x60@3x.png" >/dev/null
 rm -f "$icon_src"
@@ -86,9 +88,7 @@ cat > "$app/Info.plist" <<PLIST
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>UISupportedInterfaceOrientations</key>
     <array>
-        <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationLandscapeLeft</string>
-        <string>UIInterfaceOrientationLandscapeRight</string>
+$(for o in $orientations; do echo "        <string>UIInterfaceOrientation$o</string>"; done)
     </array>
     <key>CFBundleIcons</key>
     <dict>
