@@ -917,6 +917,9 @@ pub struct World3D {
     pub(crate) reflection_probe: Option<ReflectionProbe>,
     planar_reflection: Option<PlanarReflection>,
     pub(crate) capture: RefCell<Option<std::path::PathBuf>>,
+    /// Measurement only: the next view logs its draws per material (count, triangles, distances).
+    #[doc(hidden)]
+    pub dump_draws: Cell<bool>,
     #[cfg(target_os="android")]
     pub(crate) lifetime: std::rc::Rc<()>,
     #[cfg(target_os = "android")]
@@ -1006,6 +1009,7 @@ impl World3D {
             reflection_probe: None,
             planar_reflection: None,
             capture: RefCell::default(),
+            dump_draws: Cell::new(false),
             #[cfg(target_os="android")]
             lifetime: std::rc::Rc::new(()),
             #[cfg(target_os = "android")]

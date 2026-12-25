@@ -1036,7 +1036,62 @@ pub(crate) fn collect_scene(
         None => collect_with(w, vp, light, stats, extra, |_, _, _, _| true),
     };
     sort_view(w, &mut reflected);
+    if w.dump_draws.replace(false) {
+        dump_draws(w, &main, 598.);
+    }
     (main, shadow, reflected)
+}
+
+/// Per material of the view: draws, triangles (all and past 150 m), distances, and the size of
+/// a typical triangle on a picture `height` px tall at its distance (measurement only).
+fn dump_draws(w: &World3D, main: &[Draw], height: f32) {
+    let focal = height * 0.5 / (w.camera.fov_y_degrees.to_radians() * 0.5).tan();
+    let mut edge = HashMap::new();
+    let mut rows: std::collections::BTreeMap<usize, (usize, usize, usize, f32, f32, f64, f64)> = Default::default();
+    // Per material: its meshes' triangle counts and sizes (largest extent, m).
+    let mut meshes: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+    for d in main {
+        let g = &w.meshes[d.mesh.0];
+        let list = meshes.entry(d.mat.0).or_default();
+        if !list.iter().any(|&(t, _)| t == g.range.len() / 3) {
+            let (lo, hi) = g.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(v.position.into()), hi.max(v.position.into())));
+            list.push((g.range.len() / 3, (hi - lo).max_element() as u32));
+        }
+    }
+    for d in main {
+        let g = &w.meshes[d.mesh.0];
+        let local = *edge.entry(d.mesh.0).or_insert_with(|| {
+            let (v, ix) = (&g.vertices, &g.indices[g.range.clone()]);
+            let n = (ix.len() / 3).max(1);
+            let area: f32 = ix.chunks_exact(3).map(|t| {
+                let p = |i: u32| Vec3::from(v[i as usize].position);
+                (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).length() * 0.5
+            }).sum();
+            (area / n as f32).sqrt() * 1.5
+        });
+        let i = &d.instance;
+        let scale = (Vec3::new(i[0], i[1], i[2]).length() + Vec3::new(i[4], i[5], i[6]).length() + Vec3::new(i[8], i[9], i[10]).length()) / 3.;
+        let tris = g.range.len() / 3;
+        let dist = d.distance.max(0.).sqrt();
+        let r = rows.entry(d.mat.0).or_insert((0, 0, 0, f32::MAX, 0., 0., 0.));
+        r.0 += 1;
+        r.1 += tris;
+        r.3 = r.3.min(dist);
+        r.4 = r.4.max(dist);
+        if dist > 150. {
+            r.2 += tris;
+            r.5 += (local * scale * focal / dist) as f64 * tris as f64;
+            r.6 += tris as f64;
+        }
+    }
+    for (mat, (n, tris, far, near, farthest, px, weight)) in rows {
+        let m = &w.materials[mat];
+        let what = m.fragment.map_or("standard".to_string(), |f| f.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).take(1).collect::<String>().chars().take(50).collect());
+        eprintln!(
+            "DrawDump mat {mat} draws {n} tris {tris} past150 {far} dist {near:.0}-{farthest:.0} px150+ {:.2} scenery {} cut {} color {:.2?} meshes {:?} tex {:?} frag {what}",
+            if weight > 0. { px / weight } else { 0. }, m.scenery, m.alpha_cutoff, m.color.to_array(), meshes.get(&mat).map(|v| v.iter().take(4).collect::<Vec<_>>()), m.textures.keys().collect::<Vec<_>>()
+        );
+    }
 }
 
 /// What the sun's shadow map shows, as one number: the same number means the same map, so the

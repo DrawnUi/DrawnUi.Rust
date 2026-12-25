@@ -446,6 +446,9 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     m.textures.insert("baseMap".into(), asphalt);
     m.textures.insert("aoMap".into(), ao);
     let asphalt_mat = w.material(m);
+    if option_env!("COAST_BENCH") == Some("1") {
+        eprintln!("CoastMats road {asphalt_mat:?} roadside {roadside:?} mat {mat:?} sky {sky:?} sea {sea:?} paint {paint:?} glass {glass:?} lamp {lamp:?} sponsor {sponsor:?} mirror {mirror:?}");
+    }
     // Bench probes: one group drawn with the flat surface shader.
     for (group, ids) in [("flatroad", vec![asphalt_mat]), ("flatsky", vec![sky, sea]), ("flatcars", vec![paint, glass, lamp, sponsor, mirror])] {
         if probe_has(group) {
@@ -930,6 +933,10 @@ fn animate(
             if frame == 1300 && cfg!(target_os = "android") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
+            }
+            if frame == 275 || frame == 850 {
+                w.dump_draws.set(true);
+                eprintln!("CoastDump frame {frame} {s:?}");
             }
             // Probe "shots": the route held 60 frames at fixed moments, for pictures.
             if probe_has("shots") {
