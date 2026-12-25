@@ -518,9 +518,7 @@ impl Renderer {
         let overlay = ssr.is_some() || self.objects.enabled();
         let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
         // SMAA's depth predication reads the main pass's depth where it is kept at one sample.
-        let smaa_depth = w.smaa
-            && w.feature_enabled(crate::world::WorldFeatures3D::SMAA)
-            && world_samples(c, w) == 1;
+        let smaa_depth = w.smaa_on(world_samples(c, w) as u32) && world_samples(c, w) == 1;
         let d = c.device();
         if let Some(p) = &selected {
             alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
@@ -660,7 +658,7 @@ impl Renderer {
             add(Finish, size)?;
         }
         // SMAA on the finished image, the last pass (as GL).
-        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
+        let smaa = w.smaa_on(world_samples(c, w) as u32);
         if smaa {
             if self.smaa_tables.is_none() {
                 self.smaa_tables = Some(smaa_tables(d)?);
@@ -1832,7 +1830,7 @@ impl Renderer {
         if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
             build(gpu::MOTION, Mode::Post, 1, false)?;
         }
-        if w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA) {
+        if w.smaa_on(samples as u32) {
             // As the frame asks for them: with SMAA the main pass keeps a one-sample depth.
             for key in [smaa_edge(samples == 1), gpu::smaa::STAGES[1], gpu::smaa::STAGES[2]] {
                 build(key, Mode::Post, 1, false)?;

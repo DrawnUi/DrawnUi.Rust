@@ -972,7 +972,7 @@ impl Resources {
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
         // SMAA on the finished image, the last pass (as GL).
-        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
+        let smaa = w.smaa_on(sample_count(c.prep.samples, w.requested_samples(), true).as_raw());
         let fx = fx.unwrap_or_default();
         let ssr = gpu::ssr::active(w, &draws);
         let selected = gpu::ssr::selected_plane(w, &draws, ssr.is_some()).and_then(|plane| {

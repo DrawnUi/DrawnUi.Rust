@@ -47,7 +47,8 @@ fn variants(w: &World3D) -> Vec<Variant> {
     if w.volume_settings().is_some() {
         add(volume_pass::RAY, false)
     }
-    if w.smaa && w.feature_enabled(WorldFeatures3D::SMAA) {
+    // With smaa_auto the device decides at the first frame whether SMAA runs: make it ready.
+    if (w.smaa || w.smaa_auto) && w.feature_enabled(WorldFeatures3D::SMAA) {
         for key in smaa::STAGES { add(key, false) }
         add(smaa::EDGE_DEPTH, false)
     }

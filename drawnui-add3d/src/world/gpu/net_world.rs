@@ -938,7 +938,10 @@ pub extern "C" fn dui_world_disabled_features_v1(id: u64, bits: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
     access(id, |h| {
-        h.w.smaa = on != 0;
+        // 0 off, 1 on, 2 not set by the app: SMAA where the main pass draws with one sample.
+        if on > 2 { return 0; }
+        h.w.smaa = on == 1;
+        h.w.smaa_auto = on == 2;
         1
     })
 }

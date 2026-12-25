@@ -883,6 +883,10 @@ pub struct World3D {
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
     /// pixels. With MSAA it finds edges from colour alone.
     pub smaa: bool,
+    /// SMAA only when the main pass really draws with one sample (MSAA off, or not available on
+    /// this device), so edges are smoothed once, by MSAA where it runs and by SMAA where it does
+    /// not. `smaa = true` turns SMAA on always. Off by default.
+    pub smaa_auto: bool,
     /// Specialised shader programs (Vulkan; other backends ignore it): during play, programs of
     /// the standard material shader with each material's switches (textures, shading, shadow,
     /// clearcoat, lights, wetness) built in as constants, made one at a time on a worker thread
@@ -918,6 +922,11 @@ pub struct World3D {
     pub(crate) renderer: RefCell<Option<gpu::Renderer>>,
 }
 impl World3D {
+    /// Whether SMAA runs over a main pass drawn with `samples` (the backend's real count).
+    pub(crate) fn smaa_on(&self, samples: u32) -> bool {
+        self.feature_enabled(WorldFeatures3D::SMAA) && (self.smaa || (self.smaa_auto && samples <= 1))
+    }
+
     pub(crate) fn requested_samples(&self) -> u32 {
         // Measuring switch `msaa1` (DRAWNUI_3D_DEBUG / debug.drawnui.3d): no multisampling.
         if !self.msaa || crate::render::debug_flag("msaa1") { 1 }
@@ -982,6 +991,7 @@ impl World3D {
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             smaa: false,
+            smaa_auto: false,
             specialized_shaders: false,
             shadow_samples: None,
             mirror_y: None,

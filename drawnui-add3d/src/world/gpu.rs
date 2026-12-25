@@ -1824,7 +1824,7 @@ impl Renderer {
             if let Some(fog) = volume {
                 volume_pass::prepare(g, target, fog)?;
             }
-            if w.smaa && w.feature_enabled(WorldFeatures3D::SMAA) {
+            if w.smaa_on(samples as u32) {
                 if target.smaa.is_none() { target.smaa = Some(smaa::Buffers::new(g, x, y)?); }
             } else if let Some(aa) = target.smaa.take() { aa.free(g); }
             if fx.is_some() || volume.is_some() {
