@@ -636,8 +636,8 @@ impl drawnui::Control for Panel {
             return;
         }
         let unit = cx.scale;
-        let Some(font) = cx.fonts.font("", 11. * unit) else { return };
-        let row = 14. * unit;
+        let Some(font) = cx.fonts.font("", 8. * unit) else { return };
+        let row = 10. * unit;
         let left = cx.rect.left + 8. * unit;
         let top = cx.rect.top + cx.rect.height() * 0.3;
         let size = format!("3D {w}x{h}  {:.0}% of canvas {:.0}x{:.0}", *w as f32 * 100. / cx.rect.width().max(1.), cx.rect.width(), cx.rect.height());
