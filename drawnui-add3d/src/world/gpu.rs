@@ -1097,7 +1097,8 @@ fn collect_with(
         data[20..].copy_from_slice(&n.data.to_array());
         let distance = center.distance_squared(eye);
         let mut opacity = 255;
-        if n.cull && n.fade_start < n.max_distance && n.max_distance.is_finite() {
+        // A prepare_state copy asks for the normal pipelines; fade variants come from fade_materials.
+        if n.cull && !world.list_all && n.fade_start < n.max_distance && n.max_distance.is_finite() {
             let t = ((n.max_distance - distance.sqrt()) / (n.max_distance - n.fade_start))
                 .clamp(0., 1.);
             let coverage = t * t * (3. - 2. * t);
@@ -1199,16 +1200,17 @@ pub(crate) fn batches(
 ) -> Result<(), String> {
     batches_at(w, draws, vp, light, depth, if mirror { w.active_mirror() } else { None }, s, emit)
 }
-/// Opaque distance fades use constant-alpha blending and disable depth writes.
-/// Include distant LOD even if current camera cannot see it yet.
-#[cfg(any(target_os = "android", world_metal, test))]
 /// Materials of the distant LODs of visible nodes (a prepared state lists them all).
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn distant_materials(w: &World3D) -> Vec<MaterialId> {
     let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible).filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
     ids.sort_unstable_by_key(|m| m.0);
     ids.dedup();
     ids
 }
+/// Opaque distance fades use constant-alpha blending and disable depth writes.
+/// Include distant LOD even if current camera cannot see it yet.
+#[cfg(any(target_os = "android", world_metal, test))]
 pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
     let mut seen = vec![false; w.materials.len()];
     let mut ids = Vec::new();
