@@ -1075,6 +1075,10 @@ fn collect_with(
         let (parent, visible) = n.parent.map_or((Mat4::IDENTITY, true), |p| transforms[p.0]);
         let matrix = parent * n.local;
         transforms.push((matrix, visible && n.visible));
+        // A prepared state is listed a slice of its nodes per frame.
+        if world.list_range.as_ref().is_some_and(|r| !r.contains(&index)) {
+            continue;
+        }
         let enabled = world.feature_enabled(n.effect);
         if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled { continue; }
         let Some((mesh, mat)) = n.geometry_at(matrix, eye) else {

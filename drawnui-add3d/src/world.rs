@@ -921,6 +921,20 @@ impl World3D {
     /// The copy `prepare_state` changes: everything the frame reads to decide programs, pipelines
     /// and targets. Meshes keep their ranges and bounds without vertex data; textures their size
     /// without pixels (neither is uploaded from a copy).
+    pub(crate) fn node_total(&self) -> usize { self.nodes.len() }
+
+    /// Nodes per material: (visible, hidden). For listing logs.
+    pub(crate) fn material_visibility(&self) -> BTreeMap<usize, (usize, usize)> {
+        let mut per = BTreeMap::<usize, (usize, usize)>::new();
+        for n in &self.nodes {
+            if let Some((_, m)) = n.geometry {
+                let e = per.entry(m.0).or_default();
+                if n.visible { e.0 += 1 } else { e.1 += 1 }
+            }
+        }
+        per
+    }
+
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;
@@ -1099,6 +1113,8 @@ pub struct World3D {
     next_state: Cell<u64>,
     /// A `prepare_state` copy: culling by view and distance is off, so every visible node is listed.
     pub(crate) list_all: bool,
+    /// While a prepared copy is listed: the nodes of this frame's slice.
+    pub(crate) list_range: Option<std::ops::Range<usize>>,
 }
 impl World3D {
     pub(crate) fn requested_samples(&self) -> u32 {
@@ -1193,6 +1209,7 @@ impl World3D {
             prepares_states: Cell::new(None),
             next_state: Cell::new(0),
             list_all: false,
+            list_range: None,
             warmup: RefCell::default(),
         }
     }
