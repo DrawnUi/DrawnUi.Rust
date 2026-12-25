@@ -38,7 +38,7 @@ impl Default for Glow3D {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Lighting {
     pub glow: Option<(MeshId, MaterialId)>,
     pub count: usize,

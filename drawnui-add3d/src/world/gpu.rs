@@ -2155,6 +2155,8 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
+        // Only Vulkan prepares states (`World3D::prepare_state`); elsewhere they are ready at once.
+        self.prepares_states.set(Some(false));
         #[cfg(world_metal)]
         {
             let result = crate::render::metal::world::draw(self, gpu, size, width / height, &mut stats);
@@ -2346,6 +2348,35 @@ mod tests {
             assert!(!shader.contains("//!include"));
         }
         assert!(matches!(world_fragment(DEPTH), std::borrow::Cow::Borrowed(_)));
+    }
+    #[test]
+    fn prepare_state_leaves_the_live_world_as_it_is() {
+        let (mut w, mesh, mat) = setup();
+        let node = w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let before = |w: &World3D| format!("{:?} {:?} {:?} {:?} {} {:?}", w.materials, w.screen_reflections, w.fog,
+            w.sun_direction, w.smaa, w.nodes.iter().map(|n| (n.local, n.visible)).collect::<Vec<_>>());
+        let was = before(&w);
+        let state = w.prepare_state(|c| {
+            c.material_mut(mat).set_wetness(Some((0.9, 0.16, 0.5, 0.9)));
+            c.material_mut(mat).set_clearcoat(Some((0.8, 0.1)));
+            c.screen_reflections = Some(crate::world::ScreenReflections::default());
+            c.fog = Some((Vec3::ONE, 10., 100.));
+            c.sun_direction = Vec3::Y;
+            c.smaa = true;
+            c.node(node).visible = false;
+        });
+        assert_eq!(before(&w), was);
+        // The copy carries the change, without vertex data or pixels.
+        let list = w.prepared.borrow();
+        let copy = list[0].copy.as_ref().unwrap();
+        assert!(copy.smaa && copy.screen_reflections.is_some() && !copy.nodes[node.0].visible);
+        assert!(copy.meshes.iter().all(|m| m.vertices.is_empty()) && copy.meshes.len() == w.meshes.len());
+        drop(list);
+        // No backend has drawn yet: not ready until the limit; a backend that does not prepare
+        // answers ready at once.
+        assert!(!w.is_state_ready(state));
+        w.prepares_states.set(Some(false));
+        assert!(w.is_state_ready(state));
     }
     #[test]
     fn specialised_texts_follow_the_uploaded_switches() {
