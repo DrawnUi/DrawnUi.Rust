@@ -70,3 +70,9 @@ On the BV8800 a switch to rain, to night or back to dry gives one 240-380 ms fra
 programs on or off: programs of the new state are first used then. Warm-up covers the start state
 only. Candidate: build the other weather/time states' programs on the warm-up worker in the
 background after start (the worker already keeps its own map).
+
+## Night on Medium is the slowest case (try 4, 2026-12-25)
+
+On the BV8800, Coast at night on Medium runs at 55-60 ms a frame (dry midday 30-35 ms). Suspect: the
+point-light loop (up to 12 GGX terms per pixel, every draw). Candidate: per-draw lights in range.
+Not counted, not built.

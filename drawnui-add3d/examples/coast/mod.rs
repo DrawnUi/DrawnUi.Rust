@@ -1013,6 +1013,14 @@ fn animate(
             app.adaptive.set(frame <= 210 || frame > 300);
             // Probe "drive": the weather and the time change on the way (dry midday, rain at 250,
             // night at 500, dry at 750; the tunnel follows near 1016).
+            // Probes "rain" / "night": that weather or time held for the whole run (from frame 2).
+            if frame == 2 && probe_has("rain") {
+                app.weather.set(Weather::Rain);
+                app.reflections.set(app.reflections.get() | 2);
+            }
+            if frame == 2 && probe_has("night") {
+                app.time_of_day.set(TimeOfDay::Night);
+            }
             if probe_has("drive") {
                 let set_weather = |mode: Weather| {
                     app.weather.set(mode);

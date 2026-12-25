@@ -1231,16 +1231,26 @@ impl Resources {
                 // A specialised program (`World3D::specialized_shaders`) when its pipeline for this
                 // exact state is ready; else the general one, and the worker is told it was wanted.
                 let mut key = key;
-                if id == MAIN && !state.prepass && m.is_some() && self.spec.on(w)
-                    && let Some(fs) = *spec_text.entry((mat, key.1.as_ptr() as usize ^ key.1.len()))
+                if id == MAIN && !state.prepass && m.is_some() && self.spec.on(w) {
+                    // Measuring switch `specstats`: per material, draws specialised / wanted / no text.
+                    let outcome = match *spec_text.entry((mat, key.1.as_ptr() as usize ^ key.1.len()))
                         .or_insert_with(|| gpu::specialised(key.1, values))
-                {
-                    let sk = (key.0, fs);
-                    let sid = (ProgramId::from(sk), state.receive);
-                    if self.programs.get(&sid).is_some_and(|p| p.pipelines.contains_key(&state)) {
-                        key = sk;
-                    } else {
-                        self.spec.want(sid, sk, state);
+                    {
+                        Some(fs) => {
+                            let sk = (key.0, fs);
+                            let sid = (ProgramId::from(sk), state.receive);
+                            if self.programs.get(&sid).is_some_and(|p| p.pipelines.contains_key(&state)) {
+                                key = sk;
+                                0
+                            } else {
+                                self.spec.want(sid, sk, state);
+                                1
+                            }
+                        }
+                        None => 2,
+                    };
+                    if let Some(t) = self.spec.stats.as_mut() {
+                        t.entry(mat).or_insert([0; 3])[outcome] += 1;
                     }
                 }
                 let (program, pipe) = pipeline(
@@ -2031,6 +2041,7 @@ struct Spec {
     made: usize,
     capped: bool,
     dead: bool,
+    stats: Option<HashMap<Option<usize>, [u32; 3]>>,
 }
 impl Spec {
     const AFTER: u32 = 60;
@@ -2051,6 +2062,15 @@ impl Spec {
     }
     fn frame(&mut self, programs: &mut Programs, c: &Context, w: &World3D) {
         self.frames = self.frames.saturating_add(1);
+        if self.stats.is_none() && crate::render::debug_flag("specstats") {
+            self.stats = Some(HashMap::new());
+        }
+        if let Some(t) = self.stats.as_mut().filter(|_| self.frames % 120 == 0) {
+            let mut v: Vec<_> = t.drain().collect();
+            v.sort_by_key(|e| e.0);
+            let line: Vec<String> = v.iter().map(|(m, n)| format!("{}:{}/{}/{}", m.map_or(-1, |m| m as i64), n[0], n[1], n[2])).collect();
+            measure!("Add3D specstats frame {} material:specialised/wanted/notext {}", self.frames, line.join(" "));
+        }
         if !w.specialized_shaders || self.frames <= Self::AFTER || self.dead {
             return;
         }
