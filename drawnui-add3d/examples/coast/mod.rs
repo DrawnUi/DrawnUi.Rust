@@ -335,6 +335,9 @@ fn air_effects(w: &mut World3D, mix: weather::WeatherMix, station: f32, shafts: 
     } else { None };
 }
 
+/// Seconds a new time of day takes to fade in.
+const DAY_FADE: f32 = 8.;
+
 // Lower sprung body and hubs together for a wider tire contact patch.
 const RIDE_DROP: f32 = 0.010;
 
@@ -768,6 +771,7 @@ fn animate(
     // The weather and time on screen. A new choice shows once its state is prepared
     // (World3D::prepare_state); the old one stays meanwhile.
     let mut shown = (weather, clock);
+    let mut day_fade: Option<(daylight::DayLight, f32)> = None;
     let mut pending: Option<((Weather, TimeOfDay), Vec<PreparedState>, std::time::Instant)> = None;
     let mut reflections = 0;
     let road = w.material_mut(asphalt);
@@ -896,12 +900,24 @@ fn animate(
         let rainfall = blend.weight(Weather::Rain);
         let fog = blend.weight(Weather::Fog);
         let water = (blend.weight(Weather::Wet) + rainfall).min(1.);
-        if fading || clock != shown.1 || (clock == TimeOfDay::Local && frame % 60 == 0) {
+        if fading || day_fade.is_some() || clock != shown.1 || (clock == TimeOfDay::Local && frame % 60 == 0) {
+            if clock != shown.1 {
+                // A new time fades in over DAY_FADE seconds from what is on screen now.
+                day_fade = Some((daylight::DayLight::read(w, skies), 0.));
+            }
             clock = shown.1;
             let next = clock.light(app.air);
             weather.lighting(w, next, skies, blend);
-            // Rebuild expensive environment only once per completed transition.
-            if air != next || (fading && transition >= 4.) {
+            if let Some((from, progress)) = &mut day_fade {
+                *progress = (*progress + dt.clamp(0., 0.1) / DAY_FADE).min(1.);
+                from.mix_into(w, skies, *progress);
+                if *progress >= 1. {
+                    day_fade = None;
+                }
+            }
+            // Rebuild expensive environment only once per completed transition: during a weather
+            // fade the time's cube waits for the fade's end (one swap, the newest state).
+            if (air != next && !fading) || (fading && transition >= 4.) {
                 // Made on a worker; the old cube stays until the new one is complete. A newer
                 // request replaces an older one still running (its result is dropped).
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -914,7 +930,9 @@ fn animate(
             }
             air = next;
         }
-        if let Some(faces) = sky_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        // During a time fade the new sky swaps in halfway.
+        let swap = day_fade.as_ref().is_none_or(|(_, progress)| *progress >= 0.5);
+        if let Some(faces) = sky_job.as_ref().filter(|_| swap).and_then(|rx| rx.try_recv().ok()) {
             sky_job = None;
             let t = std::time::Instant::now();
             w.environment_hdr(256, faces);
