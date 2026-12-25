@@ -43,9 +43,11 @@ pub(crate) fn active(w: &World3D, draws: &[Draw]) -> Option<ScreenReflections> {
         || opts.distance <= 0.
         || !opts.thickness.is_finite()
         || opts.thickness <= 0.
-        || !draws
-            .iter()
-            .any(|d| d.opacity == 255 && receiver(&w.materials[d.mat.0]))
+        || !(if w.list_range.is_some() {
+            w.any_drawn(receiver)
+        } else {
+            draws.iter().any(|d| d.opacity == 255 && receiver(&w.materials[d.mat.0]))
+        })
     {
         return None;
     }
@@ -114,10 +116,14 @@ pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Opti
                 enabled
                     && !p.roots.is_empty()
                     && w.camera.eye.y > p.y
-                    && draws.iter().any(|d| {
-                        let m = &w.materials[d.mat.0];
-                        d.opacity == 255 && m.planar_receiver && receiver(m)
-                    })
+                    && if w.list_range.is_some() {
+                        w.any_drawn(|m| m.planar_receiver && receiver(m))
+                    } else {
+                        draws.iter().any(|d| {
+                            let m = &w.materials[d.mat.0];
+                            d.opacity == 255 && m.planar_receiver && receiver(m)
+                        })
+                    }
             })
 }
 

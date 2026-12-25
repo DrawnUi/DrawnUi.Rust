@@ -55,6 +55,8 @@ impl State {
 
 type Programs = HashMap<(ProgramId, bool), Program>;
 type Request = (Key, State);
+/// What a prepared state's list is made for: samples, SMAA, device epoch, width, height.
+type ListKey = (u32, bool, u32, i32, i32);
 
 /// Milliseconds of a frame spent listing a prepared state (a slice of its nodes per frame).
 const LIST_MS: f32 = 3.;
@@ -63,9 +65,9 @@ const LIST_MS: f32 = 3.;
 fn describe(k: Key, st: &State) -> String {
     use std::hash::{Hash, Hasher};
     let h = |t: &str| { let mut x = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut x); x.finish() as u32 };
-    format!("vs {:08x} fs {:08x} ms {} d{} m{} r{} p{} c{} t{} w{} b{} bl{} pre{} pass {:x}", h(k.0), h(k.1), st.ms.as_raw(),
+    format!("vs {:08x} fs {:08x} ms {} d{} m{} r{} p{} c{} t{} w{} b{} bl{} pass {:x}", h(k.0), h(k.1), st.ms.as_raw(),
         st.depth as u8, st.mirror as u8, st.receive as u8, st.post as u8, st.cull as u8, st.test as u8,
-        st.write as u8, st.bias as u8, st.blend, st.prepass as u8, ash::vk::Handle::as_raw(st.pass))
+        st.write as u8, st.bias as u8, st.blend, ash::vk::Handle::as_raw(st.pass))
 }
 
 struct Warm {
@@ -554,7 +556,8 @@ pub(super) struct Resources {
     /// it was asked to build.
     building: Option<(u64, Warm, Vec<Request>)>,
     /// The state being listed over several frames: its id, the next node, nodes per frame, what was found.
-    partial: Option<(u64, usize, usize, Vec<Request>, std::collections::HashSet<(ProgramId, State)>)>,
+    /// The key it is listed for: a new size, samples, SMAA or device starts it again from node 0.
+    partial: Option<(u64, ListKey, usize, usize, Vec<Request>, std::collections::HashSet<(ProgramId, State)>)>,
 }
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
@@ -709,7 +712,7 @@ impl Resources {
         let mut copy = copy;
         // A state is listed a slice of its nodes per frame, sized to take about LIST_MS.
         let (cursor, chunk, mut found, mut seen) = match self.partial.take() {
-            Some((pid, cursor, chunk, found, seen)) if pid == id => (cursor, chunk, found, seen),
+            Some((pid, k, cursor, chunk, found, seen)) if pid == id && k == key => (cursor, chunk, found, seen),
             _ => (0, 1024, Vec::new(), Default::default()),
         };
         copy.list_range = Some(cursor..cursor + chunk);
@@ -741,7 +744,7 @@ impl Resources {
                 log!("Add3D World3D: state {id} slice {cursor}+{chunk} of {nodes} in {ms:.2} ms");
             }
             let chunk = ((chunk as f32 * LIST_MS / ms.max(0.05)) as usize).clamp(64, 1 << 16);
-            self.partial = Some((id, next, chunk, found, seen));
+            self.partial = Some((id, key, next, chunk, found, seen));
             if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
                 p.copy = Some(copy);
             }

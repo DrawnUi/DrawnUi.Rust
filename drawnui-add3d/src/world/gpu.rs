@@ -1075,12 +1075,14 @@ fn collect_with(
         let (parent, visible) = n.parent.map_or((Mat4::IDENTITY, true), |p| transforms[p.0]);
         let matrix = parent * n.local;
         transforms.push((matrix, visible && n.visible));
-        // A prepared state is listed a slice of its nodes per frame.
-        if world.list_range.as_ref().is_some_and(|r| !r.contains(&index)) {
+        let enabled = world.feature_enabled(n.effect);
+        // observe runs for every node (selections pass from parent to child); a prepared state is
+        // listed a slice of its nodes per frame.
+        if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled
+            || world.list_range.as_ref().is_some_and(|r| !r.contains(&index))
+        {
             continue;
         }
-        let enabled = world.feature_enabled(n.effect);
-        if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled { continue; }
         let Some((mesh, mat)) = n.geometry_at(matrix, eye) else {
             continue;
         };
@@ -2306,6 +2308,55 @@ mod tests {
         let copy = list[0].copy.as_ref().unwrap();
         assert!(copy.list_all);
         assert_eq!(collect_scene(copy, vp, None, &mut Stats::default(), None).0.len(), 1);
+    }
+    #[test]
+    fn slices_of_a_prepared_copy_list_what_one_whole_listing_lists() {
+        let (mut w, mesh, mat) = setup();
+        let group = w.group(None, Mat4::from_translation(Vec3::NEG_Z * 6.));
+        for i in 0..9 {
+            let parent = if i % 3 == 0 { Some(group) } else { None };
+            let id = w.add(parent, mesh, mat, Mat4::from_translation(Vec3::new(i as f32 - 4., 0., -8. + (i % 4) as f32 * 9.)));
+            w.node(id).visible = i != 5;
+        }
+        let light = Some(Mat4::orthographic_rh(-20., 20., -20., 20., -50., 50.));
+        let _state = w.prepare_state(|_| {});
+        let mut copy = w.prepared.borrow_mut()[0].copy.take().unwrap();
+        let vp = copy.camera.view_projection(1.);
+        let key = |d: &Draw| (d.node.0, d.mat.0);
+        let whole = collect_scene(&copy, vp, light, &mut Stats::default(), None);
+        let (mut main, mut shadow) = (Vec::new(), Vec::new());
+        let n = copy.node_total();
+        for start in (0..n).step_by(4) {
+            copy.list_range = Some(start..start + 4);
+            let part = collect_scene(&copy, vp, light, &mut Stats::default(), None);
+            main.extend(part.0.iter().map(key));
+            shadow.extend(part.1.iter().map(key));
+        }
+        let sorted = |mut v: Vec<(usize, usize)>| { v.sort(); v };
+        assert_eq!(sorted(main), sorted(whole.0.iter().map(key).collect()));
+        assert_eq!(sorted(shadow), sorted(whole.1.iter().map(key).collect()));
+    }
+    #[test]
+    fn a_planar_child_in_a_later_slice_than_its_root_is_still_selected() {
+        let (mut w, mesh, mat) = setup();
+        w.camera.eye = Vec3::new(0., 3., 0.);
+        let road = w.material(Material3D { planar_receiver: true, ..Default::default() });
+        w.add(None, mesh, road, Mat4::from_translation(Vec3::new(0., -0.5, -6.)));
+        let root = w.group(None, Mat4::IDENTITY);
+        let child = w.add(Some(root), mesh, mat, Mat4::from_translation(Vec3::new(0., 1., -6.)));
+        let mut plane = crate::world::PlanarReflection::new(0., 2).unwrap();
+        plane.roots = vec![root];
+        w.set_planar_reflection(Some(plane));
+        let _state = w.prepare_state(|_| {});
+        let mut copy = w.prepared.borrow_mut()[0].copy.take().unwrap();
+        // The slice holds the child only: root and receiver are in earlier slices.
+        copy.list_range = Some(child.0..child.0 + 1);
+        let vp = copy.camera.view_projection(1.);
+        let plane = copy.planar_reflection.clone().unwrap();
+        let (objects, _) = ssr::subjects(&copy, &plane, vp, mirror_projection(vp, plane.y));
+        assert!(objects.iter().any(|d| d.node == child));
+        // The receiver sits in another slice, yet the copy counts as having one.
+        assert!(copy.any_drawn(|m| m.planar_receiver));
     }
     #[test]
     fn specialised_texts_follow_the_uploaded_switches() {
