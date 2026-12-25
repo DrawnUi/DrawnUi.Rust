@@ -1050,7 +1050,9 @@ fn dump_draws(w: &World3D, main: &[Draw], height: f32) {
     let mut rows: std::collections::BTreeMap<usize, (usize, usize, usize, f32, f32, f64, f64)> = Default::default();
     // Per material: its meshes' triangle counts and sizes (largest extent, m).
     let mut meshes: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+    let mut at: HashMap<usize, [f32; 3]> = HashMap::new();
     for d in main {
+        at.entry(d.mat.0).or_insert([d.instance[12], d.instance[13], d.instance[14]]);
         let g = &w.meshes[d.mesh.0];
         let list = meshes.entry(d.mat.0).or_default();
         if !list.iter().any(|&(t, _)| t == g.range.len() / 3) {
@@ -1088,8 +1090,8 @@ fn dump_draws(w: &World3D, main: &[Draw], height: f32) {
         let m = &w.materials[mat];
         let what = m.fragment.map_or("standard".to_string(), |f| f.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).take(1).collect::<String>().chars().take(50).collect());
         eprintln!(
-            "DrawDump mat {mat} draws {n} tris {tris} past150 {far} dist {near:.0}-{farthest:.0} px150+ {:.2} scenery {} cut {} color {:.2?} meshes {:?} tex {:?} frag {what}",
-            if weight > 0. { px / weight } else { 0. }, m.scenery, m.alpha_cutoff, m.color.to_array(), meshes.get(&mat).map(|v| v.iter().take(4).collect::<Vec<_>>()), m.textures.keys().collect::<Vec<_>>()
+            "DrawDump mat {mat} draws {n} tris {tris} past150 {far} dist {near:.0}-{farthest:.0} px150+ {:.2} scenery {} cut {} color {:.2?} rough {} at {:.0?} meshes {:?} tex {:?} frag {what}",
+            if weight > 0. { px / weight } else { 0. }, m.scenery, m.alpha_cutoff, m.color.to_array(), m.roughness, at.get(&mat), meshes.get(&mat).map(|v| v.iter().take(4).collect::<Vec<_>>()), m.textures.keys().collect::<Vec<_>>()
         );
     }
 }
