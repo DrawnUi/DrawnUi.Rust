@@ -49,3 +49,24 @@ to apps (Crowd already draws only the 960x498 px it covers). .NET port next.
 - MSAA with fog or the finish pass: both work per pixel from the one-sample depth after the resolve, so an edge pixel whose depth sample is the far background gets the background's fog / finish and its hard step comes back (measured in WorldCheck on the BV8800: smooth only with fog and finish both off). Usual fix: fog in the main pass per sample, or a depth-aware resolve. Until then the docs say: with fog or post effects use SMAA.
 - 3D Cars on iPhone / iPad runs with Quality3D::Desktop (mobile_profile() is false on iOS): desktop resolution rules, MSAA and effects. Only the smoothing choice counts it as a phone.
 - 3D Cars Ultra on the BV8800: 7-8 FPS (native 2186x996, full effects), exact bench 2026-12-24.
+
+## Specialised shader programs on other backends (try 4, 2026-12-25)
+
+`World3D::specialized_shaders` works on Vulkan only (`render/vulkan/world.rs`, `Spec`). For OpenGL,
+WebGL2 and Metal, the same rules apply when they get it:
+- switches read from the uploaded values (`gpu::specialised`), never from the material;
+- a specialised program draws only when built for that exact state, the general one meanwhile;
+- start and warm-up general; built during play one at a time off the render thread (GL: a shared
+  context or `KHR_parallel_shader_compile`; WebGL2: `KHR_parallel_shader_compile` polling; Metal:
+  `newRenderPipelineState` with a completion handler), for states stable 30 frames, at most one
+  taken into use per frame, cap 64, a failed build stays general and is logged once;
+- a lost context drops both kinds and starts general.
+Vulkan specialisation constants were not possible: naga 27's GLSL front end has no `constant_id`
+and its SPIR-V writer refuses overrides; one SPIR-V per shader would need glslang on the device.
+
+## Weather and time switches hitch (try 4, 2026-12-25)
+
+On the BV8800 a switch to rain, to night or back to dry gives one 240-380 ms frame, specialised
+programs on or off: programs of the new state are first used then. Warm-up covers the start state
+only. Candidate: build the other weather/time states' programs on the warm-up worker in the
+background after start (the worker already keeps its own map).
