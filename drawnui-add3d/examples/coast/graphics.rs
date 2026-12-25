@@ -13,6 +13,12 @@ pub(super) enum Graphics {
 const SPRUCE_NEAR: f32 = 120.;
 /// Small trees, rocks, bushes and ferns end at this times Low's reach.
 const SMALL_REACH: f32 = 1.;
+/// Phones on Medium: past this the broadleaf trees show their far version, dissolving over the
+/// same band as the spruces; posts, merged furniture and small round parts switch to theirs.
+pub(super) const FAR: f32 = 150.;
+/// Merged furniture switches by its stretch's middle: at this distance its nearest piece is
+/// still about 80 m away, where the plain version (pipes as boxes, longer boards) looks the same.
+const FURNITURE: f32 = 260.;
 
 #[derive(Default)]
 pub(super) struct Scenery {
@@ -22,6 +28,17 @@ pub(super) struct Scenery {
     /// Trees, rocks, bushes and ferns: instanced nodes, reach in node data w (`scenery.glsl`).
     plants: Vec<(NodeId, MaterialId, merge::Kind, f32)>,
     pub posts: Vec<NodeId>,
+    /// Broadleaf trees and their far versions: (tree, far version, its mesh, the tree's own reach).
+    twins: Vec<(NodeId, NodeId, MeshId, f32)>,
+    /// Pieces with a plain far mesh on phones on Medium: (node, mesh, its material, switch distance).
+    pub far: Vec<(NodeId, MeshId, MaterialId, f32)>,
+    /// Steel of the posts, for their far version on Medium.
+    pub post_steel: Option<MaterialId>,
+    empty: Option<MeshId>,
+    /// Merged furniture nodes and their plain far meshes.
+    merged_far: Vec<(NodeId, MeshId, MaterialId)>,
+    /// Plain far versions of the merged furniture, collected like `merge`.
+    pub far_merge: merge::Merge,
     pub post_lod: Option<(MeshId, MaterialId)>,
 }
 
@@ -29,16 +46,34 @@ impl Scenery {
     /// A plant placed like `colored`, its data's w replaced by its reach (negative: a far
     /// version that dissolves in where the near one ends).
     #[allow(clippy::too_many_arguments)]
-    pub fn plant(&mut self, w: &mut World3D, mesh: MeshId, mat: MaterialId, model: Mat4, color: u32, data: Vec4, shadow: bool, kind: merge::Kind, reach: f32) {
+    pub fn plant(&mut self, w: &mut World3D, mesh: MeshId, mat: MaterialId, model: Mat4, color: u32, data: Vec4, shadow: bool, kind: merge::Kind, reach: f32) -> NodeId {
         let id = super::colored(w, None, mesh, mat, model, color);
         let n = w.node(id);
         n.data = Vec4::new(data.x, data.y, data.z, reach);
         n.casts_shadow = shadow;
         self.plants.push((id, mat, kind, reach));
+        id
+    }
+
+    /// The far version of a planted tree: same place, tint and data, drawn only past `FAR`.
+    pub fn twin(&mut self, w: &mut World3D, tree: NodeId, far: MeshId, mat: MaterialId, reach: f32) {
+        let n = w.node(tree);
+        let (local, tint, data) = (n.local, n.tint, n.data);
+        // Inside FAR it draws nothing: one shared empty mesh, its tree drawn instead.
+        let empty = *self.empty.get_or_insert_with(|| w.mesh(Mesh3D::from_indexed(vec![[0.; 3]; 3], vec![[0., 1., 0.]; 3], vec![[0.; 2]; 3], vec![0, 1, 2]).unwrap()));
+        let id = w.add(None, empty, mat, local);
+        let t = w.node(id);
+        // A little darker: the full crown's overlapping sprays shade each other.
+        t.tint = Vec4::new(tint.x * 0.9, tint.y * 0.9, tint.z * 0.9, tint.w);
+        t.data = data;
+        t.casts_shadow = false;
+        t.visible = false;
+        self.twins.push((tree, id, far, reach));
     }
 
     pub fn finish(&mut self, w: &mut World3D) {
-        self.merged = std::mem::take(&mut self.merge).build(w);
+        let far = std::mem::take(&mut self.far_merge);
+        (self.merged, self.merged_far) = std::mem::take(&mut self.merge).build_with_far(w, far);
         let (mut triangles, mut bytes) = (0, 0);
         for &(_, mesh) in &self.merged {
             let g = w.geometry(mesh);
@@ -67,11 +102,37 @@ impl Scenery {
                 n.visible = !low;
             }
         }
+        let far = far_versions(preset);
+        for &(tree, twin, mesh, reach) in &self.twins {
+            let (mat, n) = (self.plants.iter().find(|p| p.0 == tree).map(|p| p.1), w.node(tree));
+            let Some(mat) = mat else { continue };
+            if far {
+                n.data.w = FAR;
+                n.max_distance = FAR;
+            } else {
+                n.data.w = reach;
+            }
+            let t = w.node(twin);
+            t.visible = far;
+            // Dissolves in at FAR and, for a tree with a reach, out at that reach (scenery.glsl).
+            t.data.w = -(FAR + 2048. * reach);
+            t.max_distance = if reach > 0. { reach } else { f32::INFINITY };
+            t.set_distant_lod(FAR * 0.92, FAR * 0.93, mesh, mat);
+        }
+        let plain = self.far.iter().copied().chain(self.merged_far.iter().map(|&(n, m, mat)| (n, m, mat, FURNITURE)));
+        for (node, mesh, mat, at) in plain {
+            let n = w.node(node);
+            if far { n.set_distant_lod(at * 0.96, at, mesh, mat) } else { n.clear_distant_lod() }
+        }
         if let Some((mesh, material)) = self.post_lod {
             for &id in &self.posts {
                 let n = w.node(id);
                 n.casts_shadow = !low;
-                if low {
+                if far {
+                    n.set_distant_lod(FAR - 5., FAR, mesh, self.post_steel.unwrap_or(material));
+                    n.max_distance = f32::INFINITY;
+                    n.fade_start = f32::INFINITY;
+                } else if low {
                     // Preserve spacing and silhouette. Beyond 12 m the bevel is subpixel.
                     n.set_distant_lod(10., 12., mesh, material);
                     n.max_distance = 90.;
@@ -84,6 +145,11 @@ impl Scenery {
             }
         }
     }
+}
+
+/// Phones on Medium draw the far versions (`Scenery::apply`).
+pub(super) fn far_versions(preset: Graphics) -> bool {
+    preset == Graphics::Medium && (cfg!(target_os = "android") || super::mobile_profile()) && !super::probe_has("nofar")
 }
 
 impl Graphics {

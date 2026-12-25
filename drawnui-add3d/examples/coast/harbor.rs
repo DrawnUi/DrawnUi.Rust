@@ -9,6 +9,9 @@ const BAY_YACHT: (f32, f32, f32) = (560., 29., 0.97);
 pub struct Harbor {
     boats: [(NodeId, NodeId); 3],
     birds: Vec<(NodeId, [NodeId; 2], [NodeId; 2])>,
+    /// Fenders, globes, mast lights and gull bodies with their plain far sphere
+    /// (graphics::Scenery::far).
+    pub far: Vec<(NodeId, MeshId, MaterialId, f32)>,
 }
 
 // Superelliptical waterlines, swept bow, tucked stern and rising gunwale.
@@ -124,6 +127,14 @@ impl Harbor {
         let topsides = w.mesh(hull(true));
         let cube = w.mesh(Mesh3D::cuboid(1., 1., 1.));
         let ball = w.mesh(Mesh3D::sphere(1.));
+        // The same ball for 60 m and beyond, where the largest (0.4 m) is a few pixels across.
+        let plain = w.mesh(Mesh3D::lathe(&(0..=6).map(|i| std::f32::consts::PI * (i as f32 / 6. - 0.5)).map(|a| (a.cos(), a.sin())).collect::<Vec<_>>(), 12));
+        // Shaded round as `ball`: every normal points away from the center.
+        let count = w.geometry(plain).vertices().len();
+        w.geometry(plain).edit(0..count, |vertices| {
+            for v in vertices { v.normal = Vec3::from(v.position).normalize_or_zero().to_array(); }
+        });
+        let mut far = Vec::new();
         let deck = w.mesh(loft(&[
             (1.4, 2.58, -8.4, 8.9),
             (1.72, 2.86, -8.6, 9.2),
@@ -168,6 +179,9 @@ impl Harbor {
             let mut add = |mesh, p, size, c| {
                 let item = colored(w, Some(id), mesh, mat, tr(p, size), c);
                 w.node(item).casts_shadow = false;
+                if mesh == ball {
+                    far.push((item, plain, mat, 60.));
+                }
             };
             let white = 0xf4f1e9;
             let navy = 0x102538;
@@ -223,6 +237,7 @@ impl Harbor {
                 0xffffff,
             );
             w.node(bulb).casts_shadow = false;
+            far.push((bulb, plain, mast_light, 60.));
             for (p, size) in [
                 (Vec3::ZERO, Vec3::ONE),
                 (v(0., 2.24, 0.85), v(0.78, 0.73, 0.64)),
@@ -246,6 +261,7 @@ impl Harbor {
                     0xf4f0de,
                 );
                 w.node(body).casts_shadow = false;
+                far.push((body, plain, mat, 60.));
                 let arms = std::array::from_fn(|_| {
                     colored(w, Some(id), arm, mat, Mat4::IDENTITY, 0xfaf9f5)
                 });
@@ -256,7 +272,7 @@ impl Harbor {
                 (id, arms, tips)
             })
             .collect();
-        Self { boats, birds }
+        Self { boats, birds, far }
     }
     pub fn update(&self, w: &mut World3D, t: f32, air: u8) -> [Vec3; 3] {
         let mut callers = [Vec3::ZERO; 3];

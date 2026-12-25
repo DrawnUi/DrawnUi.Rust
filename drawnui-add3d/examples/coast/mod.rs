@@ -214,6 +214,8 @@ struct App {
     shadow_off: Rc<Cell<bool>>,
     adaptive: Rc<Cell<bool>>,
     scene_size: Rc<Cell<(i32, i32)>>,
+    /// Test builds' measurement panel (hud::Panel): its lines and the 3D size they describe.
+    panel: Rc<std::cell::RefCell<(Vec<String>, (i32, i32))>>,
     sharp: Rc<Cell<bool>>,
     skip_object_motion: bool,
     analytic_fog: bool,
@@ -556,6 +558,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     let guard_pipe = w.mesh(circuit::guard_pipe());
     let plain_post = w.mesh(Mesh3D::cuboid(0.21, 1.12, 0.18));
     detail.post_lod = Some((plain_post, roadside));
+    detail.post_steel = Some(steel);
     let mesh = w.geometry(plain_post);
     mesh.edit(0..mesh.vertices().len(), |vertices| {
         for v in vertices { v.position[1] += 0.43; }
@@ -600,6 +603,32 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
             if bridge && i % 4 == 0 {
                 fixed(cube,lamp,tr(p + Vec3::Y * 0.78, v(0.08,0.09,0.075)),if k>0. {0xff3720} else {0xffdfab});
             }
+            // Far version of the same stretch (graphics::FURNITURE): each colour run of boards
+            // and rail in one piece, the pipe as a box, the toe over four segments.
+            let long = |n: f32, y: f32, x: f32, h: f32| {
+                let delta = point(d + 2. * n, k * 6.65, 0.) - p;
+                Mat4::from_scale_rotation_translation(
+                    v(x, h, delta.length() + 0.035),
+                    Quat::from_rotation_y((-delta.x).atan2(-delta.z)) * Quat::from_rotation_x((delta.y / delta.length()).asin()),
+                    p + delta * 0.5 + Vec3::Y * y,
+                )
+            };
+            let far = &mut detail.far_merge;
+            if i % 2 == 0 {
+                far.add(cube, if bridge { steel } else { roadside }, long(2., 0.52, 0.18, if bridge { 0.17 } else { 0.48 }),
+                    if bridge { 0x48515b } else if i % 4 < 2 { 0xf05536 } else { 0xfff4cd }, true);
+                far.add(cube, steel, long(2., if bridge { 0.39 } else { 0.93 }, 0.105, 0.105),
+                    if bridge { 0x687587 } else { 0xd3e1de }, true);
+                if bridge {
+                    far.add(cube, steel, long(2., 0.61, 0.19, 0.035), 0x9d9d98, true);
+                }
+            }
+            if i % 4 == 0 {
+                far.add(cube, roadside, long(4., 0.11, 0.22, 0.44), 0x716f69, true);
+            }
+            if bridge && i % 4 == 0 {
+                far.add(cube, lamp, tr(p + Vec3::Y * 0.78, v(0.08, 0.09, 0.075)), if k > 0. { 0xff3720 } else { 0xffdfab }, true);
+            }
             // Posts stay instanced nodes: one draw, and Low's plain far version per post.
             let support = colored(&mut w, None, post, steel,
                 Mat4::from_rotation_translation(Quat::from_rotation_y(heading(d)), p), 0x667481);
@@ -607,6 +636,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
             if i % 3 == 0 && !crossing::span(d) && !(tunnel::ENTRY..tunnel::EXIT).contains(&d) {
                 let depth = p.y + 8.;
                 detail.merge.add(cube, roadside, tr(p - Vec3::Y * (0.5 * depth), v(0.6, depth, 0.66)), 0x566176, true);
+                detail.far_merge.add(cube, roadside, tr(p - Vec3::Y * (0.5 * depth), v(0.6, depth, 0.66)), 0x566176, true);
             }
             if i % 24 == 0 && (!bridge || (d - crossing::MID).abs() > 124.)
                 && !(tunnel::ENTRY - 12.0..tunnel::EXIT + 12.).contains(&d)
@@ -657,6 +687,7 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     }).collect();
     let halos = cars.iter().map(|car| lamps::rear(&mut w, car.id)).collect();
     let harbor = harbor::Harbor::new(&mut w, flag, flag_mat);
+    detail.far.extend(harbor.far.iter().copied());
     detail.finish(&mut w);
     animate(w, app, cars, sky_id, [sky, sea], asphalt_mat, [paint, player_paint], halos, harbor, detail, interior)
 }
@@ -779,6 +810,10 @@ fn animate(
     }
     let mut frame_mark = std::time::Instant::now();
     let mut shot_hold = 0u32;
+    let mut shot_name = 0u32;
+    // Test builds: frame times of the last 10 s for the panel, its text made once a second.
+    let mut panel_times = std::collections::VecDeque::<(std::time::Instant, f32)>::new();
+    let mut panel_mark = std::time::Instant::now();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     #[cfg(target_os="android")]
@@ -900,6 +935,29 @@ fn animate(
             let stats = w.stats.get();
             let size = (stats.width, stats.height);
             app.scene_size.set(size);
+            if hud::PANEL {
+                let now = std::time::Instant::now();
+                let last = panel_times.back().map_or(now, |t| t.0);
+                panel_times.push_back((now, now.duration_since(last).as_secs_f32() * 1000.));
+                while panel_times.front().is_some_and(|t| now.duration_since(t.0).as_secs_f32() > 10.) {
+                    panel_times.pop_front();
+                }
+                if now.duration_since(panel_mark).as_secs_f32() >= 1. {
+                    panel_mark = now;
+                    let span = now.duration_since(panel_times[0].0).as_secs_f32().max(0.001);
+                    let second = panel_times.iter().filter(|t| now.duration_since(t.0).as_secs_f32() <= 1.).count();
+                    let longest = panel_times.iter().skip(1).map(|t| t.1).fold(0., f32::max);
+                    *app.panel.borrow_mut() = (vec![
+                        format!("FPS {second}  10 s {:.1}", (panel_times.len() - 1) as f32 / span),
+                        format!("Longest {longest:.0} ms"),
+                        String::new(),
+                        format!("Triangles {}k  objects {}", stats.triangles / 1000, stats.visible),
+                        format!("Draws {}  shadow {}", stats.batches, stats.shadow_batches),
+                        format!("CPU {:.1} ms", stats.cpu_ms),
+                        format!("Far versions {}  small shaders off", if graphics::far_versions(preset) { "on" } else { "off" }),
+                    ], size);
+                }
+            }
             // Stats describe the last completed frame, not the incoming preset.
             #[cfg(target_os = "emscripten")]
             if let Some(last) = &mut reported_size {
@@ -930,7 +988,7 @@ fn animate(
             }
             app.adaptive.set(frame <= 210 || frame > 300);
             // The same moment of the route in every run, held for pictures.
-            if frame == 1300 && cfg!(target_os = "android") {
+            if frame == 1300 && cfg!(target_os = "android") && !probe_has("shots") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
             }
@@ -938,14 +996,24 @@ fn animate(
                 w.dump_draws.set(true);
                 eprintln!("CoastDump frame {frame} {s:?}");
             }
-            // Probe "shots": the route held 60 frames at fixed moments, for pictures.
+            // Probe "shots": the route held 180 frames at fixed moments of the route (bench
+            // frames, the last one in the tunnel), for pictures.
             if probe_has("shots") {
-                if [120, 250, 500, 800].contains(&frame) {
+                const SHOTS: [u32; 6] = [120, 250, 500, 800, 850, 1100];
+                const HOLD: u32 = 180;
+                if let Some(k) = (0..SHOTS.len()).find(|&k| SHOTS[k] + HOLD * k as u32 == frame) {
                     app.pause.set(true);
-                    shot_hold = 60;
-                    eprintln!("CoastShot {frame}");
+                    shot_hold = HOLD;
+                    shot_name = SHOTS[k];
+                    eprintln!("CoastShot {}", SHOTS[k]);
                 } else if shot_hold > 0 {
                     shot_hold -= 1;
+                    // On a computer the scene itself, with COAST_CAPTURE (its folder).
+                    if shot_hold == HOLD - 20
+                        && let Some(p) = path.as_ref()
+                    {
+                        w.capture_jpeg(p.with_file_name(format!("shot-{shot_name}.jpg")));
+                    }
                     if shot_hold == 0 { app.pause.set(false); }
                 }
             }
@@ -1951,6 +2019,8 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
         }).fill(),
         Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true)
             .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get())),
+        Build::new(hud::Panel(a.panel.clone())).fill().input_transparent(true)
+            .observe(|me, a: &App| me.set_is_visible(hud::PANEL && !probe_has("nopanel") && !probe_has("nohud") && !a.hidden && !a.garage.get())),
         SkiaLayout::new()
             .fill()
             .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get() && a.controls.finish_ms.get() == 0))
@@ -2735,7 +2805,7 @@ fn probe_has(token: &str) -> bool {
 fn coast_probe() -> &'static str {
     static PROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PROBE.get_or_init(|| {
-        if option_env!("COAST_BENCH") != Some("1") {
+        if option_env!("COAST_BENCH") != Some("1") && !hud::PANEL {
             return String::new();
         }
         #[cfg(target_os = "android")]

@@ -621,3 +621,35 @@ impl drawnui::Control for Instruments {
         c.restore();
     }
 }
+
+/// Test builds (`COAST_BENCH` or `COAST_PANEL` at build time) show a measurement panel; the
+/// probe `nopanel` hides it for timed runs and pictures. Released builds have none.
+pub const PANEL: bool = option_env!("COAST_BENCH").is_some() || option_env!("COAST_PANEL").is_some();
+
+/// The measurement panel: left, 30 % from the top, text made once a second by the scene.
+pub struct Panel(pub std::rc::Rc<std::cell::RefCell<(Vec<String>, (i32, i32))>>);
+
+impl drawnui::Control for Panel {
+    fn paint(&self, cx: &mut drawnui::PaintCx) {
+        let (lines, (w, h)) = &*self.0.borrow();
+        if lines.is_empty() {
+            return;
+        }
+        let unit = cx.scale;
+        let Some(font) = cx.fonts.font("", 11. * unit) else { return };
+        let row = 14. * unit;
+        let left = cx.rect.left + 8. * unit;
+        let top = cx.rect.top + cx.rect.height() * 0.3;
+        let size = format!("3D {w}x{h}  {:.0}% of canvas", *w as f32 * 100. / cx.rect.width().max(1.));
+        let text: Vec<&str> = lines.iter().map(|l| if l.is_empty() { size.as_str() } else { l.as_str() }).collect();
+        let width = text.iter().map(|t| font.measure_str(t, None).0).fold(0., f32::max) + 12. * unit;
+        let mut p = Paint::default();
+        p.set_anti_alias(true);
+        p.set_color(Color::from_argb(200, 9, 16, 29));
+        cx.canvas.draw_round_rect(Rect::from_xywh(left, top, width, row * text.len() as f32 + 8. * unit), 4. * unit, 4. * unit, &p);
+        p.set_color(Color::from_rgb(235, 242, 250));
+        for (i, t) in text.iter().enumerate() {
+            cx.canvas.draw_str(t, (left + 6. * unit, top + 4. * unit + row * (i as f32 + 0.78)), &font, &p);
+        }
+    }
+}

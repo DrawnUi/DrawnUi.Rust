@@ -83,7 +83,9 @@ impl Crown {
             );
         }
     }
-    fn grow(seed: i32, bush: bool) -> Mesh3D {
+    /// `far`: the same tree for 150 m and beyond (graphics::Scenery::twin): a thin trunk, no
+    /// twigs, one spray per fork standing for its seven, so the outline and the leaf coverage stay.
+    fn grow(seed: i32, bush: bool, far: bool) -> Mesh3D {
         let mut tree = Self::default();
         let lean = radial(noise(seed) * TAU) * 0.115;
         let mut base = Vec3::ZERO;
@@ -93,7 +95,7 @@ impl Crown {
             let h = (i + 1) as f32 / levels as f32;
             let end = Vec3::Y * h * 0.86 + lean * h + radial(noise(k + 1) * TAU) * 0.025;
             let radius = |t: f32| (1. - t) * 0.023 + 0.004;
-            tree.limb(base, end, radius(i as f32 / levels as f32), radius(h), 7);
+            tree.limb(base, end, radius(i as f32 / levels as f32), radius(h), if far { 3 } else { 7 });
             if bush || i >= 2 {
                 for j in 0..3 {
                     let key = k + j * 2307;
@@ -102,19 +104,27 @@ impl Crown {
                     let span = if bush { 0.59 } else { 0.39 - 0.20 * h * h };
                     let elbow =
                         origin + dir * span * (0.32 + noise(key + 5) * 0.36) + Vec3::Y * 0.10;
-                    tree.limb(origin, elbow, 0.011, 0.006, 4);
+                    if !far {
+                        tree.limb(origin, elbow, 0.011, 0.006, 4);
+                    }
                     for f in 0..3 {
                         let m = key + f * 401;
                         let fork = (dir + dir.cross(Vec3::Y) * (f as f32 - 1.) * 1.17).normalize();
                         let tip = elbow
                             + fork * span * (0.22 + noise(m + 6) * 0.44)
                             + Vec3::Y * (0.02 + noise(m + 7) * 0.17);
-                        tree.limb(elbow, tip, 0.006, 0.001, 3);
                         let size = if bush {
                             0.52
                         } else {
                             0.155 + noise(m + 8) * 0.088
                         };
+                        if far {
+                            // One spray for the fork's seven. Its size and place matched by eye to the
+                            // full tree on phone pictures past 150 m (the seven overlap a lot).
+                            tree.foliage(elbow.lerp(tip, 0.55), fork, size * 1.3, m + 9, 1);
+                            continue;
+                        }
+                        tree.limb(elbow, tip, 0.006, 0.001, 3);
                         tree.foliage(tip, fork, size, m + 9, if bush { 3 } else { 5 });
                         if !bush {
                             tree.foliage(elbow.lerp(tip, 0.38), dir, size * 0.85, m + 57, 2);
@@ -192,16 +202,18 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
         Some(include_bytes!("nature/fern_02_alpha_1k.jpg")),
     );
     let ferns = w.mesh(scan(include_bytes!("nature/fern_02-2.mesh")));
-    let trees = [19, 321, 6781].map(|seed| w.mesh(Crown::grow(seed, false)));
-    let bush = w.mesh(Crown::grow(509, true));
+    let trees = [19, 321, 6781].map(|seed| w.mesh(Crown::grow(seed, false, false)));
+    let far = [19, 321, 6781].map(|seed| w.mesh(Crown::grow(seed, false, true)));
+    let bush = w.mesh(Crown::grow(509, true, false));
     for (i, &site) in grove.iter().enumerate() {
         let h = 5. + noise(i as i32 * 27) * 6.;
         let center = site - Vec3::Y * 1.45;
         let model = Mat4::from_scale_rotation_translation(
             v(h, h, h), Quat::from_rotation_y(i as f32 * 2.4), center,
         );
-        detail.plant(w, trees[i % 3], leaf, model, [0xb1cf90, 0x92b899, 0xd6dd94, 0x9fb466][i % 4],
+        let near = detail.plant(w, trees[i % 3], leaf, model, [0xb1cf90, 0x92b899, 0xd6dd94, 0x9fb466][i % 4],
             Vec4::new(center.y, h, 0.87, 0.), false, Fixed, 0.);
+        detail.twin(w, near, far[i % 3], leaf, 0.);
     }
     // Place detail once. All layers keep their original geometry as camera
     // moves, including reflections. Limit density here instead of fading
@@ -270,8 +282,12 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
                 center,
             );
             // Reach: where Low ends each layer.
-            detail.plant(w, mesh, mat, model, color, Vec4::new(center.y, height, 0.72 + 0.41 * p.random(4), 0.),
-                layer != 3 && p.x < 22., Fixed, [135., 290., 105., 82.][layer as usize]);
+            let reach = [135., 290., 105., 82.][layer as usize];
+            let near = detail.plant(w, mesh, mat, model, color, Vec4::new(center.y, height, 0.72 + 0.41 * p.random(4), 0.),
+                layer != 3 && p.x < 22., Fixed, reach);
+            if layer == 1 {
+                detail.twin(w, near, far[choice], leaf, reach);
+            }
         }
     }
 }
@@ -280,7 +296,7 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery, grove: &[Ve
 #[test]
 fn woodland_geometry_and_clearances() {
     for bush in [true, false] {
-        Crown::grow(19, bush);
+        Crown::grow(19, bush, false);
     }
     scan(include_bytes!("nature/fern_02-2.mesh"));
     scan(include_bytes!("nature/rock_moss_set_01-0.mesh"));

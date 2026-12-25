@@ -37,6 +37,24 @@ impl Merge {
         self.groups.entry((mat, shadow, cell)).or_default().push(Piece { mesh, model, tint: tint(color) });
     }
 
+    /// The merged nodes and meshes, and the far version of each stretch `far` has pieces for
+    /// (node, far mesh around the same middle, material).
+    pub fn build_with_far(self, w: &mut World3D, mut far: Merge) -> (Vec<(NodeId, MeshId)>, Vec<(NodeId, MeshId, MaterialId)>) {
+        let keys: Vec<_> = { let mut k: Vec<_> = self.groups.keys().copied().collect(); k.sort(); k };
+        let centers: Vec<_> = keys.iter().map(|k| {
+            let p = &self.groups[k];
+            p.iter().map(|p| p.model.w_axis.truncate()).sum::<Vec3>() / p.len() as f32
+        }).collect();
+        let near = self.build(w);
+        if near.len() != keys.len() {
+            return (near, Vec::new());
+        }
+        let far = keys.iter().zip(&centers).zip(&near).filter_map(|((k, &center), &(node, _))| {
+            far.groups.remove(k).map(|pieces| (node, merged(w, &pieces, center), k.0))
+        }).collect();
+        (near, far)
+    }
+
     /// The merged nodes and meshes.
     pub fn build(self, w: &mut World3D) -> Vec<(NodeId, MeshId)> {
         let mut groups: Vec<_> = self.groups.into_iter().collect();
