@@ -226,8 +226,6 @@ struct App {
     graphics: Rc<Cell<Graphics>>,
     /// Step of the "Shadow softness" slider (graphics::SHADOW_TAPS).
     shadows: Rc<Cell<usize>>,
-    /// The settings panel was opened once: the Shadow softness steps not built ahead get warmed.
-    settings_seen: Rc<Cell<bool>>,
     air: u8,
     weather: Rc<Cell<Weather>>,
     time_of_day: Rc<Cell<TimeOfDay>>,
@@ -771,6 +769,9 @@ fn animate(
     // The weather and time on screen. A new choice shows once its state is prepared
     // (World3D::prepare_state); the old one stays meanwhile.
     let mut shown = (weather, clock);
+    // Shadow taps shown, the step being prepared, the step the slider is on, frames it rested there.
+    let first_taps = graphics::SHADOW_TAPS[app.shadows.get()];
+    let mut taps: (u8, Option<(u8, PreparedState)>, u8, u32) = (first_taps, None, first_taps, 0);
     let mut day_fade: Option<(daylight::DayLight, f32)> = None;
     let mut pending: Option<((Weather, TimeOfDay), Vec<PreparedState>, std::time::Instant)> = None;
     let mut reflections = 0;
@@ -801,8 +802,15 @@ fn animate(
     let shafts = tunnel::shafts(&mut w);
     let beams = shafts;
     let mut snow = None;
-    let mut rain: [Option<weather::Rain>; 3] = [None, None, None];
+    // Rain (every density) and spray are made while loading, hidden: making them at the first
+    // wet or rainy frame cost that frame up to 50 ms on the phone.
+    let mut rain: [Option<weather::Rain>; 3] = std::array::from_fn(|i| {
+        let layer = weather::Rain::new(&mut w, mobile, [320, 500, if mobile { 800 } else { 1560 }][i]);
+        layer.hide(&mut w);
+        Some(layer)
+    });
     let mut spray = spray::Spray::default();
+    spray.prepare(&mut w);
     let mut deposits = [weather::Deposit::default(); GRID];
     let mut last_speed = [None::<f32>; GRID];
     let mut braking_time = [0f32; GRID];
@@ -865,13 +873,34 @@ fn animate(
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     #[cfg(target_os="android")]
     let loading = app.loading.clone();
-    #[cfg(target_os="android")]
-    let settings_seen = app.settings_seen.clone();
     let step = move |w: &mut World3D, dt: f32| {
         frame += 1;
         let preset = app.graphics.get();
-        // Independent of the graphics level: its changes keep the chosen softness.
-        w.shadow_samples = Some(graphics::SHADOW_TAPS[app.shadows.get()]);
+        // Independent of the graphics level: its changes keep the chosen softness. A new step is
+        // prepared once the slider rests on it (8 frames); the shown one draws until it is ready.
+        let picked = graphics::SHADOW_TAPS[app.shadows.get()];
+        if picked != taps.0 {
+            match &taps.1 {
+                Some((step, _)) if *step == picked => {}
+                _ if taps.2 != picked => taps = (taps.0, None, picked, 0),
+                _ => {
+                    taps.3 += 1;
+                    if taps.3 >= 8 {
+                        eprintln!("CoastTaps frame {frame} {picked} asked");
+                        taps.1 = Some((picked, w.prepare_state(|c| c.shadow_samples = Some(picked))));
+                    }
+                }
+            }
+            if let Some((step, state)) = &taps.1 {
+                if w.is_state_ready(state) {
+                    eprintln!("CoastTaps frame {frame} {step} shown");
+                    taps = (*step, None, *step, 0);
+                }
+            }
+        } else if taps.1.is_some() {
+            taps = (taps.0, None, picked, 0);
+        }
+        w.shadow_samples = Some(taps.0);
         let first_frame = graphics.is_none();
         let changed = graphics != Some(preset);
         let lightweight = preset == Graphics::Low;
@@ -1084,7 +1113,16 @@ fn animate(
                     _ => {}
                 }
             }
-            // Probe "switch": day to rain, rain to night, back to dry day, twice (prepare_state proof).
+            // Probe "dusk": midday to sundown, then night (the sky's blend, for a clip).
+            if probe_has("dusk") {
+                match frame {
+                    250 => app.time_of_day.set(TimeOfDay::Sundown),
+                    700 => app.time_of_day.set(TimeOfDay::Night),
+                    _ => {}
+                }
+            }
+            // Probe "switch": day to wet, then to night; back to dry day; then rain, night, dry
+            // (prepare_state proof; the first change is the app's first Dry to Wet).
             if probe_has("switch") {
                 let set_weather = |mode: Weather| {
                     app.weather.set(mode);
@@ -1092,7 +1130,12 @@ fn animate(
                     app.reflections.set((app.reflections.get() & !2) | ((wet as u8) << 1));
                 };
                 match frame {
-                    250 | 850 => set_weather(Weather::Rain),
+                    250 => set_weather(Weather::Wet),
+                    850 => set_weather(Weather::Rain),
+                    // The Shadow softness slider dragged across steps, resting on 16 taps.
+                    1290 => app.shadows.set(0),
+                    1292 => app.shadows.set(1),
+                    1294 => app.shadows.set(3),
                     450 | 1050 => app.time_of_day.set(TimeOfDay::Night),
                     650 | 1250 => {
                         set_weather(Weather::Dry);
@@ -1616,10 +1659,11 @@ fn animate(
                     });
                 }
                 // Spray too: made at the first wet frame otherwise.
+                let made = std::time::Instant::now();
                 if [Weather::Wet, Weather::Rain, Weather::Snow].iter().any(|&m| target.weight(m) > 0.) {
                     spray.prepare(w);
                 }
-                eprintln!("CoastSwitch frame {frame} {asked:?} asked");
+                eprintln!("CoastSwitch frame {frame} {asked:?} asked, layers made in {:.1} ms", made.elapsed().as_secs_f32() * 1000.);
                 pending = Some((asked, Vec::new(), started));
             }
             if let Some((asked, states, _)) = pending.as_mut().filter(|p| p.1.len() < 4) {
@@ -2036,11 +2080,6 @@ fn animate(
         let mut ticks = 0;
         let mut last = clock;
         let mut worst = 0;
-        // The Shadow softness steps the library does not build ahead (1 and 16 taps): warmed
-        // when the settings panel first opens (not while loading: the race shows sooner), so
-        // the slider never builds a shader in a frame.
-        let mut extra_taps = vec![16u8, 1];
-        let mut warming_taps = None;
         return SkiaWorld3D::animated_observed(w, move |w, dt| {
             if loading.get().is_some() {
                 ticks += 1;
@@ -2076,17 +2115,6 @@ fn animate(
                 if probe_has("sky") { w.visibility_distance = Some(0.2); }
                 if probe_has("noshadow") { w.shadow = None; }
                 if probe_has("taps1") { w.shadow_samples = Some(1); }
-            }
-            if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
-                if !w.warming_shaders() {
-                    warming_taps = extra_taps.pop();
-                    if option_env!("COAST_TRACE") == Some("1") {
-                        eprintln!("CoastTapsWarm {:?} {}", warming_taps, clock.elapsed().as_millis());
-                    }
-                    if warming_taps.is_some() { w.warm_up_shaders(); }
-                }
-                // The warm-up builds for the step asked; the 3D picture holds meanwhile.
-                if let Some(taps) = warming_taps { w.shadow_samples = Some(taps); }
             }
             redraw
         });
@@ -2468,7 +2496,6 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .accessibility_label("Settings")
                     .on_tapped(|_, a: &mut App, _| {
                         a.settings = !a.settings;
-                        a.settings_seen.set(true);
                         a.controls.clear();
                     })
                     .children(SkiaSvg::from_string(gear).width_request(23).height_request(23)
@@ -2561,7 +2588,6 @@ fn ui() -> Ui<App> {
         depth_focus: true,
         graphics: Rc::new(Cell::new(Graphics::load())),
         shadows: Rc::new(Cell::new(graphics::load_shadows())),
-        settings_seen: Rc::new(Cell::new(false)),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
         hidden: (view != 0 && view < 58) || probe_has("nohud"),
@@ -2759,7 +2785,6 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
                 } else {
                     a.hidden = false;
                     a.settings = true;
-                    a.settings_seen.set(true);
                     a.controls.clear();
                 }
                 return true;

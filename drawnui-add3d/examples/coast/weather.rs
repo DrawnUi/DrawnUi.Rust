@@ -86,9 +86,9 @@ impl Weather {
             let uniforms = &mut world.material_mut(id).uniforms;
             uniforms.insert(
                 "warmSky".into(),
-                Uniform::Int((matches!(air, 1 | 2)) as i32),
+                Uniform::Float(if matches!(air, 1 | 2) { 1. } else { 0. }),
             );
-            uniforms.insert("sunsetSky".into(), Uniform::Int((air == 4) as i32));
+            uniforms.insert("sunsetSky".into(), Uniform::Float(if air == 4 { 1. } else { 0. }));
             uniforms.insert("overcast".into(), Uniform::Float(cloud));
         }
     }

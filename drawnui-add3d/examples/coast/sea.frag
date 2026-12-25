@@ -3,7 +3,8 @@ uniform mat4 vp;
 uniform bool hasPlanar;
 uniform sampler2D waveMap,planarMap;
 vec2 slope(vec2 uv){return texture(waveMap,uv).rg*2.-1.;}
-uniform bool warmSky,sunsetSky;
+// Weights 0 to 1: they blend while the time of day fades.
+uniform float warmSky,sunsetSky;
 uniform float overcast;
 uniform float nightLevel;
 void main(){
@@ -26,8 +27,9 @@ void main(){
     r.y=abs(r.y);
     vec3 sky=skyRadiance(r);
     sky=mix(sky,mix(vec3(.68,.74,.81),vec3(.36,.43,.52),clamp(r.y,0.,1.))+.11*(sky-.5),overcast);
-    if(sunsetSky)sky=pow(coastSunsetSky(sky,r,sun),vec3(1./2.2));
-    else if(warmSky)sky=pow(coastMorningSky(sky,r,sun),vec3(1./2.2));
+    vec3 plain=sky;
+    if(warmSky>0.)sky=mix(plain,pow(coastMorningSky(plain,r,sun),vec3(1./2.2)),warmSky);
+    if(sunsetSky>0.)sky=mix(sky,pow(coastSunsetSky(plain,r,sun),vec3(1./2.2)),sunsetSky);
     vec4 clip=vp*vec4(P,1.);
     vec2 screen=clip.xy/clip.w*.5+.5;
     float fade=1.-smoothstep(36.,180.,dist);
