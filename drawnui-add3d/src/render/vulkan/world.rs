@@ -1493,6 +1493,8 @@ impl Resources {
             }
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
+            // Point lights differ per draw (`Batch::lights`), so they are part of the key.
+            let lights = std::cell::Cell::new(0u16);
             let mut by_material = HashMap::new();
             // The specialised text per (material, general text) within the pass.
             let mut spec_text: HashMap<(Option<usize>, usize), Option<&'static str>> = HashMap::new();
@@ -1579,7 +1581,7 @@ impl Resources {
                 } else {
                     0
                 };
-                let bindings = *by_material.entry((mat, unique, key)).or_insert_with(|| {
+                let bindings = *by_material.entry((mat, unique, lights.get(), key)).or_insert_with(|| {
                     let mut extra;
                     let values = if state.receive {
                         let p = capture.unwrap();
@@ -1905,6 +1907,7 @@ impl Resources {
                         if camera_depth && (!w.materials[b.mat.0].depth_write || b.opacity < 255) {
                             return Ok(());
                         }
+                        lights.set(b.lights);
                         emit(
                             b.key,
                             b.values,

@@ -973,6 +973,8 @@ pub(crate) struct Draw {
     pub(crate) instance: Instance,
     distance: f32,
     pub(crate) opacity: u8,
+    /// Point lights that reach it (`Lighting::reaching`).
+    lights: u16,
 }
 // Reflect world about Y=h, then make water plane near clip plane.
 // X/Y stay unchanged for projective lookup in main pass.
@@ -1138,6 +1140,7 @@ fn collect_with(
     mut observe: impl FnMut(usize, &Node, Mat4, bool) -> bool,
 ) -> (Vec<Draw>, Vec<Draw>) {
     let eye = world.camera.eye;
+    let lighting = world.active_lights();
     let main_planes = planes(view);
     let mut extra = extra_view.map(|view| match view {
         ExtraView::Mirror(vp, draws) => (planes(vp), draws, true),
@@ -1199,14 +1202,19 @@ fn collect_with(
                 data[19] *= coverage;
             }
         }
-        let draw = |opacity| Draw {
+        let draw = |opacity, lights| Draw {
             node:NodeId(index),
             mesh,
             mat,
             instance: data,
             distance,
             opacity,
+            lights,
         };
+        // Asked once per listed node, however many views list it.
+        let mut reaching = None;
+        let mut lights = || *reaching.get_or_insert_with(||
+            lighting.reaching(n, &world.materials[mat.0], matrix, center, radius, m.half_extents));
         // Preserve existing range and fade distances. Vertex displacement and billboards
         // can move outside model-space bounds, so retain their original sphere test.
         // A prepare_state copy lists every visible node, in view and range or not.
@@ -1225,11 +1233,11 @@ fn collect_with(
             if in_range && (!*mirror || (m.reflected && m.blend == Blend::Opaque))
                 && (!*mirror || !cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
                 && visible_in(v) {
-                list.push(draw(opacity));
+                list.push(draw(opacity, lights()));
             }
         }
         if in_range && visible_in(&main_planes) {
-            main.push(draw(opacity));
+            main.push(draw(opacity, lights()));
             stats.visible += 1
         } else {
             stats.culled += 1
@@ -1237,7 +1245,7 @@ fn collect_with(
         // Test against the light's own frustum, including off-camera casters.
         // The sphere alone admits long, narrow meshes entirely outside the map.
         if n.casts_shadow && shadow_planes.as_ref().is_some_and(visible_in) {
-            shadow.push(draw(255))
+            shadow.push(draw(255, 0))
         }
     }
     sort_view(world, &mut main);
@@ -1274,6 +1282,8 @@ pub(crate) struct Batch<'a> {
     pub mat: MaterialId,
     pub opacity: u8,
     pub key: Key,
+    /// Point lights in `values` (a bit each): draws of one material can differ in nothing else.
+    pub lights: u16,
     pub instances: &'a [Instance],
     pub values: &'a [(&'a str, Uniform)],
 }
@@ -1342,12 +1352,12 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
 /// uploads built in as constants: texture switches, shading, shadow, cube, and whether clearcoat,
-/// point lights and wetness are on. Read from `values` (last value of a name wins, as the uniform
+/// point lights (in the world) and wetness are on. Read from `values` (last value of a name wins, as the uniform
 /// writer), so the constants equal what the general program would read. `None` for texts without
 /// the block or when a switch is not uploaded. Each text is made once per (text, switches).
 pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Option<&'static str> {
     const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
-        "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+        "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldHasLights", "wetParams"];
     thread_local! {
         static BLOCK: std::cell::RefCell<HashMap<(usize, usize), bool>> = Default::default();
         static MADE: std::cell::RefCell<HashMap<(usize, usize, u32), &'static str>> = Default::default();
@@ -1492,12 +1502,14 @@ pub(crate) fn batches_at(
             mesh, mat, opacity, ..
         } = draws[i];
         data.clear();
+        let mut lights = 0;
         while i < draws.len()
             && draws[i].mesh == mesh
             && draws[i].mat == mat
             && draws[i].opacity == opacity
         {
             data.push(draws[i].instance);
+            lights |= draws[i].lights;
             i += 1;
         }
         if !depth && w.lighting.glow.is_some_and(|(_,id)| mat == id) {
@@ -1605,7 +1617,14 @@ pub(crate) fn batches_at(
                 "shadowAmbient",
                 Uniform::Float(m.shadow_ambient.clamp(0., 1.)),
             );
-            w.active_lights().uniforms(|name, value| set(name, value));
+            let lighting = w.active_lights();
+            // `specialised` builds by the world's lights, so a passing lamp asks no new program.
+            int!("worldHasLights", (lighting.count > 0) as i32);
+            if lights == lighting.all() {
+                lighting.uniforms(|name, value| set(name, value));
+            } else {
+                lighting.only(lights).uniforms(|name, value| set(name, value));
+            }
             set("gloss", Uniform::Float(m.gloss));
             set("reflection", Uniform::Float(m.reflectivity));
             // Upload zero too: adjacent draws may share a program with coated paint.
@@ -1630,6 +1649,7 @@ pub(crate) fn batches_at(
                 mat,
                 opacity,
                 key,
+                lights: if depth { 0 } else { lights },
                 instances: &data,
                 values: &values,
             },
@@ -1736,11 +1756,12 @@ impl Resources {
                     mat,
                     opacity,
                     key,
+                    lights,
                     instances: data,
                     values,
                 } = batch;
                 let m = &w.materials[mat.0];
-                if bound_material != Some(mat) {
+                if bound_material != Some((mat, lights)) {
                     // Capture is temporarily removed during face passes, avoiding feedback.
                     let receiver = w.active_probe().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
                         && !depth && !mirror && m.probe_strength > 0.
@@ -1784,7 +1805,7 @@ impl Resources {
                         uniform(g, p, "probeBounds", &Uniform::Vec4(probe.center.extend(probe.radius)));
                         uniform(g, p, "probeParams", &Uniform::Vec2([m.probe_strength, (probe.size as f32).log2()]));
                     }
-                    bound_material = Some(mat);
+                    bound_material = Some((mat, lights));
                 }
                 let state = (m.double_sided, m.depth_test, m.depth_write, m.polygon_offset, m.blend, opacity);
                 if raster != Some(state) {
@@ -2510,7 +2531,7 @@ mod tests {
         // Each switch must be uploaded under the name the text reads: a renamed value turns
         // specialisation off for every draw.
         const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
-            "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+            "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldHasLights", "wetParams"];
         for name in NAMES {
             let less: Vec<_> = plain.iter().filter(|(n, _)| n != name).cloned().collect();
             assert!(spec(&less).is_none(), "{name} missing must keep the general program");

@@ -779,6 +779,8 @@ impl Renderer {
             } else {
                 MTLWinding::Clockwise
             });
+            // Point lights differ per draw (`Batch::lights`), so they are part of the binding.
+            let lights = std::cell::Cell::new(0u16);
             let mut last_binding = None;
             let mut count = 0;
             let mut encode = |key: Key,
@@ -821,7 +823,7 @@ impl Renderer {
                 };
                 enc.setRenderPipelineState(shader.pipeline(c.device(), mode, samples)?);
                 // Mesh and distance fade changes leave per-material uniforms intact.
-                let binding = (ProgramId::from(key), batch.map(|b| b.mat.0));
+                let binding = (ProgramId::from(key), batch.map(|b| (b.mat.0, b.lights)));
                 if fullscreen || last_binding != Some(binding) {
                     last_binding = Some(binding);
                     let mut extra;
@@ -981,6 +983,7 @@ impl Renderer {
                         mesh: crate::world::MeshId(mesh),
                         mat: crate::world::MaterialId(i),
                         opacity,
+                        lights: lights.get(),
                         instances,
                     });
                     encode(key, values, batch.as_ref(), &mut stats)
@@ -1198,6 +1201,7 @@ impl Renderer {
                             {
                                 return Ok(());
                             }
+                            lights.set(b.lights);
                             emit(
                                 b.key,
                                 b.values,

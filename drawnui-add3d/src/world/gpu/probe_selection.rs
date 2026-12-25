@@ -104,6 +104,7 @@ impl Selection {
                 instance,
                 distance,
                 opacity: 255,
+                lights: w.active_lights().reaching(n, m, matrix, center, radius, geo.half_extents),
             },
             center,
             radius,
