@@ -1076,7 +1076,13 @@ fn collect_with(
         let matrix = parent * n.local;
         transforms.push((matrix, visible && n.visible));
         let enabled = world.feature_enabled(n.effect);
-        if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled { continue; }
+        // observe runs for every node (selections pass from parent to child); a prepared state is
+        // listed a slice of its nodes per frame.
+        if !observe(index, n, matrix, enabled && visible && n.visible) || !enabled
+            || world.list_range.as_ref().is_some_and(|r| !r.contains(&index))
+        {
+            continue;
+        }
         let Some((mesh, mat)) = n.geometry_at(matrix, eye) else {
             continue;
         };
@@ -1097,7 +1103,8 @@ fn collect_with(
         data[20..].copy_from_slice(&n.data.to_array());
         let distance = center.distance_squared(eye);
         let mut opacity = 255;
-        if n.cull && n.fade_start < n.max_distance && n.max_distance.is_finite() {
+        // A prepare_state copy asks for the normal pipelines; fade variants come from fade_materials.
+        if n.cull && !world.list_all && n.fade_start < n.max_distance && n.max_distance.is_finite() {
             let t = ((n.max_distance - distance.sqrt()) / (n.max_distance - n.fade_start))
                 .clamp(0., 1.);
             let coverage = t * t * (3. - 2. * t);
@@ -1118,19 +1125,21 @@ fn collect_with(
         };
         // Preserve existing range and fade distances. Vertex displacement and billboards
         // can move outside model-space bounds, so retain their original sphere test.
+        // A prepare_state copy lists every visible node, in view and range or not.
+        let cull = n.cull && !world.list_all;
         let visible_in = |planes: &[Vec4; 6]| {
-            if !n.cull { return true; }
+            if !cull { return true; }
             if !inside(planes, center, radius) { return false; }
             let material = &world.materials[mat.0];
             if material.vertex.is_some() || material.billboard { return true; }
             box_visible(planes, center, matrix, m.half_extents)
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
-        let in_range = !n.cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
+        let in_range = !cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
         if let Some((v, list, mirror)) = &mut extra {
             let m = &world.materials[mat.0];
             if in_range && (!*mirror || (m.reflected && m.blend == Blend::Opaque))
-                && (!*mirror || !n.cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
+                && (!*mirror || !cull || mirror_far.is_none_or(|p| p.dot(center.extend(1.)) >= -radius))
                 && visible_in(v) {
                 list.push(draw(opacity));
             }
@@ -1196,6 +1205,14 @@ pub(crate) fn batches(
     emit: impl FnMut(Batch, &mut Stats) -> Result<(), String>,
 ) -> Result<(), String> {
     batches_at(w, draws, vp, light, depth, if mirror { w.active_mirror() } else { None }, s, emit)
+}
+/// Materials of the distant LODs of visible nodes (a prepared state lists them all).
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn distant_materials(w: &World3D) -> Vec<MaterialId> {
+    let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible).filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
+    ids.sort_unstable_by_key(|m| m.0);
+    ids.dedup();
+    ids
 }
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
@@ -2029,6 +2046,8 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
+        // Only Vulkan prepares states (`World3D::prepare_state`); elsewhere they are ready at once.
+        self.prepares_states.set(Some(false));
         #[cfg(world_metal)]
         {
             let result = crate::render::metal::world::draw(self, gpu, size, width / height, &mut stats);
@@ -2220,6 +2239,124 @@ mod tests {
             assert!(!shader.contains("//!include"));
         }
         assert!(matches!(world_fragment(DEPTH), std::borrow::Cow::Borrowed(_)));
+    }
+    #[test]
+    fn prepare_state_leaves_the_live_world_as_it_is() {
+        let (mut w, mesh, mat) = setup();
+        let node = w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let before = |w: &World3D| format!("{:?} {:?} {:?} {:?} {} {:?}", w.materials, w.screen_reflections, w.fog,
+            w.sun_direction, w.smaa, w.nodes.iter().map(|n| (n.local, n.visible)).collect::<Vec<_>>());
+        let was = before(&w);
+        let state = w.prepare_state(|c| {
+            c.material_mut(mat).set_wetness(Some((0.9, 0.16, 0.5, 0.9)));
+            c.material_mut(mat).set_clearcoat(Some((0.8, 0.1)));
+            c.screen_reflections = Some(crate::world::ScreenReflections::default());
+            c.fog = Some((Vec3::ONE, 10., 100.));
+            c.sun_direction = Vec3::Y;
+            c.smaa = true;
+            c.node(node).visible = false;
+        });
+        assert_eq!(before(&w), was);
+        // The copy carries the change, without vertex data or pixels.
+        let list = w.prepared.borrow();
+        let copy = list[0].copy.as_ref().unwrap();
+        assert!(copy.smaa && copy.screen_reflections.is_some() && !copy.nodes[node.0].visible);
+        assert!(copy.meshes.iter().all(|m| m.vertices.is_empty()) && copy.meshes.len() == w.meshes.len());
+        drop(list);
+        // No backend has drawn yet: not ready until the limit; a backend that does not prepare
+        // answers ready at once.
+        assert!(!w.is_state_ready(&state));
+        w.prepares_states.set(Some(false));
+        assert!(w.is_state_ready(&state));
+    }
+
+    #[test]
+    fn a_dropped_prepared_state_leaves_the_list() {
+        let (mut w, _, _) = setup();
+        let kept = w.prepare_state(|_| {});
+        let dropped = w.prepare_state(|c| c.smaa = true);
+        assert_eq!(w.prepared.borrow().len(), 2);
+        drop(dropped);
+        let _third = w.prepare_state(|c| c.fog = Some((Vec3::ONE, 1., 2.)));
+        let ids: Vec<_> = w.prepared.borrow().iter().map(|p| p.id).collect();
+        assert_eq!(ids, [kept.id(), 3]);
+    }
+
+    #[test]
+    fn the_prepare_limit_counts_from_the_last_listing() {
+        let (mut w, _, _) = setup();
+        let state = w.prepare_state(|_| {});
+        let started = std::time::Instant::now();
+        let old = started.checked_sub(crate::world::PREPARE_LIMIT + std::time::Duration::from_secs(1)).unwrap();
+        // Listed again (a resize) just now: still waiting, although asked for long ago.
+        w.prepared.borrow_mut()[0].asked = started;
+        assert!(!w.is_state_ready(&state));
+        w.prepared.borrow_mut()[0].asked = old;
+        assert!(w.is_state_ready(&state));
+        assert_eq!(w.prepared.borrow()[0].stage, crate::world::PreparedStage::Late);
+    }
+
+    #[test]
+    fn a_prepared_copy_lists_nodes_out_of_view() {
+        let (mut w, mesh, mat) = setup();
+        // Behind the camera (it looks down -Z).
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        assert!(collect_scene(&w, vp, None, &mut Stats::default(), None).0.is_empty());
+        let _state = w.prepare_state(|_| {});
+        let list = w.prepared.borrow();
+        let copy = list[0].copy.as_ref().unwrap();
+        assert!(copy.list_all);
+        assert_eq!(collect_scene(copy, vp, None, &mut Stats::default(), None).0.len(), 1);
+    }
+    #[test]
+    fn slices_of_a_prepared_copy_list_what_one_whole_listing_lists() {
+        let (mut w, mesh, mat) = setup();
+        let group = w.group(None, Mat4::from_translation(Vec3::NEG_Z * 6.));
+        for i in 0..9 {
+            let parent = if i % 3 == 0 { Some(group) } else { None };
+            let id = w.add(parent, mesh, mat, Mat4::from_translation(Vec3::new(i as f32 - 4., 0., -8. + (i % 4) as f32 * 9.)));
+            w.node(id).visible = i != 5;
+        }
+        let light = Some(Mat4::orthographic_rh(-20., 20., -20., 20., -50., 50.));
+        let _state = w.prepare_state(|_| {});
+        let mut copy = w.prepared.borrow_mut()[0].copy.take().unwrap();
+        let vp = copy.camera.view_projection(1.);
+        let key = |d: &Draw| (d.node.0, d.mat.0);
+        let whole = collect_scene(&copy, vp, light, &mut Stats::default(), None);
+        let (mut main, mut shadow) = (Vec::new(), Vec::new());
+        let n = copy.node_total();
+        for start in (0..n).step_by(4) {
+            copy.list_range = Some(start..start + 4);
+            let part = collect_scene(&copy, vp, light, &mut Stats::default(), None);
+            main.extend(part.0.iter().map(key));
+            shadow.extend(part.1.iter().map(key));
+        }
+        let sorted = |mut v: Vec<(usize, usize)>| { v.sort(); v };
+        assert_eq!(sorted(main), sorted(whole.0.iter().map(key).collect()));
+        assert_eq!(sorted(shadow), sorted(whole.1.iter().map(key).collect()));
+    }
+    #[test]
+    fn a_planar_child_in_a_later_slice_than_its_root_is_still_selected() {
+        let (mut w, mesh, mat) = setup();
+        w.camera.eye = Vec3::new(0., 3., 0.);
+        let road = w.material(Material3D { planar_receiver: true, ..Default::default() });
+        w.add(None, mesh, road, Mat4::from_translation(Vec3::new(0., -0.5, -6.)));
+        let root = w.group(None, Mat4::IDENTITY);
+        let child = w.add(Some(root), mesh, mat, Mat4::from_translation(Vec3::new(0., 1., -6.)));
+        let mut plane = crate::world::PlanarReflection::new(0., 2).unwrap();
+        plane.roots = vec![root];
+        w.set_planar_reflection(Some(plane));
+        let _state = w.prepare_state(|_| {});
+        let mut copy = w.prepared.borrow_mut()[0].copy.take().unwrap();
+        // The slice holds the child only: root and receiver are in earlier slices.
+        copy.list_range = Some(child.0..child.0 + 1);
+        let vp = copy.camera.view_projection(1.);
+        let plane = copy.planar_reflection.clone().unwrap();
+        let (objects, _) = ssr::subjects(&copy, &plane, vp, mirror_projection(vp, plane.y));
+        assert!(objects.iter().any(|d| d.node == child));
+        // The receiver sits in another slice, yet the copy counts as having one.
+        assert!(copy.any_drawn(|m| m.planar_receiver));
     }
     #[test]
     fn specialised_texts_follow_the_uploaded_switches() {
