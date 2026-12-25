@@ -1254,26 +1254,45 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    let fs = match m.fragment {
-        Some(custom) => custom,
-        // No cutoff: the text without the discard (`WORLD_NO_CUTOUT`), its own program, so a
-        // cutoff set later picks the other one.
-        None if m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout") => no_cutout(fs),
-        None => fs,
-    };
-    let cut = m.alpha_cutoff > 0. || crate::render::debug_flag("oldcutout");
-    (m.vertex.unwrap_or(VS), if depth { if cut { DEPTH } else { no_cutout(DEPTH) } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
+    // No cutoff: the text without the cutout discard (`WORLD_NO_CUTOUT`), its own program, so a
+    // cutoff set later picks the other one. Custom fragments with discards of their own keep theirs.
+    let plain = m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout");
+    let fs = m.fragment.unwrap_or(fs);
+    let fs = if plain { no_cutout(fs) } else { fs };
+    (m.vertex.unwrap_or(VS), if depth { if plain { no_cutout(DEPTH) } else { DEPTH } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
 }
 
-/// `FS`, `ENV_FS` or `DEPTH` with `WORLD_NO_CUTOUT` defined after its `#version` line.
+/// Whether `fs` can discard a fragment, the cutout test inside `#ifndef WORLD_NO_CUTOUT` left out.
+pub(crate) fn discards(fs: &'static str) -> bool {
+    thread_local! { static SEEN: std::cell::RefCell<HashMap<usize, bool>> = Default::default(); }
+    SEEN.with_borrow_mut(|seen| {
+        *seen.entry(fs.as_ptr() as usize ^ fs.len()).or_insert_with(|| {
+            let mut rest = fs;
+            let mut found = false;
+            while let Some(i) = rest.find("#ifndef WORLD_NO_CUTOUT") {
+                found |= rest[..i].contains("discard");
+                rest = rest[i..].split_once("#endif").map_or("", |(_, r)| r);
+            }
+            found || rest.contains("discard")
+        })
+    })
+}
+
+/// `fs` with `WORLD_NO_CUTOUT` defined (after its `#version` line): its cutout discard left out.
+/// Texts without that test, or with discards of their own, give themselves.
 fn no_cutout(fs: &'static str) -> &'static str {
-    static PLAIN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    static ENV: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    static SHADOW: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    let cell = if std::ptr::eq(fs, ENV_FS) { &ENV } else if std::ptr::eq(fs, FS) { &PLAIN } else if std::ptr::eq(fs, DEPTH) { &SHADOW } else { return fs };
-    cell.get_or_init(|| {
-        let (version, rest) = fs.split_once('\n').unwrap();
-        Box::leak(format!("{version}\n#define WORLD_NO_CUTOUT\n{rest}").into_boxed_str())
+    thread_local! { static MADE: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default(); }
+    if !fs.contains("#ifndef WORLD_NO_CUTOUT") || discards(fs) {
+        return fs;
+    }
+    MADE.with_borrow_mut(|made| {
+        *made.entry(fs.as_ptr() as usize ^ fs.len()).or_insert_with(|| {
+            let t = match fs.split_once('\n') {
+                Some((first, rest)) if first.starts_with("#version") => format!("{first}\n#define WORLD_NO_CUTOUT\n{rest}"),
+                _ => format!("#define WORLD_NO_CUTOUT\n{fs}"),
+            };
+            Box::leak(t.into_boxed_str())
+        })
     })
 }
 

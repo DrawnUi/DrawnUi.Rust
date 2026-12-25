@@ -1275,7 +1275,7 @@ impl Resources {
                 if id == MAIN && face.is_none() && prepass_on() && opacity == 255 && !state.post
                     && m.is_some_and(|m| m.blend == Blend::Opaque && m.depth_write && m.depth_test
                         && m.polygon_offset.is_none()
-                        && match m.fragment { Some(f) => !f.contains("discard"), None => m.alpha_cutoff <= 0. })
+                        && m.alpha_cutoff <= 0. && !m.fragment.is_some_and(gpu::discards))
                 {
                     let ds = State { prepass: true, blend: 0, write: true, test: true, bias: false, ..state };
                     if !request(source, ds) {
