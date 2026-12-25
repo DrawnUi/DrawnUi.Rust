@@ -31,6 +31,8 @@ SkiaMap::new(TileSource::open_street_map("MyApp/1.2 (+https://myapp.com)"))
 - Downloaded tiles stay in the disk cache as long as the server's Cache-Control max-age says (a week when it says nothing), on desktop and phones; the browser keeps them in its own HTTP cache.
 - The User-Agent goes only with downloads from the tile server; the app's own downloads keep theirs.
 - "© OpenStreetMap contributors" is drawn in the bottom-right corner.
+- A map that runs under a phone's cutout or rounded corners keeps that line readable with
+  `credit_margin(Thickness)`: pass the safe area, and `set_credit_margin` when the phone turns.
 
 Heavy use (many users, offline packs, bulk downloads) needs your own tile server or a commercial provider: `TileSource::custom(template, user_agent, attribution)`.
 

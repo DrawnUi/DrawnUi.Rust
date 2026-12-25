@@ -253,3 +253,18 @@ fn a_line_across_the_date_line_takes_the_short_way() {
     assert_eq!(host.pixel(256, 256), Color::from_rgb(255, 0, 255), "crosses the view's middle at 180°");
     assert_eq!(host.pixel(256, 200), Color::WHITE);
 }
+
+#[test]
+fn the_credit_keeps_its_margin_and_the_tiles_run_to_the_edges() {
+    let mut host = host(1.0);
+    host.deliver_images(|_| Some(png(Color::RED)));
+    host.settle();
+    assert_ne!(host.pixel(510, 510), Color::RED, "the line starts in the corner");
+    let map = host.ui.state.map;
+    host.ui.tree.cx().get_mut(map).unwrap().set_credit_margin(Thickness { right: 40.0, bottom: 20.0, ..Thickness::ZERO });
+    host.settle();
+    assert_eq!(host.pixel(510, 510), Color::RED);
+    assert_eq!(host.pixel(480, 494), Color::RED, "under the line");
+    assert_eq!(host.pixel(474, 485), host.pixel(474, 475), "the band around the text");
+    assert_ne!(host.pixel(471, 491), Color::RED, "the line, 40 from the right and 20 from the bottom");
+}
