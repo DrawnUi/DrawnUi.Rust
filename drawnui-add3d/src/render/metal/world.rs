@@ -251,7 +251,7 @@ struct Job {
 }
 impl Job {
     fn start(device: &Retained<Device>, tasks: Vec<Task>, workers: usize) -> Result<Self> {
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
         let total = tasks.iter().map(|t| if let Task::Program(.., pipes) = t { pipes.len() } else { 1 }).sum();
         let workers = workers.clamp(1, tasks.len().max(1));
         let queue = Arc::new(Mutex::new(Sent(tasks.into_iter())));
