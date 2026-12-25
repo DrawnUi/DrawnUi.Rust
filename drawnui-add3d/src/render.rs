@@ -610,6 +610,15 @@ pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
     return metal::slots_state(slots);
 }
 
+/// The last `draw` gave no image because the backend is still making its own shaders on their
+/// thread while a World3D draws: the control asks for the next frame.
+pub(super) fn pending() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    return metal::pending();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    false
+}
+
 /// The last `draw` left objects out: their programs are still being built on the GL worker.
 pub(super) fn waiting() -> bool {
     #[cfg(target_os = "android")]

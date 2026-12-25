@@ -385,6 +385,8 @@ pub(crate) struct Renderer {
     /// Copies the main pass's kept depth into the post passes' R32Float depth image, made the first
     /// time a frame keeps it.
     depth_copy: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    /// A warm-up was asked for in an earlier frame: its workers may start.
+    warm_asked: bool,
     /// The warm-up's workers; cancelled ones stay until they end, so what they made is kept.
     warming: Option<Job>,
     /// The prepared state (`World3D::prepare_state`) whose shaders are being made, by its number.
@@ -435,6 +437,7 @@ impl Renderer {
             compare,
             depth,
             depth_copy: None,
+            warm_asked: false,
             warming: None,
             building: None,
         })
@@ -1399,6 +1402,7 @@ pub(crate) fn draw(
     s: &mut Stats,
 ) -> Option<Image> {
     with_context(gpu, |c, gpu| {
+        c.world_draws = true;
         let mut slot = w.renderer.borrow_mut();
         if slot.as_ref().is_none_or(|r| r.epoch != c.epoch) {
             *slot = Some(
@@ -1570,6 +1574,7 @@ mod tests {
         change(&mut world);
         renderer.frame(&c, &world, size, 4. / 3., &mut Stats::default()).unwrap();
         assert_eq!(made(&renderer), before);
+        assert!(c.program.get().is_none(), "a World3D makes none of SkiaModel3D's shaders");
         let fence = queue.commandBuffer().unwrap();
         fence.commit();
         fence.waitUntilCompleted();
@@ -1591,6 +1596,8 @@ mod tests {
         world.add(None, mesh, mat, Mat4::IDENTITY);
         let first = renderer.warm(&c, &world).unwrap();
         assert!(!first.complete && first.total > 0, "{first:?}");
+        assert!(renderer.warming.is_none(), "the first frame is left to the interface's own shaders");
+        assert!(!renderer.warm(&c, &world).unwrap().complete && renderer.warming.is_some());
         while renderer.warming.is_some() {
             renderer.cancel_warm();
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1925,7 +1932,7 @@ impl MetalHost {
 }
 fn world_samples(c: &Context, w: &World3D) -> usize {
     match w.requested_samples() {
-        4 => (c.program.max as usize).clamp(1, 4),
+        4 => (c.max as usize).clamp(1, 4),
         2 if c.device().supportsTextureSampleCount(2) => 2,
         _ => 1,
     }
@@ -2116,6 +2123,14 @@ impl Renderer {
         // Listed again: the app may have changed the world since, or the job was a cancelled one.
         let tasks = self.missing(w, world_samples(c, w));
         if !tasks.is_empty() {
+            // Metal compiles only a few shaders at a time and the rest wait. In the first frame
+            // Skia makes the interface's shaders too, and the frame waits for them: behind the
+            // long ones of a world it took 0.7 s on an iPhone 16 Pro. So the workers start one
+            // frame later.
+            if !std::mem::replace(&mut self.warm_asked, true) {
+                let total = tasks.iter().map(|t| if let Task::Program(.., pipes) = t { pipes.len() } else { 1 }).sum();
+                return Ok(crate::world::ShaderWarmup { ready: 0, total, complete: false, parallel: true });
+            }
             // Nothing else draws under a loading screen: use the cores, one stays for the app.
             let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
             let job = Job::start(&c.queue.device(), tasks, (cores - 1).min(4))?;

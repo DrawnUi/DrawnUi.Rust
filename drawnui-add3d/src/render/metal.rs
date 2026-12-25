@@ -1083,8 +1083,6 @@ type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 /// first asked for.
 struct Program {
     device: Retained<Device>,
-    /// The most samples a pixel this device has (1 = no multisampling).
-    max: usize,
     pipelines: Pipelines,
     /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count, frame format, second target and shadow filter.
     ground: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
@@ -1292,9 +1290,8 @@ impl Pipelines {
 
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
-        let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
-        Some(Self { device, max, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
+        Some(Self { device, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
@@ -1463,6 +1460,16 @@ thread_local! {
     static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// See `super::pending`.
+    static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The last `draw` gave no image because SkiaModel3D's shaders are still being made.
+pub(in super::super) fn pending() -> bool {
+    PENDING.get()
+}
+
 /// The last `draw` left objects out: their programs are still being built on the worker.
 pub(in super::super) fn waiting() -> bool {
     WAITING.get()
@@ -1495,7 +1502,7 @@ pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Context::made(gpu, epoch);
+            *slot = Context::new(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
             // Also where a control that is not drawing takes in what the worker finished: a
@@ -1550,7 +1557,15 @@ struct Context {
     world_images: Vec<(u64, Texture)>,
     epoch: u32,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    program: Program,
+    device: Retained<Device>,
+    /// The most samples a pixel this device has (1 = no multisampling).
+    max: usize,
+    /// SkiaModel3D's own shaders, taken at the first draw of a model: a World3D has its own and
+    /// never waits for these. `None` inside = they did not compile.
+    program: std::cell::OnceCell<Option<Program>>,
+    /// A World3D draws on this context: a model shown later stays out of the frames until its
+    /// shaders are ready, instead of holding the world's frame.
+    world_draws: bool,
     /// Depth test with writes (opaque and outline) and without (blended); none (under a mirror floor's reflection).
     depth: [Retained<ProtocolObject<dyn MTLDepthStencilState>>; 3],
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -1594,9 +1609,6 @@ struct Context {
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
-    /// The GPU epoch whose context could not be made (its shaders did not compile): not tried
-    /// again on every frame, only on a new GPU context.
-    static FAILED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// A control's frame: the texture it draws into and its depth buffer, and with `antialias` the
@@ -1750,14 +1762,6 @@ fn render_texture_in(device: &Device, format: MTLPixelFormat, size: ISize, sampl
 }
 
 impl Context {
-    /// The context for this GPU epoch, None without trying again when it failed before.
-    fn made(gpu: &Gpu, epoch: u32) -> Option<Self> {
-        if FAILED.get() == Some(epoch) {
-            return None;
-        }
-        Self::new(gpu, epoch)
-    }
-
     fn new(gpu: &Gpu, epoch: u32) -> Option<Self> {
         let (device, queue) = gpu.metal_handles()?;
         // SAFETY: Skia owns the handles for the lifetime of this call.
@@ -1769,10 +1773,7 @@ impl Context {
         // retaining keeps them for this context.
         let device: Retained<Device> = unsafe { Retained::retain(device as *mut Device) }?;
         let queue: Retained<ProtocolObject<dyn MTLCommandQueue>> = unsafe { Retained::retain(queue as *mut ProtocolObject<dyn MTLCommandQueue>) }?;
-        let Some(program) = program(&device) else {
-            FAILED.set(Some(epoch));
-            return None;
-        };
+        let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let depth_state = |write: bool, test: MTLCompareFunction| {
             let d = MTLDepthStencilDescriptor::new();
             d.setDepthCompareFunction(test);
@@ -1823,7 +1824,10 @@ impl Context {
             world_images: Vec::new(),
             epoch,
             queue,
-            program,
+            device,
+            max,
+            program: std::cell::OnceCell::new(),
+            world_draws: false,
             depth,
             sampler,
             child_sampler,
@@ -1846,7 +1850,17 @@ impl Context {
     }
 
     fn device(&self) -> &Device {
-        &self.program.device
+        &self.device
+    }
+
+    /// SkiaModel3D's shaders, collected or built the first time.
+    fn program(&self) -> Option<&Program> {
+        self.program.get_or_init(|| program(&self.device)).as_ref()
+    }
+
+    /// The shaders are still being made on their thread and a World3D is drawing meanwhile.
+    fn program_pending(&self) -> bool {
+        self.world_draws && self.program.get().is_none() && STARTED.lock().is_ok_and(|job| job.as_ref().is_some_and(|j| !j.is_finished()))
     }
 
     /// The program of these slots, handed to the worker the first time they are drawn or
@@ -1859,7 +1873,7 @@ impl Context {
         let (source, layout) = slot_sources(slots);
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job { id, device: self.program.device.clone(), source, layout };
+        let job = Job { id, device: self.device.clone(), source, layout };
         match worker().jobs.send(job) {
             Ok(()) => {
                 self.building.insert(slots.clone(), id);
@@ -2340,6 +2354,8 @@ impl<'a> Pass<'a> {
         let context = self.context;
         let style = self.style;
         let device = context.device();
+        // Made before the pass began (`draw`).
+        let own = context.program()?;
         let samples = if pick > 0 { 1 } else { self.samples };
         frame.view_proj = vp.to_cols_array();
         frame.pick = pick;
@@ -2395,7 +2411,7 @@ impl<'a> Pass<'a> {
                 behind_bound = true;
             }
             // A pick writes one float pixel, with depth, through the pipeline of its own format.
-            let plain = pipeline_of(&context.program.pipelines, pass_blend, 0);
+            let plain = pipeline_of(&own.pipelines, pass_blend, 0);
             if plain.is_none() {
                 continue;
             }
@@ -2558,7 +2574,7 @@ impl<'a> Pass<'a> {
                             started = true;
                             current = at;
                             current_finish = finish;
-                            let set = program.map_or(&context.program.pipelines, |p| &p.pipelines);
+                            let set = program.map_or(&own.pipelines, |p| &p.pipelines);
                             let pipeline = pipeline_of(set, pass_blend, finish);
                             let Some(pipeline) = pipeline else { continue };
                             encoder.setRenderPipelineState(&pipeline);
@@ -2770,6 +2786,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
     }
     with_context(gpu, |context, gpu| {
         context.poll_building();
+        let pending = context.program_pending();
+        PENDING.set(pending);
+        if pending {
+            return None;
+        }
+        context.program()?;
         for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
             context.image(image);
         }
@@ -2806,8 +2828,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
+        let program = context.program()?;
         let env = style.environment.as_ref().filter(|_| env_ready);
-        let samples = super::msaa_level(style.samples.0, context.program.max as i32) as usize;
+        let samples = super::msaa_level(style.samples.0, context.max as i32) as usize;
         let glass = super::has_glass(items);
         context.target(target, size, samples, glass)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
@@ -3005,7 +3028,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // The environment behind everything: first in the frame, no depth written (under the
         // reflection, where one is drawn).
         if let (true, Some((panorama, _))) = (env.is_some_and(|e| e.background), pass.env)
-            && let Some(pipeline) = if mirror.is_some() { context.program.env_under(samples.max(1), hdr, second) } else { context.program.env(samples.max(1), hdr, second) }
+            && let Some(pipeline) = if mirror.is_some() { program.env_under(samples.max(1), hdr, second) } else { program.env(samples.max(1), hdr, second) }
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[if mirror.is_some() { 2 } else { 1 }]));
@@ -3027,7 +3050,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let encoder = after.unwrap_or(encoder);
         // The floor showing the shadows, over what is drawn, under nothing that stands on it.
         if let Some(s) = shadows.filter(|s| s.ground > 0.0)
-            && let Some(pipeline) = context.program.ground(samples.max(1), hdr, second, shadows.map_or(4, |s| s.grid))
+            && let Some(pipeline) = program.ground(samples.max(1), hdr, second, shadows.map_or(4, |s| s.grid))
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -3052,8 +3075,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         // ponytail: a new buffer per frame (a few KB per hundred blobs); a reused ring if it shows in profiles.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty())
-            && let Some(pipeline) = context.program.blob(samples.max(1), hdr, second)
-            && let Some(strip) = buffer(&context.program.device, bytes(&b.strip))
+            && let Some(pipeline) = program.blob(samples.max(1), hdr, second)
+            && let Some(strip) = buffer(context.device(), bytes(&b.strip))
         {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setDepthStencilState(Some(&context.depth[1]));
@@ -3671,7 +3694,7 @@ fn with_context<T>(gpu: &mut Gpu, draw: impl FnOnce(&mut Context, &mut Gpu) -> O
     let epoch = gpu.epoch();
     CONTEXT.with_borrow_mut(|slot| {
         if slot.as_ref().is_none_or(|c| c.epoch != epoch) {
-            *slot = Context::made(gpu, epoch);
+            *slot = Context::new(gpu, epoch);
         }
         let context = slot.as_mut()?;
         if !context.world_images.is_empty() {
