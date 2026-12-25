@@ -481,7 +481,12 @@ pub(crate) struct Renderer {
     /// The prepared state (`World3D::prepare_state`) whose shaders are being made, by its number.
     building: Option<(u64, Job)>,
     fitted: Fitted,
+    /// Frames drawn since the warm-up, up to `MODEL_AFTER`.
+    drawn: u32,
 }
+/// SkiaModel3D's shaders are made ahead (`make_ahead`) once a world has drawn this many frames: the
+/// interface's own shaders of the first frames come first.
+const MODEL_AFTER: u32 = 30;
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
         let d = c.device();
@@ -531,6 +536,7 @@ impl Renderer {
             warming: None,
             building: None,
             fitted: Fitted::default(),
+            drawn: 0,
         })
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
@@ -680,7 +686,7 @@ impl Renderer {
         s: &mut Stats,
     ) -> Result<Texture> {
         self.prepare(c, w, size, s)?;
-        self.fitted.frame(&c.device, w, self.warming.is_some() || self.building.is_some());
+        self.fitted.frame(&c.device, w, self.warming.is_some() || self.building.is_some() || super::making());
         if self.motion_epoch != w.motion_epoch {
             self.motion_epoch = w.motion_epoch;
             self.previous = None;
@@ -1541,6 +1547,10 @@ pub(crate) fn draw(
             .frame(c, w, size, aspect, s)
             .map_err(|e| eprintln!("World3D Metal: {e}"))
             .ok()?;
+        renderer.drawn = (renderer.drawn + 1).min(MODEL_AFTER);
+        if renderer.drawn == MODEL_AFTER && renderer.warming.is_none() && renderer.building.is_none() {
+            super::make_ahead(&c.device, c.max);
+        }
         let ptr = Retained::as_ptr(&color) as *const c_void;
         // Shared translator flips clip Y to preserve GL texture row order.
         // The queue submits the world before Skia samples this resolve.

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use drawnui::skia::{ColorType, gpu::SurfaceOrigin};
@@ -1188,7 +1189,15 @@ impl Pipelines {
     /// The source compiled, with the single-sampled pipelines ready; `Err` = what the compiler
     /// said, as the GL path hands back its log.
     fn new(device: &Device, source: &str) -> Result<Self, String> {
-        let library = device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())?;
+        Self::of(device, Self::library(device, source)?)
+    }
+
+    fn library(device: &Device, source: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+        device.newLibraryWithSource_options_error(&NSString::from_str(source), None).map_err(|e| e.localizedDescription().to_string())
+    }
+
+    /// The single-sampled pipelines of a compiled source.
+    fn of(device: &Device, library: Retained<ProtocolObject<dyn MTLLibrary>>) -> Result<Self, String> {
         let Some(vs) = vertex(&library, 0) else {
             return Err("the shaders have no vs".to_string());
         };
@@ -1230,6 +1239,9 @@ impl Pipelines {
             }
         };
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
+            if LOW.get() && WANTED.load(Ordering::Relaxed) {
+                low_priority(false);
+            }
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(Some(&vs));
             // A shadow map keeps the fragment stage for what cut slots and masks cut away; it
@@ -1290,7 +1302,11 @@ impl Pipelines {
 
 impl Program {
     fn new(device: Retained<Device>) -> Option<Self> {
-        let pipelines = Pipelines::new(&device, SHADERS).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
+        Self::of(device, |d| Pipelines::new(d, SHADERS))
+    }
+
+    fn of(device: Retained<Device>, pipelines: impl FnOnce(&Device) -> Result<Pipelines, String>) -> Option<Self> {
+        let pipelines = pipelines(&device).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
         Some(Self { device, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
     }
 
@@ -1475,19 +1491,79 @@ pub(in super::super) fn waiting() -> bool {
     WAITING.get()
 }
 
-static START: Once = Once::new();
 static STARTED: Mutex<Option<JoinHandle<Option<Program>>>> = Mutex::new(None);
+/// The thread behind `STARTED` was started (once per process).
+static BEGUN: AtomicBool = AtomicBool::new(false);
+/// A model control exists: what `make_ahead` still has to make is no longer background work.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Darwin's thread classes (sys/qos.h): work nobody waits for, and work the user waits for.
+const QOS_UTILITY: u32 = 0x11;
+const QOS_USER_INITIATED: u32 = 0x19;
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+}
+thread_local! {
+    /// This thread makes SkiaModel3D's shaders ahead, at low priority.
+    static LOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn low_priority(low: bool) {
+    LOW.set(low);
+    // SAFETY: changes only the calling thread's own class.
+    unsafe { pthread_set_qos_class_self_np(if low { QOS_UTILITY } else { QOS_USER_INITIATED }, 0) };
+}
 
 /// Compiles the shaders and makes the pipelines on a thread of their own, on the system's default
 /// device (the one Skia draws with), while the app lays out: the first 3D frame only collects
 /// them. Called when a 3D control gets its properties; once per process.
 pub(in super::super) fn start_program() {
-    START.call_once(|| {
-        let job = std::thread::spawn(|| MTLCreateSystemDefaultDevice().and_then(Program::new));
-        if let Ok(mut slot) = STARTED.lock() {
-            *slot = Some(job);
+    WANTED.store(true, Ordering::Relaxed);
+    if BEGUN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let job = std::thread::spawn(|| MTLCreateSystemDefaultDevice().and_then(Program::new));
+    if let Ok(mut slot) = STARTED.lock() {
+        *slot = Some(job);
+    }
+}
+
+/// `start_program` for an app whose World3D draws and that has no model yet, at low priority, so a
+/// model added later shows at once. Also makes the pipelines of a multisampled frame, which that
+/// model's first frame would make. A model that comes meanwhile raises the priority of the rest.
+fn make_ahead(device: &Retained<Device>, max: usize) {
+    if BEGUN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let device = device.clone();
+    let work = move || {
+        objc2::rc::autoreleasepool(|_| {
+            let program = Program::of(device, |d| {
+                // The one long step (0.2 s on an iPhone 16 Pro, 0.7 s at low priority): a model
+                // that comes during it could not hurry it. The pipelines are many short ones.
+                let library = Pipelines::library(d, SHADERS)?;
+                low_priority(true);
+                Pipelines::of(d, library)
+            })?;
+            if max > 1 {
+                program.pipelines.make(&program.device, max, false, 0, super::shadow_grid(None), 0);
+            }
+            Some(program)
+        })
+    };
+    // Without a thread the first model starts it, as in an app without a World3D.
+    match std::thread::Builder::new().name("model-metal".into()).spawn(work) {
+        Ok(job) => {
+            if let Ok(mut slot) = STARTED.lock() {
+                *slot = Some(job);
+            }
         }
-    });
+        Err(_) => BEGUN.store(false, Ordering::Relaxed),
+    }
+}
+
+/// The thread of `start_program` or `make_ahead` still works.
+fn making() -> bool {
+    STARTED.lock().is_ok_and(|job| job.as_ref().is_some_and(|j| !j.is_finished()))
 }
 
 /// The programs of these slots, built now on the context of the thread that draws. Called while
@@ -1505,6 +1581,10 @@ pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
             *slot = Context::new(gpu, epoch);
         }
         if let Some(context) = slot.as_mut() {
+            // The plain shaders first: the model cannot be drawn without them. It asks again.
+            if context.program_pending() {
+                return;
+            }
             // Also where a control that is not drawing takes in what the worker finished: a
             // hidden model would otherwise wait for a frame that never comes.
             context.poll_building();
@@ -1860,7 +1940,7 @@ impl Context {
 
     /// The shaders are still being made on their thread and a World3D is drawing meanwhile.
     fn program_pending(&self) -> bool {
-        self.world_draws && self.program.get().is_none() && STARTED.lock().is_ok_and(|job| job.as_ref().is_some_and(|j| !j.is_finished()))
+        self.world_draws && self.program.get().is_none() && making()
     }
 
     /// The program of these slots, handed to the worker the first time they are drawn or
@@ -3250,6 +3330,19 @@ mod tests {
 
     /// One library, a pipeline per sample count: the app can change the level while it runs, and
     /// the count it asks for next is made then and kept.
+    #[test]
+    fn a_world_makes_the_model_shaders_ahead() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
+        make_ahead(&device, max);
+        // A second world, then a model: still the one thread.
+        make_ahead(&device, max);
+        start_program();
+        let made = program(&device).expect("the plain shaders compile");
+        assert!(STARTED.lock().unwrap().is_none(), "taken once");
+        assert!(made.pipelines.sets.borrow().contains_key(&(max, false, 0, crate::render::shadow_grid(None), 0)), "a multisampled first frame makes nothing");
+    }
+
     #[test]
     fn a_pipeline_is_made_for_each_sample_count_asked_for() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
