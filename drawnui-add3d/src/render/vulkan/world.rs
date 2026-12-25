@@ -62,47 +62,66 @@ struct Warm {
     total: usize,
     ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    job: std::thread::JoinHandle<(Programs, Result<()>)>,
+    job: std::thread::JoinHandle<(Programs, Vec<(SpecId, State, vk::Pipeline)>, Result<()>)>,
 }
 
 impl Warm {
+    /// Builds the requested programs and pipelines the render thread's map lacks on a worker with a
+    /// map of its own; `finish` hands them over. The render thread keeps its map meanwhile.
     fn start(
         c: &Context,
         w: &World3D,
-        programs: &mut Programs,
+        programs: &Programs,
         requests: Vec<Request>,
     ) -> Result<Self> {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
-        // Shader modules, layouts and pipelines belong to this device. Only move
-        // cache ownership after spawn succeeds. Queue submission stays on render thread.
+        // Shader modules, layouts and pipelines belong to this device. Queue submission stays on
+        // the render thread.
         let device = c.prep.dev.device.clone();
         let cache = c.prep.dev.cache;
         let pack = w.vulkan_pack;
         let ready = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (progress, cancelled) = (ready.clone(), stop.clone());
-        let total = requests.len();
-        let (tx, rx) = std::sync::mpsc::channel::<Programs>();
+        let mut fresh = Vec::new();
+        let mut more = Vec::new();
+        for (key, state) in requests {
+            let id = (ProgramId::from(key), state.receive);
+            match programs.get(&id) {
+                Some(p) if p.pipelines.contains_key(&state) => {}
+                Some(p) => more.push((id, p.modules, p.layout, state)),
+                None => fresh.push((key, state)),
+            }
+        }
+        let total = fresh.len() + more.len();
         let job = std::thread::Builder::new()
             .name("world-vk".into())
             .spawn(move || {
-                let mut programs = rx.recv().unwrap_or_default();
-                let result = requests.into_iter().try_for_each(|(source, state)| {
+                let mut own = Programs::new();
+                let mut pipes = Vec::new();
+                let tick = || {
                     if cancelled.load(Ordering::Relaxed) {
-                        return Err("warm-up cancelled".into());
+                        return Err("warm-up cancelled".to_string());
                     }
-                    pipeline(&mut programs, &device, cache, pack, source, state)?;
+                    Ok(())
+                };
+                let result = fresh.into_iter().try_for_each(|(source, state)| {
+                    tick()?;
+                    pipeline(&mut own, &device, cache, pack, source, state)?;
                     progress.fetch_add(1, Ordering::Relaxed);
                     Ok(())
-                });
-                (programs, result)
+                }).and_then(|_| more.into_iter().try_for_each(|(id, modules, layout, state)| {
+                    tick()?;
+                    pipes.push((id, state, make_pipeline(&device, cache, modules, layout, state)?));
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }));
+                (own, pipes, result)
             })
             .map_err(|e| e.to_string())?;
-        tx.send(std::mem::take(programs))
-            .map_err(|_| "Vulkan worker stopped".to_string())?;
         Ok(Self {
             total,
             ready,
@@ -120,15 +139,29 @@ impl Warm {
         }));
     }
 
-    fn finish(self, programs: &mut Programs, cancel: bool) -> Result<()> {
+    fn finish(self, programs: &mut Programs, d: &ash::Device, cancel: bool) -> Result<()> {
         if cancel {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let (built, status) = self
+        let (built, pipes, status) = self
             .job
             .join()
             .map_err(|_| "Vulkan worker panicked".to_string())?;
-        *programs = built;
+        for (id, p) in built {
+            if programs.contains_key(&id) {
+                p.destroy(d)
+            } else {
+                programs.insert(id, p);
+            }
+        }
+        for (id, state, pipe) in pipes {
+            match programs.get_mut(&id) {
+                Some(p) if !p.pipelines.contains_key(&state) => {
+                    p.pipelines.insert(state, pipe);
+                }
+                _ => unsafe { d.destroy_pipeline(pipe, None) },
+            }
+        }
         if cancel { Ok(()) } else { status }
     }
 }
@@ -470,10 +503,10 @@ pub(super) struct Resources {
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
         // Join before destroying render passes, shader layouts or device cache.
-        if let Some(job) = self.warm.take() {
-            let _ = job.finish(&mut self.programs, true);
-        }
         let d = &c.prep.dev.device;
+        if let Some(job) = self.warm.take() {
+            let _ = job.finish(&mut self.programs, d, true);
+        }
         self.spec.stop(d);
         unsafe {
             for (q, _) in self.queries.values() {
@@ -904,7 +937,7 @@ impl Resources {
             let job = self.warm.take().unwrap();
             let total = job.total;
             let cancelled = !w.warming_shaders();
-            job.finish(&mut self.programs, cancelled)?;
+            job.finish(&mut self.programs, &c.prep.dev.device, cancelled)?;
             if !cancelled {
                 *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
                     ready: total,
@@ -1577,7 +1610,7 @@ impl Resources {
             passes.push(pass)
         }
         if let Some((_, requests)) = pending {
-            let job = Warm::start(c, w, &mut self.programs, requests)?;
+            let job = Warm::start(c, w, &self.programs, requests)?;
             job.report(w);
             self.warm = Some(job);
             return Ok(None);
@@ -1911,7 +1944,7 @@ impl External {
     }
     pub(crate) fn cancel_warmup(&mut self) {
         if let Some(job) = self.world.warm.take() {
-            let _ = job.finish(&mut self.world.programs, true);
+            let _ = job.finish(&mut self.world.programs, &self.c.prep.dev.device, true);
         }
     }
     pub(crate) fn is_current(&self) -> bool {
