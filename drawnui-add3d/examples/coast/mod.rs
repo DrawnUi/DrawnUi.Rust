@@ -811,6 +811,10 @@ fn animate(
     let mut frame_mark = std::time::Instant::now();
     let mut shot_hold = 0u32;
     let mut shot_name = 0u32;
+    // Probe "occl" (computer, COAST_CAPTURE): at fixed route moments, which drawn nodes change
+    // the picture. Each 16 m cluster of one material hidden for one frame and pictured.
+    let mut occl_held = 0u32;
+    let mut occl: Option<(u32, usize, Vec<Vec<NodeId>>)> = None;
     // Test builds: frame times of the last 10 s for the panel, its text made once a second.
     let mut panel_times = std::collections::VecDeque::<(std::time::Instant, f32)>::new();
     let mut panel_mark = std::time::Instant::now();
@@ -1012,6 +1016,54 @@ fn animate(
             if frame == 275 || frame == 850 {
                 w.dump_draws.set(true);
                 eprintln!("CoastDump frame {frame} {s:?}");
+            }
+            if probe_has("occl") && let Some(p) = path.as_ref() {
+                const MOMENTS: [u32; 4] = [811, 850, 871, 900];
+                let name = |t: u32, what: &str| p.with_file_name(format!("occl-{t}-{what}.jpg"));
+                match &mut occl {
+                    None => if MOMENTS.contains(&(frame - occl_held)) {
+                        app.pause.set(true);
+                        w.dump_draws.set(true);
+                        occl = Some((frame - occl_held, 0, Vec::new()));
+                    },
+                    Some((t, step, clusters)) => {
+                        let t = *t;
+                        *step += 1;
+                        occl_held += 1;
+                        if *step == 1 {
+                            let drawn = w.drawn_nodes.borrow().clone();
+                            let mut groups: std::collections::BTreeMap<(MaterialId, i32, i32), Vec<NodeId>> = Default::default();
+                            let mut list = String::new();
+                            for (i, &(node, mesh, mat, tris, dist, at)) in drawn.iter().enumerate() {
+                                let key = (mat, (at.x / 16.).floor() as i32, (at.z / 16.).floor() as i32);
+                                let g = groups.entry(key).or_default();
+                                if !g.contains(&node) { g.push(node); }
+                                list += &format!("{i} {:?} {:?} {:?} {tris} {dist:.0} {:.0} {:.0} {:.0} {:?} {:?}\n", node, mesh, mat, at.x, at.y, at.z, key.1, key.2);
+                            }
+                            *clusters = groups.into_values().collect();
+                            let mut index = String::new();
+                            for (c, nodes) in clusters.iter().enumerate() {
+                                index += &format!("{c} {}\n", nodes.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(","));
+                            }
+                            std::fs::write(p.with_file_name(format!("occl-{t}-nodes.txt")), list).ok();
+                            std::fs::write(p.with_file_name(format!("occl-{t}-clusters.txt")), index).ok();
+                            w.capture_jpeg(name(t, "base0"));
+                        } else if *step == 2 {
+                            w.capture_jpeg(name(t, "base1"));
+                        } else {
+                            let c = *step - 3;
+                            if c > 0 { for &n in &clusters[c - 1] { w.node(n).visible = true; } }
+                            if c < clusters.len() {
+                                for &n in &clusters[c] { w.node(n).visible = false; }
+                                w.capture_jpeg(name(t, &format!("c{c}")));
+                            } else {
+                                eprintln!("CoastOccl {t} clusters {}", clusters.len());
+                                app.pause.set(false);
+                                occl = None;
+                            }
+                        }
+                    }
+                }
             }
             // Probe "shots": the route held 180 frames at fixed moments of the route (bench
             // frames, the last one in the tunnel), for pictures.
