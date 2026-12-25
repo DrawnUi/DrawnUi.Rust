@@ -606,7 +606,10 @@ impl Resources {
                 *b -= 1;
                 true
             }
-            None => true,
+            None => {
+                log!("Add3D Vulkan World3D: a target made while drawing");
+                true
+            }
         }
     }
     fn clear_stash(&mut self, c: &Context) -> Result<()> {
