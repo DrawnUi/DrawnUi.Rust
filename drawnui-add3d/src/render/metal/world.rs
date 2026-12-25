@@ -1557,7 +1557,7 @@ mod tests {
             Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0)
         }
         .unwrap();
-        let draw = |smaa: bool, msaa: bool| {
+        let render = |smaa: bool, auto: bool, msaa: bool| {
             let mut renderer = Renderer::new(&c).unwrap();
             let mut world = World3D::new(Camera3D::perspective(50., 0.1, 100.));
             world.camera.eye = Vec3::new(0., 0., 6.);
@@ -1579,6 +1579,9 @@ mod tests {
             world.msaa = msaa;
             world.msaa_samples = 4;
             world.smaa = smaa;
+            world.smaa_auto = auto;
+            // Whether SMAA has to run.
+            let smaa = smaa || (auto && !msaa);
             // What warm-up makes, down to the tables: the first frame must find all of it.
             let made = |r: &Renderer| {
                 let pipes = r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
@@ -1605,6 +1608,7 @@ mod tests {
             assert_eq!(used(gpu::smaa::STAGES[2]), smaa, "the blend pass");
             texture_bytes(&device, &queue, output.as_ref().unwrap())
         };
+        let draw = |smaa: bool, msaa: bool| render(smaa, false, msaa);
 
         let (plain, w, h) = draw(false, false);
         let (smooth, ..) = draw(true, false);
@@ -1635,9 +1639,14 @@ mod tests {
         assert_eq!(changed[1], 0, "without a depth step this color step is left alone");
         assert_eq!(stray, 0, "only edge pixels change, to colors between the two");
 
-        // With MSAA the plain edge pass runs; it only has to draw.
-        draw(false, true);
-        draw(true, true);
+        // With MSAA the plain edge pass runs.
+        let (msaa, ..) = draw(false, true);
+        let (both, ..) = draw(true, true);
+        assert!(both != msaa, "SMAA over MSAA changes the picture");
+
+        // smaa_auto: SMAA without MSAA, none with it.
+        assert!(render(false, true, false).0 == smooth, "smaa_auto without MSAA draws as smaa = true");
+        assert!(render(false, true, true).0 == msaa, "smaa_auto with MSAA draws as without SMAA");
     }
 
     #[test]
