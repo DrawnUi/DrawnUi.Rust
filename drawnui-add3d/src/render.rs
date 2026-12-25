@@ -2318,6 +2318,29 @@ vec4 dui_eval(sampler2D s, vec2 p) {
     const TEXTURE0: u32 = 0x84C0;
     const UNPACK_ALIGNMENT: u32 = 0x0CF5;
 
+    /// What desktop GLSL 3.30 lacks of GLSL ES 3.00. Half-float packing came with GLSL 4.20: drivers
+    /// that keep strictly to the version (Mesa on Linux) offer it as an extension, and where there
+    /// is none (macOS) the two functions are written out, for the normal range the shaders pack.
+    const DESKTOP_HEADER: &str = "#version 330
+#extension GL_ARB_shading_language_packing : enable
+#ifndef GL_ARB_shading_language_packing
+uint dui_half(float f) {
+    uint bits = floatBitsToUint(f);
+    uint sign = (bits >> 16) & 0x8000u;
+    int e = int((bits >> 23) & 0xFFu) - 112;
+    if (e <= 0) return sign;
+    if (e >= 31) return sign | 0x7C00u;
+    return sign | (uint(e) << 10) | ((bits >> 13) & 0x3FFu);
+}
+float dui_unhalf(uint h) {
+    uint e = (h >> 10) & 31u;
+    if (e == 0u) return 0.0;
+    return uintBitsToFloat(((h & 0x8000u) << 16) | ((e + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+uint packHalf2x16(vec2 v) { return dui_half(v.x) | (dui_half(v.y) << 16); }
+vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p >> 16)); }
+#endif";
+
     /// A shader in the context's language: WebGL2 and GL ES take the sources as they are, desktop
     /// GL takes them as GLSL 3.30 (the same language there).
     fn source(source: &str, instancing: bool) -> std::borrow::Cow<'_, str> {
@@ -2327,7 +2350,7 @@ vec4 dui_eval(sampler2D s, vec2 p) {
             version.is_null() || std::ffi::CStr::from_ptr(version.cast()).to_string_lossy().starts_with("OpenGL ES")
         };
         // GL draws equal surfaces of many objects in one call (`DUI_INSTANCING`); Vulkan not yet.
-        let version = if es { "#version 300 es" } else { "#version 330" };
+        let version = if es { "#version 300 es" } else { DESKTOP_HEADER };
         let copies = if instancing { "#define DUI_INSTANCING\n" } else { "#define DUI_MAP_UV\n" };
         source.replacen("#version 300 es", &format!("{version}\n{copies}#define DUI_MAX_JOINTS {}\n#define DUI_MORPH", max_joints()), 1).into()
     }
