@@ -175,11 +175,21 @@ fn pipeline<'a>(
     state: State,
 ) -> Result<(&'a Program, vk::Pipeline)> {
     use std::collections::hash_map::Entry;
+    let t = std::time::Instant::now();
     let program = match programs.entry((ProgramId::from(source), state.receive)) {
         Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => e.insert(Program::new(device, source, pack, state.receive)?),
+        Entry::Vacant(e) => {
+            let p = e.insert(Program::new(device, source, pack, state.receive)?);
+            log!("Add3D Vulkan program made on the render thread in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+            p
+        }
     };
+    let fresh = !program.pipelines.contains_key(&state);
+    let t = std::time::Instant::now();
     let pipe = program.pipeline(device, cache, state)?;
+    if fresh {
+        log!("Add3D Vulkan pipeline made on the render thread in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+    }
     Ok((program, pipe))
 }
 

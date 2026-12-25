@@ -868,7 +868,9 @@ fn animate(
             weather.lighting(w, next, skies, blend);
             // Rebuild expensive environment only once per completed transition.
             if air != next || (fading && transition >= 4.) {
+                let t = std::time::Instant::now();
                 circuit::environment(w, weather, next);
+                eprintln!("CoastSwitch frame {frame} environment cube made on the CPU in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
             }
             air = next;
         }
