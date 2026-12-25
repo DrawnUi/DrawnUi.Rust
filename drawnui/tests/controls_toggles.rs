@@ -369,3 +369,32 @@ fn default_value_sets_the_state_without_on_toggled() {
     host.settle();
     assert_eq!(host.ui.state.toggled, vec![(0, true)]);
 }
+
+/// A switch the state turns on slides its thumb as a tap does, also while the app reports a state
+/// change every frame.
+#[test]
+fn a_switch_set_from_code_slides_its_thumb() {
+    #[derive(Default)]
+    struct S {
+        on: bool,
+    }
+    for every_frame in [false, true] {
+        let ui = Ui::new(S::default(), |_| SkiaLayer::new().fill().children((SkiaSwitch::new().center().observe(|me, s: &S| me.set_is_toggled(s.on)),)));
+        let mut h = Headless::new(ui, 200, 100, 1.0);
+        h.settle();
+        for on in [true, false, true] {
+            h.ui.state.on = on;
+            h.ui.state_changed();
+            for _ in 0..15 {
+                h.frame_after(16.0);
+                if every_frame {
+                    h.ui.state_changed();
+                }
+            }
+            let (left, right) = (h.pixel(88, 50), h.pixel(112, 50));
+            let (thumb, track) = if on { (right, left) } else { (left, right) };
+            assert_eq!(thumb, Color::WHITE, "on {on}, every frame {every_frame}");
+            assert_ne!(track, Color::WHITE, "on {on}, every frame {every_frame}");
+        }
+    }
+}
