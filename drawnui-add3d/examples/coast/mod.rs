@@ -1685,6 +1685,13 @@ fn animate(
                 return true;
             }
             let redraw = step(w, dt);
+            // Bench probes (`coast_probe`): fixed 3D scale, 30 % for "scale30"; "sky" culls
+            // every node past 0.2 m (the frame's fixed cost).
+            if !coast_probe().is_empty() {
+                w.resolution.target_ms = None;
+                w.resolution.scale = if coast_probe() == "scale30" { 0.3 } else { 0.6 };
+                if coast_probe() == "sky" { w.visibility_distance = Some(0.2); }
+            }
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {
                     warming_taps = extra_taps.pop();
@@ -2170,7 +2177,7 @@ fn ui() -> Ui<App> {
         settings_seen: Rc::new(Cell::new(false)),
         legacy_paint: Rc::new(Cell::new(legacy)),
         paint_view: Rc::new(Cell::new(view)),
-        hidden: view != 0 && view < 58,
+        hidden: (view != 0 && view < 58) || coast_probe() == "nohud",
         // Captures of the open panel (`COAST_SETTINGS`).
         settings: std::env::var_os("COAST_SETTINGS").is_some(),
         sharp: Rc::new(Cell::new(view != 0 && view != 24)),
@@ -2689,4 +2696,27 @@ fn vulkan_shader_pack_is_current() {
     let stamp = include_str!("shared/coast.vkpack.sources").trim();
     let now = format!("{:016x}", shader_sources_hash());
     assert_eq!(stamp, now, "coast.vkpack is older than its shader sources: regenerate it, then put {now} in shared/coast.vkpack.sources");
+}
+
+/// Bench-only probe switch (COAST_BENCH builds, Android `adb shell setprop debug.coast.probe
+/// <name>`): "fixed" (3D scale held at 60 %), "scale30", "nohud", "sky". Empty in other builds.
+fn coast_probe() -> &'static str {
+    static PROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        if option_env!("COAST_BENCH") != Some("1") {
+            return String::new();
+        }
+        #[cfg(target_os = "android")]
+        {
+            unsafe extern "C" {
+                fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+            }
+            let mut value = [0u8; 92];
+            // SAFETY: the value buffer is PROP_VALUE_MAX (92) bytes.
+            let n = unsafe { __system_property_get(c"debug.coast.probe".as_ptr(), value.as_mut_ptr().cast()) };
+            String::from_utf8_lossy(&value[..n.max(0) as usize]).trim().to_string()
+        }
+        #[cfg(not(target_os = "android"))]
+        std::env::var("COAST_PROBE").unwrap_or_default()
+    })
 }
