@@ -1045,6 +1045,16 @@ pub(super) fn blocks(size: ISize, side: i32) -> ISize {
 #[allow(dead_code)]
 mod vk_glsl;
 
+/// Whether a world program translates for Vulkan as the device would build it (tests).
+#[cfg(test)]
+pub(crate) fn vulkan_translates(vs: &str, fs: &str) -> Result<(), String> {
+    vk_glsl::translate(
+        &vk_glsl::invariant_position(&crate::world::gpu::world_fragment(vs)),
+        &crate::world::gpu::fragment_variant(fs, false),
+    )
+    .map(|_| ())
+}
+
 /// Android draws with whichever API the host made its context with: Vulkan, or GL ES.
 #[cfg(target_os = "android")]
 mod android {

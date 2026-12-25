@@ -2348,6 +2348,56 @@ mod tests {
         assert!(matches!(world_fragment(DEPTH), std::borrow::Cow::Borrowed(_)));
     }
     #[test]
+    fn specialised_texts_follow_the_uploaded_switches() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).shading = Shading::MetallicRoughness;
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let mut stats = Stats::default();
+        let values_of = |w: &World3D, stats: &mut Stats| {
+            let (draws, _) = collect(w, vp, None, stats);
+            let mut out: Vec<(String, Uniform)> = Vec::new();
+            batches(w, &draws, vp, Mat4::IDENTITY, false, false, stats, |b, _| {
+                out = b.values.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+                Ok(())
+            }).unwrap();
+            out
+        };
+        let (vs, fs) = material_key(&w, &w.materials[mat.0], false);
+        let spec = |values: &[(String, Uniform)]| {
+            let list: Vec<(&str, Uniform)> = values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+            specialised(fs, &list)
+        };
+        let plain = values_of(&w, &mut stats);
+        let base = spec(&plain).expect("a standard material specialises");
+        // Each switch must be uploaded under the name the text reads: a renamed value turns
+        // specialisation off for every draw.
+        const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
+            "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+        for name in NAMES {
+            let less: Vec<_> = plain.iter().filter(|(n, _)| n != name).cloned().collect();
+            assert!(spec(&less).is_none(), "{name} missing must keep the general program");
+        }
+        w.material_mut(mat).set_clearcoat(Some((0.8, 0.15)));
+        let coat = spec(&values_of(&w, &mut stats)).unwrap();
+        assert_ne!(coat, base);
+        let mut wet = plain.clone();
+        for (n, v) in &mut wet {
+            if n == "wetParams" { *v = Uniform::Vec4(Vec4::new(1., 0.1, 0.5, 0.5)); }
+        }
+        assert_ne!(spec(&wet).unwrap(), base);
+        for on in [false, true] {
+            let all: Vec<(String, Uniform)> = NAMES.iter().map(|&n| (n.to_string(), match n {
+                "shading" => Uniform::Int(if on { 3 } else { 0 }),
+                "clearcoatParams" => Uniform::Vec2(if on { [0.8, 0.15] } else { [0.; 2] }),
+                "wetParams" => Uniform::Vec4(if on { Vec4::ONE } else { Vec4::ZERO }),
+                _ => Uniform::Int(on as i32),
+            })).collect();
+            let text = spec(&all).unwrap();
+            crate::render::vulkan_translates(vs, text).unwrap_or_else(|e| panic!("all switches {on}: {e}"));
+        }
+    }
+    #[test]
     fn clearcoat_uniform_resets_for_shared_custom_program() {
         let (mut w, mesh, mat) = setup();
         let m = w.material_mut(mat);

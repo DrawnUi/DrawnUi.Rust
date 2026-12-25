@@ -1188,6 +1188,8 @@ impl Resources {
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
+            // The specialised text per (material, general text) within the pass.
+            let mut spec_text: HashMap<(Option<usize>, usize), Option<&'static str>> = HashMap::new();
             // The depth pre-pass (`prepass_on`): the opaque draws again, depth only, before them.
             let mut pre: Vec<Draw> = Vec::new();
             let mut emit = |key: Key,
@@ -1230,7 +1232,8 @@ impl Resources {
                 // exact state is ready; else the general one, and the worker is told it was wanted.
                 let mut key = key;
                 if id == MAIN && !state.prepass && m.is_some() && self.spec.on(w)
-                    && let Some(fs) = gpu::specialised(key.1, values)
+                    && let Some(fs) = *spec_text.entry((mat, key.1.as_ptr() as usize ^ key.1.len()))
+                        .or_insert_with(|| gpu::specialised(key.1, values))
                 {
                     let sk = (key.0, fs);
                     let sid = (ProgramId::from(sk), state.receive);
@@ -2027,13 +2030,14 @@ struct Spec {
     failed: std::collections::HashSet<(SpecId, State)>,
     made: usize,
     capped: bool,
+    dead: bool,
 }
 impl Spec {
     const AFTER: u32 = 60;
     const STABLE: u32 = 30;
     const CAP: usize = 64;
     fn on(&self, w: &World3D) -> bool {
-        w.specialized_shaders && self.frames > Self::AFTER
+        w.specialized_shaders && self.frames > Self::AFTER && !self.dead
     }
     fn want(&mut self, sid: SpecId, key: Key, state: State) {
         let frame = self.frames;
@@ -2047,7 +2051,7 @@ impl Spec {
     }
     fn frame(&mut self, programs: &mut Programs, c: &Context, w: &World3D) {
         self.frames = self.frames.saturating_add(1);
-        if !w.specialized_shaders || self.frames <= Self::AFTER {
+        if !w.specialized_shaders || self.frames <= Self::AFTER || self.dead {
             return;
         }
         if self.worker.is_none() {
@@ -2087,23 +2091,37 @@ impl Spec {
         let Some((tx, rx, _)) = self.worker.as_ref() else {
             return;
         };
-        if let Ok(out) = rx.try_recv() {
+        let out = match rx.try_recv() {
+            Ok(out) => Some(out),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The worker panicked: no more specialised programs, the general ones draw.
+                fail!("Add3D specialised program worker stopped, the general programs stay");
+                self.dead = true;
+                self.pending = None;
+                if let Some((_, _, job)) = self.worker.take() {
+                    let _ = job.join();
+                }
+                return;
+            }
+        };
+        if let Some(out) = out {
             self.pending = None;
             match out {
                 SpecDone::Program(sid, p, ms) => {
                     self.made += 1;
-                    eprintln!("Add3D specialised program {} ready in {ms:.0} ms (frame {})", self.made, self.frames);
+                    log!("Add3D specialised program {} ready in {ms:.0} ms (frame {})", self.made, self.frames);
                     programs.insert(sid, p);
                 }
                 SpecDone::Pipeline(sid, state, pipe, ms) => {
-                    eprintln!("Add3D specialised pipeline ready in {ms:.0} ms (frame {})", self.frames);
+                    log!("Add3D specialised pipeline ready in {ms:.0} ms (frame {})", self.frames);
                     match programs.get_mut(&sid) {
                         Some(p) => { p.pipelines.insert(state, pipe); }
                         None => unsafe { c.prep.dev.device.destroy_pipeline(pipe, None) },
                     }
                 }
                 SpecDone::Failed(sid, state, e) => {
-                    eprintln!("Add3D specialised program failed, the general one stays: {e}");
+                    fail!("Add3D specialised program failed, the general one stays: {e}");
                     self.failed.insert((sid, state));
                 }
             }
@@ -2122,7 +2140,7 @@ impl Spec {
                 None if self.made >= Self::CAP => {
                     if !self.capped {
                         self.capped = true;
-                        eprintln!("Add3D specialised programs: cap of {} reached, the rest stay general", Self::CAP);
+                        log!("Add3D specialised programs: cap of {} reached, the rest stay general", Self::CAP);
                     }
                     self.failed.insert((sid, state));
                     return;
