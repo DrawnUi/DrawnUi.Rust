@@ -321,6 +321,95 @@ impl Drop for Job {
     }
 }
 
+/// Fitted programs (`World3D::specialized_shaders`): the general text with the draw's switches
+/// built in as constants (`gpu::specialised`), as on Vulkan. Made during play on a worker, one at a
+/// time, for a program and pipeline the main pass asked for in `STABLE` frames in a row, from
+/// `AFTER` frames on, at most `CAP` programs. A draw takes one only once its exact pipeline is
+/// ready; a failed one stays general (logged once).
+#[derive(Default)]
+struct Fitted {
+    programs: HashMap<Id, Shader>,
+    frames: u32,
+    /// The last frame each was asked for in, for how many frames in a row, and its text.
+    seen: HashMap<(Id, Mode, usize), (u32, u32, Key)>,
+    job: Option<((Id, Mode, usize), Job)>,
+    failed: std::collections::HashSet<(Id, Mode, usize)>,
+}
+impl Fitted {
+    const AFTER: u32 = 60;
+    const STABLE: u32 = 30;
+    const CAP: usize = 64;
+    fn on(&self, w: &World3D) -> bool {
+        w.specialized_shaders && self.frames > Self::AFTER
+    }
+    fn has(&self, (id, mode, samples): (Id, Mode, usize)) -> bool {
+        self.programs.get(&id).is_some_and(|p| p.pipes.contains_key(&(mode, samples)))
+    }
+    fn want(&mut self, what: (Id, Mode, usize), key: Key) {
+        let frame = self.frames;
+        let e = self.seen.entry(what).or_insert((frame, 0, key));
+        if e.0 != frame {
+            e.1 = if e.0 + 1 == frame { e.1 + 1 } else { 0 };
+            e.0 = frame;
+        }
+    }
+    /// Once a frame, before its draws: takes over what is ready and starts the next one. `busy`:
+    /// a warm-up or a prepared state has the shader compiler.
+    fn frame(&mut self, d: &Retained<Device>, w: &World3D, busy: bool) {
+        self.frames = self.frames.saturating_add(1);
+        if let Some((what, mut job)) = self.job.take() {
+            if !job.finished() {
+                self.job = Some((what, job));
+                return;
+            }
+            let mut result = Err("a Metal shader worker panicked".to_string());
+            for worker in std::mem::take(&mut job.workers) {
+                let Ok(sent) = worker.join() else { continue };
+                let (made, status) = sent.get();
+                result = status;
+                for m in made {
+                    let Made::Program(id, shader, pipes) = m else { continue };
+                    if let Some(shader) = shader {
+                        self.programs.entry(id).or_insert(shader);
+                    }
+                    if let Some(shader) = self.programs.get_mut(&id) {
+                        shader.pipes.extend(pipes);
+                    }
+                }
+            }
+            match result {
+                Ok(()) => log!("Add3D fitted program ready: {} programs (frame {})", self.programs.len(), self.frames),
+                Err(e) => {
+                    fail!("Add3D fitted program failed, the general one stays: {e}");
+                    self.failed.insert(what);
+                }
+            }
+        }
+        if busy || !self.on(w) {
+            return;
+        }
+        let last = self.frames - 1;
+        let full = self.programs.len() >= Self::CAP;
+        let next = self.seen.iter().find(|(what, (frame, row, _))| {
+            *frame == last && *row >= Self::STABLE && !self.failed.contains(what) && !self.has(**what) && (!full || self.programs.contains_key(&what.0))
+        });
+        if let Some((&what, &(_, _, key))) = next {
+            let ((_, receive), mode, samples) = what;
+            let made = self.programs.get(&what.0).map(|s| (s.vs.clone(), s.fs.clone()));
+            match Job::start(d, vec![Task::Program(key, receive, made, vec![(mode, samples)])], 1) {
+                Ok(job) => self.job = Some((what, job)),
+                Err(e) => {
+                    fail!("Add3D fitted program failed, the general one stays: {e}");
+                    self.failed.insert(what);
+                }
+            }
+        }
+        if self.seen.len() > 512 {
+            self.seen.retain(|_, (frame, ..)| *frame + 600 > last);
+        }
+    }
+}
+
 // GL and Vulkan use sampler2D for camera depth. Keep that shader contract with
 // a single-channel color attachment and the shared alpha-cutout fragment.
 fn depth_key(key: Key) -> Key {
@@ -391,6 +480,7 @@ pub(crate) struct Renderer {
     warming: Option<Job>,
     /// The prepared state (`World3D::prepare_state`) whose shaders are being made, by its number.
     building: Option<(u64, Job)>,
+    fitted: Fitted,
 }
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
@@ -440,6 +530,7 @@ impl Renderer {
             warm_asked: false,
             warming: None,
             building: None,
+            fitted: Fitted::default(),
         })
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
@@ -589,6 +680,7 @@ impl Renderer {
         s: &mut Stats,
     ) -> Result<Texture> {
         self.prepare(c, w, size, s)?;
+        self.fitted.frame(&c.device, w, self.warming.is_some() || self.building.is_some());
         if self.motion_epoch != w.motion_epoch {
             self.motion_epoch = w.motion_epoch;
             self.previous = None;
@@ -874,6 +966,8 @@ impl Renderer {
                 MTLWinding::Clockwise
             });
             let mut last_binding = None;
+            // The fitted text of each material's program, looked up once a pass.
+            let mut fitted_text = HashMap::new();
             let mut count = 0;
             let mut encode = |key: Key,
                               values: &[(&str, Uniform)],
@@ -907,7 +1001,27 @@ impl Renderer {
                 } else {
                     Mode::from(m.unwrap().blend)
                 };
-                let shader = match self.shaders.entry((key.into(), receive)) {
+                // The fitted program once its pipeline is ready, else the general one.
+                let mut key = key;
+                let mut fitted = false;
+                if pass == Main
+                    && self.fitted.on(w)
+                    && let Some(b) = batch
+                    && let Some(fs) = *fitted_text
+                        .entry((b.mat.0, key.1.as_ptr() as usize, key.1.len()))
+                        .or_insert_with(|| gpu::specialised(key.1, values))
+                {
+                    let own = (key.0, fs);
+                    let what = ((ProgramId::from(own), receive), mode, samples);
+                    fitted = self.fitted.has(what);
+                    if fitted {
+                        key = own;
+                    } else {
+                        self.fitted.want(what, own);
+                    }
+                }
+                let shaders = if fitted { &mut self.fitted.programs } else { &mut self.shaders };
+                let shader = match shaders.entry((key.into(), receive)) {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Shader::new(c.device(), key, receive)?)
                     }
@@ -1578,6 +1692,74 @@ mod tests {
         let fence = queue.commandBuffer().unwrap();
         fence.commit();
         fence.waitUntilCompleted();
+    }
+
+    /// `World3D::specialized_shaders`: off by default, made on a worker during play, and the same
+    /// picture with them as without, for every shading and the switches a scene mixes.
+    #[test]
+    fn fitted_programs_draw_the_same_picture() {
+        use crate::world::{Material3D, PointLight3D, Shading, ShadowMap3D, Texture as Map};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
+        let mut renderer = Renderer::new(&c).unwrap();
+        let mut w = World3D::new(crate::world::Camera3D::perspective(60., 0.1, 100.));
+        w.camera.eye = Vec3::new(0., 4., 8.);
+        w.camera.target = Vec3::ZERO;
+        let map = w.texture(Map::rgba(8, 8, (0..64u32).flat_map(|i| [110 + (i * 37 % 60) as u8, 120, 200 + (i % 50) as u8, 180]).collect(), true));
+        let ball = w.mesh(crate::Mesh3D::sphere(0.7));
+        let floor = w.mesh(crate::Mesh3D::cuboid(14., 0.1, 10.));
+        let shadings = [Shading::Unlit, Shading::Lambert, Shading::MetallicRoughness];
+        for i in 0..12usize {
+            let mut m = Material3D { shading: shadings[i % 3], color: Vec4::new(0.3 + 0.05 * i as f32, 0.6, 0.4, 1.), metallic: (i % 2) as f32, roughness: 0.1 + 0.07 * i as f32, ..Default::default() };
+            if i & 1 != 0 { m.textures.insert("baseMap".into(), map); }
+            if i & 2 != 0 { m.textures.insert("normalMap".into(), map); }
+            if i & 4 != 0 { m.set_wetness(Some((0.8, 0.1, 0.4, 0.5))); }
+            if i & 8 != 0 { m.set_clearcoat(Some((0.9, 0.1))); }
+            m.receives_shadow = i != 5;
+            let m = w.material(m);
+            w.add(None, ball, m, Mat4::from_translation(Vec3::new((i % 6) as f32 * 1.7 - 4.2, 0.7, (i / 6) as f32 * 2.4 - 1.)));
+        }
+        let m = w.material(Material3D { shading: Shading::MetallicRoughness, ..Default::default() });
+        w.add(None, floor, m, Mat4::IDENTITY);
+        w.shadow = Some(ShadowMap3D { resolution: 512, span: 9., center: Vec3::ZERO, bias: 0.002, normal_bias: 0.02 });
+        let size = ISize::new(480, 320);
+        for lights in [false, true] {
+            if lights {
+                w.set_point_lights(&[PointLight3D { position: Vec3::new(0., 2., 1.), color: Vec3::ONE, intensity: 4., radius: 6. }]);
+            }
+            let mut draw = |renderer: &mut Renderer, w: &World3D| renderer.frame(&c, w, size, 1.5, &mut Stats::default()).unwrap();
+            w.specialized_shaders = false;
+            let plain = draw(&mut renderer, &w);
+            let (plain, ..) = texture_bytes(&device, &queue, &plain);
+            let had = renderer.fitted.programs.len();
+            w.specialized_shaders = true;
+            let started = std::time::Instant::now();
+            for _ in 0..Fitted::AFTER + Fitted::STABLE + 5 {
+                draw(&mut renderer, &w);
+            }
+            loop {
+                draw(&mut renderer, &w);
+                let f = &renderer.fitted;
+                if f.job.is_none() && f.seen.iter().all(|(what, (last, ..))| *last < f.frames || f.has(*what)) {
+                    break;
+                }
+                assert!(started.elapsed().as_secs() < 60, "the fitted programs never came");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(renderer.fitted.failed.is_empty() && renderer.fitted.programs.len() >= had + 8, "{} programs", renderer.fitted.programs.len());
+            let fitted = draw(&mut renderer, &w);
+            let (fitted, ..) = texture_bytes(&device, &queue, &fitted);
+            assert!(plain.chunks(4).any(|p| p[0] != plain[0]), "something is drawn");
+            // Folded constants may round the last bit of a colour differently.
+            let most = plain.iter().zip(&fitted).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            let differ = plain.iter().zip(&fitted).filter(|(a, b)| a != b).count();
+            eprintln!("fitted programs {}, lights {lights}: largest difference {most} of 255, {differ} of {} values", renderer.fitted.programs.len(), plain.len());
+            assert!(most <= 1, "the picture differs by {most}");
+        }
     }
 
     /// A warm-up reports its progress from the first call and never waits for the workers.

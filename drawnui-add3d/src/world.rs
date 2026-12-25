@@ -1091,7 +1091,7 @@ pub struct World3D {
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
     /// pixels. With MSAA it finds edges from colour alone.
     pub smaa: bool,
-    /// Specialised shader programs (Vulkan; other backends ignore it): during play, programs of
+    /// Specialised shader programs (Vulkan, Metal; other backends ignore it): during play, programs of
     /// the standard material shader with each material's switches (textures, shading, shadow,
     /// clearcoat, lights, wetness) built in as constants, made one at a time on a worker thread
     /// and used only once ready, for the exact state they were made for. Start and warm-up use

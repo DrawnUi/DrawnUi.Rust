@@ -1012,7 +1012,7 @@ pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
     })
 }
 
-/// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan): 1 on, 0 off.
+/// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan and Metal): 1 on, 0 off.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_specialized_shaders_v1(id: u64, on: u32) -> u32 {
     access(id, |h| {
