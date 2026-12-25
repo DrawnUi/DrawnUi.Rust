@@ -735,6 +735,7 @@ fn animate(
     let mut audio_queue = 0f32;
     let mut clock = app.time_of_day.get();
     let mut air = clock.light(app.air);
+    let mut sky_job: Option<std::sync::mpsc::Receiver<[Vec<[f32; 3]>; 6]>> = None;
     let mut reflections = 0;
     let road = w.material_mut(asphalt);
     let shoulder = road.textures["aoMap"];
@@ -868,11 +869,23 @@ fn animate(
             weather.lighting(w, next, skies, blend);
             // Rebuild expensive environment only once per completed transition.
             if air != next || (fading && transition >= 4.) {
-                let t = std::time::Instant::now();
-                circuit::environment(w, weather, next);
-                eprintln!("CoastSwitch frame {frame} environment cube made on the CPU in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
+                // Made on a worker; the old cube stays until the new one is complete. A newer
+                // request replaces an older one still running (its result is dropped).
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (sun, mode) = (w.sun_direction, weather);
+                std::thread::Builder::new()
+                    .name("coast-sky".into())
+                    .spawn(move || { let _ = tx.send(circuit::environment_faces(sun, mode, next)); })
+                    .ok();
+                sky_job = Some(rx);
             }
             air = next;
+        }
+        if let Some(faces) = sky_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            sky_job = None;
+            let t = std::time::Instant::now();
+            w.environment_hdr(256, faces);
+            eprintln!("CoastSwitch frame {frame} sky cube handed over in {:.1} ms", t.elapsed().as_secs_f32() * 1000.);
         }
         if snow_amount > 0. && winter_maps.is_none() {
             winter_maps = Some((w.texture(Texture::rgba(256, 256, tex(256, landscape::packed_snow), true)),

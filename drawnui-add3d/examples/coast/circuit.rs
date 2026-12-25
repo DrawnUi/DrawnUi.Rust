@@ -128,15 +128,16 @@ fn probe(face: usize, x: i32, y: i32, sun: Vec3, weather: Weather, air: u8) -> [
     .to_array()
 }
 pub(super) fn environment(w: &mut World3D, weather: Weather, air: u8) {
-    let sun = w.sun_direction.normalize();
-    w.environment_hdr(
-        256,
-        std::array::from_fn(|i| {
-            (0..65536)
-                .map(|j| probe(i, j % 256, j / 256, sun, weather, air))
-                .collect()
-        }),
-    );
+    w.environment_hdr(256, environment_faces(w.sun_direction, weather, air));
+}
+/// The sky cube's six 256 x 256 faces (CPU only; a worker thread can make them).
+pub(super) fn environment_faces(sun: Vec3, weather: Weather, air: u8) -> [Vec<[f32; 3]>; 6] {
+    let sun = sun.normalize();
+    std::array::from_fn(|i| {
+        (0..65536)
+            .map(|j| probe(i, j % 256, j / 256, sun, weather, air))
+            .collect()
+    })
 }
 pub(super) fn finish(w: &mut World3D) -> (MaterialId, MaterialId) {
     let mut paint = Material3D {
