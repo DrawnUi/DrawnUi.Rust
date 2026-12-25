@@ -1731,7 +1731,7 @@ mod tests {
             if lights {
                 w.set_point_lights(&[PointLight3D { position: Vec3::new(0., 2., 1.), color: Vec3::ONE, intensity: 4., radius: 6. }]);
             }
-            let mut draw = |renderer: &mut Renderer, w: &World3D| renderer.frame(&c, w, size, 1.5, &mut Stats::default()).unwrap();
+            let draw = |renderer: &mut Renderer, w: &World3D| renderer.frame(&c, w, size, 1.5, &mut Stats::default()).unwrap();
             w.specialized_shaders = false;
             let plain = draw(&mut renderer, &w);
             let (plain, ..) = texture_bytes(&device, &queue, &plain);
