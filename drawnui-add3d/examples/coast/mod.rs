@@ -1704,6 +1704,7 @@ fn animate(
                 w.resolution.scale = if coast_probe().contains("scale30") { 0.3 } else { 0.6 };
                 if coast_probe().contains("sky") { w.visibility_distance = Some(0.2); }
                 if coast_probe().contains("noshadow") { w.shadow = None; }
+                if coast_probe().contains("taps1") { w.shadow_samples = Some(1); }
             }
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {

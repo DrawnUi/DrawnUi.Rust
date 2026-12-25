@@ -94,6 +94,23 @@ static ENV_FS: &str = concat!(
     include_str!("standard.frag")
 );
 static DEPTH: &str = include_str!("shadow.frag");
+/// Measurement only (`flat` switch): base colour x tint, the cutout test kept; no light, normal
+/// map, shadow or fog. The most cheaper surface shading could ever save.
+static FLAT: &str = "#version 330 core
+in vec2 UV;
+in vec4 C;
+uniform float alphaCutoff;
+uniform bool hasBase,opaqueMask;
+uniform sampler2D baseMap;
+uniform vec4 baseColor;
+out vec4 outputColor;
+void main(){
+    vec4 d=C*baseColor*(hasBase?texture(baseMap,UV):vec4(1.));
+    if(alphaCutoff>0. && d.a<alphaCutoff) discard;
+    if(opaqueMask)d.a=1.;
+    outputColor=vec4(pow(max(d.rgb,vec3(0.)),vec3(1./2.2))*d.a,d.a);
+}
+";
 pub(crate) type Key = (&'static str, &'static str);
 // Equal shader text can occupy different addresses across codegen units.
 // Keep hash cost independent of source length and compare bytes only on a pointer miss.
@@ -1153,32 +1170,6 @@ fn collect_with(
 }
 
 fn sort_view(world: &World3D, main: &mut [Draw]) {
-    // Opaque draws near to far, so covered pixels are rejected by depth before shading, without
-    // splitting batches: equal material + mesh stay together, groups ordered by their nearest
-    // draw, draws inside a group near to far.
-    if crate::render::debug_flag("depthsort") {
-        let mut nearest: HashMap<(MaterialId, MeshId), f32> = HashMap::new();
-        for d in main.iter() {
-            let n = nearest.entry((d.mat, d.mesh)).or_insert(f32::INFINITY);
-            *n = n.min(d.distance);
-        }
-        main.sort_by(|a, b| {
-            let key = |d: &Draw| {
-                let m = &world.materials[d.mat.0];
-                (if m.blend != Blend::Opaque { 2 } else if d.opacity < 255 { 1 } else { 0 }, m.order)
-            };
-            key(a).cmp(&key(b)).then_with(|| {
-                if key(a).0 != 0 {
-                    b.distance.total_cmp(&a.distance)
-                } else {
-                    nearest[&(a.mat, a.mesh)].total_cmp(&nearest[&(b.mat, b.mesh)])
-                        .then_with(|| (a.mat, a.mesh).cmp(&(b.mat, b.mesh)))
-                        .then_with(|| a.distance.total_cmp(&b.distance))
-                }
-            })
-        });
-        return;
-    }
     main.sort_by(|a, b| {
         let key = |d: &Draw| {
             let m = &world.materials[d.mat.0];
@@ -1259,6 +1250,9 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let plain = m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout");
     let fs = m.fragment.unwrap_or(fs);
     let fs = if plain { no_cutout(fs) } else { fs };
+    if !depth && crate::render::debug_flag("flat") {
+        return (m.vertex.unwrap_or(VS), FLAT);
+    }
     (m.vertex.unwrap_or(VS), if depth { if plain { no_cutout(DEPTH) } else { DEPTH } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
 }
 
