@@ -124,7 +124,7 @@ pub fn build(
         m.textures.insert("roadAmbient".into(), bounce);
         m.uniforms
             .insert("roadCenter".into(), Uniform::Vec2([origin.x, origin.z]));
-        m.fragment = Some(concat!(
+        let paint: &'static str = concat!(
             coast_stage!("reflections.glsl", "paint"),
             "\n",
             include_str!("shared/types.glsl"),
@@ -138,7 +138,13 @@ pub fn build(
             coast_stage!("headlights.glsl", "beam"),
             "\n",
             lit_stage!()
-        ));
+        );
+        // Probe "noshare": the coat traces the tunnel again instead of reusing the base layer's ray.
+        m.fragment = Some(if super::probe_has("noshare") {
+            Box::leak(paint.replacen('\n', "\n#define COAST_NO_SHARE\n", 1).into_boxed_str())
+        } else {
+            paint
+        });
     }
     let mut interior = Material3D {
         double_sided: true,
