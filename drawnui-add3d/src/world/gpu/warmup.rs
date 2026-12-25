@@ -9,7 +9,7 @@ pub(super) struct Queue {
     progress: ShaderWarmup,
 }
 
-fn variants(w: &World3D) -> Vec<Variant> {
+pub(super) fn variants(w: &World3D) -> Vec<Variant> {
     let mut all = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut add = |k: Key, probe: bool| {

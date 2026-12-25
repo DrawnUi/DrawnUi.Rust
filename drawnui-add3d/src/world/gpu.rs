@@ -24,6 +24,8 @@ pub(crate) mod object_motion;
 pub(crate) mod volume_pass;
 #[cfg(not(world_metal))]
 mod warmup;
+#[cfg(not(world_metal))]
+mod ahead;
 use probe_selection::Selection;
 #[cfg(not(world_metal))]
 use probe_capture::Capture;
@@ -299,6 +301,7 @@ struct Shadow {
 #[derive(Default)]
 struct Resources {
     warm: Option<warmup::Queue>,
+    ahead: ahead::Ahead,
     meshes: Vec<Buffers>,
     maps: Vec<gl::Texture>,
     cube: Option<(gl::Texture, u64)>,
@@ -478,6 +481,7 @@ impl Resources {
     unsafe fn free(self, g: &Context) {
         unsafe {
             if let Some(job) = self.warm { job.discard(g); }
+            self.ahead.discard(g);
             if let Some(t) = self.capture {
                 t.free(g);
             }
@@ -1602,6 +1606,9 @@ impl Resources {
         let mut probe_bound = false;
         let mut textures = [None; 6];
         let mut raster = None;
+        // Specialised programs (`World3D::specialized_shaders`) in the main pass, per material.
+        let spec_on = !depth && plane.is_none() && self.ahead.spec_on(w);
+        let mut spec_text: HashMap<usize, Option<&'static str>> = HashMap::new();
         unsafe {
             let mirror = plane.is_some();
             batches_at(w, draws, vp, light, depth, plane, s, |batch, s| {
@@ -1619,6 +1626,16 @@ impl Resources {
                     let receiver = w.active_probe().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
                         && !depth && !mirror && m.probe_strength > 0.
                         && m.shading == Shading::MetallicRoughness);
+                    let mut key = key;
+                    if spec_on && let Some(fs) = *spec_text.entry(mat.0).or_insert_with(|| specialised(key.1, values)) {
+                        let sk = (key.0, fs);
+                        let cache = if receiver.is_some() { &self.probe_programs } else { &self.programs };
+                        if cache.contains_key(&ProgramId::from(sk)) {
+                            key = sk;
+                        } else {
+                            self.ahead.want((ProgramId::from(sk), receiver.is_some()), sk);
+                        }
+                    }
                     let programs = if receiver.is_some() { &mut self.probe_programs } else { &mut self.programs };
                     let p = match programs.entry(key.into()) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -2136,6 +2153,7 @@ impl World3D {
                 }
             });
             if !renderer.advance_warmup(self) { return None; }
+            renderer.advance_ahead(self);
             let result = renderer.frame(self, size, aspect, &mut stats);
             let g = &renderer.ctx;
             reset_after_frame(g);
