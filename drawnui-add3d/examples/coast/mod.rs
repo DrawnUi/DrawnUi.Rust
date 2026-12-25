@@ -306,6 +306,35 @@ fn colored(
     // Only opt into a finite distance together with a gradual fade.
     id
 }
+/// Road reflections for the reflection switches `next` (2: wet road, 4: cars mirrored in it).
+fn wet_reflections(w: &mut World3D, next: u8, reduced_fx: bool, lightweight: bool, divisor: u32, asphalt: MaterialId) {
+    let wet = next & 2 != 0;
+    let planar = wet && !reduced_fx && next & 4 != 0;
+    w.screen_reflections = (wet && !lightweight).then(|| {
+        if reduced_fx {
+            ScreenReflections { steps: 12, distance: 12., ..Default::default() }
+        } else {
+            ScreenReflections::default()
+        }
+    });
+    // Reflect selected cars at road level without moving sea mirror.
+    w.set_planar_reflection(planar.then(|| PlanarReflection::new(0., divisor).unwrap()));
+    w.material_mut(asphalt).planar_receiver = planar;
+}
+
+/// Mist and volumetric fog for a weather mix at `station`.
+fn air_effects(w: &mut World3D, mix: weather::WeatherMix, station: f32, shafts: bool, air: u8, volume: bool, mobile_quality: bool) {
+    let fog = mix.weight(Weather::Fog);
+    w.atmosphere = mix.mist(station, shafts, air, volume);
+    w.volumetric_fog = if volume {
+        Weather::Fog.atmosphere(station, false, air).map(|m| {
+            let mut v = weather::volume(station, m, mobile_quality);
+            v.strength *= fog;
+            v
+        })
+    } else { None };
+}
+
 // Lower sprung body and hubs together for a wider tire contact patch.
 const RIDE_DROP: f32 = 0.010;
 
@@ -736,6 +765,10 @@ fn animate(
     let mut clock = app.time_of_day.get();
     let mut air = clock.light(app.air);
     let mut sky_job: Option<std::sync::mpsc::Receiver<[Vec<[f32; 3]>; 6]>> = None;
+    // The weather and time on screen. A new choice shows once its state is prepared
+    // (World3D::prepare_state); the old one stays meanwhile.
+    let mut shown = (weather, clock);
+    let mut pending: Option<((Weather, TimeOfDay), Vec<PreparedState>, std::time::Instant)> = None;
     let mut reflections = 0;
     let road = w.material_mut(asphalt);
     let shoulder = road.textures["aoMap"];
@@ -849,10 +882,10 @@ fn animate(
             legacy = app.legacy_paint.get();
             for paint in paints { paint_finish(w.material_mut(paint), legacy); }
         }
-        if weather != app.weather.get() {
+        if weather != shown.0 {
             source = blend;
             transition = 0.;
-            weather = app.weather.get();
+            weather = shown.0;
         }
         let fading = transition < 4.;
         if fading {
@@ -863,8 +896,8 @@ fn animate(
         let rainfall = blend.weight(Weather::Rain);
         let fog = blend.weight(Weather::Fog);
         let water = (blend.weight(Weather::Wet) + rainfall).min(1.);
-        if fading || clock != app.time_of_day.get() || (clock == TimeOfDay::Local && frame % 60 == 0) {
-            clock = app.time_of_day.get();
+        if fading || clock != shown.1 || (clock == TimeOfDay::Local && frame % 60 == 0) {
+            clock = shown.1;
             let next = clock.light(app.air);
             weather.lighting(w, next, skies, blend);
             // Rebuild expensive environment only once per completed transition.
@@ -930,24 +963,7 @@ fn animate(
                 }));
             }
             if changed || (next ^ reflections) & 6 != 0 {
-                let wet = next & 2 != 0;
-                let planar = wet && !reduced_fx && next & 4 != 0;
-                w.screen_reflections = (wet && !lightweight).then(|| {
-                    if reduced_fx {
-                        ScreenReflections { steps: 12, distance: 12., ..Default::default() }
-                    } else {
-                        ScreenReflections::default()
-                    }
-                });
-                // Reflect selected cars at road level without moving sea mirror.
-                w.set_planar_reflection(planar.then(|| {
-                    PlanarReflection::new(0., app.planar_divisor).unwrap()
-                }));
-                let road = w.material_mut(asphalt);
-                road.planar_receiver = planar;
-                // Retain a little aggregate relief even through pooled water.
-                // Reuse the road normal and existing roughness filter.
-
+                wet_reflections(w, next, reduced_fx, lightweight, app.planar_divisor, asphalt);
             }
             reflections = next;
         }
@@ -1049,8 +1065,25 @@ fn animate(
                     _ => {}
                 }
             }
+            // Probe "switch": day to rain, rain to night, back to dry day, twice (prepare_state proof).
+            if probe_has("switch") {
+                let set_weather = |mode: Weather| {
+                    app.weather.set(mode);
+                    let wet = matches!(mode, Weather::Wet | Weather::Rain);
+                    app.reflections.set((app.reflections.get() & !2) | ((wet as u8) << 1));
+                };
+                match frame {
+                    250 | 850 => set_weather(Weather::Rain),
+                    450 | 1050 => app.time_of_day.set(TimeOfDay::Night),
+                    650 | 1250 => {
+                        set_weather(Weather::Dry);
+                        app.time_of_day.set(TimeOfDay::Midday);
+                    }
+                    _ => {}
+                }
+            }
             // The same moment of the route in every run, held for pictures.
-            if frame == 1300 && cfg!(target_os = "android") && !probe_has("shots") {
+            if frame == if probe_has("switch") { 1450 } else { 1300 } && cfg!(target_os = "android") && !probe_has("shots") {
                 app.pause.set(true);
                 eprintln!("CoastBench paused at frame {frame}");
             }
@@ -1519,14 +1552,7 @@ fn animate(
             let shafts = app.shafts.get() && quality != Quality3D::Mobile && w.shadow.is_some();
             let volume = fog > 0. && !reduced_fx && !app.analytic_fog
                 && cfg!(any(target_os = "emscripten", target_os = "windows"));
-            w.atmosphere = blend.mist(eye_station, shafts, air, volume);
-            w.volumetric_fog = if volume {
-                Weather::Fog.atmosphere(eye_station, false, air).map(|m| {
-                    let mut v = weather::volume(eye_station, m, quality == Quality3D::Mobile);
-                    v.strength *= fog;
-                    v
-                })
-            } else { None };
+            air_effects(w, blend, eye_station, shafts, air, volume, quality == Quality3D::Mobile);
             if snow_amount > 0. {
                 snow.get_or_insert_with(|| weather::Snow::new(w)).update(w, eye_station, t, snow_amount);
             } else if let Some(layer) = &snow {
@@ -1549,6 +1575,74 @@ fn animate(
             } else {
                 Some(weather::finish(air, app.depth_focus))
             };
+            let asked = (app.weather.get(), app.time_of_day.get());
+            if asked == shown {
+                pending = None;
+            } else if pending.as_ref().is_none_or(|p| p.0 != asked) {
+                let started = std::time::Instant::now();
+                let target = weather::WeatherMix::new(asked.0);
+                let next_air = asked.1.light(app.air);
+                // Rain layers are made on the live world first; a copy only shows or hides them.
+                if target.weight(Weather::Rain) > 0. {
+                    let drops = [320, 500, if mobile { 800 } else { 1560 }][density];
+                    rain[density].get_or_insert_with(|| {
+                        let layer = weather::Rain::new(w, mobile, drops);
+                        layer.hide(w);
+                        layer
+                    });
+                }
+                let velocity = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * drive.speed;
+                let mobile_quality = quality == Quality3D::Mobile;
+                let reflect_bits = app.reflections.get();
+                let (rain, lamps) = (&rain, &lamps);
+                let mut states = Vec::new();
+                // The fade's middle (both weathers at once) and its end, on the road and in the tunnel.
+                for mix in [blend.toward(asked.0, 2.), target] {
+                    for inside in [false, true] {
+                        states.push(w.prepare_state(|c| {
+                            asked.0.lighting(c, next_air, skies, mix);
+                            let rainfall = mix.weight(Weather::Rain);
+                            let water = (mix.weight(Weather::Wet) + rainfall).min(1.);
+                            let next = (reflect_bits & !2) | if water > 0. { 2 } else { 0 };
+                            wet_reflections(c, next, reduced_fx, lightweight, app.planar_divisor, asphalt);
+                            let road = c.material_mut(asphalt);
+                            road.set_wetness((water > 0.).then_some((0.93 * water, 0.16, 0.50, 0.93)));
+                            road.screen_reflection = if next & 2 != 0 && !inside { 0.90 * water } else { 0. };
+                            if inside && reduced_fx {
+                                c.shadow = None;
+                            }
+                            let volume = mix.weight(Weather::Fog) > 0. && !reduced_fx && !app.analytic_fog
+                                && cfg!(any(target_os = "emscripten", target_os = "windows"));
+                            air_effects(c, mix, eye_station, shafts, next_air, volume, mobile_quality);
+                            for (i, layer) in rain.iter().enumerate() {
+                                if let Some(layer) = layer {
+                                    if rainfall > 0. && i == density {
+                                        layer.update(c, eye_station, t, velocity, next_air, rainfall);
+                                    } else {
+                                        layer.hide(c);
+                                    }
+                                }
+                            }
+                            c.post_processing = if app.skip_finish || reduced_fx {
+                                None
+                            } else {
+                                Some(weather::finish(next_air, app.depth_focus))
+                            };
+                            lamps.show(c, next_air >= 5);
+                        }));
+                    }
+                }
+                eprintln!("CoastSwitch frame {frame} {asked:?} asked, {} states copied in {:.1} ms",
+                    states.len(), started.elapsed().as_secs_f32() * 1000.);
+                pending = Some((asked, states, started));
+            }
+            if let Some((target, states, started)) = &pending {
+                if states.iter().all(|s| w.is_state_ready(s)) {
+                    eprintln!("CoastSwitch frame {frame} {target:?} prepared in {:.0} ms", started.elapsed().as_secs_f32() * 1000.);
+                    shown = *target;
+                    pending = None;
+                }
+            }
         }
         if bench {
             w.resolution.target_ms = None;

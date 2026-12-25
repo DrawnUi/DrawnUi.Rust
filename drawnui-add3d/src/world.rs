@@ -996,6 +996,7 @@ impl PreparedState {
 /// How long `World3D::is_state_ready` waits for a prepared state at most.
 pub const PREPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct Prepared {
     pub(crate) id: u64,
     /// The app's `PreparedState`: the entry goes when it is dropped.
@@ -1021,6 +1022,7 @@ impl Prepared {
     }
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedStage {
     /// Targets being made (one per frame), then the programs listed.

@@ -66,6 +66,13 @@ impl Lamps {
         }
     }
 
+    /// The lamps of a prepared state (World3D::prepare_state's copy): on or off, nothing else.
+    pub fn show(&self, w: &mut World3D, enabled: bool) {
+        for &(id, ..) in &self.lights {
+            w.node(id).visible = enabled;
+        }
+    }
+
     pub fn update(
         &mut self,
         w: &mut World3D,
