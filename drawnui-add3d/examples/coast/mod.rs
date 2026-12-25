@@ -1688,6 +1688,9 @@ fn animate(
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {
                     warming_taps = extra_taps.pop();
+                    if option_env!("COAST_TRACE") == Some("1") {
+                        eprintln!("CoastTapsWarm {:?} {}", warming_taps, clock.elapsed().as_millis());
+                    }
                     if warming_taps.is_some() { w.warm_up_shaders(); }
                 }
                 // The warm-up builds for the step asked; the 3D picture holds meanwhile.
