@@ -1972,6 +1972,10 @@ fn animate(
         if probe_has("nolamps") {
             w.set_point_lights(&[]);
         }
+        // Probe weighing the finishing pass (bloom); off anyway where reduced_fx holds.
+        if probe_has("nopost") {
+            w.post_processing = None;
+        }
         if bench && frame % 25 == 0 {
             eprintln!("CoastLights {frame} {}", if probe_has("nolamps") { 0 } else { lamps.count() });
         }
@@ -1981,6 +1985,19 @@ fn animate(
             _ => GRID,
         };
         tunnel::headlights(w, &poses, &shafts, beam_budget);
+        if probe_has("noshafts") {
+            for &id in beams.iter() {
+                w.node(id).visible = false;
+            }
+        }
+        // Probes weighing the night pass of lit surfaces (night.glsl): no headlight beams on the
+        // ground ("nobeamlight", the light field is still read), or no night pass at all ("nonightpass").
+        if probe_has("nobeamlight") {
+            w.scene_uniforms.insert("beamCount".into(), Uniform::Float(0.));
+        }
+        if probe_has("nonightpass") {
+            w.scene_uniforms.insert("nightLevel".into(), Uniform::Float(0.));
+        }
         if frame == 35
             && let Some(p) = path.as_ref()
         {
