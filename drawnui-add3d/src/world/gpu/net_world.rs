@@ -30,6 +30,11 @@ unsafe extern "system" {
 
 struct Host {
     w: World3D,
+    /// Between dui_world_prepare_begin_v1 and _end_v1: the live world, while `w` is the copy the
+    /// setters change.
+    live: Option<(World3D, Option<f32>)>,
+    /// States made with dui_world_prepare_end_v1, by number, until dui_world_state_free_v1.
+    states: std::collections::HashMap<u64, crate::world::PreparedState>,
 #[cfg(not(any(world_metal,target_os="android")))]
     r: Renderer,
     #[cfg(world_metal)]
@@ -83,6 +88,8 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                 Host {
                     w,
                     r,
+                    live: None,
+                    states: Default::default(),
                     nodes: vec![],
                     glows: vec![],
                     particles: vec![],
@@ -149,7 +156,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,live:None,states:Default::default(),nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -211,6 +218,8 @@ fn create(_angle:bool) -> u64 {
                 Host {
                     w,
                     r,
+                    live: None,
+                    states: Default::default(),
                     nodes: Vec::new(),
                     glows: Vec::new(),
                     particles: Vec::new(),
@@ -240,6 +249,7 @@ pub extern "C" fn dui_world_cancel_vulkan_v1(id: u64) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])->u32{
     access(id,|h|{
+        if h.live.is_some() { return 0; }
         if flags&1!=0 {h.r.cancel_queue();return 2;}
         if out.is_null(){return 0}
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
@@ -305,6 +315,7 @@ pub unsafe extern "C" fn dui_world_mesh_v1(
     copies: u32,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if n == 0
             || n > 10_000_000
             || count == 0
@@ -439,6 +450,7 @@ unsafe fn frame(
     #[cfg(world_metal)] texture: &mut *const c_void,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if !(1..=16384).contains(&width)
             || !(1..=16384).contains(&height)
             || count as usize != h.nodes.len()
@@ -510,6 +522,8 @@ unsafe fn frame(
         }
         #[cfg(not(target_os="android"))]
         {
+        // Only Vulkan prepares states (`World3D::prepare_state`); here they are ready at once.
+        h.w.prepares_states.set(Some(false));
         #[cfg(world_metal)]
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);
         #[cfg(not(world_metal))]
@@ -599,6 +613,7 @@ pub unsafe extern "C" fn dui_world_capture_v1(
     budget: u32,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if kind > 1 || input.is_null() || count as usize > h.nodes.len() {
             return 0;
         }
@@ -697,6 +712,7 @@ pub unsafe extern "C" fn dui_world_map_v1(
     repeat: u32,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         let Some(&key) = [
             "baseMap",
             "normalMap",
@@ -789,6 +805,7 @@ pub unsafe extern "C" fn dui_world_panorama_v1(
     peak: f32,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if !(8..=2048).contains(&height)
             || width != 2 * height
             || pixels.is_null()
@@ -933,6 +950,57 @@ pub extern "C" fn dui_world_disabled_features_v1(id: u64, bits: u32) -> u32 {
         h.w.set_disabled_features(mask);
         1
     })
+}
+
+/// World3D::prepare_state for .NET: setter calls after this go to a copy of the world, until
+/// dui_world_prepare_end_v1. Frames and uploads (meshes, textures, panoramas) answer 0 meanwhile.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_prepare_begin_v1(id: u64) -> u32 {
+    access(id, |h| {
+        if h.live.is_some() { return 0; }
+        let copy = h.w.state_copy();
+        h.live = Some((std::mem::replace(&mut h.w, copy), h.ortho));
+        1
+    })
+}
+
+/// Ends dui_world_prepare_begin_v1: the changed copy is prepared, calls go to the live world
+/// again. `msaa` and `screen_reflections` are the state's frame arguments (as in
+/// dui_world_frame_v1: msaa 0 off, 1 on, 2 two samples; reflections 0/1). The state's number
+/// for dui_world_state_ready_v1 / _free_v1; 0 when no copy was begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_prepare_end_v1(id: u64, msaa: u32, screen_reflections: u32) -> u64 {
+    let mut state = 0;
+    access(id, |h| {
+        let Some((live, ortho)) = h.live.take() else { return 0 };
+        let mut copy = std::mem::replace(&mut h.w, live);
+        copy.camera.ortho_height = h.ortho;
+        h.ortho = ortho;
+        copy.msaa = msaa > 0;
+        copy.msaa_samples = if msaa == 2 { 2 } else { 4 };
+        copy.screen_reflections = (screen_reflections > 0).then(ScreenReflections::default);
+        let s = h.w.push_prepared(copy);
+        state = s.id();
+        h.states.insert(state, s);
+        1
+    });
+    state
+}
+
+/// World3D::is_state_ready for .NET: 1 ready, 0 not yet (or between begin and end).
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_state_ready_v1(id: u64, state: u64) -> u32 {
+    access(id, |h| {
+        if h.live.is_some() { return 0; }
+        let Some(s) = h.states.get(&state) else { return 1 };
+        h.w.is_state_ready(s) as u32
+    })
+}
+
+/// Drops a state made with dui_world_prepare_end_v1: its preparation ends, what was built stays.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_state_free_v1(id: u64, state: u64) -> u32 {
+    access(id, |h| h.states.remove(&state).is_some() as u32)
 }
 
 #[unsafe(no_mangle)]
@@ -1180,6 +1248,7 @@ pub unsafe extern "C" fn dui_world_particles_v1(
     params: *const [f32; 24],
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if params.is_null() {
             return 0;
         }
@@ -1467,6 +1536,7 @@ pub unsafe extern "C" fn dui_world_uniform_v1(
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_group_v1(id: u64) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         h.nodes.push(h.w.group(None, Mat4::IDENTITY));
         1
     })
@@ -1476,6 +1546,7 @@ pub extern "C" fn dui_world_group_v1(id: u64) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_ribbon_v1(id: u64, capacity: u32, params: *const [f32; 8]) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if !(2..=1_000_000).contains(&capacity) || params.is_null() {
             return 0;
         }
@@ -1510,6 +1581,7 @@ pub unsafe extern "C" fn dui_world_ribbon_update_v1(
     args: *const [f32; 5],
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if args.is_null() || (count > 0 && points.is_null()) {
             return 0;
         }
@@ -1547,6 +1619,7 @@ pub unsafe extern "C" fn dui_world_local_environment_v1(
     mask: u32,
 ) -> u32 {
     access(id, |h| {
+        if h.live.is_some() { return 0; }
         if zone.is_null() {
             h.w.set_local_environment(None);
             return 1;

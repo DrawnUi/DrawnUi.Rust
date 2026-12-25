@@ -460,6 +460,8 @@ ${drawnUiDecodeImage}
           draw(time);
         });
     };
+    // Waker::invalidate in the app (its own timer or callback) asks for a frame through this.
+    module.duiRequestFrame = requestFrame;
 
     // Resize draws at once, so the canvas never shows a blank frame.
     const resizeCanvas = () => {

@@ -2171,18 +2171,17 @@ impl Cx<'_> {
     }
 
     /// The room at the content end a soft keyboard asks for, points (0: none; drawnui-cross 6cj).
-    /// When it shrinks, a scroll past the new end settles at the end, animated.
+    /// A scroll past the new end settles at the end, animated.
     pub(crate) fn set_keyboard_room(&mut self, scroll: ControlId, room: f32) {
         self.scroll_with(scroll, |scroll| {
             if (room - scroll.keyboard_room).abs() < 0.5 || !scroll.p.orientation.along_y() {
                 return;
             }
-            let shrinking = room < scroll.keyboard_room;
             scroll.keyboard_room = room;
             let scale = scroll.scale.max(0.1);
             scroll.min.y = -(scroll.extent.height + room * scale - scroll.viewport.height).max(0.0) / scale;
             scroll.check_edges = true;
-            if shrinking && scroll.offset.y < scroll.min.y && !scroll.is_user_panning {
+            if scroll.offset.y < scroll.min.y && !scroll.is_user_panning {
                 scroll.order = None;
                 let to = Point::new(scroll.offset.x, scroll.min.y);
                 scroll.scroll_to(to, 250.0);
