@@ -496,6 +496,9 @@ pub struct Stats {
     pub height: i32,
     pub uploads: usize,
     pub cpu_ms: f32,
+    /// Depth pre-pass draws and their triangles (Vulkan, `prepass` switch).
+    pub prepass_batches: usize,
+    pub prepass_triangles: usize,
 }
 /// Rendering defaults for World3D. Scale applies only to 3D, never to DrawnUI controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

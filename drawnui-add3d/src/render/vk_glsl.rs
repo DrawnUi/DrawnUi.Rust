@@ -270,6 +270,17 @@ fn packed_stage(pack: &[u8], stage: u8, source: &str) -> Option<Vec<u32>> {
     None
 }
 
+/// A World3D vertex stage with `invariant gl_Position;` after its `#version` line: the depth
+/// pre-pass and the lit pass then compute the same position (else a driver may compile the two
+/// pipelines differently and the lit pass misses its own depth). The shader pack generator applies
+/// it too, so packed stages match.
+pub fn invariant_position(vs: &str) -> String {
+    match vs.split_once('\n') {
+        Some((first, rest)) if first.starts_with("#version") && !vs.contains("invariant gl_Position") => format!("{first}\ninvariant gl_Position;\n{rest}"),
+        _ => vs.to_string(),
+    }
+}
+
 pub(super) fn translate_with_pack(vs: &str, fs: &str, pack: &[u8]) -> Result<Translated, String> {
     let (vert, frag, textures) = vulkan_sources(vs, fs);
     let vs = parse(&vert, naga::ShaderStage::Vertex)?;

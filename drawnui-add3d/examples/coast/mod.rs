@@ -1691,6 +1691,7 @@ fn animate(
                 w.resolution.target_ms = None;
                 w.resolution.scale = if coast_probe() == "scale30" { 0.3 } else { 0.6 };
                 if coast_probe() == "sky" { w.visibility_distance = Some(0.2); }
+                if coast_probe() == "noshadow" { w.shadow = None; }
             }
             if settings_seen.get() && (warming_taps.is_some() || !extra_taps.is_empty()) {
                 if !w.warming_shaders() {

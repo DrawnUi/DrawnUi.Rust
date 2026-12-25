@@ -1153,6 +1153,32 @@ fn collect_with(
 }
 
 fn sort_view(world: &World3D, main: &mut [Draw]) {
+    // Opaque draws near to far, so covered pixels are rejected by depth before shading, without
+    // splitting batches: equal material + mesh stay together, groups ordered by their nearest
+    // draw, draws inside a group near to far.
+    if crate::render::debug_flag("depthsort") {
+        let mut nearest: HashMap<(MaterialId, MeshId), f32> = HashMap::new();
+        for d in main.iter() {
+            let n = nearest.entry((d.mat, d.mesh)).or_insert(f32::INFINITY);
+            *n = n.min(d.distance);
+        }
+        main.sort_by(|a, b| {
+            let key = |d: &Draw| {
+                let m = &world.materials[d.mat.0];
+                (if m.blend != Blend::Opaque { 2 } else if d.opacity < 255 { 1 } else { 0 }, m.order)
+            };
+            key(a).cmp(&key(b)).then_with(|| {
+                if key(a).0 != 0 {
+                    b.distance.total_cmp(&a.distance)
+                } else {
+                    nearest[&(a.mat, a.mesh)].total_cmp(&nearest[&(b.mat, b.mesh)])
+                        .then_with(|| (a.mat, a.mesh).cmp(&(b.mat, b.mesh)))
+                        .then_with(|| a.distance.total_cmp(&b.distance))
+                }
+            })
+        });
+        return;
+    }
     main.sort_by(|a, b| {
         let key = |d: &Draw| {
             let m = &world.materials[d.mat.0];
@@ -1228,7 +1254,27 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { with_shadow_grid(m.fragment.unwrap_or(fs), world_shadow_grid(w)) })
+    let fs = match m.fragment {
+        Some(custom) => custom,
+        // No cutoff: the text without the discard (`WORLD_NO_CUTOUT`), its own program, so a
+        // cutoff set later picks the other one.
+        None if m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout") => no_cutout(fs),
+        None => fs,
+    };
+    let cut = m.alpha_cutoff > 0. || crate::render::debug_flag("oldcutout");
+    (m.vertex.unwrap_or(VS), if depth { if cut { DEPTH } else { no_cutout(DEPTH) } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
+}
+
+/// `FS`, `ENV_FS` or `DEPTH` with `WORLD_NO_CUTOUT` defined after its `#version` line.
+fn no_cutout(fs: &'static str) -> &'static str {
+    static PLAIN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    static ENV: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    static SHADOW: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let cell = if std::ptr::eq(fs, ENV_FS) { &ENV } else if std::ptr::eq(fs, FS) { &PLAIN } else if std::ptr::eq(fs, DEPTH) { &SHADOW } else { return fs };
+    cell.get_or_init(|| {
+        let (version, rest) = fs.split_once('\n').unwrap();
+        Box::leak(format!("{version}\n#define WORLD_NO_CUTOUT\n{rest}").into_boxed_str())
+    })
 }
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.

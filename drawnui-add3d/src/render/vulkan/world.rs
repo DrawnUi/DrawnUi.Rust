@@ -33,6 +33,8 @@ struct State {
     write: bool,
     bias: bool,
     blend: u8,
+    /// The main pass's depth pre-pass: vertex stage only, depth written, no color.
+    prepass: bool,
 }
 impl State {
     fn material(mut self, m: &crate::world::Material3D, fading: bool) -> Self {
@@ -158,7 +160,7 @@ struct Program {
 impl Program {
     fn new(d: &ash::Device, key: Key, pack: &[u8], receive: bool) -> Result<Self> {
         let code = vk_glsl::translate_with_pack(
-            &gpu::world_fragment(key.0),
+            &vk_glsl::invariant_position(&gpu::world_fragment(key.0)),
             &gpu::fragment_variant(key.1, receive),
             pack,
         )?;
@@ -235,12 +237,13 @@ impl Program {
         if let Some(p) = self.pipelines.get(&state) {
             return Ok(*p);
         }
-        let stages = [Stage::VERTEX, Stage::FRAGMENT].map(|stage| {
+        let all = [Stage::VERTEX, Stage::FRAGMENT].map(|stage| {
             vk::PipelineShaderStageCreateInfo::default()
                 .module(self.modules[(stage == Stage::FRAGMENT) as usize])
                 .stage(stage)
                 .name(c"main")
         });
+        let stages = &all[..if state.prepass { 1 } else { 2 }];
         let bindings = [
             vk::VertexInputBindingDescription {
                 binding: 0,
@@ -315,7 +318,9 @@ impl Program {
             _ => (B::ONE, B::ONE, B::ONE, B::ONE),
         };
         let attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(if state.blend == 5 {
+            .color_write_mask(if state.prepass {
+                vk::ColorComponentFlags::empty()
+            } else if state.blend == 5 {
                 vk::ColorComponentFlags::A
             } else {
                 vk::ColorComponentFlags::RGBA
@@ -338,7 +343,7 @@ impl Program {
         ];
         let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(stages)
             .vertex_input_state(&vertex)
             .input_assembly_state(&ia)
             .viewport_state(&vp)
@@ -355,6 +360,11 @@ impl Program {
         Ok(p)
     }
 }
+/// The main pass's depth pre-pass (measurement switch for now: `prepass` in `debug.drawnui.3d`).
+fn prepass_on() -> bool {
+    crate::render::debug_flag("prepass")
+}
+
 struct Shadow {
     size: ISize,
     img: Img,
@@ -1082,6 +1092,7 @@ impl Resources {
                 write: false,
                 bias: false,
                 blend: 0,
+                prepass: false,
             };
             let kept = (id == MAIN).then(|| self.main_depth.as_ref()).flatten();
             let mut pass = Pass {
@@ -1120,6 +1131,8 @@ impl Resources {
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
+            // The depth pre-pass (`prepass_on`): the opaque draws again, depth only, before them.
+            let mut pre: Vec<Draw> = Vec::new();
             let mut emit = |key: Key,
                             values: &[(&str, Uniform)],
                             mat: Option<usize>,
@@ -1127,6 +1140,7 @@ impl Resources {
                             opacity: u8,
                             instances: &[[f32; 24]]|
              -> Result<()> {
+                let source = key;
                 let m = mat.map(|i| &w.materials[i]);
                 let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
                 let mut state = m.map_or(state, |m| state.material(m, opacity < 255));
@@ -1247,7 +1261,7 @@ impl Resources {
                     index
                 });
                 let offset = push(&mut data, bytes(instances), 16);
-                pass.draws.push(Draw {
+                let draw = Draw {
                     bindings,
                     pipe,
                     mesh,
@@ -1255,7 +1269,21 @@ impl Resources {
                     count: instances.len() as u32,
                     alpha: opacity as f32 / 255.,
                     bias: bias.unwrap_or_default(),
-                });
+                };
+                // Opaque surfaces whose fragment never discards, depth tested and written, with
+                // no offset: their depth first, so each covered pixel is shaded once.
+                if id == MAIN && face.is_none() && prepass_on() && opacity == 255 && !state.post
+                    && m.is_some_and(|m| m.blend == Blend::Opaque && m.depth_write && m.depth_test
+                        && m.polygon_offset.is_none()
+                        && match m.fragment { Some(f) => !f.contains("discard"), None => m.alpha_cutoff <= 0. })
+                {
+                    let ds = State { prepass: true, blend: 0, write: true, test: true, bias: false, ..state };
+                    if !request(source, ds) {
+                        let (_, depth_pipe) = pipeline(&mut self.programs, &c.prep.dev.device, c.prep.dev.cache, w.vulkan_pack, source, ds)?;
+                        pre.push(Draw { pipe: depth_pipe, ..draw });
+                    }
+                }
+                pass.draws.push(Draw { ..draw });
                 Ok(())
             };
             if id == MASK {
@@ -1492,6 +1520,11 @@ impl Resources {
                         )
                     },
                 )?;
+            }
+            if !pre.is_empty() {
+                s.prepass_batches += pre.len();
+                s.prepass_triangles += pre.iter().map(|d| w.meshes[d.mesh].range.len() / 3 * d.count as usize).sum::<usize>();
+                pass.draws.splice(0..0, pre);
             }
             if face.is_some() {
                 s.probe_faces += 1;

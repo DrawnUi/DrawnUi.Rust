@@ -19,7 +19,7 @@ fn main() {
         }
         total += 1;
         let id = v.file_stem().unwrap().to_string_lossy();
-        let vs = fs::read_to_string(&v).unwrap();
+        let vs = vk_glsl::invariant_position(&fs::read_to_string(&v).unwrap());
         let fs = fs::read_to_string(v.with_extension("frag")).unwrap();
 
         let now = std::time::Instant::now();

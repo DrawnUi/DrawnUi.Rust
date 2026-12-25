@@ -133,7 +133,11 @@ void main(){
 #endif
         diffuse.rgb=mix(diffuse.rgb,ink.rgb,ink.a);
     }
+    // Built without it for materials with no cutoff (`gpu::material_key`): a shader with a
+    // discard keeps tile GPUs from dropping the pixels it covers early.
+#ifndef WORLD_NO_CUTOUT
     if(diffuse.a<alphaCutoff)discard;
+#endif
     // Opaque materials cover the frame whatever their tint alpha (accepted cutout texels
     // included, with their atmospheric radiance): alpha only blends with Blend::Alpha.
     if(opaqueMask)diffuse.a=1.;
