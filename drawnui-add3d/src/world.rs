@@ -920,6 +920,10 @@ pub struct World3D {
     /// Measurement only: the next view logs its draws per material (count, triangles, distances).
     #[doc(hidden)]
     pub dump_draws: Cell<bool>,
+    /// Measurement only: the view's draws at the last `dump_draws` (node, mesh, material,
+    /// triangles, distance in m).
+    #[doc(hidden)]
+    pub drawn_nodes: RefCell<Vec<(NodeId, MeshId, MaterialId, usize, f32, Vec3)>>,
     #[cfg(target_os="android")]
     pub(crate) lifetime: std::rc::Rc<()>,
     #[cfg(target_os = "android")]
@@ -1010,6 +1014,7 @@ impl World3D {
             planar_reflection: None,
             capture: RefCell::default(),
             dump_draws: Cell::new(false),
+            drawn_nodes: RefCell::new(Vec::new()),
             #[cfg(target_os="android")]
             lifetime: std::rc::Rc::new(()),
             #[cfg(target_os = "android")]

@@ -1038,6 +1038,16 @@ pub(crate) fn collect_scene(
     sort_view(w, &mut reflected);
     if w.dump_draws.replace(false) {
         dump_draws(w, &main, 598.);
+        // Sanity: broken places, a node drawn twice, faded-out draws, draws past the far plane.
+        let mut seen = HashMap::new();
+        for d in &main { *seen.entry(d.node.0).or_insert(0) += 1; }
+        let twice = seen.values().filter(|&&n| n > 1).count();
+        let broken = main.iter().filter(|d| d.instance.iter().any(|v| !v.is_finite()) || d.instance[..12].iter().any(|v| v.abs() > 1e4)).count();
+        let faded = main.iter().filter(|d| d.opacity == 0).count();
+        let far = w.camera.far;
+        let beyond = main.iter().filter(|d| d.distance.max(0.).sqrt() > far).count();
+        eprintln!("DrawSanity main {} shadow {} reflected {} twice {twice} broken {broken} faded {faded} beyond_far {beyond} far {far}", main.len(), shadow.len(), reflected.len());
+        *w.drawn_nodes.borrow_mut() = main.iter().map(|d| (d.node, d.mesh, d.mat, w.meshes[d.mesh.0].range.len() / 3, d.distance.max(0.).sqrt(), Vec3::new(d.instance[12], d.instance[13], d.instance[14]))).collect();
     }
     (main, shadow, reflected)
 }
