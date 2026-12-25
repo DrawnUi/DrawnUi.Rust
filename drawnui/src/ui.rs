@@ -441,8 +441,10 @@ pub struct Ui<S: 'static> {
     text_input: Option<Rect>,
     text_input_changed: bool,
     /// The soft keyboard as the host last told: the visible part of the canvas (top, bottom,
-    /// pixels) and whether the keyboard covers some of it.
-    soft_keyboard: Option<(f32, f32, bool)>,
+    /// pixels); the bottom is infinite when it closed.
+    soft_keyboard: Option<(f32, f32)>,
+    /// The canvas (width, height, pixels) and safe area the scroll was last adapted for.
+    keyboard_canvas: (f32, f32, crate::types::Thickness),
     /// A tap on the focused text field asked its soft keyboard to show again.
     keyboard_reshow: bool,
     /// The scroll given room for the keyboard, and the field the keyboard was last adapted for.
@@ -638,6 +640,7 @@ impl<S: 'static> Ui<S> {
             text_input: None,
             text_input_changed: false,
             soft_keyboard: None,
+            keyboard_canvas: Default::default(),
             keyboard_reshow: false,
             keyboard_scroll: None,
             keyboard_field: None,
@@ -1924,8 +1927,12 @@ impl<S: 'static> Ui<S> {
             self.text_input = area;
             self.text_input_changed = true;
         }
-        // The focus moved to another field with the keyboard up: it follows that one.
-        if self.soft_keyboard.is_some_and(|k| k.2) && area.is_some() && self.focused() != self.keyboard_field {
+        // The focus moved to another field with the keyboard up: it follows that one. The canvas
+        // or its safe area changed (a phone turned; the keyboard tells its new edge before or
+        // after): the field moved with the layout.
+        if self.soft_keyboard.is_some()
+            && (self.keyboard_canvas != self.canvas_now() || (self.keyboard_covers() && area.is_some() && self.focused() != self.keyboard_field))
+        {
             self.adapt_to_keyboard();
         }
     }
@@ -2118,9 +2125,21 @@ impl<S: 'static> Ui<S> {
     /// A phone's soft keyboard leaves the canvas visible from `top` to `bottom` (pixels; the whole
     /// canvas when it closed). Scrolls with `adapt_to_keyboard_auto` follow it (`adapt_to_keyboard`).
     pub fn keyboard_cover(&mut self, top: f32, bottom: f32) {
-        let height = self.tree.root.and_then(|r| self.tree.base(r)).map_or(f32::MAX, |b| b.rect.bottom);
-        self.soft_keyboard = Some((top, bottom, bottom < height - 1.0));
+        // The canvas' whole height is a closed keyboard, whatever size the canvas gets next. An edge
+        // below the canvas belongs to a size it does not have yet.
+        let closed = (bottom - self.canvas_now().1).abs() <= 1.0;
+        self.soft_keyboard = Some((top, if closed { f32::INFINITY } else { bottom }));
         self.adapt_to_keyboard();
+    }
+
+    fn canvas_now(&self) -> (f32, f32, crate::types::Thickness) {
+        let (width, height) = self.tree.root.and_then(|r| self.tree.base(r)).map_or((f32::MAX, f32::MAX), |b| (b.rect.right, b.rect.bottom));
+        (width, height, self.tree.safe_insets)
+    }
+
+    /// The soft keyboard covers some of the canvas as it is laid out now.
+    fn keyboard_covers(&self) -> bool {
+        self.soft_keyboard.is_some_and(|(_, bottom)| bottom < self.canvas_now().1 - 1.0)
     }
 
     /// The soft keyboard and the focused text field (drawnui-cross 6cj): the field's nearest scroll
@@ -2129,7 +2148,10 @@ impl<S: 'static> Ui<S> {
     /// when it is there already). Between two fields the room stays; the keyboard closed, it goes.
     fn adapt_to_keyboard(&mut self) {
         use crate::controls::scroll::SkiaScroll;
-        let Some((top, bottom, covered)) = self.soft_keyboard else { return };
+        let Some((top, bottom)) = self.soft_keyboard else { return };
+        let covered = self.keyboard_covers();
+        self.keyboard_canvas = self.canvas_now();
+        let bottom = bottom.min(self.keyboard_canvas.1);
         let tree = &self.tree;
         let field = self.focused().filter(|&f| tree.node(f).and_then(|n| n.kind.as_deref()).is_some_and(|k| k.wants_text_input()));
         self.keyboard_field = field;
