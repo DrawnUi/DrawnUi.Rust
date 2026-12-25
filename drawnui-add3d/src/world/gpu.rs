@@ -1231,6 +1231,56 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     (m.vertex.unwrap_or(VS), if depth { DEPTH } else { with_shadow_grid(m.fragment.unwrap_or(fs), world_shadow_grid(w)) })
 }
 
+/// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
+/// uploads built in as constants: texture switches, shading, shadow, cube, and whether clearcoat,
+/// point lights and wetness are on. Read from `values` (last value of a name wins, as the uniform
+/// writer), so the constants equal what the general program would read. `None` for texts without
+/// the block or when a switch is not uploaded. Each text is made once per (text, switches).
+pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Option<&'static str> {
+    const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
+        "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+    thread_local! {
+        static BLOCK: std::cell::RefCell<HashMap<(usize, usize), bool>> = Default::default();
+        static MADE: std::cell::RefCell<HashMap<(usize, usize, u32), &'static str>> = Default::default();
+    }
+    let id = (fs.as_ptr() as usize, fs.len());
+    if !BLOCK.with_borrow_mut(|b| *b.entry(id).or_insert_with(|| fs.contains("#ifdef WORLD_SPEC"))) {
+        return None;
+    }
+    let mut v = [None; 15];
+    for (name, value) in values {
+        if let Some(i) = NAMES.iter().position(|n| n == name) {
+            v[i] = Some(match value {
+                Uniform::Int(x) if i == 11 => (*x as u32).min(3),
+                Uniform::Int(x) => (*x != 0) as u32,
+                Uniform::Vec2(x) => (*x != [0.; 2]) as u32,
+                Uniform::Vec4(x) => (*x != Vec4::ZERO) as u32,
+                _ => return None,
+            });
+        }
+    }
+    let mut mask = 0u32;
+    for (i, b) in v.iter().enumerate() {
+        let b = (*b)?;
+        mask |= if i == 11 { b << 11 } else if i > 11 { b << (i + 1) } else { b << i };
+    }
+    Some(MADE.with_borrow_mut(|made| {
+        *made.entry((id.0, id.1, mask)).or_insert_with(|| {
+            let bit = |i: u32| (mask >> i) & 1 == 1;
+            let defines = format!(
+                "#define WORLD_SPEC\n#define WS_LF {}\n#define WS_DETAIL {}\n#define WS_WEAR {}\n#define WS_DECAL {}\n#define WS_NORMAL {}\n#define WS_MR {}\n#define WS_BASE {}\n#define WS_AO {}\n#define WS_EMIT {}\n#define WS_CUBE {}\n#define WS_SHADOW {}\n#define WS_SHADING {}\n#define WS_COAT {}\n#define WS_LIGHTS {}\n#define WS_WET {}\n",
+                bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8), bit(9), bit(10),
+                (mask >> 11) & 3, bit(13) as i32, bit(14) as i32, bit(15) as i32,
+            );
+            let t = match fs.split_once('\n') {
+                Some((first, rest)) if first.starts_with("#version") => format!("{first}\n{defines}{rest}"),
+                _ => format!("{defines}{fs}"),
+            };
+            Box::leak(t.into_boxed_str())
+        })
+    }))
+}
+
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
     (w.shadow_samples.map(crate::shadow_samples_of).or_else(|| crate::shadow_samples().map(|n| n as u8)).unwrap_or(4) as f32).sqrt() as u8
@@ -2170,6 +2220,56 @@ mod tests {
             assert!(!shader.contains("//!include"));
         }
         assert!(matches!(world_fragment(DEPTH), std::borrow::Cow::Borrowed(_)));
+    }
+    #[test]
+    fn specialised_texts_follow_the_uploaded_switches() {
+        let (mut w, mesh, mat) = setup();
+        w.material_mut(mat).shading = Shading::MetallicRoughness;
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::NEG_Z * 10.));
+        let vp = w.camera.view_projection(1.);
+        let mut stats = Stats::default();
+        let values_of = |w: &World3D, stats: &mut Stats| {
+            let (draws, _) = collect(w, vp, None, stats);
+            let mut out: Vec<(String, Uniform)> = Vec::new();
+            batches(w, &draws, vp, Mat4::IDENTITY, false, false, stats, |b, _| {
+                out = b.values.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+                Ok(())
+            }).unwrap();
+            out
+        };
+        let (vs, fs) = material_key(&w, &w.materials[mat.0], false);
+        let spec = |values: &[(String, Uniform)]| {
+            let list: Vec<(&str, Uniform)> = values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+            specialised(fs, &list)
+        };
+        let plain = values_of(&w, &mut stats);
+        let base = spec(&plain).expect("a standard material specialises");
+        // Each switch must be uploaded under the name the text reads: a renamed value turns
+        // specialisation off for every draw.
+        const NAMES: [&str; 15] = ["hasLightField", "hasDetail", "hasWear", "hasDecal", "hasNormal", "hasMR",
+            "hasBase", "hasAO", "hasEmission", "hasCube", "hasShadow", "shading", "clearcoatParams", "worldLightCount", "wetParams"];
+        for name in NAMES {
+            let less: Vec<_> = plain.iter().filter(|(n, _)| n != name).cloned().collect();
+            assert!(spec(&less).is_none(), "{name} missing must keep the general program");
+        }
+        w.material_mut(mat).set_clearcoat(Some((0.8, 0.15)));
+        let coat = spec(&values_of(&w, &mut stats)).unwrap();
+        assert_ne!(coat, base);
+        let mut wet = plain.clone();
+        for (n, v) in &mut wet {
+            if n == "wetParams" { *v = Uniform::Vec4(Vec4::new(1., 0.1, 0.5, 0.5)); }
+        }
+        assert_ne!(spec(&wet).unwrap(), base);
+        for on in [false, true] {
+            let all: Vec<(String, Uniform)> = NAMES.iter().map(|&n| (n.to_string(), match n {
+                "shading" => Uniform::Int(if on { 3 } else { 0 }),
+                "clearcoatParams" => Uniform::Vec2(if on { [0.8, 0.15] } else { [0.; 2] }),
+                "wetParams" => Uniform::Vec4(if on { Vec4::ONE } else { Vec4::ZERO }),
+                _ => Uniform::Int(on as i32),
+            })).collect();
+            let text = spec(&all).unwrap();
+            crate::render::vulkan_translates(vs, text).unwrap_or_else(|e| panic!("all switches {on}: {e}"));
+        }
     }
     #[test]
     fn clearcoat_uniform_resets_for_shared_custom_program() {

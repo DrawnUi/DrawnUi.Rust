@@ -60,47 +60,66 @@ struct Warm {
     total: usize,
     ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    job: std::thread::JoinHandle<(Programs, Result<()>)>,
+    job: std::thread::JoinHandle<(Programs, Vec<(SpecId, State, vk::Pipeline)>, Result<()>)>,
 }
 
 impl Warm {
+    /// Builds the requested programs and pipelines the render thread's map lacks on a worker with a
+    /// map of its own; `finish` hands them over. The render thread keeps its map meanwhile.
     fn start(
         c: &Context,
         w: &World3D,
-        programs: &mut Programs,
+        programs: &Programs,
         requests: Vec<Request>,
     ) -> Result<Self> {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
-        // Shader modules, layouts and pipelines belong to this device. Only move
-        // cache ownership after spawn succeeds. Queue submission stays on render thread.
+        // Shader modules, layouts and pipelines belong to this device. Queue submission stays on
+        // the render thread.
         let device = c.prep.dev.device.clone();
         let cache = c.prep.dev.cache;
         let pack = w.vulkan_pack;
         let ready = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (progress, cancelled) = (ready.clone(), stop.clone());
-        let total = requests.len();
-        let (tx, rx) = std::sync::mpsc::channel::<Programs>();
+        let mut fresh = Vec::new();
+        let mut more = Vec::new();
+        for (key, state) in requests {
+            let id = (ProgramId::from(key), state.receive);
+            match programs.get(&id) {
+                Some(p) if p.pipelines.contains_key(&state) => {}
+                Some(p) => more.push((id, p.modules, p.layout, state)),
+                None => fresh.push((key, state)),
+            }
+        }
+        let total = fresh.len() + more.len();
         let job = std::thread::Builder::new()
             .name("world-vk".into())
             .spawn(move || {
-                let mut programs = rx.recv().unwrap_or_default();
-                let result = requests.into_iter().try_for_each(|(source, state)| {
+                let mut own = Programs::new();
+                let mut pipes = Vec::new();
+                let tick = || {
                     if cancelled.load(Ordering::Relaxed) {
-                        return Err("warm-up cancelled".into());
+                        return Err("warm-up cancelled".to_string());
                     }
-                    pipeline(&mut programs, &device, cache, pack, source, state)?;
+                    Ok(())
+                };
+                let result = fresh.into_iter().try_for_each(|(source, state)| {
+                    tick()?;
+                    pipeline(&mut own, &device, cache, pack, source, state)?;
                     progress.fetch_add(1, Ordering::Relaxed);
                     Ok(())
-                });
-                (programs, result)
+                }).and_then(|_| more.into_iter().try_for_each(|(id, modules, layout, state)| {
+                    tick()?;
+                    pipes.push((id, state, make_pipeline(&device, cache, modules, layout, state)?));
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }));
+                (own, pipes, result)
             })
             .map_err(|e| e.to_string())?;
-        tx.send(std::mem::take(programs))
-            .map_err(|_| "Vulkan worker stopped".to_string())?;
         Ok(Self {
             total,
             ready,
@@ -118,15 +137,29 @@ impl Warm {
         }));
     }
 
-    fn finish(self, programs: &mut Programs, cancel: bool) -> Result<()> {
+    fn finish(self, programs: &mut Programs, d: &ash::Device, cancel: bool) -> Result<()> {
         if cancel {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let (built, status) = self
+        let (built, pipes, status) = self
             .job
             .join()
             .map_err(|_| "Vulkan worker panicked".to_string())?;
-        *programs = built;
+        for (id, p) in built {
+            if programs.contains_key(&id) {
+                p.destroy(d)
+            } else {
+                programs.insert(id, p);
+            }
+        }
+        for (id, state, pipe) in pipes {
+            match programs.get_mut(&id) {
+                Some(p) if !p.pipelines.contains_key(&state) => {
+                    p.pipelines.insert(state, pipe);
+                }
+                _ => unsafe { d.destroy_pipeline(pipe, None) },
+            }
+        }
         if cancel { Ok(()) } else { status }
     }
 }
@@ -235,9 +268,39 @@ impl Program {
         if let Some(p) = self.pipelines.get(&state) {
             return Ok(*p);
         }
+        let p = make_pipeline(device, cache, self.modules, self.layout, state)?;
+        self.pipelines.insert(state, p);
+        Ok(p)
+    }
+}
+impl Program {
+    fn destroy(self, d: &ash::Device) {
+        unsafe {
+            for (_, pipe) in self.pipelines {
+                d.destroy_pipeline(pipe, None)
+            }
+            for m in self.modules {
+                d.destroy_shader_module(m, None)
+            }
+            d.destroy_pipeline_layout(self.layout, None);
+            for l in self.layouts {
+                d.destroy_descriptor_set_layout(l, None)
+            }
+        }
+    }
+}
+/// One pipeline of a program's shader modules and layout. Called from the render thread and from
+/// the specialised-program worker (the pipeline cache is synchronised by the driver).
+fn make_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    modules: [vk::ShaderModule; 2],
+    layout: vk::PipelineLayout,
+    state: State,
+) -> Result<vk::Pipeline> {
         let stages = [Stage::VERTEX, Stage::FRAGMENT].map(|stage| {
             vk::PipelineShaderStageCreateInfo::default()
-                .module(self.modules[(stage == Stage::FRAGMENT) as usize])
+                .module(modules[(stage == Stage::FRAGMENT) as usize])
                 .stage(stage)
                 .name(c"main")
         });
@@ -347,13 +410,11 @@ impl Program {
             .depth_stencil_state(&depth)
             .color_blend_state(&blend)
             .dynamic_state(&ds)
-            .layout(self.layout)
+            .layout(layout)
             .render_pass(state.pass);
-        let p = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
-            .map_err(|(_, e)| format!("pipeline {e:?}"))?[0];
-        self.pipelines.insert(state, p);
-        Ok(p)
-    }
+        unsafe { device.create_graphics_pipelines(cache, &[info], None) }
+            .map(|p| p[0])
+            .map_err(|(_, e)| format!("pipeline {e:?}"))
 }
 struct Shadow {
     size: ISize,
@@ -404,6 +465,7 @@ fn shadow_pass(d: &ash::Device) -> Result<vk::RenderPass> {
 pub(super) struct Resources {
     programs: Programs,
     warm: Option<Warm>,
+    spec: Spec,
     meshes: Vec<(Buffer, Buffer, bool)>,
     textures: Vec<Img>,
     cube: Option<(u64, Img)>,
@@ -431,10 +493,11 @@ pub(super) struct Resources {
 impl Resources {
     pub(super) fn free(mut self, c: &Context) {
         // Join before destroying render passes, shader layouts or device cache.
-        if let Some(job) = self.warm.take() {
-            let _ = job.finish(&mut self.programs, true);
-        }
         let d = &c.prep.dev.device;
+        if let Some(job) = self.warm.take() {
+            let _ = job.finish(&mut self.programs, d, true);
+        }
+        self.spec.stop(d);
         unsafe {
             for (q, _) in self.queries.values() {
                 d.destroy_query_pool(*q, None)
@@ -443,16 +506,7 @@ impl Resources {
                 d.destroy_descriptor_pool(*pool, None)
             }
             for (_, p) in self.programs {
-                for (_, pipe) in p.pipelines {
-                    d.destroy_pipeline(pipe, None)
-                }
-                for m in p.modules {
-                    d.destroy_shader_module(m, None)
-                }
-                d.destroy_pipeline_layout(p.layout, None);
-                for l in p.layouts {
-                    d.destroy_descriptor_set_layout(l, None)
-                }
+                p.destroy(d)
             }
             for s in self.samplers {
                 d.destroy_sampler(s, None)
@@ -868,7 +922,7 @@ impl Resources {
             let job = self.warm.take().unwrap();
             let total = job.total;
             let cancelled = !w.warming_shaders();
-            job.finish(&mut self.programs, cancelled)?;
+            job.finish(&mut self.programs, &c.prep.dev.device, cancelled)?;
             if !cancelled {
                 *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
                     ready: total,
@@ -880,6 +934,9 @@ impl Resources {
                     return Ok(None);
                 }
             }
+        }
+        if !w.warming_shaders() && !prepare_only {
+            self.spec.frame(&mut self.programs, c, w);
         }
         let mut pending = w
             .warming_shaders()
@@ -1115,6 +1172,8 @@ impl Resources {
             // Uniforms and textures depend on material and pass only. Mesh, opacity,
             // pipeline and instance offsets stay per draw, including transparent draws.
             let mut by_material = HashMap::new();
+            // The specialised text per (material, general text) within the pass.
+            let mut spec_text: HashMap<(Option<usize>, usize), Option<&'static str>> = HashMap::new();
             let mut emit = |key: Key,
                             values: &[(&str, Uniform)],
                             mat: Option<usize>,
@@ -1150,6 +1209,21 @@ impl Resources {
                 if request(key, state) {
                     return Ok(());
                 }
+                // A specialised program (`World3D::specialized_shaders`) when its pipeline for this
+                // exact state is ready; else the general one, and the worker is told it was wanted.
+                let mut key = key;
+                if id == MAIN && m.is_some() && self.spec.on(w)
+                    && let Some(fs) = *spec_text.entry((mat, key.1.as_ptr() as usize ^ key.1.len()))
+                        .or_insert_with(|| gpu::specialised(key.1, values))
+                {
+                    let sk = (key.0, fs);
+                    let sid = (ProgramId::from(sk), state.receive);
+                    if self.programs.get(&sid).is_some_and(|p| p.pipelines.contains_key(&state)) {
+                        key = sk;
+                    } else {
+                        self.spec.want(sid, sk, state);
+                    }
+                }
                 let (program, pipe) = pipeline(
                     &mut self.programs,
                     &c.prep.dev.device,
@@ -1165,7 +1239,7 @@ impl Resources {
                 } else {
                     0
                 };
-                let bindings = *by_material.entry((mat, unique)).or_insert_with(|| {
+                let bindings = *by_material.entry((mat, unique, key)).or_insert_with(|| {
                     let mut extra;
                     let values = if state.receive {
                         let p = capture.unwrap();
@@ -1501,7 +1575,7 @@ impl Resources {
             passes.push(pass)
         }
         if let Some((_, requests)) = pending {
-            let job = Warm::start(c, w, &mut self.programs, requests)?;
+            let job = Warm::start(c, w, &self.programs, requests)?;
             job.report(w);
             self.warm = Some(job);
             return Ok(None);
@@ -1835,7 +1909,7 @@ impl External {
     }
     pub(crate) fn cancel_warmup(&mut self) {
         if let Some(job) = self.world.warm.take() {
-            let _ = job.finish(&mut self.world.programs, true);
+            let _ = job.finish(&mut self.world.programs, &self.c.prep.dev.device, true);
         }
     }
     pub(crate) fn is_current(&self) -> bool {
@@ -1891,5 +1965,169 @@ impl Drop for External {
             let _ = self.c.prep.dev.device.queue_wait_idle(self.c.prep.queue);
         }
         std::mem::take(&mut self.world).free(&self.c);
+    }
+}
+
+type SpecId = (ProgramId, bool);
+enum SpecJob {
+    Program(Key, State),
+    Pipeline(SpecId, [vk::ShaderModule; 2], vk::PipelineLayout, State),
+}
+enum SpecDone {
+    Program(SpecId, Program, f64),
+    Pipeline(SpecId, State, vk::Pipeline, f64),
+    Failed(SpecId, State, String),
+}
+/// Specialised programs (`World3D::specialized_shaders`, F1): the general text with the draw's
+/// switches built in as constants. Made during play on one worker thread, one at a time, for a
+/// (program, state) the main pass asked for in `STABLE` frames in a row, starting `AFTER` frames
+/// after warm-up; at most one finished result is taken into use per frame, at most `CAP` programs.
+/// A failed one stays general (logged once). Dropped with the resources (lost device included).
+#[derive(Default)]
+struct Spec {
+    worker: Option<(std::sync::mpsc::Sender<SpecJob>, std::sync::mpsc::Receiver<SpecDone>, std::thread::JoinHandle<()>)>,
+    frames: u32,
+    seen: HashMap<(SpecId, State), (u32, u32, Key)>,
+    pending: Option<(SpecId, State)>,
+    failed: std::collections::HashSet<(SpecId, State)>,
+    made: usize,
+    capped: bool,
+    dead: bool,
+}
+impl Spec {
+    const AFTER: u32 = 60;
+    const STABLE: u32 = 30;
+    const CAP: usize = 64;
+    fn on(&self, w: &World3D) -> bool {
+        w.specialized_shaders && self.frames > Self::AFTER && !self.dead
+    }
+    fn want(&mut self, sid: SpecId, key: Key, state: State) {
+        let frame = self.frames;
+        let e = self.seen.entry((sid, state)).or_insert((frame, 0, key));
+        if e.0 + 1 == frame {
+            e.1 += 1;
+        } else if e.0 != frame {
+            e.1 = 1;
+        }
+        e.0 = frame;
+    }
+    fn frame(&mut self, programs: &mut Programs, c: &Context, w: &World3D) {
+        self.frames = self.frames.saturating_add(1);
+        if !w.specialized_shaders || self.frames <= Self::AFTER || self.dead {
+            return;
+        }
+        if self.worker.is_none() {
+            let (tx, jobs) = std::sync::mpsc::channel::<SpecJob>();
+            let (done, rx) = std::sync::mpsc::channel();
+            let (device, cache, pack) = (c.prep.dev.device.clone(), c.prep.dev.cache, w.vulkan_pack);
+            let job = std::thread::Builder::new().name("world-vk-spec".into()).spawn(move || {
+                for job in jobs {
+                    let t = std::time::Instant::now();
+                    let ms = || t.elapsed().as_secs_f64() * 1000.;
+                    let out = match job {
+                        SpecJob::Program(key, state) => {
+                            let sid = (ProgramId::from(key), state.receive);
+                            match Program::new(&device, key, pack, state.receive).and_then(|mut p| match p.pipeline(&device, cache, state) {
+                                Ok(_) => Ok(p),
+                                Err(e) => { p.destroy(&device); Err(e) }
+                            }) {
+                                Ok(p) => SpecDone::Program(sid, p, ms()),
+                                Err(e) => SpecDone::Failed(sid, state, e),
+                            }
+                        }
+                        SpecJob::Pipeline(sid, modules, layout, state) => match make_pipeline(&device, cache, modules, layout, state) {
+                            Ok(p) => SpecDone::Pipeline(sid, state, p, ms()),
+                            Err(e) => SpecDone::Failed(sid, state, e),
+                        },
+                    };
+                    if done.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+            match job {
+                Ok(job) => self.worker = Some((tx, rx, job)),
+                Err(_) => return,
+            }
+        }
+        let Some((tx, rx, _)) = self.worker.as_ref() else {
+            return;
+        };
+        let out = match rx.try_recv() {
+            Ok(out) => Some(out),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The worker panicked: no more specialised programs, the general ones draw.
+                fail!("Add3D specialised program worker stopped, the general programs stay");
+                self.dead = true;
+                self.pending = None;
+                if let Some((_, _, job)) = self.worker.take() {
+                    let _ = job.join();
+                }
+                return;
+            }
+        };
+        if let Some(out) = out {
+            self.pending = None;
+            match out {
+                SpecDone::Program(sid, p, ms) => {
+                    self.made += 1;
+                    log!("Add3D specialised program {} ready in {ms:.0} ms (frame {})", self.made, self.frames);
+                    programs.insert(sid, p);
+                }
+                SpecDone::Pipeline(sid, state, pipe, ms) => {
+                    log!("Add3D specialised pipeline ready in {ms:.0} ms (frame {})", self.frames);
+                    match programs.get_mut(&sid) {
+                        Some(p) => { p.pipelines.insert(state, pipe); }
+                        None => unsafe { c.prep.dev.device.destroy_pipeline(pipe, None) },
+                    }
+                }
+                SpecDone::Failed(sid, state, e) => {
+                    fail!("Add3D specialised program failed, the general one stays: {e}");
+                    self.failed.insert((sid, state));
+                }
+            }
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        let last = self.frames - 1;
+        let pick = self.seen.iter()
+            .filter(|(k, (f, n, _))| *f == last && *n >= Self::STABLE && !self.failed.contains(k))
+            .find(|((sid, state), _)| !programs.get(sid).is_some_and(|p| p.pipelines.contains_key(state)))
+            .map(|(k, (_, _, key))| (*k, *key));
+        if let Some(((sid, state), key)) = pick {
+            let job = match programs.get(&sid) {
+                Some(p) => SpecJob::Pipeline(sid, p.modules, p.layout, state),
+                None if self.made >= Self::CAP => {
+                    if !self.capped {
+                        self.capped = true;
+                        log!("Add3D specialised programs: cap of {} reached, the rest stay general", Self::CAP);
+                    }
+                    self.failed.insert((sid, state));
+                    return;
+                }
+                None => SpecJob::Program(key, state),
+            };
+            if tx.send(job).is_ok() {
+                self.pending = Some((sid, state));
+            }
+        }
+        if self.seen.len() > 512 {
+            self.seen.retain(|_, (f, _, _)| *f + 600 > last);
+        }
+    }
+    fn stop(&mut self, d: &ash::Device) {
+        if let Some((tx, rx, job)) = self.worker.take() {
+            drop(tx);
+            let _ = job.join();
+            for out in rx.try_iter() {
+                match out {
+                    SpecDone::Program(_, p, _) => p.destroy(d),
+                    SpecDone::Pipeline(_, _, pipe, _) => unsafe { d.destroy_pipeline(pipe, None) },
+                    SpecDone::Failed(..) => {}
+                }
+            }
+        }
     }
 }
