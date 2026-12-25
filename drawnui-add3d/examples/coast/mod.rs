@@ -814,6 +814,8 @@ fn animate(
     // Test builds: frame times of the last 10 s for the panel, its text made once a second.
     let mut panel_times = std::collections::VecDeque::<(std::time::Instant, f32)>::new();
     let mut panel_mark = std::time::Instant::now();
+    let mut panel_preset = None;
+    let mut panel_sizes: Vec<(i32, i32)> = Vec::new();
     let test = std::env::var_os("COAST_TEST").is_some();
     let path = std::env::var_os("COAST_CAPTURE").map(std::path::PathBuf::from);
     #[cfg(target_os="android")]
@@ -937,6 +939,15 @@ fn animate(
             app.scene_size.set(size);
             if hud::PANEL {
                 let now = std::time::Instant::now();
+                // A new preset starts the 10 s window again and shows at once.
+                if panel_preset.replace(preset) != Some(preset) {
+                    panel_times.clear();
+                    panel_mark = now - std::time::Duration::from_secs(1);
+                }
+                if size.0 > 0 && panel_sizes.last() != Some(&size) {
+                    panel_sizes.push(size);
+                    if panel_sizes.len() > 4 { panel_sizes.remove(0); }
+                }
                 let last = panel_times.back().map_or(now, |t| t.0);
                 panel_times.push_back((now, now.duration_since(last).as_secs_f32() * 1000.));
                 while panel_times.front().is_some_and(|t| now.duration_since(t.0).as_secs_f32() > 10.) {
@@ -947,7 +958,12 @@ fn animate(
                     let span = now.duration_since(panel_times[0].0).as_secs_f32().max(0.001);
                     let second = panel_times.iter().filter(|t| now.duration_since(t.0).as_secs_f32() <= 1.).count();
                     let longest = panel_times.iter().skip(1).map(|t| t.1).fold(0., f32::max);
+                    let smoothing = if w.smaa { "SMAA".to_string() } else if w.msaa { format!("MSAA {}x", w.msaa_samples) } else { "no AA".to_string() };
+                    let mode = if w.resolution.target_ms.is_some() { "auto" } else { "fixed" };
+                    let history = panel_sizes.iter().map(|s| format!("{}x{}", s.0, s.1)).collect::<Vec<_>>().join(" > ");
                     *app.panel.borrow_mut() = (vec![
+                        format!("{}  {smoothing}  {mode} {:.0} %", preset.label().to_uppercase(), w.resolution.scale * 100.),
+                        format!("{}, {}", app.weather.get().label(), app.time_of_day.get().label()),
                         format!("FPS {second}  10 s {:.1}", (panel_times.len() - 1) as f32 / span),
                         format!("Longest {longest:.0} ms"),
                         String::new(),
@@ -955,6 +971,7 @@ fn animate(
                         format!("Draws {}  shadow {}", stats.batches, stats.shadow_batches),
                         format!("CPU {:.1} ms", stats.cpu_ms),
                         format!("Far versions {}  small shaders off", if graphics::far_versions(preset) { "on" } else { "off" }),
+                        format!("Last 3D sizes {history}"),
                     ], size);
                 }
             }
@@ -1780,9 +1797,11 @@ fn animate(
             let redraw = step(w, dt);
             // Bench probes (`coast_probe`): fixed 3D scale, 30 % for "scale30"; "sky" culls
             // every node past 0.2 m (the frame's fixed cost).
-            if !coast_probe().is_empty() {
+            if probe_has("fixed") || probe_has("scale30") {
                 w.resolution.target_ms = None;
                 w.resolution.scale = if probe_has("scale30") { 0.3 } else { 0.6 };
+            }
+            {
                 if probe_has("sky") { w.visibility_distance = Some(0.2); }
                 if probe_has("noshadow") { w.shadow = None; }
                 if probe_has("taps1") { w.shadow_samples = Some(1); }
