@@ -192,6 +192,9 @@ pub struct Material3D {
     pub uniforms: BTreeMap<String, Uniform>,
     /// Built-in sampler names are baseMap, aoMap, emissiveMap, decalMap, normalMap and metalRoughMap. Up to six 2D maps.
     pub textures: BTreeMap<String, TextureId>,
+    /// Measurement only: drawn with the flat surface shader (base colour x tint, no light).
+    #[doc(hidden)]
+    pub flat: bool,
 }
 impl Material3D {
     /// Replace linear RGB emission, multiplied by emissiveMap when present.
@@ -238,6 +241,7 @@ impl Default for Material3D {
             metallic: 0.,
             roughness: 0.5,
             clearcoat: [0.; 2],
+            flat: false,
             wetness: Vec4::ZERO,
             probe_strength: 0.,
             screen_reflection: 0.,

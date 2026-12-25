@@ -446,6 +446,12 @@ fn scene(app: App) -> Build<SkiaWorld3D> {
     m.textures.insert("baseMap".into(), asphalt);
     m.textures.insert("aoMap".into(), ao);
     let asphalt_mat = w.material(m);
+    // Bench probes: one group drawn with the flat surface shader.
+    for (group, ids) in [("flatroad", vec![asphalt_mat]), ("flatsky", vec![sky, sea]), ("flatcars", vec![paint, glass, lamp, sponsor, mirror])] {
+        if coast_probe().contains(group) {
+            for id in ids { w.material_mut(id).flat = true; }
+        }
+    }
     for (x, width, y, color, material) in [
         (0., 12., 0., 0xffffff, asphalt_mat),
         (0., 15., -0.08, 0xc8ae8a, mat),

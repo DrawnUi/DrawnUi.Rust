@@ -335,6 +335,7 @@ pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3
             w.texture(Texture::decode(bytes, true).expect("Coast terrain JPEG")),
         );
     }
+    rocky.flat = super::coast_probe().contains("flatcliff");
     let rock = w.material(rocky);
     w.material_mut(rock)
         .uniforms

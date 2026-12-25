@@ -1250,7 +1250,7 @@ pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let plain = m.alpha_cutoff <= 0. && !crate::render::debug_flag("oldcutout");
     let fs = m.fragment.unwrap_or(fs);
     let fs = if plain { no_cutout(fs) } else { fs };
-    if !depth && crate::render::debug_flag("flat") {
+    if !depth && (m.flat || crate::render::debug_flag("flat") || (m.scenery && crate::render::debug_flag("flatscenery"))) {
         return (m.vertex.unwrap_or(VS), FLAT);
     }
     (m.vertex.unwrap_or(VS), if depth { if plain { no_cutout(DEPTH) } else { DEPTH } } else { with_shadow_grid(fs, world_shadow_grid(w)) })
