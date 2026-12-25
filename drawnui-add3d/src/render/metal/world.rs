@@ -559,12 +559,16 @@ impl Renderer {
                 true,
             ))?);
         }
+        let had = self.targets[0].as_ref().map(|t| t.samples);
         alloc(c.target(
             &mut self.targets[0],
             size,
             world_samples(c, w),
             false,
         ))?;
+        if let Some(t) = self.targets[0].as_ref().filter(|t| had != Some(t.samples)) {
+            log!("Add3D Metal World3D: main pass {}x{}, {} samples (asked {})", size.width, size.height, t.samples, w.requested_samples());
+        }
         if w.active_mirror().is_some() {
             alloc(c.target(
                 &mut self.targets[1],
