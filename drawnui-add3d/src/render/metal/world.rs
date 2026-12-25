@@ -667,12 +667,7 @@ impl Renderer {
         let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
         if smaa {
             if self.smaa_tables.is_none() {
-                // The tables' red / green channels as RGBA8: SMAA reads .rg and .r.
-                let rgba = |data: &[u8], channels: usize| data.chunks_exact(channels).flat_map(|t| [t[0], if channels > 1 { t[1] } else { 0 }, 0, 0]).collect::<Vec<u8>>();
-                self.smaa_tables = Some([
-                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::AREA, 2), 160, 560))?,
-                    alloc(upload_rgba(d, None, &rgba(gpu::smaa::SEARCH, 1), 64, 16))?,
-                ]);
+                self.smaa_tables = Some(smaa_tables(d)?);
             }
             for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
                 add(pass, size)?;
@@ -1122,11 +1117,12 @@ impl Renderer {
                 } else if matches!(pass, SmaaEdge | SmaaWeight | SmaaBlend) {
                     let stage = match pass { SmaaEdge => 0, SmaaWeight => 1, _ => 2 };
                     let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
-                    if stage == 0 && keep_depth && !crate::render::debug_flag("smaaluma") {
+                    let key = if stage == 0 { smaa_edge(keep_depth) } else { gpu::smaa::STAGES[stage] };
+                    if ProgramId::from(key) == gpu::smaa::EDGE_DEPTH.into() {
                         let range = gpu::smaa::depth_range(&w.camera);
-                        emit(gpu::smaa::EDGE_DEPTH, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
+                        emit(key, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
                     } else {
-                        emit(gpu::smaa::STAGES[stage], &[("metrics", metrics)], None, 0, 255, &[])?;
+                        emit(key, &[("metrics", metrics)], None, 0, 255, &[])?;
                     }
                     s.batches += 1;
                 } else if pass == Bloom || pass == Finish {
@@ -1589,10 +1585,20 @@ mod tests {
             world.msaa = msaa;
             world.msaa_samples = 4;
             world.smaa = smaa;
+            // What warm-up makes, down to the tables: the first frame must find all of it.
+            let made = |r: &Renderer| {
+                let pipes = r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
+                let tables = r.smaa_tables.as_ref().map(|t| [Retained::as_ptr(&t[0]), Retained::as_ptr(&t[1])]);
+                (r.shaders.len(), pipes, r.depth_copy.is_some(), tables)
+            };
+            assert!(renderer.warm(&c, &world).unwrap().complete);
+            let warmed = made(&renderer);
+            assert_eq!(warmed.3.is_some(), smaa, "the tables are made for SMAA only");
             let mut output = None;
             for _ in 0..2 {
                 let mut stats = Stats::default();
                 output = Some(renderer.frame(&c, &world, ISize::new(480, 320), 1.5, &mut stats).unwrap());
+                assert_eq!(made(&renderer), warmed, "smaa {smaa}, msaa {msaa}: the frame makes no shader, pipeline or table");
             }
             let fence = queue.commandBuffer().unwrap();
             fence.commit();
@@ -1740,6 +1746,20 @@ fn world_samples(c: &Context, w: &World3D) -> usize {
     }
 }
 
+/// SMAA's edge pass: with the depth help where the main pass keeps its one-sample depth.
+fn smaa_edge(depth: bool) -> Key {
+    if depth && !crate::render::debug_flag("smaaluma") { gpu::smaa::EDGE_DEPTH } else { gpu::smaa::STAGES[0] }
+}
+
+/// SMAA's area and search tables, their red / green channels as RGBA8: it reads .rg and .r.
+fn smaa_tables(d: &ProtocolObject<dyn objc2_metal::MTLDevice>) -> Result<[Texture; 2]> {
+    let rgba = |data: &[u8], channels: usize| data.chunks_exact(channels).flat_map(|t| [t[0], if channels > 1 { t[1] } else { 0 }, 0, 0]).collect::<Vec<u8>>();
+    Ok([
+        alloc(upload_rgba(d, None, &rgba(gpu::smaa::AREA, 2), 160, 560))?,
+        alloc(upload_rgba(d, None, &rgba(gpu::smaa::SEARCH, 1), 64, 16))?,
+    ])
+}
+
 impl Renderer {
     fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
         let mut programs = std::collections::HashSet::new();
@@ -1815,6 +1835,18 @@ impl Renderer {
         }
         if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
             build(gpu::MOTION, Mode::Post, 1, false)?;
+        }
+        if w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA) {
+            // As the frame asks for them: with SMAA the main pass keeps a one-sample depth.
+            for key in [smaa_edge(samples == 1), gpu::smaa::STAGES[1], gpu::smaa::STAGES[2]] {
+                build(key, Mode::Post, 1, false)?;
+            }
+            if samples == 1 && self.depth_copy.is_none() {
+                self.depth_copy = Some(depth_copy(c.device())?);
+            }
+            if self.smaa_tables.is_none() {
+                self.smaa_tables = Some(smaa_tables(c.device())?);
+            }
         }
         let total = programs.len();
         Ok(crate::world::ShaderWarmup {
