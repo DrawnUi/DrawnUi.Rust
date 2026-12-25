@@ -1,9 +1,15 @@
 //! Desktop and web OpenGL work done ahead of the frame that needs it: states asked for with
 //! `World3D::prepare_state` and the specialised programs of `World3D::specialized_shaders`.
-//! Both compile with KHR_parallel_shader_compile (the driver's own threads): the render thread
-//! submits, polls the completion status and takes a program only once it is linked, so no frame
-//! waits for a compile. A driver without the extension keeps the general behavior: states are
-//! ready at once and no specialised program is made.
+//! - With KHR_parallel_shader_compile (the driver's own threads) programs compile off the frame:
+//!   the render thread submits, polls the completion status and takes a program once linked.
+//!   Specialised programs are made only there.
+//! - Without it a prepared state's programs compile on the render thread, one per frame, while
+//!   the current state keeps drawing: the cost of a change is spread over frames, and a state
+//!   prepared behind a loading screen costs nothing later.
+//!
+//! A GL worker (a shared context on its own thread) was measured on Intel Arc (Windows driver
+//! 32.0.101.9033): the driver serializes compiles across contexts, so the frame waited longer.
+//! ponytail: no worker mode; add one only for a driver measured to compile truly in parallel.
 use super::*;
 use crate::world::PreparedStage;
 use std::collections::HashSet;
@@ -12,12 +18,25 @@ const COMPLETE: u32 = 0x91B1; // COMPLETION_STATUS_KHR
 type Variant = (Key, bool);
 type SpecId = (ProgramId, bool);
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Parallel,
+    /// One program per frame on the render thread.
+    Sync,
+}
+
+/// Programs compiling: on the driver's threads, or one per frame on the render thread.
+enum Job {
+    Parallel { todo: Vec<Variant>, pending: Vec<(Variant, gl::Program)> },
+    Sync { todo: Vec<Variant> },
+}
+
 #[derive(Default)]
 pub(super) struct Ahead {
-    /// Whether the context compiles in parallel; `None` until the first frame asks.
-    parallel: Option<bool>,
-    /// The state being built: its number, programs still to submit, programs compiling.
-    building: Option<(u64, Vec<Variant>, Vec<(Variant, gl::Program)>)>,
+    /// How programs compile off the frame; `None` until the first frame asks.
+    mode: Option<Mode>,
+    /// The state being built and its programs.
+    building: Option<(u64, Job)>,
     spec: Spec,
 }
 
@@ -26,7 +45,7 @@ struct Spec {
     frames: u32,
     /// Per wanted program: last frame it was wanted, frames in a row, its key.
     seen: HashMap<SpecId, (u32, u32, Key)>,
-    pending: Option<(SpecId, Key, gl::Program, std::time::Instant)>,
+    pending: Option<(SpecId, Job, std::time::Instant)>,
     failed: HashSet<SpecId>,
     made: usize,
     capped: bool,
@@ -41,7 +60,7 @@ impl Spec {
 
 impl Ahead {
     pub(super) fn spec_on(&self, w: &World3D) -> bool {
-        w.specialized_shaders && self.parallel == Some(true) && self.spec.frames > Spec::AFTER
+        w.specialized_shaders && self.mode == Some(Mode::Parallel) && self.spec.frames > Spec::AFTER
     }
 
     pub(super) fn want(&mut self, sid: SpecId, key: Key) {
@@ -57,13 +76,71 @@ impl Ahead {
 
     pub(super) unsafe fn discard(self, g: &Context) {
         unsafe {
-            if let Some((_, _, pending)) = self.building {
-                for (_, p) in pending {
-                    g.delete_program(p)
-                }
+            if let Some((_, job)) = self.building {
+                job.discard(g)
             }
-            if let Some((_, _, p, _)) = self.spec.pending {
-                g.delete_program(p)
+            if let Some((_, job, _)) = self.spec.pending {
+                job.discard(g)
+            }
+        }
+    }
+}
+
+impl Job {
+    unsafe fn discard(self, g: &Context) {
+        unsafe {
+            match self {
+                Job::Parallel { pending, .. } => {
+                    for (_, p) in pending {
+                        g.delete_program(p)
+                    }
+                }
+                Job::Sync { .. } => {}
+            }
+        }
+    }
+
+    fn start(mode: Mode, list: Vec<Variant>) -> Job {
+        match mode {
+            Mode::Parallel => Job::Parallel { todo: list, pending: Vec::new() },
+            Mode::Sync => Job::Sync { todo: list },
+        }
+    }
+
+    /// Takes in what is linked (at most 4 programs per frame); `Ok(true)` once everything is in.
+    unsafe fn poll(&mut self, g: &Context, r: &mut Resources) -> Result<bool, String> {
+        unsafe {
+            match self {
+                Job::Parallel { todo, pending } => {
+                    if !todo.is_empty() {
+                        while let Some(v) = todo.pop() {
+                            pending.push((v, submit_program(g, v.0, v.1)?));
+                        }
+                        g.flush();
+                        return Ok(false);
+                    }
+                    let mut i = 0;
+                    let mut budget = 4;
+                    while i < pending.len() && budget > 0 {
+                        if g.get_program_parameter_i32(pending[i].1, COMPLETE) == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        let (v, p) = pending.swap_remove(i);
+                        keep(g, r, v, p)?;
+                        budget -= 1;
+                    }
+                    Ok(pending.is_empty())
+                }
+                Job::Sync { todo } => {
+                    if let Some(v) = todo.pop() {
+                        let t = std::time::Instant::now();
+                        let p = submit_program(g, v.0, v.1)?;
+                        keep(g, r, v, p)?;
+                        log!("Add3D World3D GL: program vs {} fs {} probe {} grid4 {} built in {:.0} ms", v.0.0.len(), v.0.1.len(), v.1, v.0.1.contains("WORLD_SHADOW_GRID 4"), t.elapsed().as_secs_f32() * 1000.);
+                    }
+                    Ok(todo.is_empty())
+                }
             }
         }
     }
@@ -95,21 +172,27 @@ impl Renderer {
     pub(super) fn advance_ahead(&mut self, w: &World3D) {
         let g = &self.ctx;
         let r = &mut self.res;
-        let parallel = *r.ahead.parallel.get_or_insert_with(|| parallel(g));
-        // Without parallel compiles a prepared state is ready at once (nothing is built ahead).
-        w.prepares_states.set(Some(parallel));
+        let mode = *r.ahead.mode.get_or_insert_with(|| {
+            let mode = if parallel(g) { Mode::Parallel } else { Mode::Sync };
+            log!("Add3D World3D GL: programs ahead of the frame: {}", match mode {
+                Mode::Parallel => "parallel shader compile",
+                Mode::Sync => "one per frame (no parallel shader compile)",
+            });
+            mode
+        });
+        w.prepares_states.set(Some(true));
         r.ahead.spec.frames = r.ahead.spec.frames.saturating_add(1);
-        if !parallel || w.warming_shaders() {
+        if w.warming_shaders() {
             return;
         }
         unsafe {
-            prepare(g, r, w, self.epoch);
+            prepare(g, r, w, mode, self.epoch);
             specialise(g, r, w);
         }
     }
 }
 
-unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, epoch: u32) {
+unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch: u32) {
     unsafe {
         if r.ahead.building.is_none() {
             let mut list = w.prepared.borrow_mut();
@@ -135,54 +218,29 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, epoch: u32) {
             log!("Add3D World3D GL: state {} lists {} programs, {} to build ({:.2} ms)", p.id, total, todo.len(), started.elapsed().as_secs_f32() * 1000.);
             p.key = Some(key);
             p.stage = PreparedStage::Building;
-            r.ahead.building = Some((p.id, todo, Vec::new()));
+            r.ahead.building = Some((p.id, Job::start(mode, todo)));
+            return;
         }
-        let Some((id, mut todo, mut pending)) = r.ahead.building.take() else { return };
-        let mut failed = None;
-        if !todo.is_empty() {
-            while let Some(v) = todo.pop() {
-                match submit_program(g, v.0, v.1) {
-                    Ok(p) => pending.push((v, p)),
-                    Err(e) => { failed = Some(e); break }
-                }
-            }
-            g.flush();
-        } else {
-            let mut i = 0;
-            let mut budget = 4;
-            while i < pending.len() && budget > 0 {
-                if g.get_program_parameter_i32(pending[i].1, COMPLETE) == 0 {
-                    i += 1;
-                    continue;
-                }
-                let (v, p) = pending.swap_remove(i);
-                if let Err(e) = keep(g, r, v, p) {
-                    failed = Some(e);
-                    break;
-                }
-                budget -= 1;
-            }
-        }
+        let Some((id, mut job)) = r.ahead.building.take() else { return };
+        let result = job.poll(g, r);
         let mut list = w.prepared.borrow_mut();
         let entry = list.iter_mut().find(|p| p.id == id);
-        if let Some(e) = failed {
-            fail!("Add3D World3D: a prepared state could not be built: {e}");
-            for (_, p) in pending {
-                g.delete_program(p)
+        match result {
+            Ok(false) => r.ahead.building = Some((id, job)),
+            Ok(true) => {
+                if let Some(p) = entry.filter(|p| p.stage == PreparedStage::Building) {
+                    log!("Add3D World3D GL: state {id} ready in {:.0} ms", p.asked.elapsed().as_secs_f32() * 1000.);
+                    p.stage = PreparedStage::Ready;
+                }
             }
-            if let Some(p) = entry {
-                p.stage = PreparedStage::Late;
+            Err(e) => {
+                fail!("Add3D World3D: a prepared state could not be built: {e}");
+                job.discard(g);
+                if let Some(p) = entry {
+                    p.stage = PreparedStage::Late;
+                }
             }
-            return;
         }
-        if todo.is_empty() && pending.is_empty() {
-            if let Some(p) = entry.filter(|p| p.stage == PreparedStage::Building) {
-                log!("Add3D World3D GL: state {id} ready in {:.0} ms", p.asked.elapsed().as_secs_f32() * 1000.);
-                p.stage = PreparedStage::Ready;
-            }
-            return;
-        }
-        r.ahead.building = Some((id, todo, pending));
     }
 }
 
@@ -191,26 +249,23 @@ unsafe fn specialise(g: &Context, r: &mut Resources, w: &World3D) {
         if !r.ahead.spec_on(w) {
             return;
         }
-        let s = &mut r.ahead.spec;
-        if let Some((sid, key, p, started)) = s.pending.take() {
-            if g.get_program_parameter_i32(p, COMPLETE) == 0 {
-                s.pending = Some((sid, key, p, started));
-                return;
-            }
-            let ms = started.elapsed().as_secs_f32() * 1000.;
-            let made = s.made + 1;
-            match keep(g, r, (key, sid.1), p) {
-                Ok(()) => {
-                    r.ahead.spec.made = made;
-                    log!("Add3D specialised program {made} ready in {ms:.0} ms (frame {})", r.ahead.spec.frames);
+        if let Some((sid, mut job, started)) = r.ahead.spec.pending.take() {
+            match job.poll(g, r) {
+                Ok(false) => r.ahead.spec.pending = Some((sid, job, started)),
+                Ok(true) => {
+                    let s = &mut r.ahead.spec;
+                    s.made += 1;
+                    log!("Add3D specialised program {} ready in {:.0} ms (frame {})", s.made, started.elapsed().as_secs_f32() * 1000., s.frames);
                 }
                 Err(e) => {
                     fail!("Add3D specialised program failed, the general one stays: {e}");
+                    job.discard(g);
                     r.ahead.spec.failed.insert(sid);
                 }
             }
             return;
         }
+        let s = &mut r.ahead.spec;
         let last = s.frames - 1;
         let (programs, probe_programs) = (&r.programs, &r.probe_programs);
         let pick = s.seen.iter()
@@ -225,16 +280,7 @@ unsafe fn specialise(g: &Context, r: &mut Resources, w: &World3D) {
                 }
                 s.failed.insert(sid);
             } else {
-                match submit_program(g, key, sid.1) {
-                    Ok(p) => {
-                        g.flush();
-                        s.pending = Some((sid, key, p, std::time::Instant::now()));
-                    }
-                    Err(e) => {
-                        fail!("Add3D specialised program failed, the general one stays: {e}");
-                        s.failed.insert(sid);
-                    }
-                }
+                s.pending = Some((sid, Job::start(Mode::Parallel, vec![(key, sid.1)]), std::time::Instant::now()));
             }
         }
         if s.seen.len() > 512 {
