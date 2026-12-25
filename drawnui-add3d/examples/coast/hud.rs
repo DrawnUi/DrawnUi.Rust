@@ -302,6 +302,12 @@ fn pedal(c: &drawnui::skia::Canvas, gas: bool, down: bool) {
     c.restore();
 }
 
+/// The part of a full-canvas control the HUD may use (`Controls::insets`).
+fn safe_rect(cx: &drawnui::PaintCx, i: drawnui::Thickness) -> Rect {
+    let (r, k) = (cx.rect, cx.scale);
+    Rect::new(r.left + i.left * k, r.top + i.top * k, r.right - i.right * k, r.bottom - i.bottom * k)
+}
+
 pub struct Instruments(pub drive::Controls);
 impl Instruments {
     fn photo_finish(&self, cx: &mut drawnui::PaintCx) {
@@ -356,7 +362,9 @@ impl Instruments {
             }
         };
         c.save();
-        c.translate((w * 0.079, if wide { h * 0.5 - 166. } else { h * 0.10 }));
+        // Text clear of the island; shade, bars and progress line run to the screen's edges.
+        let left = (w * 0.079).max(state.insets.get().left * cx.scale / scale);
+        c.translate((left, if wide { h * 0.5 - 166. } else { h * 0.10 }));
         let x = 7. - w * enter(0.12);
         ink.set_color(gold);
         for j in 0..3 {
@@ -397,11 +405,12 @@ impl drawnui::Control for Instruments {
             self.photo_finish(cx);
             return;
         }
+        let rect = safe_rect(cx, state.insets.get());
         if state.pedal_bounds.get().is_some() {
             // Convert points to canvas pixels once, independently of gauge and scene resolution.
             let unit = cx.scale;
-            let left = cx.rect.left + 8. * unit;
-            let top = cx.rect.bottom - (2. + PEDAL_HEIGHT + PEDAL_STEP) * unit;
+            let left = rect.left + 8. * unit;
+            let top = rect.bottom - (2. + PEDAL_HEIGHT + PEDAL_STEP) * unit;
             state.pedal_bounds.set(Some([left, top, PEDAL_WIDTH * unit, PEDAL_HEIGHT * unit]));
             c.save();
             c.translate((left, top));
@@ -413,12 +422,12 @@ impl drawnui::Control for Instruments {
         }
         let scale = cx
             .scale
-            .min(cx.rect.width() / 850.)
-            .min(cx.rect.height() / 550.);
-        let w = cx.rect.width() / scale;
-        let h = cx.rect.height() / scale;
+            .min(rect.width() / 850.)
+            .min(rect.height() / 550.);
+        let w = rect.width() / scale;
+        let h = rect.height() / scale;
         c.save();
-        c.translate((cx.rect.left, cx.rect.top));
+        c.translate((rect.left, rect.top));
         c.scale((scale, scale));
         let mut p = Paint::default();
         p.set_anti_alias(true);
@@ -627,7 +636,7 @@ impl drawnui::Control for Instruments {
 pub const PANEL: bool = option_env!("COAST_BENCH").is_some() || option_env!("COAST_PANEL").is_some();
 
 /// The measurement panel: left, a quarter from the top (between the map and the pedals), text made once a second by the scene.
-pub struct Panel(pub std::rc::Rc<std::cell::RefCell<(Vec<String>, (i32, i32))>>);
+pub struct Panel(pub std::rc::Rc<std::cell::RefCell<(Vec<String>, (i32, i32))>>, pub std::rc::Rc<std::cell::Cell<drawnui::Thickness>>);
 
 impl drawnui::Control for Panel {
     fn paint(&self, cx: &mut drawnui::PaintCx) {
@@ -638,7 +647,7 @@ impl drawnui::Control for Panel {
         let unit = cx.scale;
         let Some(font) = cx.fonts.font("", 7. * unit) else { return };
         let row = 8.5 * unit;
-        let left = cx.rect.left + 8. * unit;
+        let left = cx.rect.left + (8. + self.1.get().left) * unit;
         let top = cx.rect.top + cx.rect.height() * 0.24;
         let size = format!("3D {w}x{h}  {:.0}% of canvas {:.0}x{:.0}", *w as f32 * 100. / cx.rect.width().max(1.), cx.rect.width(), cx.rect.height());
         let text: Vec<&str> = lines.iter().map(|l| if l.is_empty() { size.as_str() } else { l.as_str() }).collect();

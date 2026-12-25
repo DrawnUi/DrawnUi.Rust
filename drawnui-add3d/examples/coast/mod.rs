@@ -2360,11 +2360,14 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
         }).fill(),
         Build::new(hud::Instruments(a.controls.clone())).fill().input_transparent(true)
             .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get())),
-        Build::new(hud::Panel(a.panel.clone())).fill().input_transparent(true)
+        Build::new(hud::Panel(a.panel.clone(), a.controls.insets.clone())).fill().input_transparent(true)
             .observe(|me, a: &App| me.set_is_visible(hud::PANEL && !probe_has("nopanel") && !probe_has("nohud") && !a.hidden && !a.garage.get())),
         SkiaLayout::new()
             .fill()
-            .observe(|me, a: &App| me.set_is_visible(!a.hidden && !a.garage.get() && a.controls.finish_ms.get() == 0))
+            .observe(|me, a: &App| {
+                me.set_is_visible(!a.hidden && !a.garage.get() && a.controls.finish_ms.get() == 0);
+                me.set_padding(a.controls.insets.get());
+            })
             .children((
                 SkiaLabelFps::new()
                     .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::End)
@@ -2426,7 +2429,12 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                             .on_tapped(|_, a: &mut App, _| a.cycle_time()),
                     )),
                 SkiaShape::new().fill().background_color(Color::from_argb(48, 3, 9, 16))
-                    .observe(|me, a: &App| me.set_is_visible(a.settings))
+                    .observe(|me, a: &App| {
+                        me.set_is_visible(a.settings);
+                        // Dims the whole screen, the strips outside the padding too.
+                        let i = a.controls.insets.get();
+                        me.set_margin((-i.left, -i.top, -i.right, -i.bottom));
+                    })
                     .on_tapped(|_, a: &mut App, _| a.settings = false),
                 SkiaShape::new().horizontal_options(LayoutOptions::End)
                     .vertical_options(LayoutOptions::Start)
@@ -2524,35 +2532,39 @@ fn build(a: &mut App) -> Build<SkiaLayout> {
                     .children(SkiaSvg::from_string(gear).width_request(23).height_request(23)
                         .center().input_transparent(true)),
             )),
-        SkiaLayout::row().horizontal_options(LayoutOptions::Start).vertical_options(LayoutOptions::Start)
-            .margin((12.,13.,0.,0.)).spacing(4)
-            .observe(|me,a: &App| me.set_is_visible(a.garage.get()))
+        SkiaLayout::new().fill()
+            .observe(|me, a: &App| me.set_padding(a.controls.insets.get()))
             .children((
-                digit(10), digit(1),
-                SkiaButton::new("Clear").width_request(65).height_request(40).corner_radius(11)
-                    .padding(0).text_color(ink).background_color(dial).font_size(13)
-                    .on_tapped(|_,a: &mut App,_| a.edit_digit(0)),
-            )),
-        SkiaButton::new("Garage")
-            .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::Start)
-            .width_request(84).height_request(40).margin((0.,13.,66.,0.)).corner_radius(20)
-            .background_color(dial).text_color(ink).font_size(14)
-            .observe(|me, a: &App| {
-                me.set_is_visible(!a.hidden && !a.settings && a.controls.finish_ms.get() == 0);
-                me.set_text(if a.garage.get() { "Back" } else { "Garage" });
-            })
-            .on_tapped(|_, a: &mut App, _| a.toggle_garage()),
-        SkiaShape::new().horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
-            .width_request(288).margin((0.,0.,0.,12.)).padding(10).corner_radius(23).background_color(row)
-            .observe(|me, a: &App| me.set_is_visible(a.garage.get()))
-            .children(SkiaLayout::column().spacing(7).children((
-                SkiaLabel::new("Paint").font_size(13).text_color(ink)
-                    .horizontal_options(LayoutOptions::Center)
-                    .observe(|me,a: &App| me.set_text(format!("Shaka  ·  {}  ·  Drag to rotate", PAINTS[a.color.get()].0))),
-                SkiaLayout::row().spacing(8).children((
-                    swatch(0), swatch(1), swatch(2), swatch(3), swatch(4), swatch(5),
+            SkiaLayout::row().horizontal_options(LayoutOptions::Start).vertical_options(LayoutOptions::Start)
+                .margin((12.,13.,0.,0.)).spacing(4)
+                .observe(|me,a: &App| me.set_is_visible(a.garage.get()))
+                .children((
+                    digit(10), digit(1),
+                    SkiaButton::new("Clear").width_request(65).height_request(40).corner_radius(11)
+                        .padding(0).text_color(ink).background_color(dial).font_size(13)
+                        .on_tapped(|_,a: &mut App,_| a.edit_digit(0)),
                 )),
-            ))),
+            SkiaButton::new("Garage")
+                .horizontal_options(LayoutOptions::End).vertical_options(LayoutOptions::Start)
+                .width_request(84).height_request(40).margin((0.,13.,66.,0.)).corner_radius(20)
+                .background_color(dial).text_color(ink).font_size(14)
+                .observe(|me, a: &App| {
+                    me.set_is_visible(!a.hidden && !a.settings && a.controls.finish_ms.get() == 0);
+                    me.set_text(if a.garage.get() { "Back" } else { "Garage" });
+                })
+                .on_tapped(|_, a: &mut App, _| a.toggle_garage()),
+            SkiaShape::new().horizontal_options(LayoutOptions::Center).vertical_options(LayoutOptions::End)
+                .width_request(288).margin((0.,0.,0.,12.)).padding(10).corner_radius(23).background_color(row)
+                .observe(|me, a: &App| me.set_is_visible(a.garage.get()))
+                .children(SkiaLayout::column().spacing(7).children((
+                    SkiaLabel::new("Paint").font_size(13).text_color(ink)
+                        .horizontal_options(LayoutOptions::Center)
+                        .observe(|me,a: &App| me.set_text(format!("Shaka  ·  {}  ·  Drag to rotate", PAINTS[a.color.get()].0))),
+                    SkiaLayout::row().spacing(8).children((
+                        swatch(0), swatch(1), swatch(2), swatch(3), swatch(4), swatch(5),
+                    )),
+                ))),
+            )),
         #[cfg(any(target_os="android",target_os="ios"))]
         SkiaLayout::new().fill().z_index(20).background_color(Color::from_rgb(8,17,30))
             .observe(|me,a: &App| me.set_is_visible(a.loading.get().is_some()))
@@ -2687,7 +2699,8 @@ fn ui() -> Ui<App> {
         }
         app
     };
-    with_pedals(Ui::new(app, build), mobile_profile() || cfg!(target_os = "android"))
+    // iPhone: the picture runs under the island and the home bar, the HUD stays out of them.
+    with_pedals(Ui::new(app, build).mobile_fullscreen(cfg!(target_os = "ios")), mobile_profile() || cfg!(target_os = "android"))
 }
 
 fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
@@ -2730,8 +2743,11 @@ fn with_pedals(ui: Ui<App>, mobile: bool) -> Ui<App> {
         })
     } else { ui };
     ui.on_canvas_resized(|a, size, cx| {
-        a.canvas_width = size.width;
-        a.canvas_height = size.height;
+        // The size the HUD has; full screen on the iPhone the canvas also covers the safe area's strips.
+        let i = cx.content_insets();
+        a.controls.insets.set(i);
+        a.canvas_width = size.width - i.left - i.right;
+        a.canvas_height = size.height - i.top - i.bottom;
         // `COAST_FULLSCREEN` starts fullscreen, for frame-rate checks on a computer.
         static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if std::env::var_os("COAST_FULLSCREEN").is_some() && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -3051,6 +3067,29 @@ fn pedals_and_steering_work_in_either_order() {
     h.frame_after(30.);
     assert!(!c.braking());
     assert_eq!(c.pan.get(), 0);
+}
+
+/// iPhone: the canvas covers the island and the home bar, the HUD sits where it sits in a window
+/// of the safe area's size.
+#[cfg(test)]
+#[test]
+fn full_screen_keeps_the_hud_in_the_safe_area() {
+    use drawnui::{App as _, PointerKind::{Down, Up}};
+    let mut host = drawnui::testing::Headless::new(with_pedals(ui(), true).mobile_fullscreen(true), 874, 402, 1.);
+    host.ui.safe_insets(drawnui::Thickness::new(62., 0., 62., 20.));
+    host.frame();
+    let [left, top, ..] = host.ui.state.controls.pedal_bounds.get().unwrap();
+    assert_eq!([left, top], [62. + 8., 382. - 182.]);
+    assert_eq!([host.ui.state.canvas_width, host.ui.state.canvas_height], [750., 382.]);
+    let mut tap = |x: f32, y: f32| {
+        host.ui.pointer(Down, x, y, 10.);
+        host.ui.pointer(Up, x, y, 30.);
+        host.frame_after(50.);
+        host.ui.state.settings
+    };
+    // The settings button, then the dimmed picture beside the panel.
+    assert!(tap(874. - 62. - 16. - 21., 12. + 21.));
+    assert!(!tap(300., 150.));
 }
 
 #[cfg(test)]

@@ -116,6 +116,9 @@ pub(super) struct Controls {
     pub pan: Rc<Cell<u8>>,
     pub pedals: Rc<Cell<u8>>,
     pub pedal_bounds: Rc<Cell<Option<[f32; 4]>>>,
+    /// Points the phone's island and home bar take from the canvas (left, top, right, bottom):
+    /// the 3D runs under them, the HUD keeps out. Zero where the root is inside the safe area.
+    pub insets: Rc<Cell<drawnui::Thickness>>,
     pub gas_press: Rc<Cell<bool>>,
     pub manual: Rc<Cell<bool>>,
     pub map: Rc<Cell<f32>>,
