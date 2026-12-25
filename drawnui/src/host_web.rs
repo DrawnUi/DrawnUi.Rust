@@ -46,6 +46,16 @@ fn surface(gpu: &mut Gpu, cpu: bool, width: i32, height: i32) -> skia::Surface {
     surface.expect("no surface for the canvas")
 }
 
+/// `Waker::invalidate` asks the page for a frame, as the desktop host's event loop: a browser timer
+/// or callback of the app draws without help from the page. `requestFrame` of drawnui_host.js, put
+/// on this app's own module; missing (the page still starts) the first frame comes anyway.
+fn wake_page(host: &mut Host) {
+    unsafe extern "C" {
+        fn emscripten_run_script(script: *const c_char);
+    }
+    host.on_frame_requested(|| unsafe { emscripten_run_script(c"Module.duiRequestFrame?.()".as_ptr()) });
+}
+
 /// Makes the app; nothing is drawn before `dui_attach`. JS asks `dui_accelerated` first and
 /// makes the canvas' context to match.
 #[unsafe(no_mangle)]
@@ -53,6 +63,7 @@ pub extern "C" fn dui_create() -> *mut WebState {
     let make = MAKE.get().expect("drawnui::run was not called from main");
     // The page renders the accessibility overlay (drawnui_host.js), as React's Canvas does.
     let mut host = Host { accessibility_on: true, history_on: true, app_title: TITLE.with_borrow(|t| t.clone()), ..Host::default() };
+    wake_page(&mut host);
     let mut app = make();
     app.init(&mut host);
     let mut gpu = Gpu::raster();
@@ -105,6 +116,7 @@ pub extern "C" fn dui_hot_swap(state: *mut WebState, path: *const c_char) -> i32
         save(&*state.app)
     };
     let mut app = make(saved.as_deref());
+    wake_page(&mut state.host);
     app.init(&mut state.host);
     state.app = app;
     HOT_MODULE.set(module);
