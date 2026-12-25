@@ -24,13 +24,19 @@ pub(crate) static STAGES: [Key; 3] = [
 /// keeps its pixels while geometry edges are smoothed. Used where a one-sample depth texture of
 /// the main pass exists anyway; plain luma edges elsewhere. The depth is compared as the logarithm
 /// of the view distance, so steps far away count as much as near ones. `depthRange` = near, far,
-/// 1 for an orthographic camera. Threshold, scale and strength are SMAA's reference values.
+/// 1 for an orthographic camera. Threshold and scale are SMAA's reference values; the strength
+/// is raised from 0.4 to 0.85, so where the depth steps the luma threshold falls to 0.03 and dark
+/// outlines on dark ground (a wall top against a night sky) are smoothed too. A bend in depth (the
+/// slope turns by more than half, away from any step) counts as a depth edge, so a convex corner
+/// (a bar's lit top against its dark front, luma step 0.12-0.2) is smoothed like an outline, while
+/// texture on one surface (a plate, a crowd, a floor seen flat) keeps the raised threshold.
 pub(crate) static EDGE_DEPTH: Key = pass!(
     concat!(
         "#define SMAA_PREDICATION 1\n",
         "#define SMAA_PREDICATION_THRESHOLD 0.01\n",
         "#define SMAA_PREDICATION_SCALE 2.0\n",
-        "#define SMAA_PREDICATION_STRENGTH 0.4\n",
+        "#define SMAA_PREDICATION_STRENGTH 0.85\n",
+        "#define SMAA_PREDICATION_BEND 0.5\n",
         "uniform vec3 depthRange;\n",
         "vec3 SMAAPredicationDepth(vec3 d){float n=depthRange.x,f=depthRange.y;",
         "vec3 z=depthRange.z>0.5?n+d*(f-n):2.*n*f/(f+n-(2.*d-1.)*(f-n));",

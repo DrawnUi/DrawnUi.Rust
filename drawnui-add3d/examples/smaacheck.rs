@@ -72,6 +72,37 @@ fn main() {
                     ..Default::default()
                 });
                 w.volumetric_fog = Some(VolumetricFog3D { density: 0.04, start: 0., distance: 8., scale: 2., divisor: 3, ..Default::default() });
+                // Sun strength: lower it to bring the bar's lit top against its dark front into the
+                // 0.12-0.2 brightness range.
+                if let Some(sun) = std::env::var("SMAACHECK_SUN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    w.sun_color = Vec3::splat(sun);
+                }
+                if std::env::var_os("SMAACHECK_DETAIL").is_some() {
+                    // Texture detail that must stay sharp: a floor seen flat, a fine plate, a crowd.
+                    let textured = |w: &mut World3D, t: Texture| {
+                        let mut m = Material3D { shading: Shading::MetallicRoughness, color: Vec3::ONE.extend(1.), roughness: 0.8, ..Default::default() };
+                        m.textures.insert("baseMap".into(), w.texture(t));
+                        w.material(m)
+                    };
+                    let floor = textured(&mut w, Texture::decode(include_bytes!("coast/asphalt_05_diff.jpg"), false).unwrap());
+                    let mesh = w.mesh(Mesh3D::cuboid(2.5, 0.02, 2.5));
+                    w.add(None, mesh, floor, Mat4::from_translation(Vec3::new(0., -0.12, -0.9)));
+                    let plate = textured(&mut w, Texture::decode(include_bytes!("coast/sponsor.jpg"), false).unwrap());
+                    let mesh = w.mesh(Mesh3D::cuboid(0.45, 0.15, 0.01));
+                    w.add(None, mesh, plate, Mat4::from_translation(Vec3::new(-0.45, 0.25, 0.95)) * Mat4::from_rotation_x(-0.5));
+                    let mut seed = 7u32;
+                    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+                    let mut px = Vec::with_capacity(256 * 256 * 4);
+                    for y in 0..256 { for x in 0..256 {
+                        // 4x6 px spectators on a dark stand.
+                        let c = if x % 4 == 0 || y % 6 == 0 { [40, 38, 36, 255] } else { let v = rnd(); if (x + y) % 3 == 0 { [(v & 255) as u8, (v >> 8 & 255) as u8, (v >> 16 & 255) as u8, 255] } else { [200, 160, 130, 255] } };
+                        let _ = (x, y);
+                        px.extend(c);
+                    }}
+                    let crowd = textured(&mut w, Texture::rgba(256, 256, px, false));
+                    let mesh = w.mesh(Mesh3D::cuboid(1.2, 0.6, 0.01));
+                    w.add(None, mesh, crowd, Mat4::from_translation(Vec3::new(0.2, 0.35, -1.6)) * Mat4::from_rotation_x(-0.3));
+                }
                 let off = std::env::var("SMAACHECK_OFF").unwrap_or_default();
                 if off.contains("post") { w.post_processing = None; }
                 if off.contains("fog") { w.volumetric_fog = None; }
