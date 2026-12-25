@@ -676,7 +676,9 @@ impl Resources {
         if self.building.is_some() {
             return;
         }
-        let key = (w.requested_samples(), w.smaa, c.epoch, size.width, size.height);
+        // SMAA as the frame will draw it: smaa_auto turns it on only where the main pass has one sample.
+        let smaa = w.smaa_on(sample_count(c.prep.samples, w.requested_samples(), true).as_raw());
+        let key = (w.requested_samples(), smaa, c.epoch, size.width, size.height);
         let (id, copy) = {
             let mut list = w.prepared.borrow_mut();
             list.retain(|p| p.owner.strong_count() > 0);

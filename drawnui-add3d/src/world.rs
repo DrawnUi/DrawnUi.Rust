@@ -762,6 +762,15 @@ fn parent_changes_preserve_order_and_local_pose() {
 
 #[cfg(test)]
 #[test]
+fn a_state_copy_keeps_smaa_auto() {
+    let mut w = World3D::new(Camera3D::perspective(45., 0.1, 100.));
+    w.smaa_auto = true;
+    let copy = w.state_copy();
+    assert!(copy.smaa_auto && copy.smaa_on(1) == w.smaa_on(1) && copy.smaa_on(4) == w.smaa_on(4));
+}
+
+#[cfg(test)]
+#[test]
 fn density_budget_preserves_feedback_and_manual_limits() {
     let mut r = Quality3D::Mobile.resolution();
     r.minimum = 0.25;
@@ -947,6 +956,7 @@ impl World3D {
         copy.heat_haze = self.heat_haze.clone();
         copy.scene_uniforms = self.scene_uniforms.clone();
         copy.smaa = self.smaa;
+        copy.smaa_auto = self.smaa_auto;
         copy.specialized_shaders = self.specialized_shaders;
         copy.shadow_samples = self.shadow_samples;
         copy.mirror_y = self.mirror_y;
