@@ -2046,7 +2046,8 @@ impl World3D {
             self.stats.set(stats);
             return result;
         }
-        // Only Vulkan prepares states (`World3D::prepare_state`); elsewhere they are ready at once.
+        // Vulkan and Metal prepare states (`World3D::prepare_state`); GL's are ready at once.
+        #[cfg(not(world_metal))]
         self.prepares_states.set(Some(false));
         #[cfg(world_metal)]
         {

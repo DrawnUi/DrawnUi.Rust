@@ -522,7 +522,8 @@ unsafe fn frame(
         }
         #[cfg(not(target_os="android"))]
         {
-        // Only Vulkan prepares states (`World3D::prepare_state`); here they are ready at once.
+        // Vulkan and Metal prepare states (`World3D::prepare_state`); GL's are ready at once.
+        #[cfg(not(world_metal))]
         h.w.prepares_states.set(Some(false));
         #[cfg(world_metal)]
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);

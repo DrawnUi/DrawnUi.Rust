@@ -874,7 +874,7 @@ impl World3D {
     /// the fade (the mix) as well as its end.
     ///
     /// Check with `is_state_ready`; states are prepared in the order asked. What is built stays
-    /// built when the `PreparedState` is dropped. Vulkan prepares; on other backends the state is
+    /// built when the `PreparedState` is dropped. Vulkan and Metal prepare; on OpenGL the state is
     /// ready at once.
     pub fn prepare_state(&mut self, change: impl FnOnce(&mut World3D)) -> PreparedState {
         let started = std::time::Instant::now();
@@ -984,7 +984,7 @@ impl PreparedState {
 /// How long `World3D::is_state_ready` waits for a prepared state at most.
 pub const PREPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", world_metal)), allow(dead_code))]
 pub(crate) struct Prepared {
     pub(crate) id: u64,
     /// The app's `PreparedState`: the entry goes when it is dropped.
@@ -1043,7 +1043,7 @@ impl Prepared {
     }
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", world_metal)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedStage {
     /// Targets being made (one per frame), then the programs listed.

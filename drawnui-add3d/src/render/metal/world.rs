@@ -105,9 +105,12 @@ impl Shader {
         if let std::collections::hash_map::Entry::Occupied(p) = entry {
             return Ok(p.into_mut());
         }
+        Ok(entry.or_insert(Self::make_pipeline(d, &self.vs, &self.fs, mode, samples)?))
+    }
+    fn make_pipeline(d: &Device, vs: &Function, fs: &Function, mode: Mode, samples: usize) -> Result<Pipeline> {
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&self.vs));
-        desc.setFragmentFunction(Some(&self.fs));
+        desc.setVertexFunction(Some(vs));
+        desc.setFragmentFunction(Some(fs));
         desc.setRasterSampleCount(samples);
         if mode != Mode::Post {
             desc.setVertexDescriptor(Some(&layout()));
@@ -147,10 +150,8 @@ impl Shader {
                 color.setDestinationAlphaBlendFactor(e);
             }
         }
-        let pipe = d
-            .newRenderPipelineStateWithDescriptor_error(&desc)
-            .map_err(|e| e.localizedDescription().to_string())?;
-        Ok(entry.or_insert(pipe))
+        d.newRenderPipelineStateWithDescriptor_error(&desc)
+            .map_err(|e| e.localizedDescription().to_string())
     }
     fn uniforms(&self, device: &Device, enc: &Encoder, values: &[(&str, Uniform)]) -> Result<()> {
         for (block, slot) in self.code.blocks.iter().zip(MSL_BUFFERS) {
@@ -214,6 +215,110 @@ fragment float dui_depth_fs(V in [[stage_in]], depth2d<float> depth [[texture(0)
     // SAFETY: attachment zero of a new descriptor.
     unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::R32Float);
     d.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| e.localizedDescription().to_string())
+}
+
+/// A program and whether it reads the reflection probe.
+type Id = (ProgramId, bool);
+
+/// What a worker makes.
+enum Task {
+    /// A program (its functions when it exists already) and its missing pipelines.
+    Program(Key, bool, Option<(Function, Function)>, Vec<(Mode, usize)>),
+    DepthCopy,
+}
+enum Made {
+    Program(Id, Option<Shader>, HashMap<(Mode, usize), Pipeline>),
+    DepthCopy(Pipeline),
+}
+/// Moves Metal objects between the render thread and a worker.
+struct Sent<T>(T);
+// SAFETY: Metal's device, functions and pipelines may be used from any thread, and each value
+// has one owner at a time: the queue, then a worker, then the render thread.
+unsafe impl<T> Send for Sent<T> {}
+impl<T> Sent<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+
+/// Shaders and pipelines being made on workers while the render thread goes on: a warm-up, or
+/// what a prepared state needs.
+struct Job {
+    total: usize,
+    ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<Sent<(Vec<Made>, Result<()>)>>>,
+}
+impl Job {
+    fn start(device: &Retained<Device>, tasks: Vec<Task>, workers: usize) -> Result<Self> {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        let total = tasks.iter().map(|t| if let Task::Program(.., pipes) = t { pipes.len() } else { 1 }).sum();
+        let workers = workers.clamp(1, tasks.len().max(1));
+        let queue = Arc::new(Mutex::new(Sent(tasks.into_iter())));
+        let mut job = Self { total, ready: Arc::default(), stop: Arc::new(AtomicBool::new(false)), workers: vec![] };
+        for _ in 0..workers {
+            let (queue, ready, stop) = (queue.clone(), job.ready.clone(), job.stop.clone());
+            let device = Sent(device.clone());
+            let work = move || {
+                let device = device.get();
+                let mut made = Vec::new();
+                let result = loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).0.next();
+                    let (Some(task), false) = (next, stop.load(Ordering::Relaxed)) else { break Ok(()) };
+                    if let Err(e) = objc2::rc::autoreleasepool(|_| Self::make(&device, task, &mut made, &ready, &stop)) {
+                        stop.store(true, Ordering::Relaxed);
+                        break Err(e);
+                    }
+                };
+                Sent((made, result))
+            };
+            job.workers.push(std::thread::Builder::new().name("world-metal".into()).spawn(work).map_err(|e| e.to_string())?);
+        }
+        Ok(job)
+    }
+    fn make(d: &Device, task: Task, made: &mut Vec<Made>, ready: &std::sync::atomic::AtomicUsize, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match task {
+            Task::DepthCopy => {
+                made.push(Made::DepthCopy(depth_copy(d)?));
+                ready.fetch_add(1, Relaxed);
+            }
+            Task::Program(key, receive, functions, wanted) => {
+                let shader = if functions.is_none() { Some(Shader::new(d, key, receive)?) } else { None };
+                let (vs, fs) = functions.unwrap_or_else(|| shader.as_ref().map(|s| (s.vs.clone(), s.fs.clone())).unwrap());
+                let mut pipes = HashMap::new();
+                for (mode, samples) in wanted {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    pipes.insert((mode, samples), Shader::make_pipeline(d, &vs, &fs, mode, samples)?);
+                    ready.fetch_add(1, Relaxed);
+                }
+                made.push(Made::Program((ProgramId::from(key), receive), shader, pipes));
+            }
+        }
+        Ok(())
+    }
+    fn finished(&self) -> bool {
+        self.workers.iter().all(|w| w.is_finished())
+    }
+    fn status(&self) -> crate::world::ShaderWarmup {
+        crate::world::ShaderWarmup {
+            ready: self.ready.load(std::sync::atomic::Ordering::Relaxed),
+            total: self.total,
+            complete: false,
+            parallel: true,
+        }
+    }
+    /// The workers end after the pipeline they are making.
+    fn cancel(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 // GL and Vulkan use sampler2D for camera depth. Keep that shader contract with
@@ -280,6 +385,10 @@ pub(crate) struct Renderer {
     /// Copies the main pass's kept depth into the post passes' R32Float depth image, made the first
     /// time a frame keeps it.
     depth_copy: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    /// The warm-up's workers; cancelled ones stay until they end, so what they made is kept.
+    warming: Option<Job>,
+    /// The prepared state (`World3D::prepare_state`) whose shaders are being made, by its number.
+    building: Option<(u64, Job)>,
 }
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
@@ -326,6 +435,8 @@ impl Renderer {
             compare,
             depth,
             depth_copy: None,
+            warming: None,
+            building: None,
         })
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
@@ -527,15 +638,7 @@ impl Renderer {
         } else {
             self.selected = None;
         }
-        if fog.is_some() && self.noise.is_none() {
-            self.noise = Some(alloc(upload_rgba(
-                d,
-                None,
-                &gpu::volume_pass::noise_bytes(),
-                128,
-                128,
-            ))?);
-        }
+        self.fixed_images(c, w)?;
         let mut target = |pass, dim: ISize, format| -> Result<()> {
             if self.post.get(&pass).is_none_or(|t| {
                 t.width() != dim.width as usize || t.height() != dim.height as usize
@@ -662,9 +765,6 @@ impl Renderer {
         // SMAA on the finished image, the last pass (as GL).
         let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
         if smaa {
-            if self.smaa_tables.is_none() {
-                self.smaa_tables = Some(smaa_tables(d)?);
-            }
             for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
                 add(pass, size)?;
             }
@@ -1310,12 +1410,15 @@ pub(crate) fn draw(
         let renderer = slot.as_mut()?;
         if w.warming_shaders() {
             let result = renderer.warm(c, w);
-            let failed = result.is_err();
+            let complete = result.as_ref().is_ok_and(|s| s.complete);
             *w.warmup.borrow_mut() = Some(result);
-            if failed {
+            if !complete {
                 return None;
             }
+        } else {
+            renderer.cancel_warm();
         }
+        renderer.prepare_states(c, w);
         let color = renderer
             .frame(c, w, size, aspect, s)
             .map_err(|e| eprintln!("World3D Metal: {e}"))
@@ -1391,7 +1494,7 @@ mod tests {
             ..Default::default()
         });
         world.msaa = true;
-        assert!(renderer.warm(&c, &world).unwrap().complete);
+        assert!(renderer.warm_now(&c, &world).unwrap().complete);
         let pipelines = |r: &Renderer| r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
         let warmed = pipelines(&renderer);
         for i in 0..3 {
@@ -1413,6 +1516,89 @@ mod tests {
         fence.commit();
         fence.waitUntilCompleted();
         assert_eq!(fence.status(), MTLCommandBufferStatus::Completed);
+    }
+
+    /// `World3D::prepare_state`: the changed world's first frame makes no shader, pipeline or fixed
+    /// image, and a program the live world already has only gets the pipelines it lacks.
+    #[test]
+    fn a_prepared_state_draws_its_first_frame_without_making_anything() {
+        use crate::world::{Camera3D, Material3D, PostProcessing3D, Shading};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
+        let mut renderer = Renderer::new(&c).unwrap();
+        let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        world.camera.eye = Vec3::new(0., 2., 5.);
+        world.camera.target = Vec3::ZERO;
+        world.msaa = false;
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mut mat = Material3D::default();
+        mat.shading = Shading::MetallicRoughness;
+        mat.screen_reflection = 0.5;
+        let floor = world.material(mat);
+        world.add(None, mesh, floor, Mat4::from_scale(Vec3::new(8., 0.1, 8.)));
+        let rain = world.material(Material3D { blend: Blend::Alpha, ..Default::default() });
+        let drops = world.add(None, mesh, rain, Mat4::from_translation(Vec3::Y));
+        world.node(drops).visible = false;
+        let change = |w: &mut World3D| {
+            w.node(drops).visible = true;
+            w.screen_reflections = Some(Default::default());
+            w.volumetric_fog = Some(Default::default());
+            w.smaa = true;
+            w.post_processing = Some(PostProcessing3D { bloom: 0.4, ..Default::default() });
+        };
+        let size = ISize::new(160, 120);
+        renderer.frame(&c, &world, size, 4. / 3., &mut Stats::default()).unwrap();
+        let state = world.prepare_state(change);
+        renderer.prepare_states(&c, &world);
+        assert!(!world.is_state_ready(&state), "something is left to make");
+        while !world.is_state_ready(&state) {
+            // The live world keeps drawing meanwhile.
+            renderer.frame(&c, &world, size, 4. / 3., &mut Stats::default()).unwrap();
+            renderer.prepare_states(&c, &world);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(world.prepared.borrow()[0].stage, crate::world::PreparedStage::Ready);
+        let made = |r: &Renderer| {
+            (r.shaders.len(), r.shaders.values().map(|p| p.pipes.len()).sum::<usize>(), r.depth_copy.is_some(), r.smaa_tables.is_some(), r.noise.is_some())
+        };
+        let before = made(&renderer);
+        assert!(before.2 && before.3 && before.4);
+        change(&mut world);
+        renderer.frame(&c, &world, size, 4. / 3., &mut Stats::default()).unwrap();
+        assert_eq!(made(&renderer), before);
+        let fence = queue.commandBuffer().unwrap();
+        fence.commit();
+        fence.waitUntilCompleted();
+    }
+
+    /// A warm-up reports its progress from the first call and never waits for the workers.
+    #[test]
+    fn a_warm_up_runs_on_workers_and_can_be_given_up() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
+        let mut renderer = Renderer::new(&c).unwrap();
+        let mut world = World3D::new(crate::world::Camera3D::perspective(60., 0.1, 100.));
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mat = world.material(Default::default());
+        world.add(None, mesh, mat, Mat4::IDENTITY);
+        let first = renderer.warm(&c, &world).unwrap();
+        assert!(!first.complete && first.total > 0, "{first:?}");
+        while renderer.warming.is_some() {
+            renderer.cancel_warm();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Asked for again: the rest is made.
+        let last = renderer.warm_now(&c, &world).unwrap();
+        assert_eq!(last.ready, last.total);
+        assert!(renderer.missing(&world, world_samples(&c, &world)).is_empty());
     }
 
     /// Copies an RGBA8 texture into rows of bytes, top row first (the texture holds the bottom row
@@ -1587,7 +1773,7 @@ mod tests {
                 let tables = r.smaa_tables.as_ref().map(|t| [Retained::as_ptr(&t[0]), Retained::as_ptr(&t[1])]);
                 (r.shaders.len(), pipes, r.depth_copy.is_some(), tables)
             };
-            assert!(renderer.warm(&c, &world).unwrap().complete);
+            assert!(renderer.warm_now(&c, &world).unwrap().complete);
             let warmed = made(&renderer);
             assert_eq!(warmed.3.is_some(), smaa, "the tables are made for SMAA only");
             let mut output = None;
@@ -1717,7 +1903,9 @@ impl MetalHost {
     pub(crate) fn is_current(&self) -> bool {
         true
     }
-    pub(crate) fn cancel_queue(&mut self) {}
+    pub(crate) fn cancel_queue(&mut self) {
+        self.renderer.cancel_warm();
+    }
     pub(crate) fn poll_queue(&mut self, w: &World3D) -> Result<crate::world::ShaderWarmup> {
         self.renderer.warm(&self.context, w)
     }
@@ -1728,6 +1916,7 @@ impl MetalHost {
         aspect: f32,
         stats: &mut Stats,
     ) -> Result<*const c_void> {
+        self.renderer.prepare_states(&self.context, w);
         let tex = self.renderer.frame(&self.context, w, size, aspect, stats)?;
         let ptr = Retained::as_ptr(&tex).cast::<c_void>();
         self.output = Some(tex);
@@ -1757,20 +1946,15 @@ fn smaa_tables(d: &ProtocolObject<dyn objc2_metal::MTLDevice>) -> Result<[Textur
 }
 
 impl Renderer {
-    fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
-        let mut programs = std::collections::HashSet::new();
-        let samples = world_samples(c, w);
-        let mut build = |key: Key, mode: Mode, samples: usize, receive: bool| -> Result<()> {
-            let id = (ProgramId::from(key), receive);
-            programs.insert(id);
-            let shader = match self.shaders.entry(id) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(Shader::new(c.device(), key, receive)?)
-                }
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            };
-            shader.pipeline(c.device(), mode, samples)?;
-            Ok(())
+    /// Every program and pipeline a frame of `w` can ask for, each once, and whether it copies its
+    /// main pass's kept depth.
+    fn wanted(w: &World3D, samples: usize) -> (Vec<(Key, Mode, usize, bool)>, bool) {
+        let mut list = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut build = |key: Key, mode: Mode, samples: usize, receive: bool| {
+            if known.insert((ProgramId::from(key), mode, samples, receive)) {
+                list.push((key, mode, samples, receive));
+            }
         };
         let ssr = w.feature_enabled(crate::world::WorldFeatures3D::SSR) && w.screen_reflections.is_some();
         let moving = gpu::object_motion::History::requested(w);
@@ -1785,71 +1969,227 @@ impl Renderer {
                 && m.probe_strength > 0.
                 && m.shading == crate::world::Shading::MetallicRoughness
         };
+        let mut seen = std::collections::HashSet::new();
         for (mat, casts_shadow) in gpu::material_uses(w) {
+            // Many nodes share a material.
+            if !seen.insert((std::ptr::from_ref(mat), casts_shadow)) {
+                continue;
+            }
             let own = gpu::material_key(w, mat, false);
             // The view's own shadow filter, then the 4 and 9 taps ahead.
             for key in std::iter::once(own).chain(gpu::shadow_grids_ahead(w, own.1).map(|fs| (own.0, fs))) {
-                build(key, mat.blend.into(), samples, false)?;
+                build(key, mat.blend.into(), samples, false);
                 if receives(mat) {
-                    build(key, mat.blend.into(), samples, true)?;
+                    build(key, mat.blend.into(), samples, true);
                 }
                 if secondary && samples > 1 {
-                    build(key, mat.blend.into(), 1, false)?;
+                    build(key, mat.blend.into(), 1, false);
                 }
             }
             let shadow = gpu::material_key(w, mat, true);
             if casts_shadow {
-                build(shadow, Mode::Shadow, 1, false)?;
+                build(shadow, Mode::Shadow, 1, false);
             }
             if depth && mat.depth_write {
-                build(depth_key(shadow), Mode::CameraDepth, 1, false)?;
+                build(depth_key(shadow), Mode::CameraDepth, 1, false);
             }
         }
         for id in gpu::fade_materials(w) {
             let mat = &w.materials[id.0];
             let key = gpu::material_key(w, mat, false);
-            build(key, Mode::Fade, samples, false)?;
+            build(key, Mode::Fade, samples, false);
             if receives(mat) {
-                build(key, Mode::Fade, samples, true)?;
+                build(key, Mode::Fade, samples, true);
             }
             if secondary && samples > 1 {
-                build(key, Mode::Fade, 1, false)?;
+                build(key, Mode::Fade, 1, false);
             }
         }
         if ssr {
-            build(gpu::ssr::KEY, Mode::Ssr, 1, false)?;
-            build(gpu::ssr::DEPTH_MASK, Mode::Mask, 1, false)?;
+            build(gpu::ssr::KEY, Mode::Ssr, 1, false);
+            build(gpu::ssr::DEPTH_MASK, Mode::Mask, 1, false);
         }
         if moving {
-            build(gpu::object_motion::KEY, Mode::Object, 1, false)?;
+            build(gpu::object_motion::KEY, Mode::Object, 1, false);
         }
         if fog {
-            build(gpu::volume_pass::RAY, Mode::Post, 1, false)?;
+            build(gpu::volume_pass::RAY, Mode::Post, 1, false);
         }
         if fx.is_some() || fog {
-            build(gpu::finish::FINISH, Mode::Post, 1, false)?;
+            build(gpu::finish::FINISH, Mode::Post, 1, false);
         }
         if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
-            build(gpu::MOTION, Mode::Post, 1, false)?;
+            build(gpu::MOTION, Mode::Post, 1, false);
         }
-        if w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA) {
+        let smaa = w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA);
+        if smaa {
             // As the frame asks for them: with SMAA the main pass keeps a one-sample depth.
             for key in [smaa_edge(samples == 1), gpu::smaa::STAGES[1], gpu::smaa::STAGES[2]] {
-                build(key, Mode::Post, 1, false)?;
-            }
-            if samples == 1 && self.depth_copy.is_none() {
-                self.depth_copy = Some(depth_copy(c.device())?);
-            }
-            if self.smaa_tables.is_none() {
-                self.smaa_tables = Some(smaa_tables(c.device())?);
+                build(key, Mode::Post, 1, false);
             }
         }
-        let total = programs.len();
-        Ok(crate::world::ShaderWarmup {
-            ready: total,
-            total,
-            complete: true,
-            parallel: false,
-        })
+        (list, samples == 1 && (smaa || depth))
+    }
+    /// What of a frame of `w` is not made yet, one task per program.
+    fn missing(&self, w: &World3D, samples: usize) -> Vec<Task> {
+        let (wanted, copies_depth) = Self::wanted(w, samples);
+        let mut tasks = Vec::new();
+        let mut at = HashMap::new();
+        for (key, mode, samples, receive) in wanted {
+            let id: Id = (ProgramId::from(key), receive);
+            let shader = self.shaders.get(&id);
+            if shader.is_some_and(|s| s.pipes.contains_key(&(mode, samples))) {
+                continue;
+            }
+            let i = *at.entry(id).or_insert_with(|| {
+                tasks.push(Task::Program(key, receive, shader.map(|s| (s.vs.clone(), s.fs.clone())), vec![]));
+                tasks.len() - 1
+            });
+            if let Task::Program(.., pipes) = &mut tasks[i] {
+                pipes.push((mode, samples));
+            }
+        }
+        if copies_depth && self.depth_copy.is_none() {
+            tasks.push(Task::DepthCopy);
+        }
+        tasks
+    }
+    /// Takes over what a finished job made. A program the render thread made meanwhile keeps its
+    /// own pipelines and gets the ones it lacks.
+    fn take(&mut self, mut job: Job) -> Result<()> {
+        let mut result = Ok(());
+        for worker in std::mem::take(&mut job.workers) {
+            let (made, status) = match worker.join() {
+                Ok(sent) => sent.get(),
+                Err(_) => (vec![], Err("a Metal shader worker panicked".to_string())),
+            };
+            result = result.and(status);
+            for m in made {
+                match m {
+                    Made::DepthCopy(p) => {
+                        self.depth_copy.get_or_insert(p);
+                    }
+                    Made::Program(id, shader, pipes) => {
+                        if let Some(shader) = shader {
+                            self.shaders.entry(id).or_insert(shader);
+                        }
+                        if let Some(shader) = self.shaders.get_mut(&id) {
+                            for (k, p) in pipes {
+                                shader.pipes.entry(k).or_insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+    /// The small fixed images `w`'s effects read, so that their first frame does not make them.
+    fn fixed_images(&mut self, c: &Context, w: &World3D) -> Result<()> {
+        if w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA) && self.smaa_tables.is_none() {
+            self.smaa_tables = Some(smaa_tables(c.device())?);
+        }
+        if w.volume_settings().is_some() && self.noise.is_none() {
+            self.noise = Some(alloc(upload_rgba(c.device(), None, &gpu::volume_pass::noise_bytes(), 128, 128))?);
+        }
+        Ok(())
+    }
+    /// Ends a warm-up the app gave up. Never waits.
+    fn cancel_warm(&mut self) {
+        if let Some(job) = &self.warming {
+            job.cancel();
+            if job.finished() {
+                let job = self.warming.take().unwrap();
+                let _ = self.take(job);
+            }
+        }
+    }
+    /// Makes on workers what a frame of `w` needs. Call it every frame until it is complete.
+    fn warm(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
+        if let Some(job) = &self.warming {
+            if !job.finished() {
+                return Ok(job.status());
+            }
+            let job = self.warming.take().unwrap();
+            self.take(job)?;
+        }
+        // Listed again: the app may have changed the world since, or the job was a cancelled one.
+        let tasks = self.missing(w, world_samples(c, w));
+        if !tasks.is_empty() {
+            // Nothing else draws under a loading screen: use the cores, one stays for the app.
+            let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+            let job = Job::start(&c.queue.device(), tasks, (cores - 1).min(4))?;
+            let status = job.status();
+            self.warming = Some(job);
+            return Ok(status);
+        }
+        self.fixed_images(c, w)?;
+        let total = Self::wanted(w, world_samples(c, w)).0.len();
+        Ok(crate::world::ShaderWarmup { ready: total, total, complete: true, parallel: true })
+    }
+    /// `World3D::prepare_state`: what the first waiting state lacks is made on one worker while
+    /// the live world draws. One state at a time, in the order asked.
+    fn prepare_states(&mut self, c: &Context, w: &World3D) {
+        use crate::world::PreparedStage::{Building, Late, Listing, Ready};
+        w.prepares_states.set(Some(true));
+        let late = |id: u64, e: String| {
+            fail!("Add3D World3D: a prepared state could not be built: {e}");
+            if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id) {
+                p.stage = Late;
+            }
+        };
+        if let Some((id, job)) = &self.building {
+            if !job.finished() {
+                return;
+            }
+            let id = *id;
+            let (_, job) = self.building.take().unwrap();
+            if let Err(e) = self.take(job) {
+                late(id, e);
+            } else if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id && p.stage == Building) {
+                p.stage = Ready;
+            }
+        }
+        let samples = world_samples(c, w);
+        let key = (samples as u32, w.smaa, c.epoch, 0, 0);
+        let mut list = w.prepared.borrow_mut();
+        list.retain(|p| p.owner.strong_count() > 0);
+        for p in list.iter_mut() {
+            // Building without a job: the device was lost and this renderer is new.
+            if p.stage == Building {
+                p.stage = Listing;
+                p.asked = std::time::Instant::now();
+            }
+            p.check_limit();
+        }
+        // A state listed for other samples, smoothing or device is listed again.
+        let Some(p) = list.iter_mut().find(|p| p.stage == Listing || p.key.is_some_and(|k| k != key)) else { return };
+        let Some(copy) = p.copy.as_ref() else { return };
+        if p.stage != Listing {
+            p.asked = std::time::Instant::now();
+        }
+        p.key = Some(key);
+        let id = p.id;
+        let tasks = self.missing(copy, world_samples(c, copy));
+        let started = self.fixed_images(c, copy).and_then(|_| {
+            if tasks.is_empty() { Ok(None) } else { Job::start(&c.queue.device(), tasks, 1).map(Some) }
+        });
+        p.stage = if matches!(started, Ok(Some(_))) { Building } else { Ready };
+        drop(list);
+        match started {
+            Ok(job) => self.building = job.map(|j| (id, j)),
+            Err(e) => late(id, e),
+        }
+    }
+    /// `warm` to its end.
+    #[cfg(any(test, feature = "metal-bench"))]
+    fn warm_now(&mut self, c: &Context, w: &World3D) -> Result<crate::world::ShaderWarmup> {
+        loop {
+            let status = self.warm(c, w)?;
+            if status.complete {
+                return Ok(status);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
