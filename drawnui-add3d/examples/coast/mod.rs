@@ -1924,8 +1924,12 @@ fn animate(
             probe.center = poses[0].0 + Vec3::Y * 0.85;
         }
         lamps.update(w, air >= 5, reduced_fx, weather == Weather::Fog && w.volumetric_fog.is_none(), &poses, &braking_time);
+        // Probe: night without the stand and boat point lights (their glows stay), to weigh them.
+        if probe_has("nolamps") {
+            w.set_point_lights(&[]);
+        }
         if bench && frame % 25 == 0 {
-            eprintln!("CoastLights {frame} {}", lamps.count());
+            eprintln!("CoastLights {frame} {}", if probe_has("nolamps") { 0 } else { lamps.count() });
         }
         let beam_budget = match (mobile, preset) {
             (true, Graphics::Low) => 2,
