@@ -448,6 +448,13 @@ struct Post {
     shafts: Option<[Level; 2]>,
     /// Depth of field: the scene gathered over each pixel's blur circle, at half size.
     dof: Option<Level>,
+    /// The app's post chain: one level per intermediate output, at the size its divisor gives.
+    extra: Vec<Level>,
+}
+
+/// A post chain level's size: the control's divided by `divisor`, at least 1 x 1 (GL's).
+fn extra_size(size: ISize, divisor: u8) -> ISize {
+    ISize::new((size.width / divisor as i32).max(1), (size.height / divisor as i32).max(1))
 }
 
 /// A level of the bloom chain: a half-float image, its frame and its size.
@@ -515,7 +522,7 @@ impl Drop for Target {
         let mut buffers = Vec::new();
         if let Some(p) = self.post.take() {
             frames.push(p.framebuffer);
-            for l in p.down.into_iter().chain(p.up).chain(p.motion.into_iter().flatten()).chain(p.ao.into_iter().flatten()).chain(p.shafts.into_iter().flatten()).chain(p.dof) {
+            for l in p.down.into_iter().chain(p.up).chain(p.motion.into_iter().flatten()).chain(p.ao.into_iter().flatten()).chain(p.shafts.into_iter().flatten()).chain(p.dof).chain(p.extra) {
                 frames.push(l.frame);
                 images.push(l.img);
             }
@@ -568,6 +575,10 @@ struct Context {
     shafts: Option<Option<Rc<Program>>>,
     /// Depth of field's program, as `post`.
     dof: Option<Option<Rc<Program>>>,
+    /// The app's post shaders by text and stage (true = an intermediate pass); `None` = it did not
+    /// build (logged once).
+    // ponytail: kept until the context goes, one per text; evict when apps swap post texts while animating.
+    post_custom: HashMap<(String, bool), Option<Rc<Program>>>,
     /// The environment behind the scene, once asked for; `Some(None)` = it cannot be built here.
     env_background: Option<Option<Rc<Program>>>,
     // ponytail: a panorama stays until the context goes, as the models' textures.
@@ -658,6 +669,7 @@ impl Context {
             ao: None,
             shafts: None,
             dof: None,
+            post_custom: HashMap::new(),
             env_background: None,
             envs: HashMap::new(),
             uniform_pools: Vec::new(),
@@ -1117,12 +1129,16 @@ impl Context {
 
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
-    fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, dof: bool, glass: bool) -> Option<()> {
+    fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, dof: bool, custom: Option<&[u8]>, glass: bool) -> Option<()> {
         let samples = sample_count(self.prep.samples, samples, down);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
         let (motion, ao, shafts, dof) = (bloom && motion, bloom && ao, bloom && shafts, bloom && dof);
+        let custom = custom.filter(|_| bloom);
+        let scales = custom.unwrap_or(&[]);
         let same_post = |p: &Option<Post>| {
             p.is_some() == bloom && p.as_ref().is_some_and(|p| p.motion.is_some()) == motion && p.as_ref().is_some_and(|p| p.ao.is_some()) == ao && p.as_ref().is_some_and(|p| p.shafts.is_some()) == shafts && p.as_ref().is_some_and(|p| p.dof.is_some()) == dof
+                && p.as_ref().is_some_and(|p| p.second.is_some() == (super::second_format(motion, ao || shafts || dof || custom.is_some(), VELOCITY_FORMAT, HDR_FORMAT) != vk::Format::UNDEFINED))
+                && p.as_ref().is_some_and(|p| p.extra.len() == scales.len() && p.extra.iter().zip(scales).all(|(l, d)| l.size == extra_size(size, *d)))
         };
         if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && same_post(&t.post) && t.glass == glass) {
             return Some(());
@@ -1138,7 +1154,7 @@ impl Context {
         *slot = None;
         // With bloom the scene has its own half-float frame; the image only takes the last pass.
         if bloom {
-            let post = self.post_frames(size, samples, motion, ao, shafts, dof, glass)?;
+            let post = self.post_frames(size, samples, motion, ao, shafts, dof, custom, glass)?;
             let mut t = self.color_target(size, samples, serial, Some(post))?;
             t.glass = glass;
             *slot = Some(t);
@@ -1185,7 +1201,7 @@ impl Context {
 
     /// Bloom's frames at `size`: the scene in half float (multisampled with `samples`) and the
     /// chain's levels, each half the one before, down to 4 pixels or `BLOOM_LEVELS` of them.
-    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags, motion: bool, ao: bool, shafts: bool, dof: bool, glass: bool) -> Option<Post> {
+    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags, motion: bool, ao: bool, shafts: bool, dof: bool, custom: Option<&[u8]>, glass: bool) -> Option<Post> {
         let single = vk::SampleCountFlags::TYPE_1;
         let color = vk::ImageAspectFlags::COLOR;
         let msaa = samples != single;
@@ -1200,7 +1216,8 @@ impl Context {
         let mut views: Vec<vk::ImageView> = if msaa { vec![images[1].view, images[2].view, images[0].view] } else { vec![images[0].view, images[1].view] };
         // The second target (and its multisampled one) after the color's: the velocity, the depth
         // (two half floats) or both (four).
-        let format = super::second_format(motion, ao || shafts || dof, VELOCITY_FORMAT, HDR_FORMAT);
+        // The app's post shaders read the depth too.
+        let format = super::second_format(motion, ao || shafts || dof || custom.is_some(), VELOCITY_FORMAT, HDR_FORMAT);
         let mut second = None;
         if format != vk::Format::UNDEFINED {
             let v = self.image(format, size, 1, single, HDR_USAGE, color)?;
@@ -1258,7 +1275,8 @@ impl Context {
             true => Some(level(half)?),
             false => None,
         };
-        Some(Post { scene: images[0].view, images, framebuffer, down, up, pass, second, motion, ao, shafts, dof })
+        let extra = custom.unwrap_or(&[]).iter().map(|d| level(extra_size(size, *d))).collect::<Option<Vec<_>>>()?;
+        Some(Post { scene: images[0].view, images, framebuffer, down, up, pass, second, motion, ao, shafts, dof, extra })
     }
 
     /// Bloom's programs (down, up, last), built the first time; `None` where this device cannot
@@ -1335,6 +1353,25 @@ impl Context {
             .get_or_insert_with(|| {
                 let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_DOF_FS, false).map_err(|e| fail!("SkiaModel3D depth of field: {e}")).ok()?;
                 p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
+                Some(Rc::new(p))
+            })
+            .clone()
+    }
+
+    /// The app's post shader `text` (SkSL `half4 post(float2 uv, half4 color)`) in GL's last pass text,
+    /// as an intermediate pass (into a half-float level) or the last pass; built the first time.
+    fn post_custom(&mut self, text: &str, intermediate: bool) -> Option<Rc<Program>> {
+        self.post_programs()?;
+        let dev = &self.prep.dev;
+        self.post_custom
+            .entry((text.to_owned(), intermediate))
+            .or_insert_with(|| {
+                let (mut fs, _) = super::gl::post_last_text(text);
+                if intermediate {
+                    fs = fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
+                }
+                let p = Program::compile(dev, super::gl::POST_VS, &fs, false).map_err(|e| fail!("SkiaModel3D post shader: {e}")).ok()?;
+                p.pipeline(dev, Pass::Post(intermediate), false, vk::CullModeFlags::NONE, false)?;
                 Some(Rc::new(p))
             })
             .clone()
@@ -2209,7 +2246,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain(self.variants.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()).chain(self.dof.iter().flatten()) {
+            for p in self.programs.values().flatten().chain(self.variants.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()).chain(self.dof.iter().flatten()).chain(self.post_custom.values().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -2723,7 +2760,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Bloom where this device draws half floats; said once where it cannot.
         // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
         // Ambient occlusion: the depth as a second target, shaded and blurred at half size.
-        let post_on = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some();
+        let post_on = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some() || style.post_shader.is_some() || style.post_chain.is_some();
         let post_programs = post_on.then(|| context.post_programs()).flatten();
         if post_on && post_programs.is_none() && !NO_BLOOM.replace(true) {
             fail!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom, motion blur and ambient occlusion are off");
@@ -2732,9 +2769,19 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let ao_programs = style.ambient_occlusion.and_then(|_| context.ao_programs());
         let shafts_program = style.light_shafts.and_then(|_| context.shafts_program());
         let dof_program = style.depth_of_field.and_then(|_| context.dof_program());
+        // The app's post shader or chain: its last pass replaces the plain one, its other passes run
+        // before it into the chain's levels. One that does not build drops the whole chain (GL's).
+        let last_text = style.post_chain.map(|c| c.0.passes.last().expect("a chain has passes").source.as_str()).or(style.post_shader);
+        let custom_last = last_text.filter(|_| post_programs.is_some()).and_then(|t| context.post_custom(t, false));
+        let chain_programs = match (style.post_chain, &custom_last) {
+            (Some(c), Some(_)) => c.0.outputs.iter().enumerate().map(|(i, _)| context.post_custom(&c.0.passes[i].source, true)).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let custom_last = custom_last.filter(|_| style.post_chain.is_none() || chain_programs.is_some());
+        let custom_scales = custom_last.as_ref().map(|_| style.post_chain.map_or(&[][..], |c| c.0.scales.as_slice()));
         let asked = if super::debug_flag("msaa1") { (1, false) } else if super::debug_flag("msaa4") { (4, false) } else { style.samples };
         let glass = super::has_glass(items);
-        context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some(), ao_programs.is_some(), shafts_program.is_some(), dof_program.is_some(), glass)?;
+        context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some(), ao_programs.is_some(), shafts_program.is_some(), dof_program.is_some(), custom_scales, glass)?;
         let t = target.as_mut()?;
         // The copy of the frame behind glass, as GL's: the frame's format, mipmaps down to the 7
         // levels the shader reads.
@@ -2751,7 +2798,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let motion = t.post.as_ref().is_some_and(|p| p.motion.is_some());
         // What the surfaces write into the second target: the depth for ambient occlusion, light
         // shafts and depth of field.
-        let second_out = super::second_out(motion, t.post.as_ref().is_some_and(|p| p.ao.is_some() || p.shafts.is_some() || p.dof.is_some()));
+        let second_out = super::second_out(motion, t.post.as_ref().is_some_and(|p| p.ao.is_some() || p.shafts.is_some() || p.dof.is_some() || custom_last.is_some()));
         let kind = hdr as u8 + (second_out != 0) as u8 + (second_out == 3) as u8;
 
         // A pick drawn earlier: answered once its frame's GPU work finished, never waited for.
@@ -3406,12 +3453,44 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             };
             let shafts_color = shafts_view.map_or([0.0; 3], |s| s.1);
             let dof_on = [dof_view.is_some() as i32 as f32];
-            let (dof_inverse, dof_params) = dof_values.unwrap_or(([0.0; 16], [0.0; 4]));
-            let values: [(&str, &[f32]); 12] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on]), ("u_aa", &[aa]), ("u_ao_on", &[ao_on]), ("u_shafts_on", &[shafts_on]), ("u_shafts_color", &shafts_color), ("u_dof_on", &dof_on), ("u_dof_ba", &ba), ("u_dof_inverse", &dof_inverse), ("u_dof", &dof_params)];
+            // Clip space to world: the depth of field's and the app's post shaders' (`dui_world`).
+            let inverse = view_proj.inverse().to_cols_array();
+            let dof_params = dof_values.map_or([0.0; 4], |d| d.1);
+            let values: [(&str, &[f32]); 12] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on]), ("u_aa", &[aa]), ("u_ao_on", &[ao_on]), ("u_shafts_on", &[shafts_on]), ("u_shafts_color", &shafts_color), ("u_dof_on", &dof_on), ("u_dof_ba", &ba), ("u_dof_inverse", &inverse), ("u_dof", &dof_params)];
             let (blurred_view, near_view) = blurred_views.unwrap_or((scene, scene));
-            let depth_view = dof_view.and(p.second).unwrap_or(scene);
-            let textures = [("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view), ("u_ao", ao_view.unwrap_or(scene)), ("u_shafts", shafts_view.map_or(scene, |s| s.0)), ("u_dofed", dof_view.unwrap_or(scene)), ("u_dof_depth", depth_view)];
-            pass("last", last, false, t.framebuffer, size, &values, &textures);
+            // The app's post chain: intermediate passes in linear space, each reading the scene, the
+            // depth, the pass before it and its routed input (GL's).
+            let app_values = |at: ISize| -> Vec<(&str, Vec<f32>)> {
+                // The first two are the last pass's own already.
+                let mut v = vec![("u_dof_ba", ba.to_vec()), ("u_dof_inverse", inverse.to_vec()), ("iTime", vec![style.shaders.time]), ("iResolution", vec![at.width as f32, at.height as f32])];
+                v.extend(style.shaders.uniforms.iter().filter(|(n, _)| !STANDARD.contains(&n.as_str())).map(|(n, x)| (n.as_str(), x.clone())));
+                v
+            };
+            let depth = p.second.unwrap_or(scene);
+            let (mut previous, mut input) = (scene, scene);
+            if let (Some(c), Some(stages)) = (style.post_chain, chain_programs.as_ref()) {
+                let plan = &c.0;
+                for (i, &slot) in plan.outputs.iter().enumerate() {
+                    let out = &p.extra[slot];
+                    let tap = plan.inputs[i].map_or(scene, |j| p.extra[j].img.view);
+                    let v = app_values(out.size);
+                    let v: Vec<(&str, &[f32])> = v.iter().map(|(n, x)| (*n, &x[..])).collect();
+                    pass("post stage", &stages[i], true, out.frame, out.size, &v, &[("u_scene", scene), ("u_dof_depth", depth), ("u_previous", previous), ("u_input", tap)]);
+                    previous = out.img.view;
+                }
+                input = plan.inputs.last().copied().flatten().map_or(scene, |j| p.extra[j].img.view);
+            }
+            let depth_view = if dof_view.is_some() || custom_last.is_some() { depth } else { scene };
+            let textures = [("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view), ("u_ao", ao_view.unwrap_or(scene)), ("u_shafts", shafts_view.map_or(scene, |s| s.0)), ("u_dofed", dof_view.unwrap_or(scene)), ("u_dof_depth", depth_view), ("u_previous", previous), ("u_input", input)];
+            match &custom_last {
+                Some(program) => {
+                    let mut v: Vec<(&str, Vec<f32>)> = values.iter().map(|(n, x)| (*n, x.to_vec())).collect();
+                    v.extend(app_values(size).into_iter().skip(2));
+                    let v: Vec<(&str, &[f32])> = v.iter().map(|(n, x)| (*n, &x[..])).collect();
+                    pass("last", program, false, t.framebuffer, size, &v, &textures);
+                }
+                None => pass("last", last, false, t.framebuffer, size, &values, &textures),
+            }
         }
         // Room for the last block's whole bound range.
         let bytes_needed = staging.len() as u64 + BLOCK_RANGE.max(JOINT_BYTES);

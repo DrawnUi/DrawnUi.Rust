@@ -978,7 +978,7 @@ impl Resources {
                     self.targets[i] = Some(ok(c.color_target(dim, ONE, serial, None))?);
                 }
             } else {
-                ok(c.target(&mut self.targets[i], dim, samples, serial, false, false, false, false, false, false))?;
+                ok(c.target(&mut self.targets[i], dim, samples, serial, false, false, false, false, false, None, false))?;
             }
             self.targets[i].as_mut().unwrap().serial = serial;
         }
