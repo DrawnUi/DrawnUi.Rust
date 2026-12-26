@@ -95,12 +95,13 @@ pub struct SkiaCarousel {
     wrapped: [bool; 2],
     panning_offset: Point,
     panning_start: Point,
-    wrong_direction: bool,
     snap_if_no_pan_on_up: bool,
     had_down: bool,
     /// The slide a finger gesture started on (the target of a snap it caught in flight), and that
     /// slide while its release snaps: a release moves at most one slide from it (`limit_to_neighbours`).
     gesture_home: Point,
+    /// The gesture caught a snap on its way: `gesture_home` is where that snap was going.
+    home_in_flight: bool,
     release_home: Option<Point>,
     /// The frame animator is registered.
     ticking: bool,
@@ -141,10 +142,10 @@ impl Default for SkiaCarousel {
             wrapped: [false; 2],
             panning_offset: Point::default(),
             panning_start: Point::default(),
-            wrong_direction: false,
             snap_if_no_pan_on_up: false,
             had_down: false,
             gesture_home: Point::default(),
+            home_in_flight: false,
             release_home: None,
             ticking: false,
             moved: false,
@@ -360,9 +361,19 @@ impl SkiaCarousel {
                     true => vel.signum() * step_axis.signum(),
                     false => ((self.along(location) - self.along(home)) / step_axis).round_ties_even().clamp(-1.0, 1.0),
                 };
-                match (self.apply_looped_logic(), self.s.snap_points.iter().position(|p| *p == home)) {
+                let points = &self.s.snap_points;
+                match (self.apply_looped_logic(), points.iter().position(|p| *p == home)) {
                     (true, _) => home + step * k,
-                    (false, Some(i)) => self.s.snap_points[(i as i64 + k as i64).clamp(0, self.s.snap_points.len() as i64 - 1) as usize],
+                    // C# without a loop: a flick goes on from the slide nearest the release, never
+                    // more than one slide from home (a drag past the middle, then a flick back,
+                    // stays on home). A swipe that caught a snap goes on from home itself, or the
+                    // swipe made during the animation would be lost.
+                    (false, Some(i)) if vel != 0.0 && !self.home_in_flight => {
+                        let nearest = points.iter().position(|p| *p == self.s.nearest_anchor(location)).unwrap_or(i);
+                        let to = (nearest as i64 + k as i64).clamp(i as i64 - 1, i as i64 + 1);
+                        points[to.clamp(0, points.len() as i64 - 1) as usize]
+                    }
+                    (false, Some(i)) => points[(i as i64 + k as i64).clamp(0, points.len() as i64 - 1) as usize],
                     (false, None) => self.select_next_anchor(self.nearest_anchor_internal(location), velocity),
                 }
             }
@@ -571,7 +582,6 @@ impl SkiaCarousel {
 
     /// React resetPan: the finger takes the slides where they are.
     fn reset_pan(&mut self) {
-        self.wrong_direction = false;
         (self.s.is_user_focused, self.s.is_user_panning) = (true, false);
         self.snap_if_no_pan_on_up = self.s.is_animating() || self.s.in_transition;
         self.s.stop();
@@ -867,7 +877,8 @@ impl Control for SkiaCarousel {
                 self.had_down = true;
                 // A swipe that catches a snap in flight starts from the slide that snap was going to.
                 let in_flight = self.s.is_animating() || self.s.in_transition;
-                self.gesture_home = match in_flight && self.s.snap_points.contains(&self.s.snap) {
+                self.home_in_flight = in_flight && self.s.snap_points.contains(&self.s.snap);
+                self.gesture_home = match self.home_in_flight {
                     true => self.s.snap,
                     false => self.s.nearest_anchor(self.s.position),
                 };
@@ -875,7 +886,7 @@ impl Control for SkiaCarousel {
                 consumed = true;
             }
             GestureKind::Panning => {
-                if !self.had_down || self.wrong_direction {
+                if !self.had_down {
                     return Handled::No;
                 }
                 if !self.s.is_user_panning {
@@ -887,8 +898,9 @@ impl Control for SkiaCarousel {
                     if along < scale * 2.0 && across < scale * 2.0 {
                         return Handled::No;
                     }
+                    // Not locked (C#): every move is checked again until the pan starts, so a
+                    // gesture that began across the carousel can still become its swipe.
                     if along < scale * 2.0 || across > along {
-                        self.wrong_direction = true;
                         return Handled::No;
                     }
                 }
