@@ -4,6 +4,7 @@
 //! committed while the frame is painted, before Skia's work of that frame on the same queue, so
 //! Skia reads the finished texture.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1667,6 +1668,9 @@ struct Context {
     /// The post passes, built the first frame that draws with bloom; `None` = one of them would
     /// not compile, and the control then draws without glow rather than not at all.
     post: std::cell::OnceCell<Option<Post>>,
+    /// The app's post shaders by text and stage (true = intermediate); `None` = did not build.
+    // ponytail: kept until the context goes, one per text; evict when apps swap post texts while animating.
+    post_custom: RefCell<HashMap<(String, bool), Option<Rc<PostProgram>>>>,
     /// The sampler the post passes read through: linear, clamped, no mipmaps.
     post_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// The environment panorama's sampler: around repeats, top and bottom clamp, mipmaps linear.
@@ -1743,6 +1747,10 @@ struct Hdr {
     ao: Option<[(Texture, ISize); 2]>,
     /// Light shafts: the sun's light along each ray at a quarter of the size, then smoothed along it.
     shafts: Option<[(Texture, ISize); 2]>,
+    /// Depth of field: the scene gathered over each pixel's blur circle, at half size.
+    dof: Option<(Texture, ISize)>,
+    /// The app's post chain: one level per intermediate output, at its divisor's size.
+    extra: Vec<(Texture, ISize)>,
     /// The scene blurred along the move, at half size, and the largest move per block, per tile
     /// and per tile's neighbourhood (McGuire 2012).
     motion: Option<Motion>,
@@ -1917,6 +1925,7 @@ impl Context {
             blank_depth,
             envs: HashMap::new(),
             post: std::cell::OnceCell::new(),
+            post_custom: RefCell::new(HashMap::new()),
             post_sampler,
             env_sampler,
             behind_sampler,
@@ -2110,10 +2119,16 @@ impl Context {
     /// The target's half-float frame and bloom chain, made again when the size or the sample count
     /// changed. `None` only when a texture could not be made: every Metal device draws into
     /// RGBA16Float and filters it, so there is no capability to test here as there is on GL ES.
-    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool, shafts_on: bool) -> Option<()> {
-        let second = super::second_format(motion_on, ao_on || shafts_on, 1u8, 2u8);
+    fn hdr(&self, t: &mut Target, size: ISize, samples: usize, motion_on: bool, ao_on: bool, shafts_on: bool, dof_on: bool, custom: Option<&[u8]>) -> Option<()> {
+        // The depth of field and the app's post shaders read the depth too.
+        let second = super::second_format(motion_on, ao_on || shafts_on || dof_on || custom.is_some(), 1u8, 2u8);
         let glass = t.glass;
-        let same = |h: &Hdr| h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on && h.ao.is_some() == ao_on && h.shafts.is_some() == shafts_on && h.glass == glass;
+        let scales = custom.unwrap_or(&[]);
+        let extra_size = |d: u8| ISize::new((size.width / d as i32).max(1), (size.height / d as i32).max(1));
+        let same = |h: &Hdr| {
+            h.size == size && h.samples == samples && h.second == second && h.motion.is_some() == motion_on && h.ao.is_some() == ao_on && h.shafts.is_some() == shafts_on && h.glass == glass
+                && h.dof.is_some() == dof_on && h.extra.len() == scales.len() && h.extra.iter().zip(scales).all(|(l, d)| l.1 == extra_size(*d))
+        };
         if t.hdr.as_ref().is_some_and(same) {
             return Some(());
         }
@@ -2165,6 +2180,11 @@ impl Context {
             true => Some([level(HDR_FORMAT, super::shafts_size(size))?, level(HDR_FORMAT, super::shafts_size(size))?]),
             false => None,
         };
+        let dof = match dof_on {
+            true => Some(level(HDR_FORMAT, half)?),
+            false => None,
+        };
+        let extra = scales.iter().map(|d| level(HDR_FORMAT, extra_size(*d))).collect::<Option<Vec<_>>>()?;
         t.hdr = Some(Hdr {
             size,
             samples,
@@ -2177,6 +2197,8 @@ impl Context {
             second,
             ao,
             shafts,
+            dof,
+            extra,
             motion,
             down,
             up,
@@ -2915,16 +2937,28 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         context.target(target, size, samples, glass)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
         // frame cannot be made the control still draws, without the glow.
-        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some();
+        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some() || style.post_shader.is_some() || style.post_chain.is_some();
         let motion_on = style.motion_blur.is_some() && style.before.is_some();
-        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), motion_on, style.ambient_occlusion.is_some(), style.light_shafts.is_some()).is_some();
+        // The app's post shader or chain: its last pass replaces the plain one, its other passes run
+        // before it into the chain's levels. One that does not build drops the whole chain (GL's).
+        let last_text = style.post_chain.map(|c| c.0.passes.last().expect("a chain has passes").source.as_str()).or(style.post_shader);
+        let custom_last = last_text.and_then(|t| context.post_custom(t, false));
+        let chain_programs = match (style.post_chain, &custom_last) {
+            (Some(c), Some(_)) => c.0.outputs.iter().enumerate().map(|(i, _)| context.post_custom(&c.0.passes[i].source, true)).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let custom_last = custom_last.filter(|_| style.post_chain.is_none() || chain_programs.is_some());
+        let custom_scales = custom_last.as_ref().map(|_| style.post_chain.map_or(&[][..], |c| c.0.scales.as_slice()));
+        let hdr = wants_hdr && context.hdr(target.as_mut()?, size, samples.max(1), motion_on, style.ambient_occlusion.is_some(), style.light_shafts.is_some(), style.depth_of_field.is_some(), custom_scales).is_some();
         // Motion blur draws a velocity image beside the colour: only with a frame before to
         // measure against, and only in the half-float frame it rides on. Ambient occlusion draws
         // the depth there too.
         let velocity = hdr && motion_on;
         let ao = hdr && style.ambient_occlusion.is_some();
         let shafts = hdr && style.light_shafts.is_some();
-        let second = super::second_format(velocity, ao || shafts, 1u8, 2u8);
+        // The depth for ambient occlusion, light shafts, depth of field and the app's post shaders.
+        let depth_out = ao || shafts || (hdr && (style.depth_of_field.is_some() || custom_last.is_some()));
+        let second = super::second_format(velocity, depth_out, 1u8, 2u8);
         // The frame's textures, kept while the target itself is written to again below.
         let (color_texture, depth_texture, msaa_pair) = {
             let t = target.as_ref()?;
@@ -3038,7 +3072,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             hdr: hdr as i32,
             // The move only where a velocity image is drawn (there was a frame before to measure
             // against), the depth with ambient occlusion.
-            velocity: super::second_out(velocity, ao || shafts),
+            velocity: super::second_out(velocity, depth_out),
             // The panorama's light, once it is read; `None` leaves the lights' sky as it was.
             env_on: env.is_some() as i32,
             env_look: env.map_or([0.0; 4], |e| e.look()),
@@ -3177,7 +3211,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         if hdr && let Some(h) = target.as_ref().and_then(|t| t.hdr.as_ref()) {
             let ao = style.ambient_occlusion.filter(|_| ao).map(|a| (a, view_proj.inverse()));
             let shafts = style.light_shafts.filter(|s| shafts && s.seen);
-            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), ao, shafts, style.tone, samples <= 1);
+            // The passes' first row is the top of the scene here: clip space to world with y the other way.
+            let inverse = view_proj.inverse() * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+            let custom = custom_last.as_ref().map(|last| Custom { last, stages: chain_programs.as_deref().unwrap_or(&[]), chain: style.post_chain, shaders: &style.shaders });
+            context.bloom(&commands, h, &color_texture, style.bloom, style.motion_blur.filter(|_| velocity), ao, shafts, style.depth_of_field, custom, inverse, style.tone, samples <= 1);
         }
         commands.commit();
 
@@ -3421,8 +3458,9 @@ mod tests {
 const POST_BLOCK_BUFFER: usize = 9;
 
 /// One uniform of a post program, where the translator put it in the block.
+#[derive(Clone)]
 struct PostUniform {
-    name: &'static str,
+    name: Cow<'static, str>,
     block: usize,
     offset: u32,
     int: bool,
@@ -3433,8 +3471,9 @@ struct PostUniform {
 }
 
 /// One texture a post program reads, at the slot the Metal path binds it to.
+#[derive(Clone)]
 struct PostTexture {
-    name: &'static str,
+    name: Cow<'static, str>,
     slot: usize,
 }
 
@@ -3444,8 +3483,8 @@ struct PostProgram {
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
     fs: Retained<ProtocolObject<dyn MTLFunction>>,
     pipelines: RefCell<HashMap<usize, Option<Pipeline>>>,
-    uniforms: &'static [PostUniform],
-    textures: &'static [PostTexture],
+    uniforms: Cow<'static, [PostUniform]>,
+    textures: Cow<'static, [PostTexture]>,
     /// The fragment block's size in bytes, rounded up as MSL wants it.
     block: usize,
 }
@@ -3461,6 +3500,7 @@ struct Post {
     ao: PostProgram,
     ao_blur: PostProgram,
     shafts: PostProgram,
+    dof: PostProgram,
 }
 
 impl Post {
@@ -3488,17 +3528,37 @@ impl Post {
             ao: program!("post_ao_fs")?,
             ao_blur: program!("post_ao_blur_fs")?,
             shafts: program!("post_shafts_fs")?,
+            dof: program!("post_dof_fs")?,
         })
     }
 }
 
 impl PostProgram {
     fn new(device: &Device, vs_src: &str, fs_src: &str, uniforms: &'static [PostUniform], textures: &'static [PostTexture]) -> Option<PostProgram> {
+        // Both stages are called `main_`: naga names every entry point that way.
+        Self::made(device, (vs_src, "main_"), (fs_src, "main_"), Cow::Borrowed(uniforms), Cow::Borrowed(textures))
+    }
+
+    /// The app's post shader `text` in GL's last pass text, translated here (build.rs translates the
+    /// built-in ones): as an intermediate pass (into a half-float level) or the last pass.
+    fn custom(device: &Device, text: &str, intermediate: bool) -> Option<PostProgram> {
+        let (mut fs, _) = super::post_last_text(text);
+        if intermediate {
+            fs = fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
+        }
+        let t = super::vk_glsl::translate_msl(super::POST_VS, &fs).map_err(|e| fail!("SkiaModel3D post shader: {e}")).ok()?;
+        // As build.rs lays them out: every block's members by name, textures at half their binding.
+        let uniforms = t.blocks.iter().enumerate().flat_map(|(i, b)| {
+            b.members.iter().map(move |(name, m)| PostUniform { name: Cow::Owned(name.clone()), block: i, offset: m.offset, int: m.int, rows: m.rows, columns: m.columns, count: m.count, stride: m.stride })
+        });
+        let textures = t.textures.iter().map(|x| PostTexture { name: Cow::Owned(x.name.clone()), slot: (x.binding / 2) as usize });
+        Self::made(device, (&t.vs, &t.vs_entry), (&t.fs, &t.fs_entry), Cow::Owned(uniforms.collect()), Cow::Owned(textures.collect()))
+    }
+
+    fn made(device: &Device, (vs_src, vs_entry): (&str, &str), (fs_src, fs_entry): (&str, &str), uniforms: Cow<'static, [PostUniform]>, textures: Cow<'static, [PostTexture]>) -> Option<PostProgram> {
         let library = |src: &str| device.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(|e| fail!("SkiaModel3D post pass: {}", e.localizedDescription())).ok();
         let (vs_lib, fs_lib) = (library(vs_src)?, library(fs_src)?);
-        // Both stages are called `main_`: naga names every entry point that way.
-        let name = NSString::from_str("main_");
-        let (vs, fs) = (vs_lib.newFunctionWithName(&name)?, fs_lib.newFunctionWithName(&name)?);
+        let (vs, fs) = (vs_lib.newFunctionWithName(&NSString::from_str(vs_entry))?, fs_lib.newFunctionWithName(&NSString::from_str(fs_entry))?);
         // The block is the fragment one (index 1 of the three the translator keeps).
         let block = uniforms.iter().filter(|u| u.block == 1).map(|u| u.offset as usize + 4 * (u.rows * u.columns * u.count.max(1)) as usize).max().unwrap_or(0);
         Some(PostProgram { vs, fs, pipelines: RefCell::new(HashMap::new()), uniforms, textures, block: block.div_ceil(16) * 16 })
@@ -3543,7 +3603,25 @@ impl PostProgram {
     }
 }
 
+/// The app's post shader or chain for one frame: its last pass, its intermediate passes in order.
+struct Custom<'a> {
+    last: &'a Rc<PostProgram>,
+    stages: &'a [Rc<PostProgram>],
+    chain: Option<&'a crate::PostChain3D>,
+    shaders: &'a super::Shaders<'a>,
+}
+
 impl Context {
+    /// The app's post shader `text` as an intermediate pass or the last pass, built the first time.
+    fn post_custom(&self, text: &str, intermediate: bool) -> Option<Rc<PostProgram>> {
+        self.post.get_or_init(|| Post::new(self.device())).as_ref()?;
+        self.post_custom
+            .borrow_mut()
+            .entry((text.to_owned(), intermediate))
+            .or_insert_with(|| PostProgram::custom(self.device(), text, intermediate).map(Rc::new))
+            .clone()
+    }
+
     /// After the scene is in `hdr.scene` (resolved): the glow's chain down and back up, then the
     /// scene plus its glow, tone mapped and in sRGB, into `output`. The same passes and the same
     /// gains as the GL path, from the same shader text.
@@ -3558,6 +3636,9 @@ impl Context {
         blur: Option<crate::MotionBlur>,
         ao: Option<((crate::AmbientOcclusion, f32), Mat4)>,
         shafts: Option<super::Shafts>,
+        dof: Option<crate::DepthOfField>,
+        custom: Option<Custom>,
+        inverse: Mat4,
         tone: (crate::ToneMapping, f32),
         aa: bool,
     ) -> Option<()> {
@@ -3686,6 +3767,43 @@ impl Context {
             }
             _ => None,
         };
+        // Depth of field: the scene gathered over each pixel's blur circle, at half size (GL's).
+        let ba = [hdr.motion.is_some() as i32 as f32];
+        let inverse = inverse.to_cols_array();
+        let dof_params = dof.map(|d| [d.focus_distance.max(0.0), d.focus_range.max(0.0), d.aperture.max(0.0), d.max_blur.max(0.0)]);
+        let dof_view = match (dof_params, &hdr.dof, &hdr.velocity) {
+            (Some(values), Some(half), Some(second)) => {
+                pass(commands, device, &post.dof, &self.post_sampler, (&half.0, half.1), HDR_FORMAT, &[("u_scene", &hdr.scene), ("u_dof_depth", second)], |p, b| {
+                    p.set(b, "u_dof_ba", &ba);
+                    p.set(b, "u_dof_inverse", &inverse);
+                    p.set(b, "u_dof", &values);
+                })?;
+                Some(&half.0)
+            }
+            _ => None,
+        };
+        // The app's values for its post shaders, at the size of the pass.
+        let app_values = |p: &PostProgram, b: &mut [u8], at: ISize, shaders: &super::Shaders| {
+            p.set(b, "u_dof_ba", &ba);
+            p.set(b, "u_dof_inverse", &inverse);
+            p.set(b, "iTime", &[shaders.time]);
+            p.set(b, "iResolution", &[at.width as f32, at.height as f32]);
+            for (name, v) in shaders.uniforms {
+                p.set(b, name, v);
+            }
+        };
+        let depth = hdr.velocity.as_ref().unwrap_or(&self.blank_child);
+        let (mut previous, mut input) = (&hdr.scene, &hdr.scene);
+        if let Some(Custom { stages, chain: Some(c), shaders, .. }) = &custom {
+            let plan = &c.0;
+            for (i, &slot) in plan.outputs.iter().enumerate() {
+                let out = &hdr.extra[slot];
+                let tap = plan.inputs[i].map_or(&hdr.scene, |j| &hdr.extra[j].0);
+                pass(commands, device, &stages[i], &self.post_sampler, (&out.0, out.1), HDR_FORMAT, &[("u_scene", &hdr.scene), ("u_dof_depth", depth), ("u_previous", previous), ("u_input", tap)], |p, b| app_values(p, b, out.1, shaders))?;
+                previous = &out.0;
+            }
+            input = plan.inputs.last().copied().flatten().map_or(&hdr.scene, |j| &hdr.extra[j].0);
+        }
         if n >= 2 {
             for i in 0..n {
                 let (from, size) = if i == 0 { (&hdr.scene, hdr.size) } else { (&hdr.down[i - 1].0, hdr.down[i - 1].1) };
@@ -3715,7 +3833,7 @@ impl Context {
         pass(
             commands,
             device,
-            &post.last,
+            custom.as_ref().map_or(&post.last, |c| &**c.last),
             &self.post_sampler,
             (output, hdr.size),
             COLOR_FORMAT,
@@ -3726,8 +3844,19 @@ impl Context {
                 ("u_near", blurred.map_or(&self.blank_child, |(_, n)| n)),
                 ("u_ao", ao_view.unwrap_or(&self.blank_child)),
                 ("u_shafts", shafts_view.map_or(&self.blank_child, |s| s.0)),
+                ("u_dofed", dof_view.unwrap_or(&self.blank_child)),
+                ("u_dof_depth", depth),
+                ("u_previous", previous),
+                ("u_input", input),
             ],
             |p, b| {
+                if let Some(c) = &custom {
+                    app_values(p, b, hdr.size, c.shaders);
+                }
+                p.set(b, "u_dof_on", &[dof_view.is_some() as i32 as f32]);
+                p.set(b, "u_dof_ba", &ba);
+                p.set(b, "u_dof_inverse", &inverse);
+                p.set(b, "u_dof", &dof_params.unwrap_or([0.0; 4]));
                 p.set(b, "u_strength", &[strength]);
                 p.set(b, "u_tone", &[tone_kind]);
                 p.set(b, "u_exposure", &[exposure]);

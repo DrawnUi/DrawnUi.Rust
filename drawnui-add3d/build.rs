@@ -109,7 +109,7 @@ fn layout(t: &vk_glsl::TranslatedMsl) -> String {
         out.push_str(&format!("\n    // block {i}, {} bytes\n", block.size));
         for (name, m) in members {
             out.push_str(&format!(
-                "    PostUniform {{ name: {name:?}, block: {i}, offset: {}, int: {}, rows: {}, columns: {}, count: {}, stride: {} }},\n",
+                "    PostUniform {{ name: std::borrow::Cow::Borrowed({name:?}), block: {i}, offset: {}, int: {}, rows: {}, columns: {}, count: {}, stride: {} }},\n",
                 m.offset, m.int, m.rows, m.columns, m.count, m.stride
             ));
         }
@@ -123,7 +123,7 @@ fn layout(t: &vk_glsl::TranslatedMsl) -> String {
 fn textures(t: &vk_glsl::TranslatedMsl) -> String {
     let mut out = String::from("&[");
     for tex in &t.textures {
-        out.push_str(&format!("\n    PostTexture {{ name: {:?}, slot: {} }},", tex.name, tex.binding / 2));
+        out.push_str(&format!("\n    PostTexture {{ name: std::borrow::Cow::Borrowed({:?}), slot: {} }},", tex.name, tex.binding / 2));
     }
     out.push_str("\n]\n");
     out

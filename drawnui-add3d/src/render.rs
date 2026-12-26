@@ -1115,8 +1115,71 @@ pub(super) const MIRROR_VARIANT: u8 = 0x80;
 /// input for each vertex, even a disabled one, so a draw of one object paid for them per vertex.
 pub(super) const NOINST_VARIANT: u8 = 0x40;
 
+// The post pass text every backend builds the app's post shaders from (GL, Vulkan, Metal).
+/// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
+/// are renamed around it (`shaders::slot_code`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
+/// `dui_`. `half` is full float: SkSL only promises "at least mediump".
+const SKSL_PRELUDE: &str = "
+#define half float
+#define half2 vec2
+#define half3 vec3
+#define half4 vec4
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
+#define float2x2 mat2
+#define float3x3 mat3
+#define float4x4 mat4
+#define half2x2 mat2
+#define half3x3 mat3
+#define half4x4 mat4
+float saturate(float x) { return clamp(x, 0.0, 1.0); }
+vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
+vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
+vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
+uniform vec2 u_shader_size;
+// The 3D inputs a slot reads by declaring them as uniforms (`uniform float3 iPosition;`): in 2D they
+// stay uniforms the app sets, on a 3D surface they are the point's own (see main).
+#define DUI_INPUTS
+vec3 iPosition;
+vec3 iNormal;
+vec3 iViewDirection;
+// SkSL `child.eval(p)`: p in the image's pixels, y down, clamped to its edge, linear, premultiplied.
+vec4 dui_eval(sampler2D s, vec2 p) {
+vec2 size = max(vec2(textureSize(s, 0)), vec2(1.0));
+vec4 t = texture(s, clamp(p, vec2(0.5), size - 0.5) / size);
+return vec4(t.rgb * t.a, t.a);
+}
+";
+
+pub(crate) const POST_VS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_vs.glsl"));
+
+/// The scene plus its glow, tone mapped and in sRGB, premultiplied as the plain path draws:
+/// glow over empty pixels shows as light over what is behind the control. With motion blur
+/// (`u_blur`), the half-size blurred scene where the tile's neighbourhood moves.
+pub(crate) const POST_LAST_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_last_fs.glsl"));
+
+/// The last pass with the app's post shader `text` (SkSL `half4 post(float2 uv, half4 color)`),
+/// built the first time it is drawn; `None` when it does not compile (logged once; the plain last
+/// pass draws).
+// ponytail: compiled on the frame that first needs it (one hitch per text); hand it to the GL
+// worker as slot programs are when apps swap post shaders while animating.
+pub(crate) fn post_last_text(text: &str) -> (String, Vec<super::shaders::Decl>) {
+    let mut decls = Vec::new();
+    let code = super::shaders::library_code(text, &mut decls);
+    let fs = format!("{SKSL_PRELUDE}{}{code}", super::shaders::glsl_declarations(&decls));
+    (POST_LAST_FS.replacen("//DUI_POST_BEGIN", "#define DUI_POST", 1).replacen("//DUI_POST\n", &fs, 1), decls)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod gl {
+    pub(super) use super::{POST_VS, POST_LAST_FS, post_last_text};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Weak;
@@ -1686,47 +1749,6 @@ void main() {
 
     const FS: &str = include_str!(concat!(env!("OUT_DIR"), "/main_fs.glsl"));
 
-    /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
-    /// are renamed around it (`shaders::slot_code`); add3d's own start with `u_`, `v_`, `a_`, `o_` or
-    /// `dui_`. `half` is full float: SkSL only promises "at least mediump".
-    const SKSL_PRELUDE: &str = "
-#define half float
-#define half2 vec2
-#define half3 vec3
-#define half4 vec4
-#define float2 vec2
-#define float3 vec3
-#define float4 vec4
-#define int2 ivec2
-#define int3 ivec3
-#define int4 ivec4
-#define bool2 bvec2
-#define bool3 bvec3
-#define bool4 bvec4
-#define float2x2 mat2
-#define float3x3 mat3
-#define float4x4 mat4
-#define half2x2 mat2
-#define half3x3 mat3
-#define half4x4 mat4
-float saturate(float x) { return clamp(x, 0.0, 1.0); }
-vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
-vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
-vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
-uniform vec2 u_shader_size;
-// The 3D inputs a slot reads by declaring them as uniforms (`uniform float3 iPosition;`): in 2D they
-// stay uniforms the app sets, on a 3D surface they are the point's own (see main).
-#define DUI_INPUTS
-vec3 iPosition;
-vec3 iNormal;
-vec3 iViewDirection;
-// SkSL `child.eval(p)`: p in the image's pixels, y down, clamped to its edge, linear, premultiplied.
-vec4 dui_eval(sampler2D s, vec2 p) {
-    vec2 size = max(vec2(textureSize(s, 0)), vec2(1.0));
-    vec4 t = texture(s, clamp(p, vec2(0.5), size - 0.5) / size);
-    return vec4(t.rgb * t.a, t.a);
-}
-";
 
 
     /// `base` (VS or FS) with these slots: the SkSL prelude, their uniforms declared once, each
@@ -3131,7 +3153,6 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         env: (u32, [i32; 6]),
     }
 
-    pub(super) const POST_VS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_vs.glsl"));
 
     /// A level of the chain from the one twice its size. The first (u_threshold >= 0) reads the
     /// full-size scene: 4 linear reads (a 4 x 4 box), the bright parts only, as the prefilter of
@@ -3143,10 +3164,6 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     /// tent), each times its factor.
     pub(super) const POST_UP_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_up_fs.glsl"));
 
-    /// The scene plus its glow, tone mapped and in sRGB, premultiplied as the plain path draws:
-    /// glow over empty pixels shows as light over what is behind the control. With motion blur
-    /// (`u_blur`), the half-size blurred scene where the tile's neighbourhood moves.
-    pub(super) const POST_LAST_FS: &str = include_str!(concat!(env!("OUT_DIR"), "/post_last_fs.glsl"));
 
     /// Motion blur, 1: the largest move (pixels, times the shutter, at most a tile) in each block
     /// of `u_tile` x `u_tile` source pixels, read every `u_step`: first the velocity image into
@@ -3190,17 +3207,6 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     /// The last pass's uniforms, in the order `PostPrograms::last` holds them.
     const LAST_NAMES: &[&str] = &["u_scene", "u_bloom", "u_strength", "u_tone", "u_exposure", "u_blur", "u_blurred", "u_near", "u_aa", "u_ao_on", "u_ao", "u_shafts_on", "u_shafts", "u_shafts_color", "u_dof_on", "u_dofed", "u_dof_depth", "u_dof_ba", "u_dof_inverse", "u_dof"];
 
-    /// The last pass with the app's post shader `text` (SkSL `half4 post(float2 uv, half4 color)`),
-    /// built the first time it is drawn; `None` when it does not compile (logged once; the plain last
-    /// pass draws).
-    // ponytail: compiled on the frame that first needs it (one hitch per text); hand it to the GL
-    // worker as slot programs are when apps swap post shaders while animating.
-    pub(super) fn post_last_text(text: &str) -> (String, Vec<shaders::Decl>) {
-        let mut decls = Vec::new();
-        let code = shaders::library_code(text, &mut decls);
-        let fs = format!("{SKSL_PRELUDE}{}{code}", shaders::glsl_declarations(&decls));
-        (POST_LAST_FS.replacen("//DUI_POST_BEGIN", "#define DUI_POST", 1).replacen("//DUI_POST\n", &fs, 1), decls)
-    }
 
     type PostProgram = (u32, [i32; 20], SlotProgram, [i32; 2]);
 
@@ -5338,6 +5344,9 @@ mod vk_tests {
         let (stage, _) = super::gl::post_last_text("half4 post(float2 uv, half4 color) { return color + dui_input(uv) * 0.2 + dui_previous(uv) * 0.1; }\n");
         let stage = stage.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
         translate(super::gl::POST_VS, &stage).expect("intermediate pass translation");
+        // Metal translates the app's post shaders at runtime the same way.
+        translate_msl(super::gl::POST_VS, &fs).expect("a post shader on Metal");
+        translate_msl(super::gl::POST_VS, &stage).expect("an intermediate pass on Metal");
         assert!(t.blocks[FS_BLOCK].get("uBand").is_some());
         // Depth of field: the gather reads the scene and the depth, its circle from a 4 x 4 inverse.
         let t = translate(super::gl::POST_VS, super::gl::POST_DOF_FS).expect("the depth of field pass");
