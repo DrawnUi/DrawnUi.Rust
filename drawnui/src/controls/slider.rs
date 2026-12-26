@@ -198,10 +198,11 @@ impl SkiaSlider {
         if step > 0.0 { min + ((v - min) / step + 0.5).floor() * step } else { v }
     }
 
-    /// What `range_min` keeps between the two thumbs, as C# and React compute it: the value
-    /// divided by the step, used as points.
+    /// The points of travel `range_min` keeps between the two thumbs (C# divides it by
+    /// StepValue, the value of one point of travel); 0 when `max` is not above `min`.
     fn range_gap(&self) -> f32 {
-        self.p.range_min / if self.p.step != 0.0 { self.p.step } else { 1.0 }
+        let p = &self.p;
+        if p.max > p.min { p.range_min / (p.max - p.min) * self.total_length() } else { 0.0 }
     }
 
     fn set_start_offset_clamped(&mut self, x: f32) {

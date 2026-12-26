@@ -281,6 +281,53 @@ fn dragging_one_range_thumb_keeps_the_other_value() {
     assert!(host.ui.state.changed.iter().all(|c| c.1 == "start"), "end reported: {:?}", host.ui.state.changed);
 }
 
+/// .NET SkiaSlider, React check-slider-range: `range_min` 50 on 0..400 keeps 50 in values between
+/// the thumbs at any step and width. Start 80, End 240, each thumb dragged 170 points toward the
+/// other: End stops at 130 with Start still 80, Start stops at 190 with End still 240.
+#[test]
+fn range_min_keeps_its_distance_in_values() {
+    for step in [10.0, 1.0, 0.0] {
+        for width in [180.0, 260.0, 340.0] {
+            for drag_end in [true, false] {
+                let mut slider_id = Handle::<SkiaSlider>::default();
+                let mut host = host(1.0, |_app: &mut App| {
+                    SkiaLayout::column().padding(20).children((SkiaSlider::new()
+                        .enable_range(true)
+                        .min(0)
+                        .max(400)
+                        .step(step)
+                        .range_min(50)
+                        .start(80)
+                        .end(240)
+                        .width_request(width)
+                        .horizontal_options(LayoutOptions::Start)
+                        .assign(&mut slider_id),))
+                });
+                let r = host.rect(slider_id);
+                let s: &SkiaSlider = host.ui.tree.find(slider_id).unwrap();
+                let y = r.center_y();
+                let thumb = if drag_end { s.end_thumb_x } else { s.start_thumb_x };
+                let x = r.left + thumb + slider_box(&host, slider_id) / 2.0;
+                let to = if drag_end { x - 170.0 } else { x + 170.0 };
+                host.pan((x, y), (to, y), 160.0, 10);
+                host.settle();
+                let s: &SkiaSlider = host.ui.tree.find(slider_id).unwrap();
+                let what = format!("step {step}, width {width}, drag {}", if drag_end { "end" } else { "start" });
+                if drag_end {
+                    assert_eq!((s.p.start, s.p.end), (80.0, 130.0), "{what}");
+                } else {
+                    assert_eq!((s.p.start, s.p.end), (190.0, 240.0), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The thumb box of a slider, points: its height.
+fn slider_box(host: &Headless<App>, id: Handle<SkiaSlider>) -> f32 {
+    host.rect(id).height()
+}
+
 #[test]
 fn values_set_from_code_move_the_thumbs_clamped_and_are_reported() {
     let mut host = host(1.0, sliders);
