@@ -105,7 +105,7 @@ pub unsafe extern "C" fn dui_bench_begin(device: *const c_void, queue: *const c_
         ..Default::default()
     });
 
-    let Ok(warm) = host.poll_queue(&w) else {
+    let Ok(warm) = host.renderer.warm_now(&host.context, &w) else {
         return 0;
     };
     NATIVE.set(Some((host, w, hand)));

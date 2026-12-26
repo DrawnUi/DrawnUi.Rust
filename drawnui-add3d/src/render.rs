@@ -610,6 +610,15 @@ pub(super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
     return metal::slots_state(slots);
 }
 
+/// The last `draw` gave no image because the backend is still making its own shaders on their
+/// thread while a World3D draws: the control asks for the next frame.
+pub(super) fn pending() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    return metal::pending();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    false
+}
+
 /// The last `draw` left objects out: their programs are still being built on the GL worker.
 pub(super) fn waiting() -> bool {
     #[cfg(target_os = "android")]
@@ -5194,8 +5203,6 @@ mod vk_tests {
     use super::super::shaders::{Slot, Slots};
     use super::vk_glsl::{DRAW, FS_BLOCK, JOINTS, VS_BLOCK, translate, translate_msl};
 
-    // The world exists on Linux only with net-world (lib.rs).
-    #[cfg(any(not(target_os = "linux"), feature = "net-world"))]
     #[test]
     fn world_finish_and_fog_translate_with_depth_samplers() {
         use crate::world::gpu::{finish, volume_pass, world_fragment};
@@ -5213,7 +5220,6 @@ mod vk_tests {
         }
     }
 
-    #[cfg(any(not(target_os = "linux"), feature = "net-world"))]
     #[test]
     fn world_probe_variant_translates_for_vulkan() {
         let frag = crate::world::gpu::fragment_variant(include_str!("world/standard.frag"), true);

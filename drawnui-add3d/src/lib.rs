@@ -84,7 +84,7 @@ pub(crate) fn log_line(line: &str) {
 }
 
 mod env;
-#[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
+#[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", target_os = "linux"))]
 pub mod world;
 mod layer;
 mod lod;
@@ -119,7 +119,7 @@ pub use warmup::{ShaderSet, ShaderWarmup, prepare_shaders};
 
 /// Everything an app uses: the controls, their build and set traits, the shapes and the looks.
 pub mod prelude {
-    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", all(target_os = "linux", feature = "net-world")))]
+    #[cfg(any(windows, target_os = "android", target_os = "emscripten", target_os = "macos", target_os = "ios", target_os = "linux"))]
     pub use crate::world::{World3D,WorldFeatures3D,AdaptiveTiming3D,SkiaWorld3D,Material3D,Camera3D as WorldCamera3D,Quality3D,PreparedState,PREPARE_LIMIT};
     pub use crate::{PostChain3D, PostPass3D};
     pub use drawnui::lights::{LIGHTS_SKSL, Light, ShaderLights};
@@ -1571,7 +1571,14 @@ impl SkiaModel3D {
         } else {
             self.before.borrow_mut().take();
         }
-        let image = image?;
+        let Some(image) = image else {
+            if render::pending()
+                && let Some(waker) = &self.waker
+            {
+                waker.invalidate(self.id, Dirty::DRAW);
+            }
+            return None;
+        };
         self.left_out.set(render::waiting());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until
@@ -3179,9 +3186,7 @@ mod shadow_samples_tests {
         assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (Some(4), 2));
         super::set_shadow_samples(None);
         assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (None, platform));
-        // World3D follows the app-wide value until it sets its own (the world exists on Linux
-        // only with net-world).
-        #[cfg(any(not(target_os = "linux"), feature = "net-world"))]
+        // World3D follows the app-wide value until it sets its own.
         assert_eq!(super::world::World3D::new(super::world::Camera3D::perspective(60., 0.1, 100.)).shadow_samples, None);
         // The grid is built into the programs (a define, its loops unrolled), never a uniform.
         assert!(!include_str!("../shaders/shadow.glsl").contains("u_shadow_grid"));
@@ -3191,7 +3196,6 @@ mod shadow_samples_tests {
         let variants = [1, 2, 3, 4].map(|g| super::render::shadow_variant(1, g));
         assert_eq!(variants, [0x01, 0x11, 0x21, 0x31]);
         // World3D: the default 2 x 2 is the standard text itself; the others their own texts.
-        #[cfg(any(not(target_os = "linux"), feature = "net-world"))]
         {
             let fs: &'static str = include_str!("world/standard.frag");
             assert!(std::ptr::eq(super::world::gpu::with_shadow_grid(fs, 2), fs));

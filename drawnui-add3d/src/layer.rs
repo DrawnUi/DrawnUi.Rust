@@ -929,7 +929,14 @@ impl SkiaScene3D {
         } else {
             self.before.borrow_mut().take();
         }
-        let image = image?;
+        let Some(image) = image else {
+            if render::pending()
+                && let Some(waker) = &self.waker
+            {
+                waker.invalidate(self.id, Dirty::DRAW);
+            }
+            return None;
+        };
         self.left_out.set(render::waiting());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until

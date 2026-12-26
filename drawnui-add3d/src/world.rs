@@ -883,8 +883,9 @@ impl World3D {
     /// the fade (the mix) as well as its end.
     ///
     /// Check with `is_state_ready`; states are prepared in the order asked. What is built stays
-    /// built when the `PreparedState` is dropped. Vulkan prepares; on other backends the state is
-    /// ready at once.
+    /// built when the `PreparedState` is dropped. Vulkan and Metal build on workers; OpenGL and
+    /// WebGL2 with parallel shader compile on the driver's threads, without it one program per
+    /// frame on the render thread while the current state keeps drawing.
     pub fn prepare_state(&mut self, change: impl FnOnce(&mut World3D)) -> PreparedState {
         let started = std::time::Instant::now();
         let mut copy = self.state_copy();
@@ -994,7 +995,7 @@ impl PreparedState {
 /// How long `World3D::is_state_ready` waits for a prepared state at most.
 pub const PREPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", world_metal)), allow(dead_code))]
 pub(crate) struct Prepared {
     pub(crate) id: u64,
     /// The app's `PreparedState`: the entry goes when it is dropped.
@@ -1053,7 +1054,7 @@ impl Prepared {
     }
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", world_metal)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedStage {
     /// Targets being made (one per frame), then the programs listed.
@@ -1105,7 +1106,8 @@ pub struct World3D {
     /// this device), so edges are smoothed once, by MSAA where it runs and by SMAA where it does
     /// not. `smaa = true` turns SMAA on always. Off by default.
     pub smaa_auto: bool,
-    /// Specialised shader programs (Vulkan; other backends ignore it): during play, programs of
+    /// Specialised shader programs (Vulkan, Metal, OpenGL with parallel shader compile; elsewhere
+    /// ignored): during play, programs of
     /// the standard material shader with each material's switches (textures, shading, shadow,
     /// clearcoat, lights, wetness) built in as constants, made one at a time on a worker thread
     /// and used only once ready, for the exact state they were made for. Start and warm-up use

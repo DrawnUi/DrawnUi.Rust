@@ -522,8 +522,9 @@ unsafe fn frame(
         }
         #[cfg(not(target_os="android"))]
         {
-        // Only Vulkan prepares states (`World3D::prepare_state`); here they are ready at once.
-        h.w.prepares_states.set(Some(false));
+        // GL prepares states and specialised programs before the frame (`advance_ahead`).
+        #[cfg(not(world_metal))]
+        h.r.advance_ahead(&h.w);
         #[cfg(world_metal)]
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);
         #[cfg(not(world_metal))]
@@ -1014,7 +1015,7 @@ pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
     })
 }
 
-/// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan): 1 on, 0 off.
+/// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan and Metal): 1 on, 0 off.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_specialized_shaders_v1(id: u64, on: u32) -> u32 {
     access(id, |h| {
