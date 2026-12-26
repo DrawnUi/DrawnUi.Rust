@@ -1552,3 +1552,11 @@ impl World3D {
     /// Invalidate camera and object history on scene jumps, camera changes and teleports.
     pub fn reset_motion_history(&mut self){self.motion_epoch=self.motion_epoch.wrapping_add(1);}
 }
+
+pub use gpu::picking::WorldHit3D;
+
+mod import;
+pub use import::{ImportedModel3D, ImportedPart3D};
+
+#[cfg(test)]
+mod interaction_tests;

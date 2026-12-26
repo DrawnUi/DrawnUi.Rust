@@ -452,6 +452,16 @@ impl Scene {
     }
 
     pub(super) fn with_finish<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>) -> Result<Scene, String> {
+        Self::read_scene(bytes, variant, resolve, true)
+    }
+
+    // Temporary source for static import only. Avoid scheduling viewer LOD jobs
+    // or traversing poses for a viewer that will never be created.
+    pub(super) fn for_world(bytes: &[u8]) -> Result<Scene, String> {
+        Self::read_scene(bytes, None, &mut |_| None, false)
+    }
+
+    fn read_scene<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>, viewer: bool) -> Result<Scene, String> {
         use super::basis::ImageKind;
         let (gltf, image_plan) = super::meshopt::parse_images(bytes)?;
         let finishes = super::finishes::plan(&gltf, variant)?;
@@ -659,10 +669,10 @@ impl Scene {
 
         let morphs = crate::morph::Clips::load(&gltf.document, &buffers, &nodes, &meshes, &animations)?;
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
-        let lods = crate::lod::Lods::start(&meshes);
+        let lods = crate::lod::Lods::start(if viewer { &meshes } else { &[] });
         let name = gltf.scenes().next().and_then(|s| s.name()).unwrap_or("a glTF model").to_owned();
         let mut scene = Scene { nodes, meshes, materials, images, skins, animations, morphs, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
-        scene.bounds = scene.rest_bounds();
+        if viewer { scene.bounds = scene.rest_bounds(); }
         Ok(scene)
     }
 
