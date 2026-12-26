@@ -519,6 +519,11 @@ pub struct Ui<S: 'static> {
     active_modal: Option<ControlId>,
     /// An item of a recycled group a key asked for, not drawn yet: scrolled in, then focused.
     group_request: Option<GroupRequest>,
+    /// The recycled layout, item index and row the accessibility focus is in, when it is in one.
+    focus_item: Option<(ControlId, usize, ControlId)>,
+    /// A recycled layout and the item index the focus had when its row was given to another item:
+    /// the next group key goes on from that item.
+    parked_item: Option<(ControlId, usize)>,
     /// A main-button mouse press that may select text across labels (`text_drag`).
     text_drag: Option<text_drag::TextDrag>,
     /// `mark_key_handled`: the key a host used itself, for its next Down.
@@ -676,6 +681,8 @@ impl<S: 'static> Ui<S> {
             after_frame: None,
             active_modal: None,
             group_request: None,
+            focus_item: None,
+            parked_item: None,
             text_drag: None,
             key_marked: None,
             screen_reader: true,
@@ -1119,6 +1126,9 @@ impl<S: 'static> Ui<S> {
         if kind == PointerKind::Down && std::mem::take(&mut self.focus_ring) {
             self.tree.needs_frame = true;
         }
+        if kind == PointerKind::Down {
+            self.parked_item = None;
+        }
         // Tooltips follow the mouse over the canvas only: a finger never shows one, and any other
         // input closes the one shown.
         if popup.is_none() {
@@ -1494,6 +1504,8 @@ impl<S: 'static> Ui<S> {
     }
 
     fn tab(&mut self, back: bool) -> bool {
+        // After the focused item's row went to another item, Tab starts on what is on screen.
+        let released = self.parked_item.take().is_some();
         self.fresh_accessibility();
         let stops = self.tab_stops();
         // After a click into an editor the keyboard goes on from it.
@@ -1513,6 +1525,7 @@ impl<S: 'static> Ui<S> {
         // Leaving a recycled layout while it has items on that side that are not made yet: the
         // scroll brings the next one in, then it gets the keyboard (DrawnUi.Net ac70a1d9).
         if group.is_none()
+            && !(released && focused.is_none())
             && let Some(request) = self.tab_to_unmade_item(focused, back, next.map(|i| stops[i]))
         {
             self.group_request = Some(request);
@@ -1565,8 +1578,8 @@ impl<S: 'static> Ui<S> {
     /// MoveInGroup): Down / Up in a column, Right / Left in a row, all four in a wrap, a grid or a
     /// split layout (Up / Down by one row), PageUp / PageDown by one viewport of the scroll around
     /// it. A masonry goes by what is on screen instead (`masonry_target`). No wrap: at an end the key still belongs to the group. The target is the item when it
-    /// takes input, else its first node that does; items that take none are skipped. Not ported:
-    /// scrolling a recycled item that is not realized yet into view.
+    /// takes input, else its first node that does; items that take none are skipped. In a recycled
+    /// list an item that is not realized yet is scrolled in, then it gets the keyboard.
     fn move_in_group(&mut self, key: InputKey) -> bool {
         use crate::controls::layout::{LayoutType, SkiaLayout};
         #[derive(PartialEq)]
@@ -1575,7 +1588,7 @@ impl<S: 'static> Ui<S> {
             Horizontal,
             Both,
         }
-        let Some(focused) = self.accessibility_focused().filter(|_| !self.has_no_keyboard_focus()) else { return false };
+        let Some(focused) = self.accessibility_focused().filter(|_| !self.has_no_keyboard_focus()) else { return self.move_from_parked(key) };
         self.fresh_accessibility();
         let Some(role_holder) = self.group_of(focused) else { return false };
         let tree = &self.tree;
@@ -1725,6 +1738,80 @@ impl<S: 'static> Ui<S> {
             at += step;
         }
         true
+    }
+
+    /// A group key while the focused item's row went to another item (`parked_item`): it goes on
+    /// from that item, the scroll brings the target in, then it gets the keyboard.
+    fn move_from_parked(&mut self, key: InputKey) -> bool {
+        use crate::controls::layout::{LayoutType, SkiaLayout};
+        let Some((group, index)) = self.parked_item.filter(|(g, _)| self.tree.node(*g).is_some()) else { return false };
+        let Some(list) = self.tree.find::<SkiaLayout>(group) else { return false };
+        let count = list.items_count();
+        if count == 0 {
+            return false;
+        }
+        let (layout, split) = (list.p.layout_type, list.p.split.max(1) as usize);
+        let current = self.group_request.filter(|r| r.group == group).map_or(index, |r| r.index).min(count - 1);
+        let horizontal = layout == LayoutType::Row;
+        let row = if matches!(layout, LayoutType::Column | LayoutType::Row) { 1 } else { split };
+        // Items in a viewport, from the size of a row on screen.
+        let page = || {
+            let mut scroll = self.tree.parent(group);
+            while let Some(s) = scroll.filter(|s| self.tree.find::<crate::controls::scroll::SkiaScroll>(*s).is_none()) {
+                scroll = self.tree.parent(s);
+            }
+            let viewport = self.tree.base(scroll?)?.rect;
+            let size = self.tree.children(group).iter().filter_map(|c| self.tree.base(*c)).map(|b| b.rect).find(|r| r.height() > 0.0)?;
+            let (viewport, size) = if horizontal { (viewport.width(), size.width()) } else { (viewport.height(), size.height()) };
+            Some(((viewport / size) as usize).max(1))
+        };
+        let (target, step) = match key {
+            "ArrowDown" if !horizontal => ((current + row).min(count - 1), 1),
+            "ArrowUp" if !horizontal => (current.saturating_sub(row), -1),
+            "ArrowRight" if horizontal || row > 1 => ((current + 1).min(count - 1), 1),
+            "ArrowLeft" if horizontal || row > 1 => (current.saturating_sub(1), -1),
+            "Home" => (0, 1),
+            "End" => (count - 1, -1),
+            "PageDown" => ((current + page().unwrap_or(1) * row).min(count - 1), 1),
+            "PageUp" => (current.saturating_sub(page().unwrap_or(1) * row), -1),
+            _ => return false,
+        };
+        // At an end the item itself comes back.
+        self.group_request = Some(GroupRequest { group, index: target, step, last: false, deadline: self.tree.time_ms + 3000.0, scrolled: false });
+        self.tree.needs_frame = true;
+        true
+    }
+
+    /// After layout: the row the accessibility focus is in was given to another item (the list
+    /// scrolled it away). The focus belongs to the item, so it leaves that row at once, before any
+    /// key can act on it, and nothing else takes it; the item's index is kept for the next group key.
+    fn release_recycled_focus(&mut self) {
+        use crate::controls::layout::SkiaLayout;
+        let Some((group, index, cell)) = self.focus_item else { return };
+        let Some(focused) = self.tree.accessibility_focused else {
+            self.focus_item = None;
+            return;
+        };
+        let inside = |tree: &Tree, control: ControlId, ancestor: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == ancestor);
+        if !inside(&self.tree, focused, cell) {
+            self.focus_item = None;
+            return;
+        }
+        if self.tree.find::<SkiaLayout>(group).and_then(|l| l.templated_index(cell)) == Some(index) {
+            return;
+        }
+        self.accessibility_focus(focused.index, false);
+        if self.tree.focused.is_some_and(|f| inside(&self.tree, f, cell)) {
+            self.focus(None);
+        }
+        let tree = &self.tree;
+        self.group_items.retain(|(_, item)| !inside(tree, *item, cell));
+        (self.focus_item, self.parked_item) = (None, Some((group, index)));
+        // The page focus leaves the row too (no node has this id).
+        self.keyboard_moved = Some(u32::MAX);
+        self.accessibility_stale = true;
+        self.accessibility_changed = true;
+        self.tree.needs_frame = true;
     }
 
     /// The node of a group item the keyboard goes to: the item when it takes input, else the
@@ -2028,6 +2115,8 @@ impl<S: 'static> Ui<S> {
         let text_input = |ui: &Self, id: ControlId| ui.tree.node(id).and_then(|n| n.kind.as_deref()).is_some_and(|k| k.wants_text_input());
         if focused {
             self.tree.accessibility_focused = control;
+            self.parked_item = None;
+            self.focus_item = control.and_then(|c| templated_row(&self.tree, c));
             let Some(control) = control else { return };
             ensure_visible(&mut self.tree, control);
             if text_input(self, control) {
@@ -2772,6 +2861,7 @@ impl<S: 'static> Ui<S> {
                 self.layout_popups(content, scale);
             }
         }
+        self.release_recycled_focus();
         self.prepared = Some((time_ms, content, started, root.is_some()));
         self.laid_out_at = Some(std::time::Instant::now());
     }
@@ -5008,6 +5098,20 @@ mod page_font_tests {
             assert_eq!(ui.fonts.default_alias(), own.then_some("Default"), "own fonts: {own}");
         }
     }
+}
+
+/// The recycled list a control is in, with the item index and the row it is in (a cell the list
+/// gives to other items as it scrolls).
+fn templated_row(tree: &Tree, control: ControlId) -> Option<(ControlId, usize, ControlId)> {
+    use crate::controls::layout::SkiaLayout;
+    let mut at = control;
+    while let Some(parent) = tree.parent(at) {
+        if let Some(index) = tree.find::<SkiaLayout>(parent).and_then(|l| l.templated_index(at)) {
+            return Some((parent, index, at));
+        }
+        at = parent;
+    }
+    None
 }
 
 /// A lock that holds a tap back from the children (.NET CheckChildrenGesturesLocked(Tapped)).

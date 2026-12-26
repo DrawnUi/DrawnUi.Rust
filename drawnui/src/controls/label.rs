@@ -2,8 +2,8 @@
 //! follows DrawnUi.React SkiaLabel (Tokenize, Segment, LayoutLines, Paint): words are slices of
 //! the text, a run is what one font draws, and everything paint needs is built in measure. The
 //! Chinese / Japanese break rules and the height limit come from the C# engine.
-// ponytail: no shaping (HarfBuzz): emoji sequences, RTL and complex scripts are drawn one glyph
-// per code point. AutoSize: FitHorizontal only; no Fill* alignments.
+// Runs are shaped with harfrust (joined Arabic, ligatures, emoji sequences) and laid out right to
+// left where the text is. AutoSize: FitHorizontal only; no Fill* alignments.
 
 use std::any::Any;
 use std::borrow::Cow;
