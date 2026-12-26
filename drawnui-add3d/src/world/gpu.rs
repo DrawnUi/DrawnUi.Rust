@@ -3104,3 +3104,5 @@ mod tests {
         assert_eq!(a.matrix(Vec3::Y), b.matrix(Vec3::Y));
     }
 }
+
+pub(crate) mod picking;

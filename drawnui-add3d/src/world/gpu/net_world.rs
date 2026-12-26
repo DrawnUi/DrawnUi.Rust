@@ -28,7 +28,11 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
 }
 
+#[path = "interaction_abi.rs"]
+mod interaction_abi;
+
 struct Host {
+    import_info: Vec<u8>,
     w: World3D,
     /// Between dui_world_prepare_begin_v1 and _end_v1: the live world, while `w` is the copy the
     /// setters change.
@@ -113,7 +117,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    nodes: vec![],
+                    import_info: vec![], nodes: vec![],
                     glows: vec![],
                     particles: vec![],
                     rain: vec![],
@@ -179,7 +183,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -268,7 +272,7 @@ fn create(_angle:bool) -> u64 {
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    nodes: Vec::new(),
+                    import_info: Vec::new(), nodes: Vec::new(),
                     glows: Vec::new(),
                     particles: Vec::new(),
                     rain: Vec::new(),
