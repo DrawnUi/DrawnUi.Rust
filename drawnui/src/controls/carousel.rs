@@ -347,8 +347,8 @@ impl SkiaCarousel {
         let target = match self.release_home {
             // A finger release: one slide at most from the slide the gesture started on, which is
             // the slide a running snap goes to when the finger caught it. A flick goes one slide
-            // its way, a slow drag to the nearest of that slide and its two neighbours (C#
-            // 11196529). Counted from the slide nearest the release instead, a swipe that caught a
+            // its way, a flick against the finger's own drag stays there, a slow drag goes to the
+            // nearest of that slide and its two neighbours (C# 11196529). Counted from the slide nearest the release instead, a swipe that caught a
             // snap halfway went back to the slide that snap was leaving and was lost. Looped: along
             // the strip, so across the edge it is the virtual slot next to it; otherwise it stops
             // at the first and the last slide.
@@ -356,9 +356,16 @@ impl SkiaCarousel {
                 let step = self.s.snap_points[1] - self.s.snap_points[0];
                 let step_axis = self.along(step);
                 let vel = self.along(velocity);
-                let k = match vel != 0.0 {
-                    true => vel.signum() * step_axis.signum(),
-                    false => ((self.along(location) - self.along(home)) / step_axis).round_ties_even().clamp(-1.0, 1.0),
+                // The finger's own drag since Down (unclamped), not the position against home: a
+                // swipe that caught a snap in flight starts behind home.
+                let drag = self.along(self.panning_offset - self.panning_start);
+                let k = if vel == 0.0 {
+                    ((self.along(location) - self.along(home)) / step_axis).round_ties_even().clamp(-1.0, 1.0)
+                } else if drag * vel < 0.0 {
+                    // A flick against the finger's own drag takes the drag back: it stays on home.
+                    0.0
+                } else {
+                    vel.signum() * step_axis.signum()
                 };
                 match (self.apply_looped_logic(), self.s.snap_points.iter().position(|p| *p == home)) {
                     (true, _) => home + step * k,

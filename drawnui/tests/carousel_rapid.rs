@@ -98,3 +98,29 @@ fn next_during_the_animation_is_kept() {
         assert_rests_on(&mut host, 5, &format!("go_next then swipe, looped {looped}"));
     }
 }
+
+/// From slide 2 a slow drag past the middle toward slide 3, then a flick back without lifting:
+/// the flick takes the drag back, the carousel stays on 2.
+#[test]
+fn a_flick_back_after_a_drag_past_the_middle_stays() {
+    for looped in [false, true] {
+        let mut host = create(looped);
+        host.ui.tree.get_mut(host.ui.state.carousel).unwrap().scroll_to(2, false);
+        host.settle();
+        let mut x = 380.0;
+        host.ui.pointer(PointerKind::Down, x, Y, host.time_ms());
+        while x > 128.0 {
+            x -= 12.0;
+            host.frame_after(16.0);
+            host.ui.pointer(PointerKind::Move, x, Y, host.time_ms());
+        }
+        for _ in 0..3 {
+            x += 12.0;
+            host.frame_after(8.0);
+            host.ui.pointer(PointerKind::Move, x, Y, host.time_ms());
+        }
+        host.frame_after(8.0);
+        host.ui.pointer(PointerKind::Up, x, Y, host.time_ms());
+        assert_rests_on(&mut host, 2, &format!("looped {looped}"));
+    }
+}
