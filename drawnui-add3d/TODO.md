@@ -1,5 +1,14 @@
 # drawnui-add3d TODO
 
+## Alpha: model post passes on the phone, edges 1.5% off .NET (drawnui-3d 2026-12-26)
+
+BV8800, WorldCheck PostScene 3-6 (passes): Rust Vulkan and GL ES agree (0.00%) but differ from
+.NET's Windows references by up to 1.5% of pixels, only on edges and outlines; .NET on the same
+phone is within 0.14% (C:\t\post\bv8800-net\vulkan, gl; Rust: C:\t\post\bv8800). A quarter or
+half pixel shift of the .NET picture does not explain it. At the alpha: save the control's own
+pixels on the phone (not a screenshot crop), compare again, and check whether edge smoothing
+(MSAA / the edge pass's pixel taps) is the same in both engines.
+
 ## Mobile quality tier (drawnui-smart 2026-12-07; target Crowd 500 at 60 fps on BV8800, Mali-G57)
 
 Steps, measured on the phone in order (`phone_lod.sh tier`), one switch per step:
