@@ -4,7 +4,7 @@
 use super::*;
 #[cfg(world_metal)]
 use std::ffi::c_void;
-#[cfg(not(any(world_metal,target_os="android")))]
+#[cfg(not(world_metal))]
 use std::ffi::c_void;
 #[cfg(any(windows,target_os="emscripten"))]
 use std::ffi::{CString, c_char};
@@ -40,7 +40,7 @@ struct Host {
     #[cfg(world_metal)]
     r: crate::render::metal::world::MetalHost,
     #[cfg(target_os="android")]
-    r: crate::render::vulkan::world::External,
+    r: Back,
     nodes: Vec<NodeId>,
     glows: Vec<NodeId>,
     particles: Vec<NodeId>,
@@ -49,6 +49,21 @@ struct Host {
     /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
     /// every frame builds its camera anew.
     ortho: Option<f32>,
+}
+/// Android: the MAUI canvas draws with Vulkan, or with OpenGL ES where Vulkan failed.
+#[cfg(target_os="android")]
+enum Back {
+    Vulkan(crate::render::vulkan::world::External),
+    Gl(Renderer),
+}
+#[cfg(target_os="android")]
+impl Back {
+    fn is_current(&self) -> bool {
+        match self { Back::Vulkan(r) => r.is_current(), Back::Gl(r) => r.is_current() }
+    }
+    fn failed(&self) -> bool {
+        match self { Back::Vulkan(r) => r.failed, Back::Gl(r) => r.failed }
+    }
 }
 thread_local! {static HOSTS: RefCell<HashMap<u64,Host>> = RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -59,7 +74,12 @@ fn access(id: u64, f: impl FnOnce(&mut Host) -> u32) -> u32 {
             let Some(h) = hosts.get_mut(&id) else {
                 return 0;
             };
+            #[cfg(not(target_os="android"))]
             if !h.r.is_current() || h.r.failed {
+                return 0;
+            }
+            #[cfg(target_os="android")]
+            if !h.r.is_current() || h.r.failed() {
                 return 0;
             }
             f(h)
@@ -87,7 +107,10 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                 id,
                 Host {
                     w,
+                    #[cfg(not(target_os="android"))]
                     r,
+                    #[cfg(target_os="android")]
+                    r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
                     nodes: vec![],
@@ -156,12 +179,26 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r,live:None,states:Default::default(),nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
 
-#[cfg(not(any(world_metal,target_os="android")))]
+/// A world on the current EGL context (OpenGL ES 3), where the MAUI canvas fell back from
+/// Vulkan. 0 when no context is current. Frames with dui_world_frame_gles_v1.
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_create_gles_v1() -> u64 {
+    create(false)
+}
+
+#[cfg(target_os="android")]
+#[link(name = "EGL")]
+unsafe extern "C" {
+    fn eglGetProcAddress(name: *const std::ffi::c_char) -> *const c_void;
+}
+
+#[cfg(not(world_metal))]
 fn create(_angle:bool) -> u64 {
     std::panic::catch_unwind(|| {
         #[cfg(windows)]
@@ -183,6 +220,14 @@ fn create(_angle:bool) -> u64 {
         let ctx = unsafe { Context::from_loader_function(super::mac_gl_proc) };
         #[cfg(target_os = "linux")]
         let ctx = unsafe { Context::from_loader_function(super::linux_gl_proc) };
+        #[cfg(target_os = "android")]
+        let ctx = unsafe {
+            Context::from_loader_function_cstr(|name| eglGetProcAddress(name.as_ptr()))
+        };
+        #[cfg(target_os = "android")]
+        if !(ctx.version().is_embedded && ctx.version().major >= 3) {
+            return 0;
+        }
         #[cfg(windows)]
         let egl_current=angle.as_ref().map(|x|x.2);
         #[cfg(windows)]
@@ -217,7 +262,10 @@ fn create(_angle:bool) -> u64 {
                 id,
                 Host {
                     w,
+                    #[cfg(not(target_os="android"))]
                     r,
+                    #[cfg(target_os="android")]
+                    r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
                     nodes: Vec::new(),
@@ -239,23 +287,30 @@ fn create(_angle:bool) -> u64 {
 pub extern "C" fn dui_world_cancel_vulkan_v1(id: u64) -> u32 {
     access(id, |h| {
         h.w.cancel_shader_warmup();
-        h.r.cancel_warmup();
+        match &mut h.r {
+            Back::Vulkan(r) => r.cancel_warmup(),
+            Back::Gl(r) => r.cancel_queue(),
+        }
         1
     })
 }
 
 // SAFETY: out points to 3 writable u32 values. Return 0 error, 1 pending, 2 ready.
-#[cfg(not(target_os="android"))]
+// Android: GLES worlds only (Vulkan warms up through dui_world_frame_vulkan_v1 mode 1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])->u32{
     access(id,|h|{
         if h.live.is_some() { return 0; }
-        if flags&1!=0 {h.r.cancel_queue();return 2;}
+        #[cfg(target_os="android")]
+        let Back::Gl(r) = &mut h.r else { return 0 };
+        #[cfg(not(target_os="android"))]
+        let r = &mut h.r;
+        if flags&1!=0 {r.cancel_queue();return 2;}
         if out.is_null(){return 0}
         h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
         #[cfg(world_metal)]
         { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
-        match h.r.poll_queue(&h.w){
+        match r.poll_queue(&h.w){
             Ok(s)=>{
                 unsafe{*out=[s.ready as u32,s.total as u32,s.parallel as u32];}
                 if s.complete {2}else{1}
@@ -281,18 +336,27 @@ pub extern "C" fn dui_world_free_v1(id: u64) -> u32 {
 }
 
 /// Context already lost. Never delete old GPU names on a replacement context.
-#[cfg(not(target_os="android"))]
+/// Android: GLES worlds only.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_abandon_v1(id: u64) -> u32 {
     HOSTS.with_borrow_mut(|all| {
+        #[cfg(target_os="android")]
+        if !all.get(&id).is_some_and(|h| matches!(h.r, Back::Gl(_))) {
+            return 0;
+        }
         let Some(host) = all.remove(&id) else {
             return 0;
         };
-        #[cfg(not(world_metal))]
+        #[cfg(not(any(world_metal,target_os="android")))]
         {
             let mut host = host;
             host.r.res = Resources::default();
             host.r.handle = 0;
+        }
+        #[cfg(target_os="android")]
+        if let Back::Gl(mut r) = host.r {
+            r.res = Resources::default();
+            r.handle = 0;
         }
         #[cfg(world_metal)]
         drop(host);
@@ -443,6 +507,15 @@ pub unsafe extern "C" fn dui_world_frame_v1(
         #[cfg(target_os="android")] mode, #[cfg(target_os="android")] out) }
 }
 
+/// Android GLES worlds: arguments and result as dui_world_frame_v1 on desktop GL (the texture name).
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_frame_gles_v1(
+    id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
+) -> u32 {
+    unsafe { frame(id, width, height, transforms, count, args, 0, std::ptr::null_mut()) }
+}
+
 unsafe fn frame(
     id:u64, width:i32, height:i32, transforms:*const [f32;16], count:u32, args:*const [f32;12],
     #[cfg(target_os="android")] mode:u32,
@@ -494,6 +567,7 @@ unsafe fn frame(
         h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
         h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
         let size = ISize::new(width, height);
+        #[allow(unused_mut)] // GL takes it by value; Vulkan and Metal fill it here
         let mut stats = Stats {
             width,
             height,
@@ -501,16 +575,22 @@ unsafe fn frame(
         };
         #[cfg(target_os="android")]
         {
+            let r = match &mut h.r {
+                Back::Vulkan(r) => r,
+                // GLES: dui_world_frame_gles_v1 passes no out.
+                Back::Gl(r) if out.is_null() => return gl_frame(r, &h.w, size, width, height, stats),
+                Back::Gl(_) => return 0,
+            };
             if out.is_null() || mode > 1 { return 0; }
             if mode == 1 {
                 h.w.warm_up_shaders();
             } else {
                 h.w.cancel_shader_warmup();
             }
-            let result = h.r.render(&h.w, size, &mut stats);
+            let result = r.render(&h.w, size, &mut stats);
             h.w.stats.set(stats);
             match result {
-                Err(e) => { fail!("World3D Vulkan: {e}"); h.r.failed=true; 0 },
+                Err(e) => { fail!("World3D Vulkan: {e}"); r.failed=true; 0 },
                 Ok(_) if mode == 1 => {
                     let Some(Ok(status)) = h.w.shader_warmup() else {return 0};
                     unsafe { *out = [status.ready as u64,status.total as u64,status.parallel as u64,0]; }
@@ -520,26 +600,13 @@ unsafe fn frame(
                 Ok(None) => 0,
             }
         }
-        #[cfg(not(target_os="android"))]
-        {
-        // GL prepares states and specialised programs before the frame (`advance_ahead`).
-        #[cfg(not(world_metal))]
-        h.r.advance_ahead(&h.w);
+        #[cfg(not(any(target_os="android", world_metal)))]
+        return gl_frame(&mut h.r, &h.w, size, width, height, stats);
         #[cfg(world_metal)]
+        {
         let result = h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats);
-        #[cfg(not(world_metal))]
-        let result = unsafe {
-            h.r.frame(&h.w, size, width as f32 / height as f32, &mut stats)
-        };
-        #[cfg(not(world_metal))]
-        unsafe {
-            reset_after_frame(&h.r.ctx);
-        }
         h.w.stats.set(stats);
         match result {
-            #[cfg(not(world_metal))]
-            Ok(tex) => tex,
-            #[cfg(world_metal)]
             Ok(tex) => {
                 *texture = tex;
                 1
@@ -552,6 +619,24 @@ unsafe fn frame(
         }
         }
     })
+}
+
+/// A GL / GLES frame: states and specialised programs prepared first (`advance_ahead`), then the
+/// world drawn into its texture; returns the texture name.
+#[cfg(not(world_metal))]
+fn gl_frame(r: &mut Renderer, w: &World3D, size: ISize, width: i32, height: i32, mut stats: Stats) -> u32 {
+    r.advance_ahead(w);
+    let result = unsafe { r.frame(w, size, width as f32 / height as f32, &mut stats) };
+    unsafe { reset_after_frame(&r.ctx) };
+    w.stats.set(stats);
+    match result {
+        Ok(tex) => tex,
+        Err(e) => {
+            r.failed = true;
+            fail!("World3D frame: {e}");
+            0
+        }
+    }
 }
 
 // Configuration calls never retain managed addresses. Scene mutations happen only after validation.
