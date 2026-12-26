@@ -314,14 +314,14 @@ cd examples/bench && cargo run --release -- 2000 mesh # 2,000 animated SkMesh wa
 dev/build.ps1 -Example hellorust -WebOnly            # the browser build into target/web/hellorust
 ```
 
-The workspace builds against three checkouts next to this repository:
+The workspace builds against a checkout next to this repository:
 
 - `../rust-skia`: [DrawnUi/rust-skia](https://github.com/DrawnUi/rust-skia), branch
   `drawnui-crates` (`git clone -b drawnui-crates https://github.com/DrawnUi/rust-skia.git`). Skia
   downloads prebuilt, as it does for apps.
-- `../winit` and `../android-activity`: upstream plus one fix each; the commands are in
-  [`dev/winit-android`](dev/winit-android/README.md) and
-  [`dev/android-activity-null-text`](dev/android-activity-null-text/README.md).
+
+winit comes from [DrawnUi/winit](https://github.com/DrawnUi/winit), branch `drawnui-android`:
+0.30.13 plus the Android fixes in [`dev/winit-android`](dev/winit-android/README.md).
 
 To work on Skia itself, `dev/skia-binaries.ps1` builds it from source once per target and exports
 the archive every later build unpacks. Our notes on each platform, for anyone bringing a Rust + Skia

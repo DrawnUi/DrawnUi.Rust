@@ -27,11 +27,15 @@ GameActivity (Gradle, `androidx.games:games-activity` 4.4.0):
 cargo ndk -t arm64-v8a -t x86_64 --platform 26 -o app/src/main/jniLibs rustc --lib --release --crate-type cdylib
 ```
 
-Android also needs two fixes that are not upstream yet: winit 0.30.13 keeps a relaunched activity
-black (rotation, a font scale change), android-activity 0.6.1 reads the soft keyboard's text state
-before it exists. The drawnui repository has both as patches (`dev/winit-android`,
-`dev/android-activity-null-text`); apply them to checkouts of those crates and point your own
-`Cargo.toml` at them with `[patch.crates-io]` (a `[patch]` only works in the top-level project).
+Android also needs a winit fix that is not upstream yet: winit 0.30.13 keeps a relaunched activity
+black (rotation, a font scale change). Add the patched winit to your own `Cargo.toml` (a `[patch]`
+only works in the top-level project):
+
+```toml
+[patch.crates-io]
+winit = { git = "https://github.com/DrawnUi/winit", branch = "drawnui-android" }
+```
+
 Desktop and browser apps need no patch.
 
 ## Files
