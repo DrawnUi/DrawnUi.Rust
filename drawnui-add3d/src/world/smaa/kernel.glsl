@@ -175,6 +175,8 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
     float2 delta = abs(neighbours.xx - neighbours.yz);
     float2 edges = step(SMAA_PREDICATION_THRESHOLD, delta);
     #if defined(SMAA_PREDICATION_BEND)
+    // Where the depth steps on both sides the threshold is already the lowest: no bend reads.
+    if (edges.x + edges.y < 2.0) {
     // A bend in depth: the depth runs on across the edge but its slope turns (the lit top and the
     // dark front of a bar meet). The slope on this pixel's side against the slope on the
     // neighbour's side; a turn by more than SMAA_PREDICATION_BEND of the larger slope counts.
@@ -193,6 +195,7 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
     // Next to a depth step one of the slopes is the step itself: that pixel is not a bend.
     float2 bend = step(max(SMAA_PREDICATION_BEND * slope, float2(1e-4)), turn) * step(slope, float2(SMAA_PREDICATION_THRESHOLD));
     edges = max(edges, bend);
+    }
     #endif
     return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
 }
@@ -234,17 +237,25 @@ float2 SMAALumaEdgeDetectionPS(float2 texcoord,
                                , SMAATexture2D(predicationTex)
                                #endif
                                ) {
-    #if SMAA_PREDICATION
-    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, SMAATexturePass2D(predicationTex));
-    #else
-    float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
-    #endif
     float3 weights = float3(0.2126, 0.7152, 0.0722);
     float L = dot(SMAASamplePoint(colorTex, texcoord).rgb, weights);
     float Lleft = dot(SMAASamplePoint(colorTex, offset[0].xy).rgb, weights);
     float Ltop  = dot(SMAASamplePoint(colorTex, offset[0].zw).rgb, weights);
     float4 delta;
     delta.xy = abs(L - float2(Lleft, Ltop));
+    #if SMAA_PREDICATION
+    // The luma first: the predicated threshold lies between the lowest (a depth edge) and the
+    // raised one (no depth edge), so the depth is read only where the luma step is in between.
+    float lowest = SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH);
+    float raised = SMAA_PREDICATION_SCALE * SMAA_THRESHOLD;
+    if (max(delta.x, delta.y) < lowest)
+        return float2(0.0, 0.0);
+    float2 threshold = float2(raised, raised);
+    if (min(delta.x, delta.y) < raised)
+        threshold = SMAACalculatePredicatedThreshold(texcoord, offset, SMAATexturePass2D(predicationTex));
+    #else
+    float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
+    #endif
     float2 edges = step(threshold, delta.xy);
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         return float2(0.0, 0.0);
