@@ -1,9 +1,10 @@
-//! Changes of weather, time and shadow softness on a still scene of 24 different materials, with
-//! frame times, for `World3D::prepare_state` and `World3D::specialized_shaders`.
-//! AHEAD = direct (each change applied at once) | prepared (prepare_state, applied when ready);
-//! AHEAD_SPEC = 1 turns specialised programs on; AHEAD_OUT = png of the last frame.
-//! Changes at frames 150 (rain: screen reflections, wet surfaces, volumetric fog), 350 (night:
-//! point lights, bloom, motion blur), 550 (shadow filter of 16 taps); picture at frame 1100.
+// Changes of weather, time and shadow softness on a still scene of 24 different materials, with
+// frame times, for `World3D::prepare_state` and `World3D::specialized_shaders`.
+// AHEAD = direct (each change applied at once) | prepared (prepare_state, applied when ready);
+// AHEAD_SPEC = 1 turns specialised programs on; AHEAD_OUT = png of the last frame. In the browser
+// (examples/ahead) the same names are read from the page address: `?AHEAD=prepared&AHEAD_SPEC=1`.
+// Changes at frames 150 (rain: screen reflections, wet surfaces, volumetric fog), 350 (night:
+// point lights, bloom, motion blur), 550 (shadow filter of 16 taps); picture at frame 1100.
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3, Vec4};
@@ -54,12 +55,27 @@ fn texture(seed: u32, kind: u8) -> Texture {
     Texture::rgba(64, 64, px, kind == 0)
 }
 
+/// A setting: the environment, in the browser the page address.
+fn param(key: &str) -> Option<String> {
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" {
+            fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+        }
+        let js = std::ffi::CString::new(format!("new URLSearchParams(location.search).get('{key}')||''")).ok()?;
+        let v = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned();
+        (!v.is_empty()).then_some(v)
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    std::env::var(key).ok()
+}
+
 fn main() {
     drawnui_add3d::set_log_enabled(true);
     drawnui::run_sized("AheadCheck", 640., 480., || {
-        let prepared = std::env::var("AHEAD").as_deref() == Ok("prepared");
-        let spec = std::env::var("AHEAD_SPEC").as_deref() == Ok("1");
-        let out = std::env::var("AHEAD_OUT").unwrap_or("aheadcheck.png".into());
+        let prepared = param("AHEAD").as_deref() == Some("prepared");
+        let spec = param("AHEAD_SPEC").as_deref() == Some("1");
+        let out = param("AHEAD_OUT").unwrap_or("aheadcheck.png".into());
         let frames = Rc::new(Cell::new(0u32));
         let count = frames.clone();
         let mut saved = false;
@@ -170,8 +186,19 @@ fn shoot(cx: &mut Cx<'_>, frames: Rc<Cell<u32>>, out: String) {
         if frames.get() < SHOT {
             return shoot(cx, frames, out);
         }
-        std::fs::write(&out, shot.encode_png().unwrap()).unwrap();
-        eprintln!("AheadCheck saved {out} {}x{}", shot.width, shot.height);
-        std::process::exit(0);
+        let png = shot.encode_png().unwrap();
+        // The browser has no files: the picture's checksum stands for it, the page stays.
+        #[cfg(target_os = "emscripten")]
+        {
+            let _ = out;
+            let sum = png.iter().fold(0u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+            eprintln!("AheadCheck done {}x{} png {sum:016x}", shot.width, shot.height);
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            std::fs::write(&out, png).unwrap();
+            eprintln!("AheadCheck saved {out} {}x{}", shot.width, shot.height);
+            std::process::exit(0);
+        }
     });
 }

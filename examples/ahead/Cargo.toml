@@ -1,0 +1,11 @@
+[package]
+name = "ahead"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+# drawnui-add3d's aheadcheck as an app of its own, for the browser build (dev\build.ps1 -Example ahead -WebOnly).
+[dependencies]
+drawnui = { path = "../../drawnui" }
+drawnui-add3d = { path = "../../drawnui-add3d" }
+glam = "0.30"
