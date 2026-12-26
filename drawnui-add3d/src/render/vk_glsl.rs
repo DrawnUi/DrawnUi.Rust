@@ -939,6 +939,19 @@ mod tests {
     }
 
     #[test]
+    fn local_environment_program_translates_with_its_zone_uniforms() {
+        use crate::world::{LocalEnvironment, Material3D, Shading, World3D, Camera3D, gpu};
+        let mut w = World3D::new(Camera3D::perspective(45., 0.1, 100.));
+        w.set_local_environment(Some(LocalEnvironment::new(glam::Vec3::ZERO, glam::Vec3::ONE, 0.5, glam::Vec3::ZERO, glam::Vec3::ONE).unwrap()));
+        let m = Material3D { shading: Shading::MetallicRoughness, ..Default::default() };
+        let key = gpu::material_key(&w, &m, false);
+        let (vs, fs) = (gpu::world_fragment(key.0), gpu::fragment_variant(key.1, false));
+        let vk = translate(&vs, &fs).unwrap();
+        assert!(vk.blocks.iter().any(|b| b.get("zoneCenter").is_some()), "Vulkan zone uniforms");
+        translate_msl(&vs, &fs).unwrap();
+    }
+
+    #[test]
     fn cube_and_compact_stage_declarations() {
         let vs = "out vec3 uv, n;\nvoid main(){\nuv=vec3(1.);n=vec3(0.);gl_Position=vec4(1.);\n}";
         let fs = "in vec3 n,uv;\nuniform samplerCube sky;\nout vec4 color;\nvoid main(){\ncolor=textureLod(sky,uv+n,0.);\n}";
