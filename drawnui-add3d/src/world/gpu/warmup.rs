@@ -202,6 +202,9 @@ mod tests {
         w.shutter = 0.012;
         w.screen_reflections = Some(Default::default());
         w.post_processing = Some(Default::default());
+        // SSR needs an actual receiver before either program belongs in warm-up.
+        assert_eq!(variants(&w).len(), 3);
+        w.material_mut(mat).screen_reflection = 0.8;
         assert_eq!(variants(&w).len(), 5);
     }
     #[test]
