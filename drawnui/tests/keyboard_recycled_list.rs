@@ -82,3 +82,33 @@ fn keys_reach_rows_that_are_not_realized_yet() {
     }
     on_screen(&host, "Contact 46");
 }
+
+/// Key repeat: one frame between key presses, the list follows one item per press.
+#[test]
+fn fast_key_repeat_moves_one_item_per_press() {
+    let mut host = host();
+    press(&mut host, "Tab");
+    for _ in 0..40 {
+        host.press_key("ArrowDown");
+        host.frame_after(33.0);
+    }
+    press(&mut host, "ArrowDown");
+    on_screen(&host, "Contact 42");
+}
+
+
+/// Once the item has the keyboard, the scroll the key asked for does not pull the list later.
+#[test]
+fn the_list_stays_where_the_keyboard_landed() {
+    let mut host = host();
+    press(&mut host, "Tab");
+    press(&mut host, "End");
+    on_screen(&host, &format!("Contact {ROWS}"));
+    let at = keyboard_on(&host).unwrap().1;
+    for _ in 0..200 {
+        host.frame_after(16.0);
+    }
+    host.frame_after(3500.0);
+    on_screen(&host, &format!("Contact {ROWS}"));
+    assert_eq!(keyboard_on(&host).unwrap().1, at);
+}
