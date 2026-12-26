@@ -4,6 +4,17 @@ use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
 
+/// `adb shell setprop debug.drawnui.zone 0|1`: a still frame (the hand held at update 120), and
+/// with 1 a local environment zone around the dial (green sky, red ground), for zone pictures.
+fn zone_prop() -> Option<bool> {
+    unsafe extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+    }
+    let mut v = [0 as std::ffi::c_char; 92];
+    let n = unsafe { __system_property_get(c"debug.drawnui.zone".as_ptr(), v.as_mut_ptr()) };
+    (n > 0).then(|| v[0] == b'1' as std::ffi::c_char)
+}
+
 #[unsafe(no_mangle)]
 fn android_main(app: drawnui::AndroidApp) {
     drawnui::set_android_app(app);
@@ -81,6 +92,11 @@ fn android_main(app: drawnui::AndroidApp) {
                 divisor: 3,
                 ..Default::default()
             });
+            let zone = zone_prop();
+            if zone == Some(true) {
+                w.set_local_environment(Some(LocalEnvironment::new(Vec3::ZERO, Vec3::new(1.5, 1., 1.5), 0.2, Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)).unwrap()));
+            }
+            eprintln!("WorldCheck zone {zone:?}");
             w.warm_up_shaders();
             let mut i = 0;
             let dial = SkiaWorld3D::animated(w, move |w, _| {
@@ -95,8 +111,9 @@ fn android_main(app: drawnui::AndroidApp) {
                         w.stats.get()
                     );
                 }
-                w.time = i as f32 / 60.;
-                w.node(hand).local = pose(i);
+                let f = if zone.is_some() { i.min(120) } else { i };
+                w.time = f as f32 / 60.;
+                w.node(hand).local = pose(f);
                 i += 1;
             })
             .width_request(360.)

@@ -446,6 +446,8 @@ struct Post {
     ao: Option<[Level; 2]>,
     /// Light shafts: the sun's light along each ray at a quarter of the size, then smoothed along it.
     shafts: Option<[Level; 2]>,
+    /// Depth of field: the scene gathered over each pixel's blur circle, at half size.
+    dof: Option<Level>,
 }
 
 /// A level of the bloom chain: a half-float image, its frame and its size.
@@ -513,7 +515,7 @@ impl Drop for Target {
         let mut buffers = Vec::new();
         if let Some(p) = self.post.take() {
             frames.push(p.framebuffer);
-            for l in p.down.into_iter().chain(p.up).chain(p.motion.into_iter().flatten()).chain(p.ao.into_iter().flatten()).chain(p.shafts.into_iter().flatten()) {
+            for l in p.down.into_iter().chain(p.up).chain(p.motion.into_iter().flatten()).chain(p.ao.into_iter().flatten()).chain(p.shafts.into_iter().flatten()).chain(p.dof) {
                 frames.push(l.frame);
                 images.push(l.img);
             }
@@ -564,6 +566,8 @@ struct Context {
     ao: Option<Option<[Rc<Program>; 2]>>,
     /// Light shafts' program, as `post`.
     shafts: Option<Option<Rc<Program>>>,
+    /// Depth of field's program, as `post`.
+    dof: Option<Option<Rc<Program>>>,
     /// The environment behind the scene, once asked for; `Some(None)` = it cannot be built here.
     env_background: Option<Option<Rc<Program>>>,
     // ponytail: a panorama stays until the context goes, as the models' textures.
@@ -653,6 +657,7 @@ impl Context {
             motion: None,
             ao: None,
             shafts: None,
+            dof: None,
             env_background: None,
             envs: HashMap::new(),
             uniform_pools: Vec::new(),
@@ -1112,12 +1117,12 @@ impl Context {
 
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
-    fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, glass: bool) -> Option<()> {
+    fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, dof: bool, glass: bool) -> Option<()> {
         let samples = sample_count(self.prep.samples, samples, down);
         let msaa = samples != vk::SampleCountFlags::TYPE_1;
-        let (motion, ao, shafts) = (bloom && motion, bloom && ao, bloom && shafts);
+        let (motion, ao, shafts, dof) = (bloom && motion, bloom && ao, bloom && shafts, bloom && dof);
         let same_post = |p: &Option<Post>| {
-            p.is_some() == bloom && p.as_ref().is_some_and(|p| p.motion.is_some()) == motion && p.as_ref().is_some_and(|p| p.ao.is_some()) == ao && p.as_ref().is_some_and(|p| p.shafts.is_some()) == shafts
+            p.is_some() == bloom && p.as_ref().is_some_and(|p| p.motion.is_some()) == motion && p.as_ref().is_some_and(|p| p.ao.is_some()) == ao && p.as_ref().is_some_and(|p| p.shafts.is_some()) == shafts && p.as_ref().is_some_and(|p| p.dof.is_some()) == dof
         };
         if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && same_post(&t.post) && t.glass == glass) {
             return Some(());
@@ -1133,7 +1138,7 @@ impl Context {
         *slot = None;
         // With bloom the scene has its own half-float frame; the image only takes the last pass.
         if bloom {
-            let post = self.post_frames(size, samples, motion, ao, shafts, glass)?;
+            let post = self.post_frames(size, samples, motion, ao, shafts, dof, glass)?;
             let mut t = self.color_target(size, samples, serial, Some(post))?;
             t.glass = glass;
             *slot = Some(t);
@@ -1180,7 +1185,7 @@ impl Context {
 
     /// Bloom's frames at `size`: the scene in half float (multisampled with `samples`) and the
     /// chain's levels, each half the one before, down to 4 pixels or `BLOOM_LEVELS` of them.
-    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags, motion: bool, ao: bool, shafts: bool, glass: bool) -> Option<Post> {
+    fn post_frames(&self, size: ISize, samples: vk::SampleCountFlags, motion: bool, ao: bool, shafts: bool, dof: bool, glass: bool) -> Option<Post> {
         let single = vk::SampleCountFlags::TYPE_1;
         let color = vk::ImageAspectFlags::COLOR;
         let msaa = samples != single;
@@ -1195,7 +1200,7 @@ impl Context {
         let mut views: Vec<vk::ImageView> = if msaa { vec![images[1].view, images[2].view, images[0].view] } else { vec![images[0].view, images[1].view] };
         // The second target (and its multisampled one) after the color's: the velocity, the depth
         // (two half floats) or both (four).
-        let format = super::second_format(motion, ao || shafts, VELOCITY_FORMAT, HDR_FORMAT);
+        let format = super::second_format(motion, ao || shafts || dof, VELOCITY_FORMAT, HDR_FORMAT);
         let mut second = None;
         if format != vk::Format::UNDEFINED {
             let v = self.image(format, size, 1, single, HDR_USAGE, color)?;
@@ -1249,7 +1254,11 @@ impl Context {
             true => Some([level(super::shafts_size(size))?, level(super::shafts_size(size))?]),
             false => None,
         };
-        Some(Post { scene: images[0].view, images, framebuffer, down, up, pass, second, motion, ao, shafts })
+        let dof = match dof {
+            true => Some(level(half)?),
+            false => None,
+        };
+        Some(Post { scene: images[0].view, images, framebuffer, down, up, pass, second, motion, ao, shafts, dof })
     }
 
     /// Bloom's programs (down, up, last), built the first time; `None` where this device cannot
@@ -1312,6 +1321,19 @@ impl Context {
         self.shafts
             .get_or_insert_with(|| {
                 let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_SHAFTS_FS, false).map_err(|e| fail!("SkiaModel3D light shafts: {e}")).ok()?;
+                p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
+                Some(Rc::new(p))
+            })
+            .clone()
+    }
+
+    /// Depth of field's program (GL's `dof.glsl` text), built the first time; `None` as `post_programs`.
+    fn dof_program(&mut self) -> Option<Rc<Program>> {
+        self.post_programs()?;
+        let dev = &self.prep.dev;
+        self.dof
+            .get_or_insert_with(|| {
+                let p = Program::compile(dev, super::gl::POST_VS, super::gl::POST_DOF_FS, false).map_err(|e| fail!("SkiaModel3D depth of field: {e}")).ok()?;
                 p.pipeline(dev, Pass::Post(true), false, vk::CullModeFlags::NONE, false)?;
                 Some(Rc::new(p))
             })
@@ -2187,7 +2209,7 @@ impl Drop for Context {
             }
             device.destroy_command_pool(self.pool, None);
             // ponytail: a program still building when its context goes is left to its thread.
-            for p in self.programs.values().flatten().chain(self.variants.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()) {
+            for p in self.programs.values().flatten().chain(self.variants.values().flatten()).chain([&self.plain, &self.blob]).chain(self.ground.iter().flatten()).chain(self.post.iter().chain(&self.motion).flatten().flatten()).chain(self.ao.iter().flatten().flatten()).chain(self.shafts.iter().flatten()).chain(self.dof.iter().flatten()) {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
@@ -2701,7 +2723,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // Bloom where this device draws half floats; said once where it cannot.
         // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
         // Ambient occlusion: the depth as a second target, shaded and blurred at half size.
-        let post_on = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some();
+        let post_on = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some();
         let post_programs = post_on.then(|| context.post_programs()).flatten();
         if post_on && post_programs.is_none() && !NO_BLOOM.replace(true) {
             fail!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom, motion blur and ambient occlusion are off");
@@ -2709,9 +2731,10 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let motion_programs = style.motion_blur.and_then(|_| context.motion_programs());
         let ao_programs = style.ambient_occlusion.and_then(|_| context.ao_programs());
         let shafts_program = style.light_shafts.and_then(|_| context.shafts_program());
+        let dof_program = style.depth_of_field.and_then(|_| context.dof_program());
         let asked = if super::debug_flag("msaa1") { (1, false) } else if super::debug_flag("msaa4") { (4, false) } else { style.samples };
         let glass = super::has_glass(items);
-        context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some(), ao_programs.is_some(), shafts_program.is_some(), glass)?;
+        context.target(target, size, asked, serial, post_programs.is_some(), motion_programs.is_some(), ao_programs.is_some(), shafts_program.is_some(), dof_program.is_some(), glass)?;
         let t = target.as_mut()?;
         // The copy of the frame behind glass, as GL's: the frame's format, mipmaps down to the 7
         // levels the shader reads.
@@ -2726,8 +2749,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let samples = t.samples;
         let hdr = t.post.is_some();
         let motion = t.post.as_ref().is_some_and(|p| p.motion.is_some());
-        // What the surfaces write into the second target: the depth for ambient occlusion and light shafts.
-        let second_out = super::second_out(motion, t.post.as_ref().is_some_and(|p| p.ao.is_some() || p.shafts.is_some()));
+        // What the surfaces write into the second target: the depth for ambient occlusion, light
+        // shafts and depth of field.
+        let second_out = super::second_out(motion, t.post.as_ref().is_some_and(|p| p.ao.is_some() || p.shafts.is_some() || p.dof.is_some()));
         let kind = hdr as u8 + (second_out != 0) as u8 + (second_out == 3) as u8;
 
         // A pick drawn earlier: answered once its frame's GPU work finished, never waited for.
@@ -3331,6 +3355,15 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 pass("shafts smooth", program, true, smooth.frame, smooth.size, &values, &[("u_depth", second), ("u_src", raw.img.view)]);
                 shafts_view = Some((smooth.img.view, s.color));
             }
+            // Depth of field: the scene gathered over each pixel's blur circle, at half size (GL's).
+            let dof_values = style.depth_of_field.map(|d| (view_proj.inverse().to_cols_array(), [d.focus_distance.max(0.0), d.focus_range.max(0.0), d.aperture.max(0.0), d.max_blur.max(0.0)]));
+            let ba = [p.motion.is_some() as i32 as f32];
+            let mut dof_view = None;
+            if let (Some((inverse, values)), Some(program), Some(half), Some(second)) = (dof_values.as_ref(), dof_program.as_ref(), p.dof.as_ref(), p.second) {
+                let v: [(&str, &[f32]); 3] = [("u_dof_ba", &ba), ("u_dof_inverse", inverse), ("u_dof", values)];
+                pass("dof", program, true, half.frame, half.size, &v, &[("u_scene", scene), ("u_dof_depth", second)]);
+                dof_view = Some(half.img.view);
+            }
             // Without bloom: no chain, the last pass adds no glow.
             let n = if style.bloom.is_some() && !super::debug_flag("nochain") { p.down.len() } else { 0 };
             let bloom = style.bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
@@ -3372,9 +3405,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 None => 0.0,
             };
             let shafts_color = shafts_view.map_or([0.0; 3], |s| s.1);
-            let values: [(&str, &[f32]); 8] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on]), ("u_aa", &[aa]), ("u_ao_on", &[ao_on]), ("u_shafts_on", &[shafts_on]), ("u_shafts_color", &shafts_color)];
+            let dof_on = [dof_view.is_some() as i32 as f32];
+            let (dof_inverse, dof_params) = dof_values.unwrap_or(([0.0; 16], [0.0; 4]));
+            let values: [(&str, &[f32]); 12] = [("u_strength", &[strength]), ("u_tone", &[tone]), ("u_exposure", &[style.tone.1]), ("u_blur", &[blur_on]), ("u_aa", &[aa]), ("u_ao_on", &[ao_on]), ("u_shafts_on", &[shafts_on]), ("u_shafts_color", &shafts_color), ("u_dof_on", &dof_on), ("u_dof_ba", &ba), ("u_dof_inverse", &dof_inverse), ("u_dof", &dof_params)];
             let (blurred_view, near_view) = blurred_views.unwrap_or((scene, scene));
-            let textures = [("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view), ("u_ao", ao_view.unwrap_or(scene)), ("u_shafts", shafts_view.map_or(scene, |s| s.0))];
+            let depth_view = dof_view.and(p.second).unwrap_or(scene);
+            let textures = [("u_scene", scene), ("u_bloom", glow), ("u_blurred", blurred_view), ("u_near", near_view), ("u_ao", ao_view.unwrap_or(scene)), ("u_shafts", shafts_view.map_or(scene, |s| s.0)), ("u_dofed", dof_view.unwrap_or(scene)), ("u_dof_depth", depth_view)];
             pass("last", last, false, t.framebuffer, size, &values, &textures);
         }
         // Room for the last block's whole bound range.
