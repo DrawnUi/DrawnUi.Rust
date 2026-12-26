@@ -243,6 +243,44 @@ fn range_thumbs_do_not_cross() {
     assert_eq!((s.p.start, s.p.end), (80.0, 80.0));
 }
 
+/// .NET SliderRangeTests, React check-slider-range: dragging one thumb leaves the other value as
+/// the app set it, also between two steps, and reports nothing for it.
+#[test]
+fn dragging_one_range_thumb_keeps_the_other_value() {
+    let mut host = host(1.0, sliders);
+    let index = 7; // Cupertino range: box 36, travel 164.
+    let id = host.ui.state.ids[index];
+    {
+        let mut s = host.ui.tree.find_mut::<SkiaSlider>(id).unwrap();
+        s.set_step(10);
+        s.set_start(33);
+        s.set_end(90);
+    }
+    host.settle();
+    host.ui.state.changed.clear();
+    let r = host.rect(id);
+    let y = r.center_y();
+    // Drag the end thumb left by about a step and a half.
+    let x = r.left + slider(&host, index).end_thumb_x + 18.0;
+    host.pan((x, y), (x - 25.0, y), 160.0, 10);
+    host.settle();
+    let s = slider(&host, index);
+    assert_eq!(s.p.start, 33.0);
+    assert!(s.p.end < 90.0, "the end thumb did not move: {}", s.p.end);
+    assert!(host.ui.state.changed.iter().all(|c| c.1 == "end"), "start reported: {:?}", host.ui.state.changed);
+    // And the other way: dragging the start thumb leaves an end set between steps.
+    host.ui.tree.find_mut::<SkiaSlider>(id).unwrap().set_end(97);
+    host.settle();
+    host.ui.state.changed.clear();
+    let x = r.left + slider(&host, index).start_thumb_x + 18.0;
+    host.pan((x, y), (x - 25.0, y), 160.0, 10);
+    host.settle();
+    let s = slider(&host, index);
+    assert_eq!(s.p.end, 97.0);
+    assert!(s.p.start < 33.0, "the start thumb did not move: {}", s.p.start);
+    assert!(host.ui.state.changed.iter().all(|c| c.1 == "start"), "end reported: {:?}", host.ui.state.changed);
+}
+
 #[test]
 fn values_set_from_code_move_the_thumbs_clamped_and_are_reported() {
     let mut host = host(1.0, sliders);

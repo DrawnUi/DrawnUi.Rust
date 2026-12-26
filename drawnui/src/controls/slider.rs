@@ -221,15 +221,19 @@ impl SkiaSlider {
 
     /// C# RecalculateValues: thumb positions to values in steps.
     fn recalculate(&mut self, tree: &mut Tree) {
-        if self.p.enable_range {
+        // A drag writes only the value of the thumb it moves: re-reading the other thumb would
+        // snap a value the app set between two steps (Start 83 with Step 10 becoming 80).
+        if self.p.enable_range && self.touch != RangeZone::End {
             let start = self.adjust_to_step(self.value_from_position(self.start_thumb_x));
             if start != self.p.start {
                 self.p.start = self.clamp(start);
             }
         }
-        let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
-        if end != self.p.end {
-            self.p.end = self.clamp(end);
+        if self.touch != RangeZone::Start {
+            let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
+            if end != self.p.end {
+                self.p.end = self.clamp(end);
+            }
         }
         self.report(tree);
     }
