@@ -119,3 +119,13 @@ fn reject_transparency_and_external_resource() {
     assert!(w.import_glb(&bytes).unwrap_err().contains("Embed"));
     assert_eq!(w.node_total(), 0);
 }
+
+#[test]
+fn missing_normals_follow_winding_and_keep_uvs() {
+    let mut w = world();
+    let m = w.import_glb(&triangle()).unwrap();
+    assert!(m.warnings.iter().any(|s| s.contains("generated flat")));
+    let g = &w.meshes[0];
+    assert!(g.vertices.iter().all(|v| v.normal == [0., 0., 1.]));
+    assert_eq!(g.vertices[2].uv, [0.5, 1.]);
+}

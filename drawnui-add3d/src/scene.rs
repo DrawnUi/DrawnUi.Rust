@@ -1031,6 +1031,21 @@ pub(super) fn data_uri(uri: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(all(target_os = "emscripten", feature = "net-world"))]
+pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if encoded.starts_with(b"\xabKTX 20\xbb") { return super::basis::decode(encoded); }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    let pixels = reader.decode().ok()?.into_rgba8();
+    let (w, h) = pixels.dimensions();
+    Some((pixels.into_raw(), w, h))
+}
+
+#[cfg(not(all(target_os = "emscripten", feature = "net-world")))]
 /// PNG / JPEG / WebP through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     #[cfg(feature="ktx2")]

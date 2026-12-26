@@ -104,7 +104,9 @@ impl World3D {
                         return Err(format!("Node {i}: expected opaque static triangles"));
                     }
                     if p.get(&gltf::Semantic::Normals).is_none() {
-                        warnings.push(format!("Node {i}: missing normals, using reader fallback"))
+                        warnings.push(format!(
+                            "Node {i}: missing normals, generated flat face normals"
+                        ))
                     }
                     size += 1;
                 }
@@ -127,7 +129,10 @@ impl World3D {
             if s.meshes[mi].len() != glb.meshes().nth(mi).unwrap().primitives().len() {
                 return Err("Missing primitive positions".into());
             }
-            for p in std::mem::take(&mut s.meshes[mi]) {
+            for (p, source) in std::mem::take(&mut s.meshes[mi])
+                .into_iter()
+                .zip(glb.meshes().nth(mi).unwrap().primitives())
+            {
                 if !p.map_uvs[0].is_empty() {
                     return Err("World materials require one shared UV set".into());
                 }
@@ -135,6 +140,26 @@ impl World3D {
                 let mut geo = mesh.into_world();
                 for (v, c) in geo.vertices.iter_mut().zip(&p.colors) {
                     v.color = *c
+                }
+                if source.get(&gltf::Semantic::Normals).is_none() {
+                    // glTF calls for flat faces. Split shared corners after index validation,
+                    // preserving triangle order, vertex colors and texture coordinates.
+                    let mut vertices = Vec::new();
+                    vertices
+                        .try_reserve_exact(geo.indices.len())
+                        .map_err(|_| "Insufficient memory for flat normals")?;
+                    for face in geo.indices.chunks_exact_mut(3) {
+                        let [a, b, c] =
+                            [0, 1, 2].map(|i| Vec3::from(geo.vertices[face[i] as usize].position));
+                        let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
+                        for index in face {
+                            let mut v = geo.vertices[*index as usize];
+                            v.normal = normal;
+                            *index = vertices.len() as u32;
+                            vertices.push(v);
+                        }
+                    }
+                    geo.vertices = vertices;
                 }
                 let mut m = Material3D::default();
                 m.shading = Shading::MetallicRoughness;
