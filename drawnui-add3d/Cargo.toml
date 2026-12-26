@@ -53,6 +53,10 @@ libc = "0.2"
 # checks CARGO_CFG_TARGET_OS): the Apple binary carries no translator and pays nothing at start-up.
 # Kept out of [target.'cfg(...)'.build-dependencies] on purpose: that key is read against the HOST,
 # so cross-compiling to Apple from another machine would silently lose the step.
+# .NET browser bridge ships Rust objects only. SkiaSharp does not export rust-skia C++ wrappers.
+[target.'cfg(target_os = "emscripten")'.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png","jpeg"], optional = true }
+
 [build-dependencies]
 # spv-out as well: the included translator carries the Vulkan path too, and splitting the file to
 # avoid that would mean two copies of the preprocessing.
@@ -65,7 +69,7 @@ drawnui-audio = { path = "../drawnui-audio", default-features = false, features 
 
 [features]
 ktx2 = ["dep:basisu"]
-net-world = []
+net-world = ["dep:image"]
 # macOS library for the .NET OpenTK head: World3D on the window's OpenGL 4.1 core context.
 net-world-gl = ["net-world"]
 metal-bench = ["net-world", "objc2-metal/objc2-core-foundation"]
