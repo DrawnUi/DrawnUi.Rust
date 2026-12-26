@@ -148,10 +148,11 @@ impl Snapping {
         })
     }
 
-    /// Inside the bounds; `rubber`: past them by the rubber band over the track's size instead of
-    /// stopping there (C# ClampOffset, RubberBandUtils.ClampOnTrack: the track is the extent of the
-    /// snap points, so along the axis the whole strip and across it 0, which gives 40).
-    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32) -> Point {
+    /// Inside the bounds; `rubber`: past them by the rubber band over the control's size instead
+    /// of stopping there (React ClampOffset, RubberBandUtils.ClampOnTrack). `over_track`: over the
+    /// track's size instead, as C# SkiaCarousel (the extent of the snap points: along the axis the
+    /// whole strip, across it 0, which gives 40).
+    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32, over_track: bool) -> Point {
         let b = self.bounds;
         let hard = Point::new(x.clamp(b.left, b.right), y.clamp(b.top, b.bottom));
         if !rubber {
@@ -162,7 +163,8 @@ impl Snapping {
             let dim = if dim == 0.0 { 40.0 } else { dim };
             if over == 0.0 { hard } else { hard + over.signum() * (1.0 - 1.0 / (over.abs() * rubber_effect / dim + 1.0)) * dim }
         };
-        Point::new(band(x, hard.x, b.right - b.left), band(y, hard.y, b.bottom - b.top))
+        let dim = if over_track { Point::new(b.right - b.left, b.bottom - b.top) } else { self.size };
+        Point::new(band(x, hard.x, dim.x), band(y, hard.y, dim.y))
     }
 
     /// The snap point nearest to `current`, or `current` without any.

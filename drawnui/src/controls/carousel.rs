@@ -916,7 +916,7 @@ impl Control for SkiaCarousel {
                 };
                 self.s.accumulator.capture(velocity, gesture.time_ms);
                 self.panning_offset = offset;
-                let clamped = self.s.clamp(offset.x, offset.y, self.sp.bounces, self.sp.rubber_effect);
+                let clamped = self.s.clamp(offset.x, offset.y, self.sp.bounces, self.sp.rubber_effect, true);
                 self.apply_position(clamped);
                 consumed = true;
             }

@@ -477,7 +477,7 @@ impl Control for SkiaDrawer {
                     x = 0.0;
                 }
                 self.panning_offset = Point::new(x, y);
-                let clamped = self.s.clamp(x, y, self.sp.bounces && !lock_bounce, self.sp.rubber_effect);
+                let clamped = self.s.clamp(x, y, self.sp.bounces && !lock_bounce, self.sp.rubber_effect, false);
                 if !self.sp.bounces && lock_bounce && clamped.x.abs() <= 1.0 && clamped.y.abs() <= 1.0 {
                     // Open and pushed further: a scroll around it may take the pan.
                     self.s.is_user_panning = false;
