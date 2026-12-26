@@ -117,6 +117,8 @@ pub struct SkiaCarousel {
     /// A shader carousel with an `on_from_to_changed` handler: only then is its transition
     /// looked at while the position moves.
     pub(crate) reports_from_to: bool,
+    /// Set by SkiaShaderCarousel: its own swipe targeting (C# SkiaShaderCarousel.ScrollToOffset).
+    pub(crate) shader: Option<ShaderSwipe>,
 }
 
 impl Default for SkiaCarousel {
@@ -155,6 +157,7 @@ impl Default for SkiaCarousel {
             on_scrolled: None,
             on_stopped: None,
             reports_from_to: false,
+            shader: None,
             on_item_appearing: None,
             on_item_disappearing: None,
         }
@@ -236,7 +239,15 @@ impl SkiaCarousel {
     }
 
     /// React ScrollToOffset, then the index of where it goes is reported.
-    fn scroll_to_offset(&mut self, target: Point, velocity: Point, animate: bool) {
+    fn scroll_to_offset(&mut self, target: Point, velocity: Point, animate: bool) -> bool {
+        // C# SkiaShaderCarousel: a real move by code drops a queued second phase (its offset would
+        // replay over that move); the carousel's own echo of its index (already the snap) keeps it.
+        if let Some(shader) = &mut self.shader
+            && self.release_home.is_none()
+            && target != self.s.snap
+        {
+            shader.pending = None;
+        }
         let (tuning, was) = (self.tuning(), self.s.in_transition);
         if self.s.scroll_to_offset(target, velocity, animate, &self.sp, &tuning) {
             if self.s.in_transition && !was {
@@ -244,7 +255,95 @@ impl SkiaCarousel {
             }
             self.moved = true;
             self.update_reported_position();
+            return true;
         }
+        false
+    }
+
+    /// C# SkiaShaderCarousel.ScrollToOffset during a finger release: at most one slide from the
+    /// gesture's origin (for an interrupted transition, the slide it was going to); a flick goes one
+    /// slide its way, a slow drag to the nearest within one step. A swipe that interrupted a
+    /// transition first finishes it within `interrupted_ms`, then plays the new one as a second phase.
+    fn shader_release(&mut self, velocity: Point) {
+        let Some(sh) = self.shader else { return };
+        let points = &self.s.snap_points;
+        let step = points[1] - points[0];
+        let step_axis = self.along(step);
+        let mut target = sh.origin;
+        if step_axis != 0.0 {
+            let vel = self.along(velocity);
+            let k = if vel.abs() >= 100.0 {
+                crate::controls::snapping_layout::sign(vel) * crate::controls::snapping_layout::sign(step_axis)
+            } else {
+                (self.along(self.s.position - sh.from) / step_axis).round_ties_even().clamp(-1.0, 1.0)
+            };
+            target = sh.origin + step * k;
+            if !self.p.is_looped {
+                let (first, last) = (points[0], points[points.len() - 1]);
+                target = Point::new(target.x.clamp(first.x.min(last.x), first.x.max(last.x)), target.y.clamp(first.y.min(last.y), first.y.max(last.y)));
+            }
+        }
+        if !sh.was_in_transition {
+            self.scroll_to_offset(target, velocity, true);
+            return;
+        }
+        if let Some(s) = &mut self.shader {
+            s.was_in_transition = false;
+        }
+        let sign = crate::controls::snapping_layout::sign;
+        // A swipe back against the interrupted transition goes straight to its slide.
+        let (heading, turn) = (self.along(sh.origin - sh.from), self.along(target - sh.origin));
+        if heading != 0.0 && turn != 0.0 && sign(heading) != sign(turn) {
+            self.scroll_to_offset(target, velocity, true);
+            return;
+        }
+        // The pan already went past the interrupted transition's slide: no phase 1 backward.
+        let (to_origin, to_target) = (self.along(sh.origin - self.s.position), self.along(target - self.s.position));
+        if target != sh.origin && (to_origin == 0.0 || sign(to_origin) != sign(to_target)) {
+            self.scroll_to_offset(target, velocity, true);
+            return;
+        }
+        let pending = (target != sh.origin).then_some(target);
+        if sh.interrupted_ms <= 0.0 {
+            self.scroll_to_offset(sh.origin, Point::default(), false);
+            if let Some(next) = pending {
+                self.scroll_to_offset(next, velocity, true);
+            }
+            return;
+        }
+        // Phase 1 runs at the speed that covers the rest of the way in `interrupted_ms`.
+        let cell = if self.p.is_vertical { self.cell.height } else { self.cell.width };
+        let remaining = self.along(sh.origin - self.s.position).abs();
+        let keep = self.p.linear_speed_ms;
+        if remaining > 0.0 && cell > 0.0 {
+            self.p.linear_speed_ms = sh.interrupted_ms * cell / remaining;
+        }
+        let started = self.scroll_to_offset(sh.origin, Point::default(), true);
+        self.p.linear_speed_ms = keep;
+        match (started, pending) {
+            (true, _) => {
+                if let Some(s) = &mut self.shader {
+                    s.pending = pending;
+                }
+            }
+            (false, Some(next)) => {
+                self.scroll_to_offset(next, velocity, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// React CheckTransitionEnded; a shader carousel's second phase starts the moment the first
+    /// arrives, so no stop is reported between the two (C# SkiaShaderCarousel.CheckTransitionEnded).
+    fn transition_ended(&mut self) -> bool {
+        let ended = self.s.transition_ended();
+        if ended && let Some(next) = self.shader.as_mut().and_then(|s| s.pending.take()) {
+            self.fix_position();
+            if self.scroll_to_offset(next, Point::default(), true) {
+                return false;
+            }
+        }
+        ended
     }
 
     // ------------------------------------------------------------ looped: virtual anchors
@@ -345,6 +444,10 @@ impl SkiaCarousel {
             return;
         }
         let velocity = Snapping::snap_velocity(velocity);
+        if self.shader.is_some() && self.release_home.is_some() && self.can_animate() && self.s.snap_points.len() > 1 {
+            self.shader_release(velocity);
+            return;
+        }
         let target = match self.release_home {
             // A finger release: one slide at most from the slide the gesture started on, which is
             // the slide a running snap goes to when the finger caught it. A flick goes one slide
@@ -472,6 +575,25 @@ impl SkiaCarousel {
         self.scroll_to_offset(target, Point::default(), animate);
     }
 
+    pub(crate) fn next_index(&self) -> Option<usize> {
+        match self.selected < self.max_index() {
+            true => Some(self.selected + 1),
+            false => self.p.is_looped.then_some(0),
+        }
+    }
+
+    pub(crate) fn prev_index(&self) -> Option<usize> {
+        match self.selected > 0 {
+            true => Some(self.selected - 1),
+            false => self.p.is_looped.then_some(self.max_index()),
+        }
+    }
+
+    /// A move by code to `index` (C# ScrollTo); applied with the next props pass.
+    pub(crate) fn order_index(&mut self, index: usize, animate: bool) {
+        self.order = Some((index, animate));
+    }
+
     /// The React SelectedIndex setter: the app set another slide.
     fn set_selected(&mut self, index: usize) {
         self.interrupt_snapping();
@@ -591,6 +713,22 @@ impl SkiaCarousel {
     }
 }
 
+/// SkiaShaderCarousel's swipe state (C# SkiaShaderCarousel, GESTURE TARGETING).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ShaderSwipe {
+    pub(crate) interrupted_ms: f32,
+    was_in_transition: bool,
+    origin: Point,
+    from: Point,
+    pending: Option<Point>,
+}
+
+impl ShaderSwipe {
+    pub(crate) fn new(interrupted_ms: f32) -> Self {
+        ShaderSwipe { interrupted_ms, ..Default::default() }
+    }
+}
+
 /// Everything a slide needs from the carousel (React AdaptTemplate): it fills the carousel (Start
 /// only on an axis the carousel takes from its content and starts at), with `sides_offset` as its
 /// margin along the axis. Set without the dirty queue: the slide is measured right after.
@@ -634,7 +772,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
         c.apply_position(position);
         if done {
             // React OnAnimationStopped.
-            let ended = c.s.transition_ended();
+            let ended = c.transition_ended();
             c.set_in_transition(!ended);
             c.update_reported_position();
         }
@@ -643,7 +781,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     // state follows the position; a looped carousel that came to rest may stand elsewhere then.
     let laid = c.s.snap_points.len() == c.count;
     let mut wraps = laid && c.update_slides();
-    let (ended, before) = (c.s.transition_ended(), c.s.position);
+    let (ended, before) = (c.transition_ended(), c.s.position);
     c.set_in_transition(!ended);
     if laid && c.s.position != before {
         wraps |= c.update_slides();
@@ -752,7 +890,15 @@ impl Control for SkiaCarousel {
         if let Some((index, animate)) = self.order.take() {
             self.scroll_to_index(index, animate);
         } else if self.p.selected_index != self.selected {
-            self.set_selected(self.p.selected_index);
+            if self.s.is_animating() {
+                // C# OnSelectedIndexChanged: set while a snap runs, the number changes, the
+                // carousel does not move (go_next, go_prev and scroll_to stop the snap and go).
+                let index = self.p.selected_index.min(self.max_index());
+                (self.last_index, self.selected) = (Some(self.selected), index);
+                self.events.push(Event::Index(index));
+            } else {
+                self.set_selected(self.p.selected_index);
+            }
         }
         self.p.selected_index = self.selected;
         self.s.started_at(cx.tree.time_ms);
@@ -883,6 +1029,14 @@ impl Control for SkiaCarousel {
                     false => self.s.nearest_anchor(self.s.position),
                 };
                 self.reset_pan();
+                // C# SkiaShaderCarousel: read after the reset (a looped virtual position is fixed);
+                // while phase 1 still runs, the origin is the queued phase-2 slide.
+                let (snap, position) = (self.s.snap, self.s.position);
+                if let Some(s) = &mut self.shader {
+                    s.was_in_transition = in_flight;
+                    s.origin = s.pending.take().unwrap_or(snap);
+                    s.from = position;
+                }
                 consumed = true;
             }
             GestureKind::Panning => {
@@ -1035,23 +1189,18 @@ impl<T: Has<CarouselProps>> Build<T> {
 }
 
 impl Mut<'_, SkiaCarousel> {
-    /// The next slide; from the last one to the first when looped (React GoNext).
+    /// The next slide; from the last one to the first when looped (C# GoNext: a running snap
+    /// stops where it is, then the carousel goes on from there).
     pub fn go_next(&mut self) {
-        let (selected, max, looped) = (self.selected, self.max_index(), self.p.is_looped);
-        if selected < max {
-            self.set_selected_index(selected + 1);
-        } else if looped {
-            self.set_selected_index(0);
+        if let Some(index) = self.next_index() {
+            self.scroll_to(index, true);
         }
     }
 
-    /// The slide before; from the first one to the last when looped (React GoPrev).
+    /// The slide before; from the first one to the last when looped (C# GoPrev).
     pub fn go_prev(&mut self) {
-        let (selected, max, looped) = (self.selected, self.max_index(), self.p.is_looped);
-        if selected > 0 {
-            self.set_selected_index(selected - 1);
-        } else if looped {
-            self.set_selected_index(max);
+        if let Some(index) = self.prev_index() {
+            self.scroll_to(index, true);
         }
     }
 

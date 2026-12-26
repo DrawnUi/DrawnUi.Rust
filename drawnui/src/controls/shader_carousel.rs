@@ -13,7 +13,7 @@ use std::cell::Cell;
 use skia_safe::{Image, Point, Rect};
 
 use crate::control::{Control, Has, LayoutCx, PaintCx, part};
-use crate::controls::carousel::{CarouselProps, CarouselSet as _, SkiaCarousel};
+use crate::controls::carousel::{CarouselProps, SkiaCarousel};
 use crate::controls::layout::LayoutProps;
 use crate::controls::snapping_layout::SnappingProps;
 use crate::effects::{CachedTexture, SkiaEffect, SkiaShaderEffect};
@@ -24,6 +24,10 @@ use crate::types::{CacheType, Dirty, LayoutOptions};
 props!(@table ShaderCarouselProps, ShaderCarouselBuild, ShaderCarouselSet {
     /// Url or registered name of the transition file (React TransitionShader); it can change any time.
     transition_shader / set_transition_shader: String = String::new(), APPLY;
+    /// A swipe that interrupts a running transition first finishes it within this many
+    /// milliseconds, then plays the next one at normal speed; 0 finishes it at once (C#
+    /// InterruptedTransitionMs).
+    interrupted_transition_ms / set_interrupted_transition_ms: f32 = 50.0, APPLY;
     /// Inline SkSL instead of a file (React TransitionShaderCode).
     transition_shader_code / set_transition_shader_code: String = String::new(), APPLY;
     /// Url or registered name of a template replacing the gl-transitions adapter (React TransitionTemplate).
@@ -50,8 +54,10 @@ impl SkiaShaderCarousel {
     /// A horizontal carousel filling the width, clipped to its bounds, cached as Image.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Build<SkiaShaderCarousel> {
+        let mut inner = SkiaCarousel::default();
+        inner.shader = Some(crate::controls::carousel::ShaderSwipe::new(50.0));
         let carousel = SkiaShaderCarousel {
-            carousel: SkiaCarousel::default(),
+            carousel: inner,
             p: ShaderCarouselProps::default(),
             // Set right below, once the builder reserved one.
             id: Handle::<SkiaShaderCarousel>::default().id(),
@@ -185,6 +191,9 @@ impl Control for SkiaShaderCarousel {
 
     /// The transition sources go into the effect.
     fn on_props_changed(&mut self, cx: &mut Cx) {
+        if let Some(s) = &mut self.carousel.shader {
+            s.interrupted_ms = self.p.interrupted_transition_ms;
+        }
         self.carousel.on_props_changed(cx);
         let wanted = (self.p.transition_shader.clone(), self.p.transition_shader_code.clone(), self.p.transition_template.clone());
         if wanted == self.applied {
@@ -209,25 +218,20 @@ impl Control for SkiaShaderCarousel {
 }
 
 impl Mut<'_, SkiaShaderCarousel> {
-    /// The next slide; from the last one to the first when looped (React GoNext).
+    /// The next slide; from the last one to the first when looped (C# GoNext: a running snap
+    /// stops where it is, then the carousel goes on from there).
     pub fn go_next(&mut self) {
-        let c = &self.carousel;
-        let (selected, max, looped) = (c.selected_index(), c.children_count().saturating_sub(1), c.p.is_looped);
-        if selected < max {
-            self.set_selected_index(selected + 1);
-        } else if looped {
-            self.set_selected_index(0);
+        if let Some(index) = self.carousel.next_index() {
+            self.control_mut().carousel.order_index(index, true);
+            self.mark(Dirty::APPLY);
         }
     }
 
-    /// The slide before; from the first one to the last when looped (React GoPrev).
+    /// The slide before; from the first one to the last when looped (C# GoPrev).
     pub fn go_prev(&mut self) {
-        let c = &self.carousel;
-        let (selected, max, looped) = (c.selected_index(), c.children_count().saturating_sub(1), c.p.is_looped);
-        if selected > 0 {
-            self.set_selected_index(selected - 1);
-        } else if looped {
-            self.set_selected_index(max);
+        if let Some(index) = self.carousel.prev_index() {
+            self.control_mut().carousel.order_index(index, true);
+            self.mark(Dirty::APPLY);
         }
     }
 }
