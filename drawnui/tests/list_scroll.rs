@@ -767,3 +767,36 @@ fn load_more_top_waits_for_the_user_to_come_back_to_the_start() {
     assert_eq!((host.ui.state.top_loads, host.ui.state.rows.len()), (0, 200));
 }
 
+
+/// Frames only while one is asked for or a timer waits, as a real host draws: `settle` draws one
+/// frame first, which would hide a change that asks for none.
+fn run_like_a_host(host: &mut Headless<App>) {
+    for _ in 0..600 {
+        if host.ui.needs_frame() {
+            host.frame_after(16.0);
+        } else if let Some(wake) = host.ui.wake_at() {
+            host.frame_after(wake - host.time_ms());
+        } else {
+            return;
+        }
+    }
+    panic!("frames never stopped");
+}
+
+/// .NET InsertThenScrollTests: rows added at the top and at the end in one go, then ScrollToIndex
+/// to a row at the new end, on a still list: the order arrives with no other frame asked for.
+#[test]
+fn insert_at_both_ends_then_scroll_to_the_new_end_arrives_on_a_still_list() {
+    let mut host = host(vec![40.0; 100], MeasuringStrategy::MeasureFirst, (300.0, 400.0, 1.0), 0.0, 0.0);
+    run_like_a_host(&mut host);
+    let list = host.ui.state.list;
+    host.ui.state.rows.splice(0..0, [40.0; 10]);
+    host.ui.tree.cx().items_inserted(list, 0, 10);
+    host.ui.state.rows.extend([40.0; 10]);
+    host.ui.tree.cx().items_inserted(list, 110, 10);
+    host.ui.state_changed();
+    scroll_to_index(&mut host, 115, RelativePositionType::End, 0.0);
+    run_like_a_host(&mut host);
+    assert_eq!(row(&host, 115), (115, 360.0, 40.0));
+    assert!(!scroll(&host).has_pending_scroll_order());
+}
