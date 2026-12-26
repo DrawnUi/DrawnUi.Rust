@@ -3542,7 +3542,8 @@ impl PostProgram {
     /// The app's post shader `text` in GL's last pass text, translated here (build.rs translates the
     /// built-in ones): as an intermediate pass (into a half-float level) or the last pass.
     fn custom(device: &Device, text: &str, intermediate: bool) -> Option<PostProgram> {
-        let (mut fs, _) = super::post_last_text(text);
+        // The passes' first row is the top here: the app still sees uv.y up, as on GL and .NET's Metal.
+        let (mut fs, _) = super::post_last_text_y_down(text);
         if intermediate {
             fs = fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
         }

@@ -1177,6 +1177,24 @@ pub(crate) fn post_last_text(text: &str) -> (String, Vec<super::shaders::Decl>) 
     (POST_LAST_FS.replacen("//DUI_POST_BEGIN", "#define DUI_POST", 1).replacen("//DUI_POST\n", &fs, 1), decls)
 }
 
+/// `post_last_text` for a backend whose post passes run with the first row at the top (Metal): the
+/// app's shader still sees `uv.y` = 0 at the bottom of the picture, as on GL, and every `dui_`
+/// helper it calls takes that `uv`.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn post_last_text_y_down(text: &str) -> (String, Vec<super::shaders::Decl>) {
+    const NAMES: [&str; 5] = ["dui_scene", "dui_previous", "dui_input", "dui_depth", "dui_world"];
+    let mut wrap = String::from("vec2 dui_flip(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }\n");
+    for (name, ty) in NAMES.iter().zip(["vec4", "vec4", "vec4", "float", "vec3"]) {
+        wrap.push_str(&format!("{ty} {name}_up(vec2 uv) {{ return {name}(dui_flip(uv)); }}\n#define {name} {name}_up\n"));
+    }
+    let undef: String = NAMES.iter().map(|n| format!("#undef {n}\n")).collect();
+    let mut decls = Vec::new();
+    let code = super::shaders::library_code(text, &mut decls);
+    let fs = format!("{SKSL_PRELUDE}{}{wrap}{code}\n{undef}", super::shaders::glsl_declarations(&decls));
+    let out = POST_LAST_FS.replacen("//DUI_POST_BEGIN", "#define DUI_POST", 1).replacen("//DUI_POST\n", &fs, 1).replace("post(v_uv,", "post(dui_flip(v_uv),");
+    (out, decls)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod gl {
     pub(super) use super::{POST_VS, POST_LAST_FS, post_last_text};
@@ -5347,6 +5365,11 @@ mod vk_tests {
         // Metal translates the app's post shaders at runtime the same way.
         translate_msl(super::gl::POST_VS, &fs).expect("a post shader on Metal");
         translate_msl(super::gl::POST_VS, &stage).expect("an intermediate pass on Metal");
+        // Metal's text: the app sees uv.y up, as on GL.
+        let (up, _) = super::post_last_text_y_down("half4 post(float2 uv, half4 color) { return dui_scene(uv) + dui_input(uv) * dui_depth(uv) + dui_previous(uv) * dui_world(uv).y * uv.y; }\n");
+        assert_eq!(up.matches("post(dui_flip(v_uv),").count(), 2);
+        let up = up.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
+        translate_msl(super::gl::POST_VS, &up).expect("an app post shader on Metal, y up");
         assert!(t.blocks[FS_BLOCK].get("uBand").is_some());
         // Depth of field: the gather reads the scene and the depth, its circle from a 4 x 4 inverse.
         let t = translate(super::gl::POST_VS, super::gl::POST_DOF_FS).expect("the depth of field pass");
