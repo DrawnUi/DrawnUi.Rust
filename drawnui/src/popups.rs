@@ -204,7 +204,7 @@ pub fn place_popup(anchor: Rect, point: bool, size: Size, bounds: Rect) -> Rect 
     Rect::from_xywh(left, top, w.round(), h.round())
 }
 
-/// Where a tooltip goes (drawnui-cross 6ar), in pixels, inside `bounds`. `scale` = pixels per point.
+/// Where a tooltip goes, in pixels, inside `bounds`. `scale` = pixels per point.
 /// The popup may keep room around its visible box (a shadow); the anchor carries it, so the gaps
 /// are measured from the visible box:
 /// - attached to a control: the visible box centered over it, 6 points above it, 6 points below it

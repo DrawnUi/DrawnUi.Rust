@@ -352,7 +352,7 @@ impl SkiaLayout {
     /// Column and Row as DrawnUi.React (SkiaLayout.MeasureAbsolute): every child is measured
     /// unbounded along the stack, so it keeps its content size there and is never cut, and in the
     /// stack's own box across it; an auto side across is as large as the largest child, a Fill one
-    /// counting with its content up to the room (fit-content, drawnui-cross 6an) and then laid out
+    /// counting with its content up to the room (fit-content) and then laid out
     /// at that size. Kept from C#: a child that fills the main
     /// axis of a stack whose main axis is not auto-sized takes a share of what the others leave
     /// (React gives it its content size there too). Absolute stays C#: an auto side is as large as

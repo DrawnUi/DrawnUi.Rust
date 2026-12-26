@@ -1,4 +1,4 @@
-//! Desktop text selection as in browsers (drawnui-cross 6cc): a main-button mouse drag selects the
+//! Desktop text selection as in browsers: a main-button mouse drag selects the
 //! text of the selectable labels (`accessibility_text_selectable`) it goes over, in page order,
 //! also when it starts outside any text; inside a scroll that holds selectable text the drag
 //! selects instead of scrolling and scrolls on while held past the scroll's edge. Touch keeps its

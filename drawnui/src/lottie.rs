@@ -1277,7 +1277,8 @@ impl Animation {
         Ok(Animation { width, height, fps, in_point, out_point, root })
     }
 
-    /// Frames from the in point to the out point, rounded (React `TotalFrames`).
+    /// Frames from the in point to the out point, rounded.
+    // Port: React `TotalFrames`
     pub fn total_frames(&self) -> f32 {
         (self.out_point - self.in_point).round()
     }

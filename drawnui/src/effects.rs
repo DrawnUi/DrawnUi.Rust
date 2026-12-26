@@ -140,10 +140,10 @@ impl<T: ?Sized> Mut<'_, T> {
 impl Cx<'_> {
     /// Keeps the `iTime` shaders of a control running: every frame their time is the seconds since
     /// the first shader frame of the app (one origin, so all effects stay in step) and the control
-    /// repaints, until the returned animation is stopped (React ShadersPage: a looping animator on
-    /// the host). A shader nobody animates draws no frames. The difference is taken in f64 before
+    /// repaints, until the returned animation is stopped. A shader nobody
+    /// animates draws no frames. The difference is taken in f64 before
     /// it becomes the shader's float: a frame clock counted from the device's boot is days large,
-    /// and as a float it moves in visible steps (drawnui-cross 6bq).
+    /// and as a float it moves in visible steps.
     pub fn animate_shaders(&mut self, id: impl Into<ControlId>) -> AnimationId {
         let id = id.into();
         self.action_on_tick(id, move |time_ms, cx| {
@@ -492,13 +492,14 @@ struct Runtime {
 /// DrawnUI SkiaShaderEffect: an SkSL fragment shader drawn over the control's output. It gets
 /// `iResolution`, `iImageResolution`, `iTime`, `iOffset`, `iMouse` (each written when the shader
 /// declares it), the control's output as `iImage1`, a second texture as `iImage2`, and the custom
-/// `uniform`s. One struct stands for the C# family:
-/// - SkiaShaderEffect: `new()`.
-/// - ShaderDoubleTexturesEffect: `control_from` / `primary_source` give `iImage1`, `control_to` /
+/// `uniform`s. One struct, four uses:
+/// - One texture: `new()`.
+/// - Two textures: `control_from` / `primary_source` give `iImage1`, `control_to` /
 ///   `secondary_source` give `iImage2`.
-/// - ShaderTransitionEffect: `transition()`: `progress` (0..1) and `ratio` uniforms, and a
+/// - A transition: `transition()`: `progress` (0..1) and `ratio` uniforms, and a
 ///   gl-transitions `transition(vec2 uv)` wrapped by `TRANSITION_TEMPLATE`.
-/// - AnimatedShaderEffect: `progress` and `iCenter` uniforms, driven by `Cx::play_shader`.
+/// - An animated effect: `progress` and `iCenter` uniforms, driven by `Cx::play_shader`.
+// Port: C# SkiaShaderEffect, ShaderDoubleTexturesEffect, ShaderTransitionEffect, AnimatedShaderEffect
 pub struct SkiaShaderEffect {
     shader_source: String,
     shader_code: String,
@@ -700,8 +701,9 @@ impl SkiaShaderEffect {
     }
 
     /// Runs once for every compile or load error of the shader, after the frame that met it
-    /// (React OnCompilationError): `me` is the control the effect is attached to, the app state
+    ///: `me` is the control the effect is attached to, the app state
     /// is `S`. Without it the error is only logged.
+    // Port: React OnCompilationError
     pub fn on_compilation_error<S: Any>(
         mut self,
         mut f: impl FnMut(&mut Mut<'_, dyn Control>, &mut S, &mut Cx<'_>, &str) + 'static,
@@ -748,8 +750,8 @@ impl SkiaShaderEffect {
         }
     }
 
-    /// The compilation or load error of the current code, until the code changes (React
-    /// OnCompilationError).
+    /// The compilation or load error of the current code, until the code changes.
+    // Port: React OnCompilationError
     pub fn error(&self) -> Option<String> {
         self.runtime.borrow().error.clone()
     }
@@ -1139,7 +1141,7 @@ pub fn snapshot(cx: &mut PaintCx<'_>, rect: Rect) -> Option<CachedTexture> {
 /// A copy of the surface pixels `rect` (the canvas' own coordinates) covers on the surface under
 /// `cx` (see `surface_under`), rounded out and cut to the surface: the copy and the surface rect it
 /// came from. Drawn back through `surface_to_canvas`, it lands 1:1 on those pixels under any matrix,
-/// a turned or projected one included (DrawnUI 6fd3bae3, drawnui-cross 6af). `None` while a picture
+/// a turned or projected one included. `None` while a picture
 /// is recorded with nothing under it.
 pub(crate) fn snapshot_surface(cx: &mut PaintCx<'_>, rect: Rect) -> Option<(Image, Rect)> {
     let (canvas, matrix) = surface_under(cx)?;
@@ -1170,7 +1172,7 @@ fn round_out(r: Rect) -> IRect {
 /// canvas of `cx` to that surface's pixels: the canvas' own surface, or while an Operations cache
 /// records, the surface its picture lands on (C# and React: `Context.Surface`). The copy is then
 /// frozen into that picture, as in C#: the library never records a parent's cache again because
-/// of it (drawnui-cross 6af); an app sets `use_cache(CacheType::None)` on such parents.
+/// of it; an app sets `use_cache(CacheType::None)` on such parents.
 fn surface_under<'a>(cx: &mut PaintCx<'a>) -> Option<(&'a skia_safe::Canvas, Matrix)> {
     let local = cx.canvas.local_to_device_as_3x3();
     // SAFETY: only asked whether the canvas draws into a surface; nothing goes through it.
@@ -1199,8 +1201,7 @@ pub struct Ripple {
     stamp: u64,
 }
 
-/// Port of the Sandbox MultiRippleWithTouchEffect, as the React ShadersPage: a WWDC-style ripple
-/// starts where the control is touched (every Down), up to ten at once, each animated 0 to 1 over
+/// A WWDC-style ripple starts where the control is touched (every Down), up to ten at once, each animated 0 to 1 over
 /// `duration_ms` and passed as the `origins[10]` / `progresses[10]` uniforms of `ripples.sksl`;
 /// `iImage1` is the control's cache, `iImage2` the reflection texture (`secondary_source`). Also
 /// the example of a custom effect built on `SkiaShaderEffect`: gestures and extra uniforms.

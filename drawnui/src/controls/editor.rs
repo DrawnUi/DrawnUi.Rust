@@ -33,7 +33,8 @@ const DOUBLE_TAP_MS: f64 = 500.0;
 /// Caret width, points.
 const CARET: f32 = 2.0;
 
-/// What Enter does on a multiline editor, and the key label a soft keyboard shows (C# ReturnType).
+/// What Enter does on a multiline editor, and the key label a soft keyboard shows.
+// Port: C# ReturnType
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ReturnType {
     /// The platform's key.
@@ -51,8 +52,9 @@ pub enum ReturnType {
     Send,
 }
 
-/// The soft keyboard a host would open (C# SkiaEditorKeyboard). The desktop and web hosts do not
+/// The soft keyboard a host would open. The desktop and web hosts do not
 /// read it yet.
+// Port: C# SkiaEditorKeyboard
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum KeyboardType {
     /// Text.
@@ -83,12 +85,13 @@ props!(@table EditorProps, EditorBuild, EditorSet {
     font_family / set_font_family: String = String::new(), MEASURE_APPLY;
     /// Aliases for glyphs the font lacks, comma separated (the label's `font_family_fallback`).
     font_family_fallback / set_font_family_fallback: String = String::new(), MEASURE_APPLY;
-    /// What the fonts lack (CJK, emoji, symbols) is drawn with a system font that has it (C#
-    /// UseUnicode, default on: the editor's label is a SkiaRichLabel without markdown).
+    /// What the fonts lack (CJK, emoji, symbols) is drawn with a system font that has it, on by
+    /// default: the editor's label is a SkiaRichLabel without markdown.
+    // Port: C# UseUnicode
     use_unicode / set_use_unicode: bool = true, MEASURE_APPLY;
     /// 100..900; 0 = regular.
     font_weight / set_font_weight: i32 = 0, MEASURE_APPLY;
-    /// Black by default, as DrawnUi.React.
+    /// Black by default.
     text_color / set_text_color: Color = Color::BLACK, APPLY;
     /// Painted on the glyphs instead of `text_color`.
     text_gradient / set_text_gradient: Option<Box<SkiaGradient>> = None, APPLY;
@@ -105,8 +108,8 @@ props!(@table EditorProps, EditorBuild, EditorSet {
     auto_height / set_auto_height: bool = false, MEASURE;
     /// Every character is shown as a bullet.
     is_password / set_is_password: bool = false, MEASURE_APPLY;
-    /// Characters the text may hold; -1 = no limit. Typing and pasting stop there (not in
-    /// DrawnUi.React nor C#: MAUI Entry.MaxLength).
+    /// Characters the text may hold; -1 = no limit. Typing and pasting stop there.
+    // Port: not in DrawnUi.React nor C#: MAUI Entry.MaxLength
     max_length / set_max_length: i32 = -1, MEASURE_APPLY;
     /// Send makes Enter submit a multiline editor.
     return_type / set_return_type: ReturnType = ReturnType::Done, NONE;
@@ -128,8 +131,8 @@ props!(@table EditorProps, EditorBuild, EditorSet {
     control_style / set_control_style: PrebuiltControlStyle = PrebuiltControlStyle::Unset, DRAW;
 });
 
-/// What a style gives an editor where the app left the value unset (C# ApplyControlStyleVisuals
-/// palettes, DrawnUi.React).
+/// What a style gives an editor where the app left the value unset.
+// Port: C# ApplyControlStyleVisuals palettes, DrawnUi.React
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct EditorLook {
     /// The fill without a background color.
@@ -222,7 +225,8 @@ pub struct SkiaEditor {
 
 impl SkiaEditor {
     /// An empty single-line editor: padding 12 x 8 points, filling the width, cached as
-    /// Operations (DrawnUi.React).
+    /// Operations.
+    // Port: DrawnUi.React
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Build<SkiaEditor> {
         let label = SkiaLabel::new("").keep_spaces_on_line_breaks(true).accessibility_role(Aria::PRESENTATION).tag("EditorLabel");
@@ -264,8 +268,8 @@ impl SkiaEditor {
         build
     }
 
-    /// The caret, characters from the start: the left edge of the selection when there is one
-    /// (DrawnUi.React counts UTF-16 units).
+    /// The caret, characters from the start: the left edge of the selection when there is one.
+    // Port: DrawnUi.React counts UTF-16 units
     pub fn cursor_position(&self) -> usize {
         self.cursor
     }
@@ -542,8 +546,8 @@ impl SkiaEditor {
     /// Left / Right: the grapheme boundary of the caret's line whose caret is the nearest to the left
     /// or the right of this one on screen (logically nearest among equal x); at the line's visual edge
     /// one grapheme on in reading order when that goes to another line (Right = forward in a left to
-    /// right paragraph, back in a right to left one, Left the other way), else it stays (drawnui-cross
-    /// RTL caret).
+    /// right paragraph, back in a right to left one, Left the other way), else it
+    /// stays.
     fn visual_step(&self, label: Option<&SkiaLabel>, from: usize, left: bool) -> usize {
         let text = &self.p.text;
         let logical = |forward: bool| if forward { grapheme_after(text, from) } else { grapheme_before(text, from) };
@@ -824,9 +828,10 @@ fn grapheme_before(text: &str, from: usize) -> usize {
 
 impl Cx<'_> {
     /// The caret index a tap at `point` (canvas points, as a gesture's location) would place in
-    /// `editor`, through its scroll, padding and transforms (C# GetCursorPosition): for an app that
+    /// `editor`, through its scroll, padding and transforms: for an app that
     /// focuses the field itself and puts the caret where the user tapped. `None` while the editor is
     /// not laid out.
+    // Port: C# GetCursorPosition
     pub fn editor_cursor_at(&self, editor: Handle<SkiaEditor>, point: Point) -> Option<usize> {
         let tree = &*self.tree;
         let field = tree.find::<SkiaEditor>(editor)?;
@@ -888,8 +893,9 @@ impl Build<SkiaEditor> {
         self
     }
 
-    /// Runs after the text changed, by typing or by the app, with the new text (C# TextChanged).
+    /// Runs after the text changed, by typing or by the app, with the new text.
     /// Changes within one frame are reported once, on the next frame.
+    // Port: C# TextChanged
     pub fn on_text_changed<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaEditor>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         self.control_mut().text_changed = Some(Box::new(move |raw, state, cx, text| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -898,7 +904,8 @@ impl Build<SkiaEditor> {
         self
     }
 
-    /// Runs after the caret or the selection moved (DrawnUi.React CursorMoved), once per frame.
+    /// Runs after the caret or the selection moved, once per frame.
+    // Port: DrawnUi.React CursorMoved
     pub fn on_cursor_moved<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaEditor>, &mut S, &mut Cx<'_>) + 'static) -> Self {
         self.control_mut().cursor_moved = Some(Box::new(move |raw, state, cx| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -907,7 +914,8 @@ impl Build<SkiaEditor> {
         self
     }
 
-    /// Runs when Enter submits (C# TextSubmitted), with the text.
+    /// Runs when Enter submits, with the text.
+    // Port: C# TextSubmitted
     pub fn on_text_submitted<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaEditor>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         self.control_mut().submitted = Some(Box::new(move |raw, state, cx, text| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -980,7 +988,7 @@ impl Mut<'_, SkiaEditor> {
         cx.request_paste();
     }
 
-    /// C# Submit: a multiline editor that does not send breaks the line; otherwise
+    /// Submits the text: a multiline editor that does not send breaks the line; otherwise
     /// `on_text_submitted` runs and a single-line editor gives up the focus.
     pub fn submit(&mut self, cx: &mut Cx) {
         if self.is_multiline() && self.p.return_type != ReturnType::Send {

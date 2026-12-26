@@ -37,7 +37,8 @@ props!(@table SliderProps, SliderBuild, SliderSet {
     click_on_trail_enabled / set_click_on_trail_enabled: bool = true, NONE;
     /// Off, the slider takes no gesture.
     responds_to_gestures / set_responds_to_gestures: bool = true, NONE;
-    /// Points around a thumb that still grab it (C# moreHotspotSize).
+    /// Points around a thumb that still grab it.
+    // Port: C# moreHotspotSize
     more_hotspot_size / set_more_hotspot_size: f32 = 10.0, NONE;
     /// Points: the thumb box and the control's height. -1 = the style's (35 default, 28
     /// Cupertino, 20 Material and Windows; 8 more in range mode except the default look).
@@ -50,8 +51,9 @@ props!(@table SliderProps, SliderBuild, SliderSet {
     track_selected_color / set_track_selected_color: Option<Color> = None, DRAW;
 });
 
-/// What a style draws (the C# style builders): thumb diameter and track height in points, the
+/// What a style draws: thumb diameter and track height in points, the
 /// palette, the thumb's shadow.
+// Port: the C# style builders
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct SliderLook {
     pub thumb: f32,
@@ -102,8 +104,9 @@ type Changed = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, f32)>;
 pub struct SkiaSlider {
     pub p: SliderProps,
     id: ControlId,
-    /// Thumb positions in points from the left edge (C# StartThumbX / EndThumbX). A drag moves
+    /// Thumb positions in points from the left edge. A drag moves
     /// them freely; the values follow in steps.
+    // Port: C# StartThumbX / EndThumbX
     pub start_thumb_x: f32,
     pub end_thumb_x: f32,
     /// A press is on the slider.
@@ -164,7 +167,8 @@ impl SkiaSlider {
         look
     }
 
-    /// The thumb box and the control's height, points (C# SliderHeight).
+    /// The thumb box and the control's height, points.
+    // Port: C# SliderHeight
     pub fn slider_height(&self) -> f32 {
         if self.p.slider_height >= 0.0 {
             return self.p.slider_height;

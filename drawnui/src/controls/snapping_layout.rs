@@ -135,12 +135,14 @@ impl Snapping {
         self.motion.is_some()
     }
 
-    /// Stops a snap where it is, without counting as a finished one (React StopSnapAnimators).
+    /// Stops a snap where it is, without counting as a finished one.
+    // Port: React StopSnapAnimators
     pub fn stop(&mut self) {
         self.motion = None;
     }
 
-    /// The extent covered by the snap points (React BoundsFromSnapPoints).
+    /// The extent covered by the snap points.
+    // Port: React BoundsFromSnapPoints
     pub fn bounds_from_snap_points(&self) -> Rect {
         let Some(first) = self.snap_points.first() else { return Rect::default() };
         self.snap_points.iter().fold(Rect::new(first.x, first.y, first.x, first.y), |b, p| {
@@ -149,7 +151,8 @@ impl Snapping {
     }
 
     /// Inside the bounds; `rubber`: past them by the rubber band over the control's size instead
-    /// of stopping there (React ClampOffset, RubberBandUtils.ClampOnTrack).
+    /// of stopping there.
+    // Port: React ClampOffset, RubberBandUtils.ClampOnTrack
     pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32) -> Point {
         let b = self.bounds;
         let hard = Point::new(x.clamp(b.left, b.right), y.clamp(b.top, b.bottom));
@@ -176,16 +179,17 @@ impl Snapping {
         best.0
     }
 
-    /// A release velocity as snapping counts it (C# SnappingLayout.SnapVelocityThreshold, 662cb81b):
+    /// A release velocity as snapping counts it:
     /// an axis under 100 points per second is no speed. A resting fingertip still drifts a little;
     /// that is not a flick toward the next snap point.
+    // Port: C# SnappingLayout.SnapVelocityThreshold, 662cb81b
     pub fn snap_velocity(velocity: Point) -> Point {
         let keep = |v: f32| if v.abs() < SNAP_VELOCITY_THRESHOLD { 0.0 } else { v };
         Point::new(keep(velocity.x), keep(velocity.y))
     }
 
-    /// The closest snap point that lies the way the velocity points, else `origin` (React
-    /// SelectNextAnchor).
+    /// The closest snap point that lies the way the velocity points, else `origin`.
+    // Port: React SelectNextAnchor
     pub fn select_next_anchor(&self, origin: Point, velocity: Point) -> Point {
         let len = velocity.length();
         if len == 0.0 {
@@ -232,8 +236,9 @@ impl Snapping {
         }
     }
 
-    /// React ScrollToOffset: goes to `target`, by a spring with `bounces`, else eased over the
+    /// Goes to `target`, by a spring with `bounces`, else eased over the
     /// duration the velocity gives; `animate` off: jumps. False when `target` is the snap already.
+    // Port: React ScrollToOffset
     pub fn scroll_to_offset(&mut self, target: Point, mut velocity: Point, animate: bool, props: &SnappingProps, tuning: &Tuning) -> bool {
         if target == self.snap {
             return false;
@@ -273,7 +278,7 @@ impl Snapping {
     }
 
     /// One frame of the snap. The new position (also set), and whether the snap ended in this
-    /// frame; `None` when nothing moves. The first frame of a motion is its start (React: an
+    /// frame; `None` when nothing moves. The first frame of a motion is its start (an
     /// animator's first tick is at 0 s).
     pub fn animate(&mut self, time_ms: f64) -> Option<(Point, bool)> {
         let motion = self.motion?;
@@ -297,16 +302,17 @@ impl Snapping {
         Some((position, done))
     }
 
-    /// A snap started by code between frames (the app set a property): React starts its animator
-    /// at once, so its first frame is the next one at 0 s. Here the property is taken during that
-    /// next frame, after the animators ran: the snap counts from that frame instead.
+    /// A snap started by code between frames (the app set a property): the property is taken
+    /// during the next frame, after the animators ran, and the snap counts from that frame.
+    // Port: React starts its animator at once, its first frame is the next one at 0 s
     pub fn started_at(&mut self, time_ms: f64) {
         if self.motion.is_some() && self.start_ms.is_none() {
             self.start_ms = Some(time_ms);
         }
     }
 
-    /// React CheckTransitionEnded: at rest within a point of the snap, and nothing on its way.
+    /// At rest within a point of the snap, and nothing on its way.
+    // Port: React CheckTransitionEnded
     pub fn transition_ended(&self) -> bool {
         !self.is_animating() && near(self.position, self.snap)
     }

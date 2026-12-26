@@ -22,8 +22,8 @@ const PAN_THRESHOLD: f32 = 5.0;
 const UNSET_FONT_SIZE: f32 = 15.0;
 const UNSET_CORNER_RADIUS: f32 = 8.0;
 
-/// What a style gives a button where the app left the value unset (the C# style builders, with
-/// the numbers of DrawnUI.React).
+/// What a style gives a button where the app left the value unset.
+// Port: the C# style builders, with the numbers of DrawnUI.React
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ButtonLook {
     pub background: Color,

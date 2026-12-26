@@ -42,8 +42,8 @@ impl Thickness {
     }
 }
 
-/// Where the canvas draws (DrawnUI `Canvas.RenderingMode`; Accelerated by default as in
-/// DrawnUi.React, C# defaults to Default).
+/// Where the canvas draws; Accelerated by default.
+// Port: DrawnUI Canvas.RenderingMode; DrawnUi.React defaults to Accelerated too, C# to Default
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RenderingModeType {
     /// The CPU: each frame is drawn into memory, then shown. Caches are CPU bitmaps. A browser

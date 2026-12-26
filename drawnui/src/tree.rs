@@ -382,7 +382,7 @@ base_props! {
     is_clipped_to_bounds / set_is_clipped_to_bounds: bool = false, REPAINT;
     /// True: `is_clipped_to_bounds` cuts at the rect, and overlay effects (the ripple) are clipped
     /// to the control's shape. False: that clip is grown by what the subtree paints outside (a
-    /// child's shadow stays) and overlays are not clipped (DrawnUI ClipEffects, as DrawnUi.React).
+    /// child's shadow stays) and overlays are not clipped.
     clip_effects / set_clip_effects: bool = true, REPAINT;
     translation_x / set_translation_x: f32 = 0.0, REPAINT;
     translation_y / set_translation_y: f32 = 0.0, REPAINT;
@@ -446,11 +446,12 @@ base_props! {
     /// aria-expanded: the menu or list this control opens is open (`Some(true)`) or closed
     /// (`Some(false)`), as a menu bar title or a dropdown button; `None` = it opens nothing.
     accessibility_is_expanded / set_accessibility_is_expanded: Option<bool> = None, NONE;
-    /// Text the user can select and copy (C# AccessibilityTextSelectable, off by default): a mouse
+    /// Text the user can select and copy, off by default: a mouse
     /// drag (across labels too) or a double click, a touch long press; Ctrl/Cmd+C copies, a right
     /// click or long press raises the context menu. The engine draws the selection on every host,
     /// the browser included; the web overlay carries the text in its lines for screen readers
     /// only (never selected by the browser). Never on gesture-driven controls.
+    // Port: C# AccessibilityTextSelectable
     accessibility_text_selectable / set_accessibility_text_selectable: bool = false, NONE;
     /// aria-live: `Aria::LIVE_POLITE` or `Aria::LIVE_ASSERTIVE`; changes are announced.
     accessibility_live / set_accessibility_live: std::borrow::Cow<'static, str> = std::borrow::Cow::Borrowed(""), NONE;
@@ -776,7 +777,7 @@ pub struct Tree {
     /// way can move along, outermost first (scroll chaining).
     pub(crate) outer_scrolls: Vec<(bool, bool)>,
     /// During a main-button mouse press: the scrolls that hold selectable text, which leave a
-    /// mouse drag to the text selection instead of scrolling (drawnui-cross 6cc).
+    /// mouse drag to the text selection instead of scrolling.
     pub(crate) text_scrolls: Vec<ControlId>,
     /// The labels holding text selected on the page (a mouse drag across labels, a double click, a
     /// long press), page order: `Cx::selected_text`, Ctrl+C, a click elsewhere.
@@ -1405,7 +1406,8 @@ impl Cx<'_> {
     }
 
     /// Adds a subtree as the app's child number `index` of `parent` (past the end: the last).
-    /// It is drawn in that place (C# Children.Insert).
+    /// It is drawn in that place.
+    // Port: C# Children.Insert
     pub fn insert_child(&mut self, parent: impl Into<ControlId>, index: usize, child: impl Into<Detached>) -> ControlId {
         let parent = parent.into();
         let id = self.add_child(parent, child);
@@ -1416,8 +1418,9 @@ impl Cx<'_> {
         id
     }
 
-    /// Puts a subtree where `old` is and removes `old` (C# `Children[i] = child`). `None` when
+    /// Puts a subtree where `old` is and removes `old`. `None` when
     /// `old` has no parent.
+    // Port: C# `Children[i] = child`
     pub fn replace_child(&mut self, old: impl Into<ControlId>, child: impl Into<Detached>) -> Option<ControlId> {
         let old = old.into();
         let parent = self.tree.parent(old)?;
@@ -1465,7 +1468,8 @@ impl Cx<'_> {
         true
     }
 
-    /// Moves the app's child number `from` of `parent` to number `to` (C# Move).
+    /// Moves the app's child number `from` of `parent` to number `to`.
+    // Port: C# Move
     pub fn move_child(&mut self, parent: impl Into<ControlId>, from: usize, to: usize) {
         let parent = parent.into();
         let mut order = self.app_children(parent);
@@ -1478,7 +1482,8 @@ impl Cx<'_> {
     }
 
     /// Removes every child the app put under `parent` before the next layout; the parts the
-    /// control made itself stay (C# Children.Clear).
+    /// control made itself stay.
+    // Port: C# Children.Clear
     pub fn clear_children(&mut self, parent: impl Into<ControlId>) {
         for child in self.app_children(parent.into()) {
             self.remove(child);

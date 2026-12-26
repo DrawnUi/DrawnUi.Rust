@@ -35,7 +35,7 @@ props!(@table DrawerProps, DrawerBuild, DrawerSet {
     header_size / set_header_size: f32 = 0.0, MEASURE;
     /// Points it travels between open and closed; -1 = its size less the header.
     amplitude_size / set_amplitude_size: f32 = -1.0, MEASURE;
-    /// An open drawer closes when a press lands outside it (React: only a press it is given).
+    /// An open drawer closes when a press the drawer is given lands outside it.
     auto_close / set_auto_close: bool = false, NONE;
     /// Open or closed. Set by the app, the drawer goes there (animated once it was laid out); a
     /// drag sets it too.
@@ -125,15 +125,18 @@ impl SkiaDrawer {
     pub fn is_open(&self) -> bool {
         self.open
     }
-    /// On the way between open and closed, or dragged (React InTransition).
+    /// On the way between open and closed, or dragged.
+    // Port: React InTransition
     pub fn in_transition(&self) -> bool {
         self.s.in_transition
     }
-    /// The translation it has, points: 0 open (React CurrentPosition).
+    /// The translation it has, points: 0 open.
+    // Port: React CurrentPosition
     pub fn current_position(&self) -> Point {
         self.s.position
     }
-    /// Open, then closed, points (React SnapPoints).
+    /// Open, then closed, points.
+    // Port: React SnapPoints
     pub fn snap_points(&self) -> &[Point] {
         &self.s.snap_points
     }
@@ -546,7 +549,8 @@ fn flag_handler<T: Control, S: Any>(mut f: impl FnMut(&mut Mut<'_, T>, &mut S, &
 }
 
 impl<T: Has<DrawerProps>> Build<T> {
-    /// Runs when the drawer opens or closes, by a drag or by code (React IsOpenChanged).
+    /// Runs when the drawer opens or closes, by a drag or by code.
+    // Port: React IsOpenChanged
     pub fn on_is_open_changed<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, bool) + 'static) -> Self {
         drawer_part(self.control_mut()).on_is_open_changed = Some(flag_handler(f));
         self
@@ -555,7 +559,8 @@ impl<T: Has<DrawerProps>> Build<T> {
 
 
 
-    /// Runs when the drawer came to rest open (true) or closed (React StateTransitionComplete).
+    /// Runs when the drawer came to rest open (true) or closed.
+    // Port: React StateTransitionComplete
     pub fn on_state_transition_complete<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, bool) + 'static) -> Self {
         drawer_part(self.control_mut()).on_state_transition_complete = Some(flag_handler(f));
         self
@@ -563,11 +568,13 @@ impl<T: Has<DrawerProps>> Build<T> {
 }
 
 impl Mut<'_, SkiaDrawer> {
-    /// React Open.
+    /// Opens the drawer.
+    // Port: React Open
     pub fn open(&mut self) {
         self.set_is_open(true);
     }
-    /// React Close.
+    /// Closes the drawer.
+    // Port: React Close
     pub fn close(&mut self) {
         self.set_is_open(false);
     }

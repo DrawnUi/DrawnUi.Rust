@@ -55,11 +55,13 @@ const REQUESTS_PER_FRAME: usize = 32;
 // ---------------------------------------------------------------- routes and arguments
 
 /// What a page gets besides the app state: the query of its route and the arguments given with it
-/// (C# GoToAsync arguments), name and value, in the order given. Values are text.
+///, name and value, in the order given. Values are text.
+// Port: C# GoToAsync arguments
 pub type ShellArguments = Vec<(String, String)>;
 
-/// `"name?a=1&b=2"` into the name and its arguments (React SplitRoute). Values are decoded
+/// `"name?a=1&b=2"` into the name and its arguments. Values are decoded
 /// as a query string (`+` is a space, `%XX` a byte).
+// Port: React SplitRoute
 pub fn split_route(route: &str) -> (&str, ShellArguments) {
     let Some((name, query)) = route.split_once('?') else { return (route, Vec::new()) };
     let mut arguments = Vec::new();
@@ -70,7 +72,8 @@ pub fn split_route(route: &str) -> (&str, ShellArguments) {
     (name, arguments)
 }
 
-/// The name and arguments back into a route, `"name?a=1"` (React BuildRoute).
+/// The name and arguments back into a route, `"name?a=1"`.
+// Port: React BuildRoute
 pub fn build_route(name: &str, arguments: &[(String, String)]) -> String {
     let mut route = name.to_owned();
     for (i, (key, value)) in arguments.iter().enumerate() {
@@ -123,7 +126,8 @@ fn decode(text: &str, form: bool) -> String {
 
 // ---------------------------------------------------------------- options and events
 
-/// C# OpenPopupAsync parameters. `PopupOptions::default()` is the React default.
+/// How `Cx::open_popup` shows a popup; `PopupOptions::default()` for the usual look.
+// Port: C# OpenPopupAsync parameters, default() = the React default
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupOptions {
     /// Scales and fades in and out.
@@ -142,14 +146,16 @@ impl Default for PopupOptions {
     }
 }
 
-/// C# PushModalAsync parameters. `ModalOptions::default()` is the React default.
+/// How `Cx::push_modal` shows a modal; `ModalOptions::default()` for the usual look.
+// Port: C# PushModalAsync parameters, default() = the React default
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModalOptions {
     /// The modal can be dragged down to close (its SkiaDrawer's `responds_to_gestures`).
     pub use_gestures: bool,
     /// Slides up and down.
     pub animated: bool,
-    /// Blurs and dims the page behind (C# freezeBackground; the frozen screenshot is not ported).
+    /// Blurs and dims the page behind.
+    // Port: C# freezeBackground; the frozen screenshot is not ported
     pub freeze_background: bool,
 }
 
@@ -159,7 +165,8 @@ impl Default for ModalOptions {
     }
 }
 
-/// Which way a navigation goes (C# NavigationSource).
+/// Which way a navigation goes.
+// Port: C# NavigationSource
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationSource {
     /// Something comes up front.
@@ -168,8 +175,9 @@ pub enum NavigationSource {
     Pop,
 }
 
-/// Before a page, popup or modal is pushed or popped (C# SkiaShellNavigatingArgs): set `cancel`
+/// Before a page, popup or modal is pushed or popped: set `cancel`
 /// to stop it.
+// Port: C# SkiaShellNavigatingArgs
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellNavigatingArgs {
     /// The route the shell shows afterwards: the pushed one, the one below, or the current one
@@ -185,7 +193,8 @@ pub struct ShellNavigatingArgs {
     pub previous: Option<ControlId>,
 }
 
-/// After a page, popup or modal went up front or was removed (C# SkiaShellNavigatedArgs).
+/// After a page, popup or modal went up front or was removed.
+// Port: C# SkiaShellNavigatedArgs
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellNavigatedArgs {
     /// The route the shell shows now.
@@ -196,7 +205,8 @@ pub struct ShellNavigatedArgs {
     pub view: Option<ControlId>,
 }
 
-/// What an app's own nav bar gets for a pushed page (`SkiaShell::nav_bar_template`, C# ShellNavBarInfo).
+/// What an app's own nav bar gets for a pushed page (`SkiaShell::nav_bar_template`).
+// Port: C# ShellNavBarInfo
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellNavBarInfo {
     /// The shell, for the bar's buttons: `cx.go_back(info.shell, true)`, `cx.pop_to_root(info.shell)`.
@@ -211,7 +221,8 @@ pub struct ShellNavBarInfo {
     pub is_root: bool,
 }
 
-/// What an app's own tab bar gets (`SkiaShell::tab_bar_template`, C# ShellTabBarInfo).
+/// What an app's own tab bar gets (`SkiaShell::tab_bar_template`).
+// Port: C# ShellTabBarInfo
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellTabBarInfo {
     /// The shell, for the bar's buttons: `cx.select_tab(info.shell, i)`.
@@ -239,12 +250,14 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     nav_bar_height / set_nav_bar_height: f32 = 56.0, NONE;
     /// Nav bar background; with `nav_bar_template` it fills the strip under the status bar.
     nav_bar_color / set_nav_bar_color: Color = PAGE, NONE;
-    /// Pushed pages get a nav bar (C# ShowNavBar); false = none, the page starts at the top of the
+    /// Pushed pages get a nav bar; false = none, the page starts at the top of the
     /// safe area. Read when a page is built.
+    // Port: C# ShowNavBar
     show_nav_bar / set_show_nav_bar: bool = true, NONE;
-    /// A shell with tabs shows a tab bar (C# ShowTabBar); false = none, the tab roots reach the
+    /// A shell with tabs shows a tab bar; false = none, the tab roots reach the
     /// bottom of the safe area and the app switches tabs with `Cx::select_tab`. Read when the shell
     /// is mounted.
+    // Port: C# ShowTabBar
     show_tab_bar / set_show_tab_bar: bool = true, NONE;
     /// The nav bar's Back button text; screen readers get it without the leading arrow. Read when
     /// a page is built: set it in another language and pages pushed after show it.
@@ -263,14 +276,16 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     animate_tabs / set_animate_tabs: bool = false, NONE;
     /// Milliseconds of a tab switch (DrawnUI TabsAnimationSpeed).
     tabs_animation_speed / set_tabs_animation_speed: f32 = 150.0, NONE;
-    /// Safe area, points (React `Insets`): the nav bar grows by the top one, the tab bar by the
+    /// Safe area, points: the nav bar grows by the top one, the tab bar by the
     /// bottom one, pages and overlays keep out of the sides and the bottom. `None` = the safe area
     /// content keeps out of itself (`Cx::content_insets`: the platform's when
     /// `Ui::mobile_fullscreen`, zero otherwise), followed when it changes; setting it fixes them.
+    // Port: React `Insets`
     insets / set_insets: Option<Thickness> = None, APPLY;
     /// The pages live in the URL hash (`#/a/b`) and the browser's Back button closes the top
-    /// popup, then the top modal, then pops the page (React UseBrowserHistory). Only on a host
+    /// popup, then the top modal, then pops the page. Only on a host
     /// with a history (the browser); read when the shell is mounted.
+    // Port: React UseBrowserHistory
     use_browser_history / set_use_browser_history: bool = true, NONE;
 });
 
@@ -353,8 +368,8 @@ enum Done {
     ToastClosed(ControlId),
 }
 
-/// Navigation host: routes, per-tab page stacks, popups, modals, toasts (DrawnUI SkiaShell, as the
-/// React SkiaShell). Build it with `SkiaShell::new()`, register pages with `route`, give the root
+/// Navigation host: routes, per-tab page stacks, popups, modals, toasts. Build it with
+/// `SkiaShell::new()`, register pages with `route`, give the root
 /// with `root` or the tabs with `tabs`, and navigate with the `Cx` methods (`go_to`, `go_back`,
 /// `open_popup`, ...). Read its state with `find::<SkiaShell>`: `route`, `navigation_stack`, ...
 pub struct SkiaShell {
@@ -405,28 +420,37 @@ pub struct SkiaShell {
     on_changed: Option<ChangedHandler>,
 }
 
-/// The looks every shell of the app gives its toasts, popups and tab bar, read when one is shown
-/// (C# SkiaShell's static ToastBackgroundColor, PopupBackgroundColor ..., React ShellDefaults).
+/// The looks every shell of the app gives its toasts, popups and tab bar, read when one is shown.
 /// Change them with `SkiaShell::set_defaults`, before the shell shows what they style.
+// Port: C# SkiaShell's static ToastBackgroundColor, PopupBackgroundColor ..., React ShellDefaults
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellDefaults {
-    /// Toast background (C# ToastBackgroundColor).
+    /// Toast background.
+    // Port: C# ToastBackgroundColor
     pub toast_background_color: Color,
-    /// Text of `show_toast` (C# ToastTextColor).
+    /// Text of `show_toast`.
+    // Port: C# ToastTextColor
     pub toast_text_color: Color,
-    /// Font alias of `show_toast`'s text; empty: the app's default font (C# ToastTextFont).
+    /// Font alias of `show_toast`'s text; empty: the app's default font.
+    // Port: C# ToastTextFont
     pub toast_text_font: String,
-    /// Weight of `show_toast`'s text; 0: the font's own (C# ToastTextFontWeight).
+    /// Weight of `show_toast`'s text; 0: the font's own.
+    // Port: C# ToastTextFontWeight
     pub toast_text_font_weight: i32,
-    /// Points (C# ToastTextSize).
+    /// Points.
+    // Port: C# ToastTextSize
     pub toast_text_size: f32,
-    /// Points around `show_toast`'s text (C# ToastTextMargins).
+    /// Points around `show_toast`'s text.
+    // Port: C# ToastTextMargins
     pub toast_text_margins: f32,
-    /// The dim behind popups and modals (C# PopupBackgroundColor).
+    /// The dim behind popups and modals.
+    // Port: C# PopupBackgroundColor
     pub popup_background_color: Color,
-    /// Points of blur behind popups and modals (C# PopupsBackgroundBlur).
+    /// Points of blur behind popups and modals.
+    // Port: C# PopupsBackgroundBlur
     pub popups_background_blur: f32,
-    /// Milliseconds a popup takes to open or close (C# PopupsAnimationSpeed).
+    /// Milliseconds a popup takes to open or close.
+    // Port: C# PopupsAnimationSpeed
     pub popups_animation_speed: f32,
     /// Caption and indicator of the selected tab.
     pub tab_selected_color: Color,
@@ -469,30 +493,36 @@ impl SkiaShell {
     }
 
     /// Changes the looks every shell of the app gives its toasts, popups and tab bar, from the
-    /// next one shown (C# `SkiaShell.ToastBackgroundColor = ...`). The constants below are the
+    /// next one shown. The constants below are the
     /// built-in values.
     ///
     /// ```
     /// use drawnui::prelude::*;
-    /// SkiaShell::set_defaults(ShellDefaults { toast_background_color: Color::from_rgb(0x2B, 0x30, 0x35), ..SkiaShell::defaults() });
+    /// SkiaShell::set_defaults(ShellDefaults { toast_background_color: Color::from_rgb(0x2B, 0x30, 0x35),..SkiaShell::defaults() });
     /// ```
+    // Port: C# `SkiaShell.ToastBackgroundColor = ...`
     pub fn set_defaults(defaults: ShellDefaults) {
         DEFAULTS.with(|d| *d.borrow_mut() = defaults);
     }
 
-    /// Built-in toast background (C# ToastBackgroundColor).
+    /// Built-in toast background.
+    // Port: C# ToastBackgroundColor
     pub const TOAST_BACKGROUND_COLOR: Color = Color::new(0xCC00_0000);
-    /// Built-in toast text (C# ToastTextColor).
+    /// Built-in toast text.
+    // Port: C# ToastTextColor
     pub const TOAST_TEXT_COLOR: Color = Color::WHITE;
     /// Points.
     pub const TOAST_TEXT_SIZE: f32 = 16.0;
     /// Points around the toast text.
     pub const TOAST_TEXT_MARGINS: f32 = 24.0;
-    /// Built-in dim behind popups and modals (C# PopupBackgroundColor).
+    /// Built-in dim behind popups and modals.
+    // Port: C# PopupBackgroundColor
     pub const POPUP_BACKGROUND_COLOR: Color = Color::new(0x6600_0000);
-    /// Points of blur behind popups and modals (C# PopupsBackgroundBlur).
+    /// Points of blur behind popups and modals.
+    // Port: C# PopupsBackgroundBlur
     pub const POPUPS_BACKGROUND_BLUR: f32 = 6.0;
-    /// Milliseconds a popup takes to open or close (C# PopupsAnimationSpeed).
+    /// Milliseconds a popup takes to open or close.
+    // Port: C# PopupsAnimationSpeed
     pub const POPUPS_ANIMATION_SPEED: f32 = 250.0;
     /// Caption and indicator of the selected tab.
     pub const TAB_SELECTED_COLOR: Color = ACCENT;
@@ -546,17 +576,20 @@ impl SkiaShell {
         self.stacks.get(self.selected)?.as_ref()
     }
 
-    /// The current route with its query; "" while the root shows (React `Route`).
+    /// The current route with its query; "" while the root shows.
+    // Port: React `Route`
     pub fn route(&self) -> &str {
         self.stack().and_then(|s| s.pages.last()).map_or("", |p| &p.route)
     }
 
-    /// The arguments of the current page (React `Arguments`).
+    /// The arguments of the current page.
+    // Port: React `Arguments`
     pub fn arguments(&self) -> &[(String, String)] {
         self.stack().and_then(|s| s.pages.last()).map_or(&[], |p| &p.arguments)
     }
 
-    /// The routes pushed on the current tab, oldest first; the root is not one (React `NavigationStack`).
+    /// The routes pushed on the current tab, oldest first; the root is not one.
+    // Port: React `NavigationStack`
     pub fn navigation_stack(&self) -> impl Iterator<Item = &str> {
         self.stack().into_iter().flat_map(|s| s.pages.iter().map(|p| p.route.as_str()))
     }
@@ -893,10 +926,11 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// The app's own nav bar over every pushed page, in place of the built-in one (C#
-    /// NavBarTemplate): built for each page with its title and the shell to call; it sits in the
+    /// The app's own nav bar over every pushed page, in place of the built-in one: built for
+    /// each page with its title and the shell to call; it sits in the
     /// `nav_bar_height` strip under the top inset. Its buttons call `cx.go_back(info.shell, true)`
     /// or `cx.pop_to_root(info.shell)`.
+    // Port: C# NavBarTemplate
     pub fn nav_bar_template<S: Any, B: Into<Detached>>(mut self, template: impl Fn(&mut S, &ShellNavBarInfo) -> B + 'static) -> Self {
         self.control_mut().nav_bar_template = Some(Rc::new(move |state, info| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -905,9 +939,10 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// The app's own tab bar, in place of the built-in one (C# TabBarTemplate): built once, on the
+    /// The app's own tab bar, in place of the built-in one: built once, on the
     /// shell's first frame, in the `tab_bar_height` strip over the bottom inset. Its buttons call
     /// `cx.select_tab(info.shell, i)`; `on_tab_selected` tells it which tab shows.
+    // Port: C# TabBarTemplate
     pub fn tab_bar_template<S: Any, B: Into<Detached>>(mut self, template: impl Fn(&mut S, &ShellTabBarInfo) -> B + 'static) -> Self {
         self.control_mut().tab_bar_template = Some(Rc::new(move |state, info| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -916,7 +951,8 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// Another tab is shown, its index (C# TabSelected): an app's own tab bar marks it.
+    /// Another tab is shown, its index: an app's own tab bar marks it.
+    // Port: C# TabSelected
     pub fn on_tab_selected<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>, usize) + 'static) -> Self {
         self.control_mut().on_tab_selected = Some(Box::new(move |me, state, cx, index| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -925,14 +961,15 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// What shows while no page is pushed (the React children of SkiaShell). Unused with tabs.
+    /// What shows while no page is pushed. Unused with tabs.
     pub fn root(mut self, content: impl IntoChildren) -> Self {
         content.push_into(&mut self.control_mut().root);
         self
     }
 
-    /// Before a page, popup or modal is pushed or popped (C# Navigating): set `cancel` to stop it.
+    /// Before a page, popup or modal is pushed or popped: set `cancel` to stop it.
     /// A navigation of this shell asked for inside runs after it.
+    // Port: C# Navigating
     pub fn on_navigating<S: Any>(
         mut self,
         mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>, &mut ShellNavigatingArgs) + 'static,
@@ -944,7 +981,8 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// After a page, popup or modal went up front or was removed, its animation done (C# Navigated).
+    /// After a page, popup or modal went up front or was removed, its animation done.
+    // Port: C# Navigated
     pub fn on_navigated<S: Any>(
         mut self,
         mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>, &ShellNavigatedArgs) + 'static,
@@ -956,7 +994,8 @@ impl Build<SkiaShell> {
         self
     }
 
-    /// The current route changed, "" = the root (C# RouteChanged). Runs once at mount too, as React.
+    /// The current route changed, "" = the root. Runs once at mount too.
+    // Port: C# RouteChanged
     pub fn on_route_changed<S: Any>(
         mut self,
         mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>, &str) + 'static,
@@ -971,7 +1010,7 @@ impl Build<SkiaShell> {
 
 impl Build<SkiaShell> {
     /// After a frame in which the shell changed: a page, popup, modal or toast came or went, an
-    /// animation of one ended, the tab changed (React: every `useShell()` consumer renders again).
+    /// animation of one ended, the tab changed.
     /// The place to copy `route`, `navigation_stack` or the counts into the app state.
     pub fn on_changed<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaShell>, &mut S, &mut Cx<'_>) + 'static) -> Self {
         self.control_mut().on_changed = Some(Box::new(move |me, state, cx| {
@@ -1040,44 +1079,52 @@ impl Control for PopupWrapper {
 
 impl Cx<'_> {
     /// Pushes a registered route over the current page, sliding in from the right when `animated`
-    /// (C# GoToAsync). The route may carry a query: `"detail?id=7"`. Panics for a route that is
+    ///. The route may carry a query: `"detail?id=7"`. Panics for a route that is
     /// not registered.
+    // Port: C# GoToAsync
     pub fn go_to(&mut self, shell: impl Into<ControlId>, route: &str, animated: bool) {
         self.go_to_with(shell, route, animated, Vec::new())
     }
 
-    /// `go_to` with arguments; they override query values of the same name (C# GoToAsync arguments).
+    /// `go_to` with arguments; they override query values of the same name.
+    // Port: C# GoToAsync arguments
     pub fn go_to_with(&mut self, shell: impl Into<ControlId>, route: &str, animated: bool, arguments: ShellArguments) {
         request(self, shell.into(), Request::GoTo { route: route.to_owned(), animated, arguments });
     }
 
-    /// Closes the top popup, else the top modal, else pops the current page (C# GoBack order).
+    /// Closes the top popup, else the top modal, else pops the current page.
+    // Port: C# GoBack order
     pub fn go_back(&mut self, shell: impl Into<ControlId>, animated: bool) {
         request(self, shell.into(), Request::GoBack { animated });
     }
 
-    /// Removes every pushed page of every tab at once; the roots show (React PopToRootAsync).
+    /// Removes every pushed page of every tab at once; the roots show.
+    // Port: React PopToRootAsync
     pub fn pop_to_root(&mut self, shell: impl Into<ControlId>) {
         request(self, shell.into(), Request::PopToRoot);
     }
 
-    /// Removes every pushed page of the current tab (C# PopTabToRoot).
+    /// Removes every pushed page of the current tab.
+    // Port: C# PopTabToRoot
     pub fn pop_tab_to_root(&mut self, shell: impl Into<ControlId>) {
         request(self, shell.into(), Request::PopTabToRoot);
     }
 
-    /// Shows a tab, sliding and fading when `animate_tabs` (C# SkiaViewSwitcher.SelectedIndex).
+    /// Shows a tab, sliding and fading when `animate_tabs`.
+    // Port: C# SkiaViewSwitcher.SelectedIndex
     pub fn select_tab(&mut self, shell: impl Into<ControlId>, index: usize) {
         request(self, shell.into(), Request::SelectTab(index));
     }
 
     /// Shows `content` centered above everything, over a dimmed page; it scales in from 0.5 and
-    /// fades in (C# OpenPopupAsync).
+    /// fades in.
+    // Port: C# OpenPopupAsync
     pub fn open_popup(&mut self, shell: impl Into<ControlId>, content: impl Into<Detached>, options: PopupOptions) {
         request(self, shell.into(), Request::OpenPopup { content: content.into(), options });
     }
 
-    /// Closes the top popup (C# ClosePopupAsync).
+    /// Closes the top popup.
+    // Port: C# ClosePopupAsync
     pub fn close_popup(&mut self, shell: impl Into<ControlId>, animated: bool) {
         request(self, shell.into(), Request::ClosePopup { wrapper: None, animated });
     }
@@ -1087,18 +1134,21 @@ impl Cx<'_> {
         request(self, shell.into(), Request::CloseAllPopups);
     }
 
-    /// Shows `content` full screen, sliding up from the bottom over a dimmed page (C# PushModalAsync).
+    /// Shows `content` full screen, sliding up from the bottom over a dimmed page.
+    // Port: C# PushModalAsync
     pub fn push_modal(&mut self, shell: impl Into<ControlId>, content: impl Into<Detached>, options: ModalOptions) {
         request(self, shell.into(), Request::PushModal { content: content.into(), options });
     }
 
-    /// Closes the top modal, sliding it down (C# PopModalAsync).
+    /// Closes the top modal, sliding it down.
+    // Port: C# PopModalAsync
     pub fn pop_modal(&mut self, shell: impl Into<ControlId>, animated: bool) {
         request(self, shell.into(), Request::PopModal { animated });
     }
 
     /// A banner of markdown text at the bottom for `ms` milliseconds; it slides up and fades in,
-    /// then down and out. A toast shown before goes at once (C# ShowToast).
+    /// then down and out. A toast shown before goes at once.
+    // Port: C# ShowToast
     pub fn show_toast(&mut self, shell: impl Into<ControlId>, text: &str, ms: impl IntoProp<f32>) {
         let d = defaults();
         let label = SkiaRichLabel::new(text)

@@ -43,7 +43,8 @@ pub enum MouseButton {
     Forward,
 }
 
-/// Where a context menu request came from (React ContextMenuSource).
+/// Where a context menu request came from.
+// Port: React ContextMenuSource
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ContextMenuSource {
     #[default]
@@ -94,10 +95,12 @@ pub struct Gesture {
     /// The press is a finger, not a mouse or a pen (Down, Panning, Tapped, Up, LongPressing):
     /// selectable text waits for a long press there, a drag goes on to the scroll.
     pub touch: bool,
-    /// Fingers down (C# NumberOfTouches): 1 for a mouse press or one finger, 0 without a press.
+    /// Fingers down: 1 for a mouse press or one finger, 0 without a press.
+    // Port: C# NumberOfTouches
     pub touches: u32,
     /// Panning while two or more fingers are down: how they pinched and turned since the previous
-    /// move (C# `Manipulation`). `None` for one finger.
+    /// move. `None` for one finger.
+    // Port: C# `Manipulation`
     pub manipulation: Option<Manipulation>,
 }
 

@@ -30,8 +30,8 @@ props!(@table CarouselProps, CarouselBuild, CarouselSet {
     sides_offset / set_sides_offset: f32 = 0.0, MEASURE;
     /// From the last slide on to the first and back.
     is_looped / set_is_looped: bool = false, MEASURE;
-    /// Neighbors that are off screen but next to it are drawn too (React: they are painted, so
-    /// their images load; here a slide loads when it is measured, and every slide is).
+    /// Neighbors that are off screen but next to it are drawn too, so their images are there
+    /// when they come in (a slide loads its images when it is measured, and every slide is).
     preload_neighboors / set_preload_neighboors: bool = true, DRAW;
     /// A carousel without a size along an axis takes the size of the selected slide, not of the
     /// largest one, and is measured again when the slide changes.
@@ -171,7 +171,8 @@ impl SkiaCarousel {
     pub fn selected_index(&self) -> usize {
         self.selected
     }
-    /// The slide selected before (React LastIndex).
+    /// The slide selected before.
+    // Port: React LastIndex
     pub fn last_index(&self) -> Option<usize> {
         self.last_index
     }
@@ -179,15 +180,18 @@ impl SkiaCarousel {
     pub fn children_count(&self) -> usize {
         self.count
     }
-    /// Between two slides, or on the way to one (React InTransition).
+    /// Between two slides, or on the way to one.
+    // Port: React InTransition
     pub fn in_transition(&self) -> bool {
         self.s.in_transition
     }
-    /// Where the slides are, points: 0 at the first slide, negative further on (React CurrentPosition).
+    /// Where the slides are, points: 0 at the first slide, negative further on.
+    // Port: React CurrentPosition
     pub fn current_position(&self) -> Point {
         self.s.position
     }
-    /// The anchors, one per slide, points (React SnapPoints).
+    /// The anchors, one per slide, points.
+    // Port: React SnapPoints
     pub fn snap_points(&self) -> &[Point] {
         &self.s.snap_points
     }
@@ -998,14 +1002,16 @@ fn index_handler<T: Control, S: Any>(mut f: impl FnMut(&mut Mut<'_, T>, &mut S, 
 }
 
 impl<T: Has<CarouselProps>> Build<T> {
-    /// Runs when the selected slide changes, by a swipe or by code (React SelectedIndexChanged).
+    /// Runs when the selected slide changes, by a swipe or by code.
+    // Port: React SelectedIndexChanged
     pub fn on_selected_index_changed<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, usize) + 'static) -> Self {
         carousel_part(self.control_mut()).on_selected_index_changed = Some(index_handler(f));
         self
     }
 
     /// Runs when the slides start moving between two anchors (true) and when they came to rest on
-    /// one (false) (React TransitionChanged).
+    /// one (false).
+    // Port: React TransitionChanged
     pub fn on_transition_changed<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, bool) + 'static) -> Self {
         carousel_part(self.control_mut()).on_transition_changed = Some(Box::new(move |me, state, cx, value| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -1016,13 +1022,15 @@ impl<T: Has<CarouselProps>> Build<T> {
 
 
 
-    /// Runs when a slide comes on screen (React ItemAppearing).
+    /// Runs when a slide comes on screen.
+    // Port: React ItemAppearing
     pub fn on_item_appearing<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, usize) + 'static) -> Self {
         carousel_part(self.control_mut()).on_item_appearing = Some(index_handler(f));
         self
     }
 
-    /// Runs when a slide leaves the screen (React ItemDisappearing).
+    /// Runs when a slide leaves the screen.
+    // Port: React ItemDisappearing
     pub fn on_item_disappearing<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, usize) + 'static) -> Self {
         carousel_part(self.control_mut()).on_item_disappearing = Some(index_handler(f));
         self
@@ -1030,7 +1038,8 @@ impl<T: Has<CarouselProps>> Build<T> {
 }
 
 impl Mut<'_, SkiaCarousel> {
-    /// The next slide; from the last one to the first when looped (React GoNext).
+    /// The next slide; from the last one to the first when looped.
+    // Port: React GoNext
     pub fn go_next(&mut self) {
         let (selected, max, looped) = (self.selected, self.max_index(), self.p.is_looped);
         if selected < max {
@@ -1040,7 +1049,8 @@ impl Mut<'_, SkiaCarousel> {
         }
     }
 
-    /// The slide before; from the first one to the last when looped (React GoPrev).
+    /// The slide before; from the first one to the last when looped.
+    // Port: React GoPrev
     pub fn go_prev(&mut self) {
         let (selected, max, looped) = (self.selected, self.max_index(), self.p.is_looped);
         if selected > 0 {
@@ -1050,7 +1060,8 @@ impl Mut<'_, SkiaCarousel> {
         }
     }
 
-    /// Goes to slide `index` (kept within the slides), animated or at once (React ScrollTo).
+    /// Goes to slide `index` (kept within the slides), animated or at once.
+    // Port: React ScrollTo
     pub fn scroll_to(&mut self, index: usize, animate: bool) {
         self.control_mut().order = Some((index, animate));
         self.mark(Dirty::APPLY);

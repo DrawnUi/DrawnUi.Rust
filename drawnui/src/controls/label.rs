@@ -74,7 +74,8 @@ pub enum TextTransform {
     Titlecase,
 }
 
-/// Bold and italic (C# FontAttributes flags).
+/// Bold and italic.
+// Port: C# FontAttributes flags
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FontAttributes {
     #[default]
@@ -117,8 +118,8 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     auto_size / set_auto_size: AutoSizeType = AutoSizeType::None, MEASURE;
     /// A registered font alias; empty = the default font.
     font_family / set_font_family: String = String::new(), MEASURE;
-    /// Aliases tried in order, comma separated, for a character the font has no glyph for
-    /// (DrawnUi.React chain; C# takes one alias).
+    /// Aliases tried in order, comma separated, for a character the font has no glyph for.
+    // Port: DrawnUi.React chain; C# takes one alias
     font_family_fallback / set_font_family_fallback: String = String::new(), MEASURE;
     /// 100..900; 0 = the family's regular face. The nearest registered weight is used.
     font_weight / set_font_weight: i32 = 0, MEASURE;
@@ -144,12 +145,14 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     character_spacing / set_character_spacing: f32 = 1.0, MEASURE;
     /// Upper, lower or title case, applied at layout time.
     text_transform / set_text_transform: TextTransform = TextTransform::None, MEASURE;
-    /// Drawn instead of a character no font has a glyph for (C# FallbackCharacter). `None` draws
-    /// the font's missing-glyph box, as DrawnUi.React (C# default: a space).
+    /// Drawn instead of a character no font has a glyph for. `None` draws
+    /// the font's missing-glyph box.
+    // Port: C# FallbackCharacter; C# default: a space
     fallback_character / set_fallback_character: Option<char> = None, MEASURE;
     /// A character that neither the font nor `font_family_fallback` has is drawn with a system
-    /// font that has it (C# SkiaRichLabel: `SkiaFontManager.MatchCharacter`; the web has no system
-    /// fonts). SkiaRichLabel and SkiaEditor (`use_unicode`) turn it on.
+    /// font that has it (the web has no system fonts). SkiaRichLabel and SkiaEditor
+    /// (`use_unicode`) turn it on.
+    // Port: C# SkiaRichLabel, SkiaFontManager.MatchCharacter
     system_font_fallback / set_system_font_fallback: bool = false, MEASURE;
     /// Where each line sits in the label. Start and End follow each paragraph's direction (its first
     /// strong letter): in a right-to-left paragraph Start is the right edge and End the left one.
@@ -174,8 +177,9 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     /// `fill_gradient` and `stroke_gradient` span each line (true) or the whole text box.
     gradient_by_lines / set_gradient_by_lines: bool = true, DRAW;
     /// Every character is laid out as typed, as an editor needs it: runs of spaces are kept,
-    /// spaces at a wrap hang at the end of the line, an empty text has its empty line (C#
-    /// KeepSpacesOnLineBreaks). Lines break after spaces only, also between spans.
+    /// spaces at a wrap hang at the end of the line, an empty text has its empty line.
+    /// Lines break after spaces only, also between spans.
+    // Port: C# KeepSpacesOnLineBreaks
     keep_spaces_on_line_breaks / set_keep_spaces_on_line_breaks: bool = false, MEASURE;
 });
 
@@ -222,8 +226,8 @@ impl TextLine<'_> {
     }
 
     /// Where the caret before character `index` (of the text) is drawn, pixels: the trailing edge of
-    /// the character before it, at the line's start the leading edge of the first one (drawnui-cross
-    /// RTL caret). Left to right text: the sum of the advances before it.
+    /// the character before it, at the line's start the leading edge of the first one.
+    /// Left to right text: the sum of the advances before it.
     pub fn x_of(&self, index: usize) -> f32 {
         self.rect.left + self.carets().x(index.clamp(self.start, self.end()) - self.start)
     }
@@ -242,8 +246,8 @@ impl TextLine<'_> {
 }
 
 /// The caret geometry of one laid-out line (pixels from the line's left), shared by an editor
-/// (`TextLine`) and a label's own text selection. The rules are recorded in drawnui-cross (RTL
-/// caret) so every engine places the caret the same way.
+/// (`TextLine`) and a label's own text selection. Every DrawnUI engine places the caret
+/// the same way.
 struct Carets<'a> {
     advances: &'a [f32],
     lefts: &'a [f32],
@@ -446,14 +450,16 @@ struct Shaders {
     lines: Vec<(Option<Shader>, Option<Shader>)>,
 }
 
-/// Drawn over selected text by default (C# SkiaLabel.TextSelectionColor); `SkiaLabel::set_selection_color` changes it.
+/// Drawn over selected text by default; `SkiaLabel::set_selection_color` changes it.
+// Port: C# SkiaLabel.TextSelectionColor
 pub const TEXT_SELECTION_COLOR: Color = Color::from_argb(90, 13, 110, 253);
 
 /// The selection color of every label (C# static SkiaLabel.TextSelectionColor).
 static SELECTION_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x5A0D_6EFD);
 
-/// The caption of the Copy button over a touch selection by default (C# SkiaLabel.CopyButtonText);
+/// The caption of the Copy button over a touch selection by default;
 /// `SkiaLabel::set_copy_button_text` changes it.
+// Port: C# SkiaLabel.CopyButtonText
 pub const COPY_BUTTON_TEXT: &str = "Copy";
 
 /// The Copy button caption of every label; empty = `COPY_BUTTON_TEXT`.
@@ -667,7 +673,7 @@ impl SkiaLabel {
             }
             let width = line.width + self.extra.0;
             // Start and End follow the paragraph's direction: a right-to-left paragraph starts at the
-            // right edge (drawnui-cross 6am).
+            // right edge.
             let alignment = match (self.p.horizontal_text_alignment, line.base_rtl) {
                 (TextAlignment::Start, true) => TextAlignment::End,
                 (TextAlignment::End, true) => TextAlignment::Start,
@@ -834,9 +840,9 @@ impl SkiaLabel {
         self.copy_button(&self.selection_rects(inner, scale, &starts), bounds, scale).map(|(r, _)| r)
     }
 
-    /// The caption of the Copy button drawn over a touch selection in every label (C# static
-    /// SkiaLabel.CopyButtonText; "Copy" by default, `COPY_BUTTON_TEXT`). Labels draw it from their
-    /// next paint: set it in the app's language.
+    /// The caption of the Copy button drawn over a touch selection in every label ("Copy" by
+    /// default, `COPY_BUTTON_TEXT`). Labels draw it from their next paint: set it in the app's language.
+    // Port: C# static SkiaLabel.CopyButtonText
     pub fn set_copy_button_text(text: impl Into<String>) {
         *COPY_TEXT.write().unwrap_or_else(|e| e.into_inner()) = text.into();
     }
@@ -846,8 +852,9 @@ impl SkiaLabel {
         with_copy_text(str::to_owned)
     }
 
-    /// The color drawn over selected text in every label (C# SkiaLabel.TextSelectionColor; a
-    /// translucent blue by default, `TEXT_SELECTION_COLOR`). Labels draw with it from their next paint.
+    /// The color drawn over selected text in every label (a translucent
+    /// blue by default, `TEXT_SELECTION_COLOR`). Labels draw with it from their next paint.
+    // Port: C# SkiaLabel.TextSelectionColor
     pub fn set_selection_color(color: Color) {
         SELECTION_COLOR.store(u32::from_be_bytes([color.a(), color.r(), color.g(), color.b()]), std::sync::atomic::Ordering::Relaxed);
     }
