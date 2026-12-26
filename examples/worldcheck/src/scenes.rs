@@ -143,9 +143,9 @@ half4 post(float2 uv, half4 color) {
 }
 ";
 
-/// PostScene's numbered picture, 512 x 512 pixels at 3x.
+/// PostScene's numbered picture, `side` points square (512 pixels: 512 / the screen's scale).
 /// `S`: the app's state type (picture 6 places its objects from an observer).
-pub fn post_picture<S: std::any::Any>(n: u8) -> Build<SkiaLayout> {
+pub fn post_picture<S: std::any::Any>(n: u8, side: f32) -> Build<SkiaLayout> {
     use drawnui::skia::Color;
     use drawnui_add3d::*;
     let hex = |v: u32| Color::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
@@ -165,7 +165,6 @@ pub fn post_picture<S: std::any::Any>(n: u8) -> Build<SkiaLayout> {
         PostPass3D::new("finish", FINISH).input("edges"),
     ]).expect("PostScene's chain");
     let eye = Camera3D::new([1.2, 1.6, 5.], [0., 0.1, 0.], 40., 0.1, 60.);
-    let side = 512. / 3.;
     let holder = SkiaLayout::new().width_request(side).height_request(side).center();
     if n == 6 {
         let placed = std::cell::Cell::new(false);

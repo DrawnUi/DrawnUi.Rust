@@ -28,7 +28,7 @@ fn android_main(app: drawnui::AndroidApp) {
         Box::new(Ui::new((), |_| {
             if let Some(n) = prop(c"debug.drawnui.post").filter(|n| (1..=6).contains(n)) {
                 eprintln!("WorldCheck post {n}");
-                return SkiaLayout::new().fill().background_color(drawnui::skia::Color::BLACK).children(scenes::post_picture::<()>(n));
+                return SkiaLayout::new().fill().background_color(drawnui::skia::Color::BLACK).children(scenes::post_picture::<()>(n, 512. / 3.));
             }
             let dial = scenes::world(zone_prop());
             SkiaLayout::new().fill().children(dial)

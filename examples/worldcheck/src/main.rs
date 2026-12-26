@@ -1,6 +1,7 @@
 //! WorldCheck on the desktop and iOS: shows the 8 check pictures one after the other by itself and
 //! saves each as a PNG, then quits. Folder: `$HOME/Documents/worldcheck` (the app's own Documents on
-//! iOS), `%USERPROFILE%\Documents\worldcheck` on Windows. Every saved file is logged as
+//! iOS), `%USERPROFILE%\Documents\worldcheck` on Windows. PostScene's pictures are 512 x 512 pixels on
+//! any screen scale. Every saved file is logged as
 //! `WorldCheck saved <path>`, the end as `WorldCheck done`.
 use drawnui::prelude::*;
 
@@ -16,6 +17,8 @@ const SETTLE_MS: f32 = 6000.;
 struct App {
     holder: Handle<SkiaLayout>,
     started: bool,
+    /// Pixels per point, read from a first screenshot: PostScene draws at exactly 512 pixels.
+    scale: f32,
 }
 
 fn folder() -> std::path::PathBuf {
@@ -34,13 +37,13 @@ fn show(app: &mut App, step: usize, cx: &mut Cx) {
     eprintln!("WorldCheck show {}", STEPS[step]);
     match step {
         0 | 1 => cx.add_child(holder, scenes::world(Some(step == 1))),
-        n => cx.add_child(holder, scenes::post_picture::<App>(n as u8 - 1)),
+        n => cx.add_child(holder, scenes::post_picture::<App>(n as u8 - 1, 512. / app.scale)),
     };
     cx.after(holder, SETTLE_MS, move |_app: &mut App, cx: &mut Cx| {
         cx.take_screenshot(move |app: &mut App, shot, cx| {
             let path = folder().join(format!("{}.png", STEPS[step]));
-            // PostScene's pictures: their 512 x 512 pixels at the centre (3x screens; the root covers
-            // the whole screen, `mobile_fullscreen`).
+            // PostScene's pictures: their 512 x 512 pixels at the centre (the root covers the whole
+            // screen, `mobile_fullscreen`).
             let shot = if step >= 2 { crop(shot, 512) } else { shot };
             let written = std::fs::create_dir_all(folder()).ok().and(shot.encode_png()).map(|png| std::fs::write(&path, png));
             match written {
@@ -65,13 +68,20 @@ fn crop(shot: Screenshot, side: u32) -> Screenshot {
 }
 
 fn main() {
-    drawnui::run_sized("WorldCheck", 360., 715., || {
+    // A post shader that does not build shows why, in release builds too.
+    drawnui_add3d::set_log_enabled(true);
+    // The desktop window holds a 512-pixel picture at up to 1.5x.
+    drawnui::run_sized("WorldCheck", 800., 900., || {
         Box::new(
             Ui::new(App::default(), |app| SkiaLayout::new().fill().background_color(drawnui::skia::Color::BLACK).assign(&mut app.holder))
                 .mobile_fullscreen(true)
                 .on_canvas_resized(|app, _, cx| {
                     if !std::mem::replace(&mut app.started, true) {
-                        show(app, 0, cx);
+                        cx.take_screenshot(|app: &mut App, shot, cx| {
+                            app.scale = shot.width as f32 / cx.canvas_size().width.max(1.);
+                            eprintln!("WorldCheck scale {}", app.scale);
+                            show(app, 0, cx);
+                        });
                     }
                 }),
         )
