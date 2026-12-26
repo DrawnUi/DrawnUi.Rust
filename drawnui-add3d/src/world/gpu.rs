@@ -1215,10 +1215,12 @@ pub(crate) fn batches(
 ) -> Result<(), String> {
     batches_at(w, draws, vp, light, depth, if mirror { w.active_mirror() } else { None }, s, emit)
 }
-/// Materials of the distant LODs of visible nodes (a prepared state lists them all).
+/// Materials of the distant LODs of visible nodes (a prepared state lists them all); `casters`:
+/// only nodes that cast a shadow (the sun's shadow pass).
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn distant_materials(w: &World3D) -> Vec<MaterialId> {
-    let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible).filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
+pub(crate) fn distant_materials(w: &World3D, casters: bool) -> Vec<MaterialId> {
+    let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible && (!casters || n.casts_shadow))
+        .filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
     ids.sort_unstable_by_key(|m| m.0);
     ids.dedup();
     ids
@@ -2826,6 +2828,12 @@ mod tests {
             node.set_distant_lod(9., 11., mesh, lod);
         }
         assert_eq!(fade_materials(&world), vec![mat, lod]);
+        assert_eq!(distant_materials(&world, false), vec![lod]);
+        let first = world.nodes.iter().position(|n| n.distant.is_some()).unwrap();
+        world.nodes.iter_mut().filter(|n| n.distant.is_some()).for_each(|n| n.casts_shadow = false);
+        assert!(distant_materials(&world, true).is_empty());
+        world.nodes[first].casts_shadow = true;
+        assert_eq!(distant_materials(&world, true), vec![lod]);
         world.material_mut(lod).blend = Blend::Additive;
         assert_eq!(fade_materials(&world), vec![mat]);
     }

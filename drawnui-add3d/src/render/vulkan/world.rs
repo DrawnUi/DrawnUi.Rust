@@ -1443,11 +1443,12 @@ impl Resources {
             };
             // First use of Vulkan constant-alpha pipelines can block for hundreds
             // of milliseconds. Prepare only variants requested by distance fades.
-            if id == MAIN && self.listed.is_some() {
-                // Distant LODs of every visible node, whichever one the camera picked.
-                for mat in gpu::distant_materials(w) {
+            if self.listed.is_some() && matches!(id, MAIN | SUN_DEPTH | MIRROR) {
+                // Distant LODs of every visible node, whichever one the camera picked, in each
+                // pass that draws them: the view, the sun's shadow (casters) and the mirror.
+                for mat in gpu::distant_materials(w, id == SUN_DEPTH) {
                     let m = &w.materials[mat.0];
-                    request(gpu::material_key(w, m, false), state.material(m, false));
+                    request(gpu::material_key(w, m, depth), state.material(m, false));
                 }
             }
             if id == MAIN && (self.previous.is_none() || self.listed.is_some()) {
