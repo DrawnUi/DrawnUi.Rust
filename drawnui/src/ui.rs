@@ -1320,7 +1320,8 @@ impl<S: 'static> Ui<S> {
         // A key the focused control left goes to the control the accessibility overlay's focus
         // is on (C# SkiaAccessibilityManager: node.OnAccessibilityKey): a slider a keyboard user
         // tabbed to moves with the arrows.
-        let overlay = tree.accessibility_focused.filter(|a| Some(*a) != focused && tree.node(*a).is_some() && tap_reaches(tree, *a));
+        // It adjusts the control like a drag, so it needs what a drag needs (.NET Key: Panning).
+        let overlay = tree.accessibility_focused.filter(|a| Some(*a) != focused && tree.node(*a).is_some() && drag_reaches(tree, *a));
         if let Some(overlay) = overlay.filter(|_| !handled) {
             handled = key_to_control(tree, state, state_dirty, overlay, &event);
         }
@@ -2029,7 +2030,8 @@ impl<S: 'static> Ui<S> {
     /// it, as from the keyboard (a slider moves one step, `Control::key`).
     pub fn accessibility_adjust(&mut self, id: u32, up: bool) {
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
-        if !tap_reaches(&self.tree, control) {
+        // A step like a drag: not where a drag cannot reach (.NET CanAdjust: Panning).
+        if !drag_reaches(&self.tree, control) {
             return;
         }
         let Ui { tree, state, keyboard, state_dirty, .. } = self;
@@ -5002,4 +5004,13 @@ fn tap_reaches_ancestors(tree: &Tree, id: ControlId) -> bool {
 /// is any ancestor nor holds taps back with a lock.
 fn tap_reaches(tree: &Tree, id: ControlId) -> bool {
     tree.node(id).is_some_and(|n| !n.base.p.input_transparent) && tap_reaches_ancestors(tree, id)
+}
+
+/// A drag can reach `id` (.NET CanReceiveGesture(Panning)): as `tap_reaches`, and no ancestor
+/// locks its children at all (PassTap and PassTapAndLongPress let only taps and long presses through).
+fn drag_reaches(tree: &Tree, id: ControlId) -> bool {
+    tap_reaches(tree, id)
+        && std::iter::successors(tree.parent(id), |p| tree.parent(*p))
+            .filter_map(|p| tree.node(p))
+            .all(|n| n.base.p.lock_children_gestures == crate::types::LockTouch::Disabled)
 }

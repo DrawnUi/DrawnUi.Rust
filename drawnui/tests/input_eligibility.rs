@@ -107,3 +107,21 @@ fn a_control_that_takes_no_input_still_reports_its_state() {
     let n = node(&host, host.ui.state.remove);
     assert_eq!((n.can_interact, n.is_pressed), (false, Some(true)));
 }
+
+#[test]
+fn a_slider_no_drag_reaches_takes_no_arrow_keys_but_still_a_tab_stop() {
+    // .NET CanAdjust / Key: CanReceiveGesture(Panning). PassTap lets taps through, not drags.
+    for (lock, moves) in [(LockTouch::PassTap, false), (LockTouch::PassTapAndLongPress, false), (LockTouch::Disabled, true)] {
+        let mut host = host(|app| {
+            SkiaLayout::column().fill().assign(&mut app.group).lock_children_gestures(lock).children(
+                SkiaSlider::new().width_request(300).height_request(40).min(0).max(10).step(1).end(5).assign(&mut app.slider),
+            )
+        });
+        let slider = host.ui.state.slider;
+        host.press_key("Tab");
+        assert_eq!(host.ui.accessibility_focused(), Some(slider.into()), "{lock:?} Tab stop");
+        host.press_key("ArrowRight");
+        host.ui.accessibility_adjust(node(&host, slider).id, true);
+        assert_eq!(end(&host), if moves { 7.0 } else { 5.0 }, "{lock:?}");
+    }
+}
