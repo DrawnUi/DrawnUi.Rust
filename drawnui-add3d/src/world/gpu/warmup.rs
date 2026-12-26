@@ -34,7 +34,12 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
             add(material_key(w, m, true), false)
         }
     }
-    if w.feature_enabled(WorldFeatures3D::SSR) && w.screen_reflections.is_some() {
+    // As `ssr::active`: only with a surface that receives reflections.
+    if w.feature_enabled(WorldFeatures3D::SSR)
+        && w.screen_reflections.is_some()
+        && w.camera.ortho_height.is_none()
+        && material_uses(w).any(|(m, _)| ssr::receiver(m))
+    {
         add(ssr::MASK, false);
         add(ssr::KEY, false)
     }

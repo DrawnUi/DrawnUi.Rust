@@ -137,7 +137,7 @@ impl Job {
                         let t = std::time::Instant::now();
                         let p = submit_program(g, v.0, v.1)?;
                         keep(g, r, v, p)?;
-                        log!("Add3D World3D GL: program vs {} fs {} probe {} grid4 {} built in {:.0} ms", v.0.0.len(), v.0.1.len(), v.1, v.0.1.contains("WORLD_SHADOW_GRID 4"), t.elapsed().as_secs_f32() * 1000.);
+                        log!("Add3D World3D GL: a program built in {:.0} ms (one per frame)", t.elapsed().as_secs_f32() * 1000.);
                     }
                     Ok(todo.is_empty())
                 }
@@ -174,6 +174,7 @@ impl Renderer {
         let r = &mut self.res;
         let mode = *r.ahead.mode.get_or_insert_with(|| {
             let mode = if parallel(g) { Mode::Parallel } else { Mode::Sync };
+            set_dynamic_shadow_grid(mode == Mode::Sync);
             log!("Add3D World3D GL: programs ahead of the frame: {}", match mode {
                 Mode::Parallel => "parallel shader compile",
                 Mode::Sync => "one per frame (no parallel shader compile)",
@@ -213,6 +214,14 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch
             let Some(copy) = p.copy.as_ref() else { return };
             let started = std::time::Instant::now();
             let mut todo = warmup::variants(copy);
+            // Only what the state's first frame draws: the camera's motion blur when the camera
+            // is moving, or when it draws on a still camera too (`camera_pass`).
+            let blur = r.camera_moved
+                || copy.heat_haze.iter().any(Option::is_some)
+                || (copy.shutter > 0. && copy.volume_settings().is_none() && copy.enabled_post().and_then(PostProcessing3D::active).is_none());
+            if !blur {
+                todo.retain(|(k, _)| ProgramId::from(*k) != ProgramId::from(MOTION));
+            }
             let total = todo.len();
             todo.retain(|(k, probe)| !(if *probe { &r.probe_programs } else { &r.programs }).contains_key(&ProgramId::from(*k)));
             log!("Add3D World3D GL: state {} lists {} programs, {} to build ({:.2} ms)", p.id, total, todo.len(), started.elapsed().as_secs_f32() * 1000.);

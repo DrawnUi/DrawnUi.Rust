@@ -322,6 +322,8 @@ struct Resources {
     /// Meshes whose vertices this frame's upload changed.
     changed_meshes: Vec<usize>,
     previous: Option<(Mat4, Vec3, f32)>,
+    /// The last frame drew the camera's motion blur (the camera moved).
+    camera_moved: bool,
 }
 #[cfg(not(world_metal))]
 pub(super) struct Renderer {
@@ -1312,6 +1314,9 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 /// and its loop unrolls. The default (2 x 2) and texts without the filter are `fs` itself.
 pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
     const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
+    if DYNAMIC_GRID.get() {
+        return with_dynamic_shadow_grid(fs);
+    }
     if grid == 2 {
         return fs;
     }
@@ -1327,7 +1332,43 @@ pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
     })
 }
 
+/// Desktop GL without parallel shader compile (`ahead`): one program for every shadow filter, its
+/// taps per side a uniform (`worldShadowGrid`), so a change of `shadow_samples` builds nothing.
+/// Elsewhere each filter is its own text, its loop unrolled.
+pub(super) fn set_dynamic_shadow_grid(on: bool) {
+    DYNAMIC_GRID.set(on)
+}
+
+/// `fs` with the shadow filter's taps per side read from `worldShadowGrid`; the same picture as
+/// the unrolled texts (2 x 2 keeps its four filtered comparisons). Texts without the filter give
+/// themselves.
+fn with_dynamic_shadow_grid(fs: &'static str) -> &'static str {
+    const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
+    const LOOP: &str = "    const int g=WORLD_SHADOW_GRID;\n";
+    MADE.with_borrow_mut(|made| {
+        *made.entry((fs.as_ptr() as usize, fs.len(), 0)).or_insert_with(|| {
+            if !fs.contains(MARK) || !fs.contains(LOOP) {
+                return fs;
+            }
+            let t = fs
+                .replacen(MARK, &format!("#define WORLD_SHADOW_GRID 0\n#define WORLD_SHADOW_GRID_0\nuniform int worldShadowGrid;\n{MARK}"), 1)
+                .replacen(LOOP, "    int g=worldShadowGrid;
+    if(g==2){
+        float o=.75*shadowSettings.z;
+        v=texture(shadowMap,vec3(q.xy+vec2(-o,-o),z))+texture(shadowMap,vec3(q.xy+vec2(o,-o),z))
+         +texture(shadowMap,vec3(q.xy+vec2(-o,o),z))+texture(shadowMap,vec3(q.xy+vec2(o,o),z));
+        return mix(1.,v*.25,worldShadowCoverage(q.x,q.y,q.z));
+    }
+", 1);
+            let t: &'static str = Box::leak(t.into_boxed_str());
+            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, fs));
+            t
+        })
+    })
+}
+
 thread_local! {
+    static DYNAMIC_GRID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `with_shadow_grid`'s texts, by their source text and grid.
     static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
     /// The source text of each text `with_shadow_grid` made.
@@ -1339,8 +1380,9 @@ thread_local! {
 /// between them never builds a shader in a frame. None for a world without shadows; texts without
 /// the filter give themselves.
 pub(crate) fn shadow_grids_ahead(w: &World3D, fs: &'static str) -> impl Iterator<Item = &'static str> {
+    // One program serves every filter (`set_dynamic_shadow_grid`): nothing to build ahead.
     let base = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or(fs);
-    w.shadow.is_some().then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| with_shadow_grid(base, g))).into_iter().flatten()
+    (w.shadow.is_some() && !DYNAMIC_GRID.get()).then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| with_shadow_grid(base, g))).into_iter().flatten()
 }
 pub(crate) fn batches_at(
     w: &World3D,
@@ -1453,6 +1495,7 @@ pub(crate) fn batches_at(
                 (w.shadow.is_some() && m.receives_shadow) as i32,
             );
             set("lightVP", Uniform::Matrix(light));
+            int!("worldShadowGrid", world_shadow_grid(w) as i32);
             if let Some(sh) = w.shadow {
                 set(
                     "shadowSettings",
@@ -1849,6 +1892,7 @@ impl Renderer {
             let ssr_settings = ssr::active(w, &draws);
             r.objects.update(w,&draws,vp,&mut r.previous,(x,y));
             let needs_motion = camera_pass(w, r.previous, vp);
+            r.camera_moved = needs_motion;
             let target = r.target.as_mut().unwrap();
             if needs_motion && target.post.is_none() {
                 target.post = Some(finish::surface(g, x, y)?);
@@ -2151,8 +2195,9 @@ impl World3D {
                     }
                 }
             });
-            if !renderer.advance_warmup(self) { return None; }
+            // Before the warm-up: it picks how programs are built ahead (and the shadow texts).
             renderer.advance_ahead(self);
+            if !renderer.advance_warmup(self) { return None; }
             let result = renderer.frame(self, size, aspect, &mut stats);
             let g = &renderer.ctx;
             reset_after_frame(g);
