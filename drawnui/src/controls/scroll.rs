@@ -1998,7 +1998,8 @@ impl<T: Has<ScrollProps>> Build<T> {
         self.push_slot(footer, |slots| &mut slots.footer)
     }
 
-    fn push_bar(mut self, bar: Build<SkiaScrollBar>, horizontal: bool) -> Self {
+    fn push_bar(mut self, mut bar: Build<SkiaScrollBar>, horizontal: bool) -> Self {
+        bar.control_mut().owner = Some(self.id());
         let scroll = scroll_part(self.control_mut());
         scroll.bars[horizontal as usize] = Some(bar.id());
         scroll.slots.count += 1;

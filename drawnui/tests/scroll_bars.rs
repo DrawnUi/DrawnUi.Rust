@@ -111,8 +111,8 @@ fn close(actual: f32, expected: f32) -> bool {
 #[test]
 fn the_thumb_shows_where_the_viewport_is_and_its_share_of_the_content() {
     let mut host = scene(2000.0, 1.0, false, |bar| bar);
-    // Hidden until the first scroll.
-    assert_eq!((shown(&host), thumb(&mut host, 295, true, 400)), (0.0, "none".to_owned()));
+    // Always visible (`auto_hide(false)`): shown before anything scrolled, at the top.
+    assert_eq!((shown(&host), thumb(&mut host, 295, true, 400)), (1.0, "0-80".to_owned()));
     scroll_to(&mut host, 0.0, -1.0);
     assert_eq!(shown(&host), 1.0);
     // 400 of 2000 points: a thumb of 80 on a track of 400, 320 to go for 1600 of scrolling.
