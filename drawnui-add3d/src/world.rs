@@ -885,7 +885,10 @@ impl World3D {
     /// Check with `is_state_ready`; states are prepared in the order asked. What is built stays
     /// built when the `PreparedState` is dropped. Vulkan and Metal build on workers; OpenGL and
     /// WebGL2 with parallel shader compile on the driver's threads, without it one program per
-    /// frame on the render thread while the current state keeps drawing.
+    /// frame on the render thread while the current state keeps drawing: that frame takes as long
+    /// as the program's compile (100 to 200 ms for a post pass on an Intel driver, the first time
+    /// on a PC; the driver keeps it on disk after that), so prepare such states behind a loading
+    /// screen.
     pub fn prepare_state(&mut self, change: impl FnOnce(&mut World3D)) -> PreparedState {
         let started = std::time::Instant::now();
         let mut copy = self.state_copy();

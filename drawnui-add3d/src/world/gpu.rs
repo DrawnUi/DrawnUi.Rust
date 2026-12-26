@@ -548,8 +548,11 @@ unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
 #[cfg(not(world_metal))]
 unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
     unsafe {
+        let started = std::time::Instant::now();
         let p = submit_program(g,key,receive)?;
-        finish_program(g,p,key,receive)
+        let program = finish_program(g,p,key,receive);
+        log!("Add3D World3D GL: a program built while drawing ({:.0} ms)", started.elapsed().as_secs_f32() * 1000.);
+        program
     }
 }
 pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<'_,str> {
@@ -2195,9 +2198,8 @@ impl World3D {
                     }
                 }
             });
-            // Before the warm-up: it picks how programs are built ahead (and the shadow texts).
-            renderer.advance_ahead(self);
             if !renderer.advance_warmup(self) { return None; }
+            renderer.advance_ahead(self);
             let result = renderer.frame(self, size, aspect, &mut stats);
             let g = &renderer.ctx;
             reset_after_frame(g);

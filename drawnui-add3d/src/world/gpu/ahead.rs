@@ -19,7 +19,7 @@ type Variant = (Key, bool);
 type SpecId = (ProgramId, bool);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mode {
+pub(super) enum Mode {
     Parallel,
     /// One program per frame on the render thread.
     Sync,
@@ -167,12 +167,11 @@ unsafe fn keep(g: &Context, r: &mut Resources, (key, probe): Variant, p: gl::Pro
 }
 
 impl Renderer {
-    /// Once per frame, after warm-up and before the frame: advances the prepared states and the
-    /// specialised programs.
-    pub(super) fn advance_ahead(&mut self, w: &World3D) {
+    /// How this context builds programs ahead (and with it the shadow texts), chosen once:
+    /// before the first warm-up or frame, so both build the same texts.
+    pub(super) fn ahead_mode(&mut self) -> Mode {
         let g = &self.ctx;
-        let r = &mut self.res;
-        let mode = *r.ahead.mode.get_or_insert_with(|| {
+        *self.res.ahead.mode.get_or_insert_with(|| {
             let mode = if parallel(g) { Mode::Parallel } else { Mode::Sync };
             set_dynamic_shadow_grid(mode == Mode::Sync);
             log!("Add3D World3D GL: programs ahead of the frame: {}", match mode {
@@ -180,7 +179,15 @@ impl Renderer {
                 Mode::Sync => "one per frame (no parallel shader compile)",
             });
             mode
-        });
+        })
+    }
+
+    /// Once per frame, after warm-up and before the frame: advances the prepared states and the
+    /// specialised programs.
+    pub(super) fn advance_ahead(&mut self, w: &World3D) {
+        let mode = self.ahead_mode();
+        let g = &self.ctx;
+        let r = &mut self.res;
         w.prepares_states.set(Some(true));
         r.ahead.spec.frames = r.ahead.spec.frames.saturating_add(1);
         if w.warming_shaders() {

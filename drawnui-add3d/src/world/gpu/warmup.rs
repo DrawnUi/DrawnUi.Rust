@@ -77,6 +77,8 @@ impl Renderer {
         }
     }
     pub(super) fn poll_queue(&mut self, w: &World3D) -> Result<ShaderWarmup, String> {
+        // The texts the warm-up builds depend on it (the shadow filter): chosen before listing.
+        self.ahead_mode();
         let g = &self.ctx;
         let r = &mut self.res;
         let mut q = r.warm.take().unwrap_or_else(|| {
