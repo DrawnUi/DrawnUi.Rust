@@ -15,7 +15,6 @@ test = false
 [dependencies]
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
 
-
-# Metal on Apple: the same text through naga's MSL writer.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# Metal: the same text through naga's MSL writer; vk_glsl.rs builds it everywhere but Android.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }
