@@ -884,12 +884,14 @@ pub(crate) fn composite_changed(
     }
 }
 
-/// What the last record of an ImageComposite cache did (React LastCompositeRecord).
+/// What the last record of an ImageComposite cache did.
+// Port: React LastCompositeRecord
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositeRecord {
-    /// Only some children were drawn again (React Mode "partial"); false: everything was.
+    /// Only some children were drawn again; false: everything was.
+    // Port: React Mode "partial"
     pub partial: bool,
-    /// The children drawn again, in drawing order; their count is React's Children.
+    /// The children drawn again, in drawing order.
     pub children: Vec<ControlId>,
     /// Pixels erased and drawn again for changes deeper than a child (DrawnUI Areas), in the
     /// control's drawing space; empty when only whole children were.

@@ -26,7 +26,7 @@ pub struct TextSpan {
     pub font_weight: i32,
     /// Weight 700: the nearest registered face, emboldened when it is lighter than 600.
     pub is_bold: bool,
-    /// Slanted: a skew of the face, as DrawnUi.React (no italic faces).
+    /// Slanted: a skew of the face (no italic faces).
     pub is_italic: bool,
     /// A line under the text in its color.
     pub underline: bool,

@@ -33,7 +33,8 @@ pub struct ProgressLook {
 }
 
 impl ProgressLook {
-    /// The palette and track of a style (C# ResolvedTrackColor / ResolvedProgressColor).
+    /// The palette and track of a style.
+    // Port: C# ResolvedTrackColor / ResolvedProgressColor
     pub fn of(style: PrebuiltControlStyle) -> ProgressLook {
         use PrebuiltControlStyle::*;
         let look = |track: u32, progress: u32, height, radius| ProgressLook {

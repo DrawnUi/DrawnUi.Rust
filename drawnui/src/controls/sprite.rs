@@ -114,7 +114,8 @@ impl SkiaSprite {
         build
     }
 
-    /// Registers a frame sequence that `animation_name` can name (C# CreateAnimationSequence).
+    /// Registers a frame sequence that `animation_name` can name.
+    // Port: C# CreateAnimationSequence
     pub fn create_animation_sequence(name: &str, frames: Vec<u32>) {
         REGISTERED.lock().expect("sprite sequences").get_or_insert_default().insert(name.to_owned(), frames);
     }
@@ -351,7 +352,8 @@ impl Has<SpriteProps> for SkiaSprite {
 }
 
 impl Mut<'_, SkiaSprite> {
-    /// Plays from the first frame (C# Start). Before the sheet is there it plays when it arrives.
+    /// Plays from the first frame. Before the sheet is there it plays when it arrives.
+    // Port: C# Start
     pub fn start(&mut self) {
         let play = &mut self.control_mut().play;
         // Started again while it plays: that run ends first (Finished, then Started).
@@ -360,7 +362,8 @@ impl Mut<'_, SkiaSprite> {
         self.mark(Dirty::DRAW_APPLY);
     }
 
-    /// Stops on the frame it shows (C# Stop); a playing sprite reports Finished.
+    /// Stops on the frame it shows; a playing sprite reports Finished.
+    // Port: C# Stop
     pub fn stop(&mut self) {
         let play = &mut self.control_mut().play;
         play.finished_due |= play.playing;
@@ -376,8 +379,8 @@ impl Mut<'_, SkiaSprite> {
         self.seek(frame as f32 * frame_ms);
     }
 
-    /// Shows the frame at `ms` into a run (negative: from the end); playing goes on from there
-    /// (C# Seek; upstream's playing animator overrides it at its next frame).
+    /// Shows the frame at `ms` into a run (negative: from the end); playing goes on from there.
+    // Port: C# Seek; upstream's playing animator overrides it at its next frame
     pub fn seek(&mut self, ms: impl IntoProp<f32>) {
         let sprite = self.control_mut();
         let duration = sprite.duration_ms() as f64;
@@ -461,8 +464,9 @@ impl Control for SkiaSprite {
 }
 
 impl Build<SkiaSprite> {
-    /// Runs when the sheet is there (C# Success): `total_frames`, `frame_size` and `duration_ms`
+    /// Runs when the sheet is there: `total_frames`, `frame_size` and `duration_ms`
     /// are known then.
+    // Port: C# Success
     pub fn on_success<S: Any>(mut self, mut f: impl FnMut(Handle<SkiaSprite>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         let me = self.handle();
         self.control_mut().image.on_success = Some(Box::new(move |state, cx, source| {
@@ -486,7 +490,8 @@ impl Build<SkiaSprite> {
         self
     }
 
-    /// Runs when the sheet could not be loaded (C# Error).
+    /// Runs when the sheet could not be loaded.
+    // Port: C# Error
     pub fn on_error<S: Any>(mut self, mut f: impl FnMut(Handle<SkiaSprite>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         let me = self.handle();
         self.control_mut().image.on_error = Some(Box::new(move |state, cx, source| {
@@ -504,7 +509,8 @@ props!(@table SpriteSetProps, SpriteSetBuild, SpriteSetSet {
 });
 
 /// One sprite per integer state, all loaded up front; `state` picks the one shown and playing,
-/// the others are hidden and stopped (C# SkiaSpriteSet).
+/// the others are hidden and stopped.
+// Port: C# SkiaSpriteSet
 pub struct SkiaSpriteSet {
     layout: SkiaLayout,
     /// Its own properties.
@@ -530,10 +536,11 @@ impl SkiaSpriteSet {
 }
 
 impl Build<SkiaSpriteSet> {
-    /// Adds the sprite of a state (C# Define): `source` cut into `columns` x `rows` frames at
+    /// Adds the sprite of a state: `source` cut into `columns` x `rows` frames at
     /// `fps`, `repeat` runs after the first (-1 = forever), playing by itself when `auto_play`
     /// (upstream defaults: 15 fps, -1, true). It fills the set's box. Not cached: its frame changes
     /// at every step (upstream caches it as an image).
+    // Port: C# Define
     pub fn define(
         mut self,
         state: i32,

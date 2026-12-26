@@ -22,11 +22,14 @@ use crate::tree::{Build, Container, ControlId, Cx, Handle, Mut, wrong_state};
 use crate::types::{CacheType, Dirty, LayoutOptions};
 
 props!(@table ShaderCarouselProps, ShaderCarouselBuild, ShaderCarouselSet {
-    /// Url or registered name of the transition file (React TransitionShader); it can change any time.
+    /// Url or registered name of the transition file; it can change any time.
+    // Port: React TransitionShader
     transition_shader / set_transition_shader: String = String::new(), APPLY;
-    /// Inline SkSL instead of a file (React TransitionShaderCode).
+    /// Inline SkSL instead of a file.
+    // Port: React TransitionShaderCode
     transition_shader_code / set_transition_shader_code: String = String::new(), APPLY;
-    /// Url or registered name of a template replacing the gl-transitions adapter (React TransitionTemplate).
+    /// Url or registered name of a template replacing the gl-transitions adapter.
+    // Port: React TransitionTemplate
     transition_template / set_transition_template: String = String::new(), APPLY;
 });
 
@@ -75,12 +78,14 @@ impl SkiaShaderCarousel {
         &self.carousel
     }
 
-    /// The slide the transition comes from (React TransitionFromIndex); `None` below two slides.
+    /// The slide the transition comes from; `None` below two slides.
+    // Port: React TransitionFromIndex
     pub fn transition_from_index(&self) -> Option<usize> {
         self.transition().map(|t| t.0)
     }
 
-    /// The slide the transition goes to, 0 after the last one when looped (React TransitionToIndex).
+    /// The slide the transition goes to, 0 after the last one when looped.
+    // Port: React TransitionToIndex
     pub fn transition_to_index(&self) -> Option<usize> {
         self.transition().map(|t| t.1)
     }
@@ -209,7 +214,8 @@ impl Control for SkiaShaderCarousel {
 }
 
 impl Mut<'_, SkiaShaderCarousel> {
-    /// The next slide; from the last one to the first when looped (React GoNext).
+    /// The next slide; from the last one to the first when looped.
+    // Port: React GoNext
     pub fn go_next(&mut self) {
         let c = &self.carousel;
         let (selected, max, looped) = (c.selected_index(), c.children_count().saturating_sub(1), c.p.is_looped);
@@ -220,7 +226,8 @@ impl Mut<'_, SkiaShaderCarousel> {
         }
     }
 
-    /// The slide before; from the first one to the last when looped (React GoPrev).
+    /// The slide before; from the first one to the last when looped.
+    // Port: React GoPrev
     pub fn go_prev(&mut self) {
         let c = &self.carousel;
         let (selected, max, looped) = (c.selected_index(), c.children_count().saturating_sub(1), c.p.is_looped);
@@ -232,8 +239,9 @@ impl Mut<'_, SkiaShaderCarousel> {
     }
 }
 
-/// The effect of a SkiaShaderCarousel (React ShaderTransitionEffect as its TransitionEffect):
+/// The effect of a SkiaShaderCarousel:
 /// `shader` is a `SkiaShaderEffect::transition()`, for extra uniforms through `Mut::effect_mut`.
+// Port: React ShaderTransitionEffect as its TransitionEffect
 pub struct CarouselTransition {
     pub shader: SkiaShaderEffect,
 }

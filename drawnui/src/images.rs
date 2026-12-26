@@ -483,7 +483,7 @@ impl Images {
         self.used = 0;
     }
 
-    /// Forgets the bitmap of one source (React `Clear(source)`).
+    /// Forgets the bitmap of one source.
     pub fn clear_source(&mut self, source: &str) {
         let Some(entry) = self.entries.get_mut(source) else { return };
         self.used -= entry.bitmap.take().map_or(0, |bitmap| bitmap.bytes);
@@ -493,12 +493,14 @@ impl Images {
         }
     }
 
-    /// Loads with the host right now (React `RunningCount`).
+    /// Loads with the host right now.
+    // Port: React `RunningCount`
     pub fn in_flight(&self) -> usize {
         self.flying.len()
     }
 
-    /// Sources waiting for a free slot (React `QueuedCount`).
+    /// Sources waiting for a free slot.
+    // Port: React `QueuedCount`
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -991,8 +993,9 @@ impl Cx<'_> {
     }
 
     /// Loads image sources ahead, as `preload_images`, and runs `done` once every one of them
-    /// arrived or failed (React `await PreloadImages`): in the next frame, sources already loaded
+    /// arrived or failed: in the next frame, sources already loaded
     /// count as arrived.
+    // Port: React `await PreloadImages`
     pub fn preload_images_then<S: Any, I: AsRef<str>>(
         &mut self,
         sources: impl IntoIterator<Item = I>,
@@ -1013,9 +1016,10 @@ impl Cx<'_> {
         self.tree.needs_frame = true;
     }
 
-    /// The image manager (React `SkiaImageManager.Instance`): `in_flight`, `queued`,
+    /// The image manager: `in_flight`, `queued`,
     /// `clear_source`, `memory_bytes`, `get`. To preload, use `preload_images`: it also asks for
     /// the frame that hands the loads to the host.
+    // Port: React `SkiaImageManager.Instance`
     pub fn images(&mut self) -> &mut Images {
         &mut self.tree.images
     }

@@ -26,7 +26,8 @@ use crate::controls::label::LabelSet;
 use crate::controls::label_fps::SkiaLabelFps;
 use crate::{App, Control, Decoded, Frame, Host, PointerKind, animators, images, layout, paint};
 
-/// How often the accessibility snapshot is rebuilt at most (React MinUpdateIntervalMs).
+/// How often the accessibility snapshot is rebuilt at most.
+// Port: React MinUpdateIntervalMs
 pub const ACCESSIBILITY_INTERVAL_MS: f64 = 1000.0;
 
 // ---------------------------------------------------------------- handler types
@@ -64,7 +65,8 @@ pub(crate) struct InputHandlers {
     pub listen_device_rotation: bool,
 }
 
-/// A context menu request (React ContextMenuEventArgs).
+/// A context menu request.
+// Port: React ContextMenuEventArgs
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContextMenu {
     /// The point on the canvas, in points.
@@ -79,7 +81,8 @@ pub struct ContextMenu {
     pub local: Point,
 }
 
-/// A change to the browser's history (React SkiaShell UseBrowserHistory); the desktop has none.
+/// A change to the browser's history; the desktop has none.
+// Port: React SkiaShell UseBrowserHistory
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryOp {
     /// `history.pushState({ depth }, "", hash)`; `None` keeps the URL, an empty hash gives the
@@ -91,7 +94,8 @@ pub enum HistoryOp {
     Back,
 }
 
-/// Timing of the drawn frames (React Canvas.FrameTime / FPS), for an app's diagnostics.
+/// Timing of the drawn frames, for an app's diagnostics.
+// Port: React Canvas.FrameTime / FPS
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameStats {
     /// Milliseconds the last frame took on the CPU: input, animators, layout, paint; no GPU flush.
@@ -173,8 +177,9 @@ impl Aria {
     pub const LIVE_ASSERTIVE: &'static str = "assertive";
 }
 
-/// One laid-out text line of a control with `accessibility_text_selectable` (React
-/// AccessibilityTextLine). Points, from the node's top-left.
+/// One laid-out text line of a control with `accessibility_text_selectable`, in points from
+/// the node's top-left.
+// Port: React AccessibilityTextLine
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccessibilityTextLine {
     pub text: String,
@@ -202,8 +207,9 @@ pub struct AccessibilityValue {
     pub text: String,
 }
 
-/// One control of the accessibility snapshot (React AccessibilityNode): what the host's overlay
+/// One control of the accessibility snapshot: what the host's overlay
 /// renders as an ARIA element over the canvas.
+// Port: React AccessibilityNode
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccessibilityNode {
     /// Stable identity for the overlay; `App::accessibility_activate` takes it.
@@ -320,7 +326,7 @@ fn drawn_over(tree: &Tree, a: ControlId, b: ControlId) -> bool {
 /// under the pointer again (the page).
 const WHEEL_GESTURE_GAP_MS: f64 = 300.0;
 
-/// How long the keyboard waits for a closed dialog's opener to take input again (drawnui-cross 6bs).
+/// How long the keyboard waits for a closed dialog's opener to take input again.
 const FOCUS_RETURN_WAIT_MS: f64 = 1000.0;
 
 /// Where the keyboard goes when the active modal changed (`Ui::modal_focus`).
@@ -395,7 +401,8 @@ pub struct Ui<S: 'static> {
     /// DrawnUI `AccessibilityManager.FocusChanged`, and the focus it last reported.
     focus_handler: Option<Box<dyn FnMut(&mut S, Option<ControlId>, &mut Cx<'_>)>>,
     focus_seen: Option<ControlId>,
-    /// The modifiers and held keys (React KeyboardManager).
+    /// The modifiers and held keys.
+    // Port: React KeyboardManager
     pub keyboard: Keyboard,
     /// The host said the next wheel asks to zoom (`App::wheel_zoom`).
     wheel_zoom_next: bool,
@@ -524,7 +531,7 @@ pub struct Ui<S: 'static> {
     /// The modals that were active, oldest first, with where the keyboard was as each came.
     modal_stack: Vec<(ControlId, Option<ControlId>)>,
     /// A modal the keyboard goes into once something in it takes input, until this time (its
-    /// buttons can show a moment after it: drawnui-cross 6bs).
+    /// buttons can show a moment after it).
     modal_into: Option<(ControlId, f64)>,
 }
 
@@ -735,7 +742,7 @@ impl<S: 'static> Ui<S> {
         self
     }
 
-    /// DrawnUI `Canvas.RenderingMode`: Accelerated (the default, as DrawnUi.React) draws on the
+    /// Where the canvas draws: Accelerated (the default) draws on the
     /// GPU; Default draws each frame on the CPU, caches as CPU bitmaps. Read once, before the
     /// first frame. A browser without WebGL2 draws on the CPU whatever is set.
     pub fn rendering_mode(mut self, mode: RenderingModeType) -> Self {
@@ -805,8 +812,9 @@ impl<S: 'static> Ui<S> {
         self
     }
 
-    /// A window-level key handler (React KeyboardManager.Subscribe): every key down, after the
+    /// A window-level key handler: every key down, after the
     /// focused control had it. True = used (the host keeps its default action away).
+    // Port: React KeyboardManager.Subscribe
     pub fn on_key_down(mut self, f: impl FnMut(&mut S, &KeyEvent<'_>, &mut Cx<'_>) -> bool + 'static) -> Self {
         self.key_down.push(Box::new(f));
         self
@@ -818,31 +826,34 @@ impl<S: 'static> Ui<S> {
         self
     }
 
-    /// A window-level handler for typed text (React KeyChar): `event.text`.
+    /// A window-level handler for typed text: `event.text`.
+    // Port: React KeyChar
     pub fn on_key_char(mut self, f: impl FnMut(&mut S, &KeyEvent<'_>, &mut Cx<'_>) -> bool + 'static) -> Self {
         self.key_char.push(Box::new(f));
         self
     }
 
-    /// The context menu fallback (React Canvas.ContextMenu): runs when no control took the
+    /// The context menu fallback: runs when no control took the
     /// request. True = taken, the browser's own menu stays away.
+    // Port: React Canvas.ContextMenu
     pub fn on_context_menu(mut self, f: impl FnMut(&mut S, &ContextMenu, &mut Cx<'_>) -> bool + 'static) -> Self {
         self.context_menu = Some(Box::new(f));
         self
     }
 
     /// Runs with the canvas size in points before the first layout and whenever it or the safe
-    /// area (`Cx::safe_insets`) changes (a window resized, a phone turned); observers run after it (React `useCardWidth`: one column
-    /// below 640 points). `Cx::canvas_size` gives the size in any handler.
+    /// area (`Cx::safe_insets`) changes (a window resized, a phone turned), for a layout such as
+    /// one column below 640 points; observers run after it. `Cx::canvas_size` gives the size in any handler.
     pub fn on_canvas_resized(mut self, f: impl FnMut(&mut S, Size, &mut Cx<'_>) + 'static) -> Self {
         self.resized = Some(Box::new(f));
         self
     }
 
     /// Runs when the page or window is hidden (`false`: a background tab, a minimized or covered
-    /// window) or shown again (React Pong: `visibilitychange` pauses the game). Observers run
+    /// window) or shown again. Observers run
     /// after it.
     /// How tooltips look and when they show (DrawnUI `TooltipStyle`).
+    // Port: React Pong: `visibilitychange` pauses the game
     pub fn tooltip_style(mut self, style: TooltipStyle) -> Self {
         self.tree.tooltip_style = style;
         self
@@ -967,7 +978,8 @@ impl<S: 'static> Ui<S> {
         self
     }
 
-    /// Timing of the drawn frames (React Canvas.FrameTime / FPS).
+    /// Timing of the drawn frames.
+    // Port: React Canvas.FrameTime / FPS
     pub fn frame_stats(&self) -> FrameStats {
         self.tree.frame_stats
     }
@@ -1189,7 +1201,7 @@ impl<S: 'static> Ui<S> {
         self.tree.time_ms = self.tree.time_ms.max(time_ms);
         if source == ContextMenuSource::Touch {
             // The browser's own long press menu (Android Chrome), before the engine's long press
-            // is due: the long press comes now, then its one menu (drawnui-cross 6cb).
+            // is due: the long press comes now, then its one menu.
             if let Some(gesture) = self.recognizer.long_press_now(self.tree.time_ms) {
                 self.input_popup = self.press_popup;
                 return self.long_press_menu(gesture);
@@ -1201,7 +1213,7 @@ impl<S: 'static> Ui<S> {
         self.raise_context_menu(x, y, source, time_ms)
     }
 
-    /// A touch long press, then the context menu of the press (drawnui-cross 6cb): over a selectable
+    /// A touch long press, then the context menu of the press: over a selectable
     /// label, after it selected the word. A control that took the long press hears whether the menu
     /// was taken (a label then hides its Copy button). True when the menu was taken.
     fn long_press_menu(&mut self, gesture: Gesture) -> bool {
@@ -1302,7 +1314,7 @@ impl<S: 'static> Ui<S> {
         self.keyboard.apply(kind, key, modifiers);
         let marked = self.key_marked.take().is_some_and(|k| k == key) && kind == KeyKind::Down;
         // The browser's overlay moves the focus with Tab and activates with Enter or Space itself:
-        // the keyboard is in use all the same (a dialog opened now takes it, drawnui-cross 6bs).
+        // the keyboard is in use all the same (a dialog opened now takes it).
         // Only our own navigation draws a ring, so nothing shows for it.
         if kind == KeyKind::Down && !self.keyboard_navigation && (key == "Tab" || marked) {
             self.focus_ring = true;
@@ -1815,7 +1827,7 @@ impl<S: 'static> Ui<S> {
     }
 
     /// The system's Back (Android): the innermost shown SkiaShell that can go back does (its top
-    /// popup, else modal, else page: C# GoBack order). False when none can: the system has it.
+    /// popup, else modal, else page). False when none can: the system has it.
     pub fn system_back(&mut self) -> bool {
         use crate::controls::shell::SkiaShell;
         let tree = &self.tree;
@@ -1952,14 +1964,16 @@ impl<S: 'static> Ui<S> {
         self.tree.accessibility_focused.filter(|f| self.tree.node(*f).is_some())
     }
 
-    /// Counts the snapshots that differed from the one before (React AccessibilityManager.Changed):
+    /// Counts the snapshots that differed from the one before:
     /// a rebuild that finds nothing new does not move it.
+    // Port: React AccessibilityManager.Changed
     pub fn accessibility_revision(&self) -> u32 {
         self.accessibility_revision
     }
 
-    /// The role every control of type `T` gets in the accessibility tree when it sets none
-    /// (React `SkiaLabel.DefaultAccessibilityRole = Aria.RoleText`: every label is read).
+    /// The role every control of type `T` gets in the accessibility tree when it sets none, such as `Aria::TEXT` for
+    /// `SkiaLabel` so every label is read.
+    // Port: React `SkiaLabel.DefaultAccessibilityRole = Aria.RoleText`: every label is read
     pub fn default_accessibility_role<T: Control>(mut self, role: &'static str) -> Self {
         let type_id = std::any::TypeId::of::<T>();
         self.accessibility_roles.retain(|(t, _)| *t != type_id);
@@ -1968,8 +1982,9 @@ impl<S: 'static> Ui<S> {
     }
 
     /// The overlay activated a control (a click on its node, Enter or Space): a Tapped at the
-    /// center of its drawn bounds, to it and its subtree (React OnAccessibilityActivated). The
+    /// center of its drawn bounds, to it and its subtree. The
     /// focus follows the tap as for a real one: an editor that takes the tap takes the focus.
+    // Port: React OnAccessibilityActivated
     pub fn accessibility_activate(&mut self, id: u32) {
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
         let Some(rect) = self.tree.base(control).map(|b| b.rect) else { return };
@@ -1996,10 +2011,12 @@ impl<S: 'static> Ui<S> {
     }
 
     /// The overlay's keyboard focus moved onto or off a control. Onto it: the scrolls above it
-    /// bring it into view (React SkiaScroll.EnsureVisible). Keys its focused control does not use
+    /// bring it into view. Keys its focused control does not use
     /// go to it (`Control::on_key`).
     /// A text field takes the caret when the focus comes onto it and gives it up when the focus
-    /// goes elsewhere, also after a click into it (C# SkiaEditor.OnAccessibilityFocused).
+    /// goes elsewhere, also after a click into it.
+    // Port: C# SkiaEditor.OnAccessibilityFocused
+    // Port: React SkiaScroll.EnsureVisible
     pub fn accessibility_focus(&mut self, id: u32, focused: bool) {
         let control = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id);
         let text_input = |ui: &Self, id: ControlId| ui.tree.node(id).and_then(|n| n.kind.as_deref()).is_some_and(|k| k.wants_text_input());
@@ -2088,7 +2105,7 @@ impl<S: 'static> Ui<S> {
 
     /// A phone's soft keyboard return key (done / go / search / send), as MAUI: in a single-line
     /// field it submits and ends editing (the focus leaves, the keyboard closes); `Next` and a
-    /// multiline field get Enter, as from a physical keyboard (drawnui-cross 6ci).
+    /// multiline field get Enter, as from a physical keyboard.
     pub fn soft_return(&mut self) -> bool {
         use crate::controls::editor::{ReturnType, SkiaEditor};
         let ends = self.focused().and_then(|f| self.tree.find::<SkiaEditor>(f)).is_some_and(|e| !e.is_multiline() && e.p.return_type != ReturnType::Next);
@@ -2108,7 +2125,7 @@ impl<S: 'static> Ui<S> {
         self.adapt_to_keyboard();
     }
 
-    /// The soft keyboard and the focused text field (drawnui-cross 6cj): the field's nearest scroll
+    /// The soft keyboard and the focused text field: the field's nearest scroll
     /// with `adapt_to_keyboard_auto` gets the part of its viewport the keyboard covers, plus the
     /// gap, as room at its content end, and moves the field that gap above the keyboard (no move
     /// when it is there already). Between two fields the room stays; the keyboard closed, it goes.
@@ -2603,7 +2620,7 @@ impl<S: 'static> Ui<S> {
     /// animators run on it, never on a clock read here.
     /// Everything of a frame that does not draw: input, animators, observers, layout. A host whose
     /// drawing target makes it wait (Metal's next drawable, about a vsync) runs it before taking
-    /// the target, so the wait does not add to the frame (drawnui-cross 6k); `draw` at the same
+    /// the target, so the wait does not add to the frame; `draw` at the same
     /// time then only paints. `draw` runs it by itself otherwise.
     /// While the window cannot show a frame (hidden, minimized, fully covered, the app in the
     /// background): the timers (`Cx::after`) and animators that came due run at their time, as a
@@ -3089,7 +3106,7 @@ impl<S: 'static> Ui<S> {
             }
         }
         // A nameless active modal (a popup host) around a named dialog reads as that one dialog
-        // (drawnui-cross 6bs): the host takes the dialog's role and name, the dialog is not read again.
+        //: the host takes the dialog's role and name, the dialog is not read again.
         if let Some(modal) = self.active_modal
             && let Some(at) = list.iter().position(|n| n.control == modal && n.label.is_empty())
         {
@@ -3331,7 +3348,7 @@ const GROUP_KEYS: [&str; 8] = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"
 const GROUP_ROLES: [&str; 8] = [Aria::LIST, Aria::LIST_BOX, Aria::GRID, Aria::TOOLBAR, Aria::RADIO_GROUP, Aria::TAB_LIST, Aria::MENU, Aria::MENU_BAR];
 
 /// The control and every control above it are visible (C# IsVisible, IsHiddenByAncestor).
-/// Reading order (C# SkiaAccessibilityManager), by scroll (drawnui-cross, React 129e8e9): the nodes
+/// Reading order (C# SkiaAccessibilityManager), by scroll: the nodes
 /// of a scroll take the scroll's place among the nodes around it, and are ordered among themselves
 /// inside it, so the order is the same at any scroll position (the content scrolled up under a
 /// fixed header still reads after it, the content below the view before the footer). On each
@@ -3906,8 +3923,8 @@ impl<T: Control> Build<T> {
         self.handlers.input.get_or_insert_with(Default::default)
     }
 
-    /// The control gets every key while it is mounted, focused or not (React
-    /// KeyboardManager.Subscribe: a game, a page's shortcuts): its `Control::on_key` and its key
+    /// The control gets every key while it is mounted, focused or not (a game, a page's
+    /// shortcuts): its `Control::on_key` and its key
     /// handlers, after the focused control. `Cx::listen_keys` turns it on or off later.
     pub fn listen_keys(mut self) -> Self {
         self.input().listen_keys = true;
@@ -3935,13 +3952,14 @@ impl<T: Control> Build<T> {
         self
     }
 
-    /// Sees every gesture that lands on the control before the control and its children (React /
-    /// C# ConsumeGestures; a ProcessGestures override in code-behind): a drag handle, a game.
+    /// Sees every gesture that lands on the control before the control and its children: a drag
+    /// handle, a game.
     /// True = consumed: the control becomes the owner of the press (Panning, Up and the wheel
     /// come to it first), nothing below sees it. `gesture.location` is canvas pixels;
     /// `cx.gesture_point()` is where it is in points inside the control, `gesture.velocity /
-    /// me.base().scale` its speed in points per second. Changed from React: an Up it answers true to is consumed too
-    /// (React always routes the Up on, and the owner's handler sees it twice).
+    /// me.base().scale` its speed in points per second. An Up it answers true to is consumed too: the owner's
+    /// handler does not see it a second time.
+    // Port: React / C# ConsumeGestures (a ProcessGestures override); React always routes the Up on, and the owner's handler sees it twice
     pub fn consume_gestures<S: Any>(
         mut self,
         mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>, &Gesture) -> bool + 'static,
@@ -3981,9 +3999,10 @@ impl<T: Control> Build<T> {
         self
     }
 
-    /// A context menu request over the control (React ContextMenu): a right click, a long press
+    /// A context menu request over the control: a right click, a long press
     /// on touch, the Menu key. Return true to take it: the browser's own menu stays away. Asked
     /// deepest control first.
+    // Port: React ContextMenu
     pub fn on_context_menu<S: Any>(mut self, mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>, &ContextMenu) -> bool + 'static) -> Self {
         self.input().context_menu = Some(Box::new(move |raw, state, cx, menu| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
@@ -4051,8 +4070,9 @@ impl Cx<'_> {
     }
 
     /// Where the gesture is, in points from the top-left of the control whose gesture handler
-    /// runs (React GetOffsetInsideControlInPoints): through its transforms and its rendering scale
+    /// runs: through its transforms and its rendering scale
     /// (a RescalingLayout's fitted one). `None` outside gesture handlers.
+    // Port: React GetOffsetInsideControlInPoints
     pub fn gesture_point(&self) -> Option<Point> {
         self.tree.gesture_point
     }
@@ -4068,8 +4088,8 @@ impl Cx<'_> {
         text_drag::clear_selection(self.tree, None);
     }
 
-    /// The control gets every key while it is mounted, focused or not (React
-    /// KeyboardManager.Subscribe: a game, a shortcut layer): its `Control::on_key` and its key
+    /// The control gets every key while it is mounted, focused or not (a game, a shortcut
+    /// layer): its `Control::on_key` and its key
     /// handlers, after the focused control. `false` stops it.
     pub fn listen_keys(&mut self, id: impl Into<ControlId>, on: bool) {
         let id = id.into();
@@ -4116,9 +4136,9 @@ impl Cx<'_> {
         self.tree.canvas_size
     }
 
-    /// The safe area the platform reported, points (DrawnUI `Super.Screen` Top/Bottom/Left/
-    /// RightInset; React Super.Insets: the browser's `env(safe-area-inset-*)`); zero on the
-    /// desktop. Reported in both `Ui::mobile_fullscreen` modes.
+    /// The safe area the platform reported, points (on the web the browser's
+    /// `env(safe-area-inset-*)`); zero on the desktop. Reported in both `Ui::mobile_fullscreen` modes.
+    // Port: DrawnUI Super.Screen Top/Bottom/Left/RightInset; React Super.Insets
     pub fn safe_insets(&self) -> crate::types::Thickness {
         self.tree.safe_insets
     }
@@ -4147,7 +4167,8 @@ impl Cx<'_> {
         self.tree.history_enabled
     }
 
-    /// Changes the browser's history after the frame (React SkiaShell UseBrowserHistory).
+    /// Changes the browser's history after the frame.
+    // Port: React SkiaShell UseBrowserHistory
     pub fn history(&mut self, op: HistoryOp) {
         self.tree.history_ops.push(op);
         self.tree.needs_frame = true;
@@ -4181,7 +4202,7 @@ impl Cx<'_> {
     }
 
     /// How the device is turned: degrees clockwise from its natural position, snapped to 0, 90,
-    /// 180 or 270 (C# `Super.DeviceRotationSnap`: LandscapeRight 90, LandscapeLeft 270; flat
+    /// 180 or 270 (landscape right 90, landscape left 270; flat
     /// counts as 0). Mobile hosts read the motion sensor only while a control listens
     /// (`Build::listen_device_rotation`); 0 on the desktop and the web.
     pub fn device_rotation(&self) -> i32 {
@@ -4200,7 +4221,8 @@ impl Cx<'_> {
         self.tree.needs_frame = true;
     }
 
-    /// Timing of the drawn frames (React Canvas.FrameTime / FPS).
+    /// Timing of the drawn frames.
+    // Port: React Canvas.FrameTime / FPS
     pub fn frame_stats(&self) -> FrameStats {
         self.tree.frame_stats
     }
@@ -4818,7 +4840,7 @@ impl<S: 'static> Ui<S> {
                     self.focus_ring = ring;
                 } else if self.tree.accessibility_focus_request.is_none() {
                     // The app shows the opener again only after the close (a HUD hidden under the
-                    // dialog): the keyboard waits a moment for it (drawnui-cross 6bs).
+                    // dialog): the keyboard waits a moment for it.
                     self.tree.accessibility_focus_request = Some((Some(to), self.tree.time_ms + FOCUS_RETURN_WAIT_MS));
                     self.tree.needs_frame = true;
                 }
@@ -4873,7 +4895,7 @@ impl<S: 'static> Ui<S> {
             // line focusing the control it acts on, also one that had it already): the
             // screen-reader focus (in the browser, the page focus) follows it, ring as it was,
             // onto its node or, with none, off the closed popup's node; never back to the opener
-            // (drawnui-cross 6ct).
+            //.
             let asked = (self.tree.app_focus_serial != popup.focus_serial).then_some(self.tree.app_focused).flatten();
             if let Some(moved) = asked.filter(|f| self.focused() == Some(*f) && self.tree.node(*f).is_some() && !inside(&self.tree, *f)) {
                 let ring = self.focus_ring;

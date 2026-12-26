@@ -105,7 +105,8 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// Limit of the velocity a bounce starts with, points per second.
     max_bounce_velocity / set_max_bounce_velocity: f32 = 500.0, NONE;
     /// How far the content can be pulled past an edge: higher = further. It stretches over the
-    /// viewport at most (React), where C# uses 100 points times the scale.
+    /// viewport at most.
+    // Port: React; C# uses 100 points times the scale
     rubber_effect / set_rubber_effect: f32 = 0.55, NONE;
     /// The spring of the bounce back is built from it: mass 1 + it, damping ratio (1 + it) / 2.
     rubber_damping / set_rubber_damping: f32 = 0.55, NONE;
@@ -149,7 +150,7 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// Points into the viewport that `Start` looks at, and before its end for `End`.
     track_index_position_offset / set_track_index_position_offset: f32 = 8.0, APPLY;
     /// When a pan, a fling, a bounce, a wheel step or an animated `scroll_to` comes to rest, the
-    /// viewport goes on until the child under the snap point stands on it (React: once per press):
+    /// viewport goes on, once per press, until the child under the snap point stands on it:
     /// its middle on the middle for Center, its start or end on the tracked point for Side.
     snap_to_children / set_snap_to_children: SnapToChildrenType = SnapToChildrenType::Disabled, NONE;
     /// A pull past the start shows the `refresh_indicator`; held further than
@@ -157,13 +158,13 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     refresh_enabled / set_refresh_enabled: bool = false, NONE;
     /// A pull that starts a refresh sets it and runs `on_refresh`; released, the content comes
     /// back to `refresh_show_distance` and stays there until the app sets it back (a pan still
-    /// moves it, as React). Set by the app, it starts a refresh too.
+    /// moves it). Set by the app, it starts a refresh too.
     is_refreshing / set_is_refreshing: bool = false, APPLY;
     /// Points the content must be pulled for a refresh, `refresh_show_distance` at least.
     refresh_distance_limit / set_refresh_distance_limit: f32 = 150.0, NONE;
     /// Points of pull at which the indicator is all there.
     refresh_show_distance / set_refresh_show_distance: f32 = 50.0, NONE;
-    /// Follows a phone's soft keyboard (drawnui-cross 6cj): the focused text field's nearest scroll
+    /// Follows a phone's soft keyboard: the focused text field's nearest scroll
     /// with this on moves it `adapt_to_keyboard_gap` above the keyboard, and while the keyboard is
     /// up the part of its viewport the keyboard covers (plus the gap) is room at its content end, so
     /// the last field rises too. Off: the keyboard moves nothing.
@@ -1914,7 +1915,7 @@ impl Control for SkiaScroll {
                 by(cx.route_children(gesture))
             }
             GestureKind::Panning => {
-                // A mouse drag over selectable text selects it (drawnui-cross 6cc); the wheel, the
+                // A mouse drag over selectable text selects it; the wheel, the
                 // bars and the keys still scroll.
                 if !self.is_user_panning && !gesture.touch && gesture.is_primary() && cx.tree.text_scrolls.contains(&cx.id) {
                     return by(cx.route_children(gesture));
@@ -2029,7 +2030,7 @@ impl<T: Has<ScrollProps>> Build<T> {
     }
 
     /// Runs once per frame in which the content moved: a pan, a fling, a bounce, the wheel, a
-    /// `scroll_to` (a jump too, as React). `offset` is the viewport offset in points.
+    /// `scroll_to` (a jump too). `offset` is the viewport offset in points.
     pub fn on_scrolled<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>, Point) + 'static) -> Self {
         scroll_part(self.control_mut()).on_scrolled = Some(Box::new(move |me, state, cx, offset| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| wrong_state::<S>());
@@ -2087,8 +2088,9 @@ impl<T: Has<ScrollProps>> Build<T> {
 
     /// The same for the start of the content, within `load_more_top_offset` points (DrawnUI
     /// LoadMoreTopCommand), when the viewport comes back there after it was more than the offset
-    /// and 100 points away; not when the scroll opens (React). Rows a list gets inserted at its
+    /// and 100 points away; not when the scroll opens. Rows a list gets inserted at its
     /// start in it come in above the viewport: what is on screen stays where it is.
+    // Port: React
     pub fn on_load_more_top<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
         scroll_part(self.control_mut()).on_load_more_top = Some(load_more::<T, S>(f));
         self
@@ -2170,7 +2172,7 @@ impl Cx<'_> {
         }
     }
 
-    /// The room at the content end a soft keyboard asks for, points (0: none; drawnui-cross 6cj).
+    /// The room at the content end a soft keyboard asks for, points (0: none).
     /// When it shrinks, a scroll past the new end settles at the end, animated.
     pub(crate) fn set_keyboard_room(&mut self, scroll: ControlId, room: f32) {
         self.scroll_with(scroll, |scroll| {

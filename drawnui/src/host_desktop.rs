@@ -634,7 +634,7 @@ impl Desktop {
     /// window is edge to edge), given to the app when it changes. Read once after each resize or
     /// resume; until the decor view has its insets, at every frame.
     /// The soft keyboard's top edge on the screen moved (`f64::INFINITY`: closed), points on iOS:
-    /// the app hears what part of the canvas stays visible (drawnui-cross 6cj).
+    /// the app hears what part of the canvas stays visible.
     #[cfg(target_os = "ios")]
     fn keyboard_top(&mut self, top: f64) {
         let scale = self.window.scale_factor();
@@ -1520,7 +1520,7 @@ mod rotation {
 }
 
 /// iOS: the soft keyboard's frame, from UIKit's keyboard notifications (will change frame, will
-/// hide), for scrolls that follow it (drawnui-cross 6cj).
+/// hide), for scrolls that follow it.
 #[cfg(target_os = "ios")]
 mod keyboard {
     use objc2::rc::Retained;
