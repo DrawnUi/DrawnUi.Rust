@@ -133,8 +133,11 @@ pub(crate) fn tree(title: &str, nodes: &[AccessibilityNode], scale: f64, focus: 
                 }
             }
         }
-        if let Some(pressed) = n.is_pressed {
-            node.set_toggled(if pressed { Toggled::True } else { Toggled::False });
+        // Options and tabs are selected, the others toggled (DrawnUI Aria.PressedStateAttribute).
+        match n.is_pressed {
+            Some(selected) if matches!(&*n.role, Aria::OPTION | Aria::TAB) => node.set_selected(selected),
+            Some(pressed) => node.set_toggled(if pressed { Toggled::True } else { Toggled::False }),
+            None => {}
         }
         if let Some(expanded) = n.is_expanded {
             node.set_expanded(expanded);

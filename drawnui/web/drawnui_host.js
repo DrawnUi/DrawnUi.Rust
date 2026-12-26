@@ -1070,9 +1070,12 @@ ${drawnUiDecodeImage}
         setAttribute(el, "aria-label", kind === "i" || (kind === "p" && role !== "text") ? label : null);
         setAttribute(el, "title", hint);
         const state = pressed === "-1" ? null : pressed === "1" ? "true" : "false";
-        setAttribute(el, "aria-pressed", role === "button" ? state : null);
-        const checkable = ["switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio", "option"].includes(role);
-        setAttribute(el, "aria-checked", checkable ? state : null);
+        // The attribute that carries the state (DrawnUI Aria.PressedStateAttribute): checked for the
+        // checkable roles, selected for options and tabs, pressed for the rest.
+        const stateAttribute = ["switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio"].includes(role)
+          ? "aria-checked"
+          : role === "option" || role === "tab" ? "aria-selected" : "aria-pressed";
+        for (const name of ["aria-checked", "aria-selected", "aria-pressed"]) setAttribute(el, name, name === stateAttribute ? state : null);
         setAttribute(el, "aria-live", live);
         setAttribute(el, "aria-disabled", interactive === "-" ? "true" : null);
         setAttribute(el, "aria-expanded", expanded === "-1" ? null : expanded === "1" ? "true" : "false");

@@ -457,7 +457,7 @@ pub struct Ui<S: 'static> {
     /// The walk's stack and the next snapshot, kept for their allocations.
     /// The snapshot walk: control, matrix, nearest node above, inside a control whose children
     /// are presentational.
-    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool)>,
+    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool, bool)>,
     /// The host has no keyboard navigation of its own (`Host::keyboard_navigation`).
     keyboard_navigation: bool,
     /// The focus ring shows: the keyboard moved the focus; a pointer press hides it.
@@ -1314,12 +1314,13 @@ impl<S: 'static> Ui<S> {
         }
         let Ui { tree, state, keyboard, state_dirty, .. } = self;
         let event = KeyEvent { kind, key, text, repeat, keyboard, handled: false };
-        let focused = tree.focused.filter(|f| tree.node(*f).is_some());
+        // A control no tap reaches takes no keys either (.NET CanReceiveGesture).
+        let focused = tree.focused.filter(|f| tree.node(*f).is_some() && tap_reaches(tree, *f));
         let mut handled = focused.is_some_and(|f| key_to_control(tree, state, state_dirty, f, &event));
         // A key the focused control left goes to the control the accessibility overlay's focus
         // is on (C# SkiaAccessibilityManager: node.OnAccessibilityKey): a slider a keyboard user
         // tabbed to moves with the arrows.
-        let overlay = tree.accessibility_focused.filter(|a| Some(*a) != focused && tree.node(*a).is_some());
+        let overlay = tree.accessibility_focused.filter(|a| Some(*a) != focused && tree.node(*a).is_some() && tap_reaches(tree, *a));
         if let Some(overlay) = overlay.filter(|_| !handled) {
             handled = key_to_control(tree, state, state_dirty, overlay, &event);
         }
@@ -1972,6 +1973,10 @@ impl<S: 'static> Ui<S> {
     /// focus follows the tap as for a real one: an editor that takes the tap takes the focus.
     pub fn accessibility_activate(&mut self, id: u32) {
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
+        // A control no tap reaches is not activated (.NET SkiaAccessibilityManager.Activate).
+        if !tap_reaches(&self.tree, control) {
+            return;
+        }
         let Some(rect) = self.tree.base(control).map(|b| b.rect) else { return };
         let scale = self.scale.max(0.1);
         let in_window = self.tree.popup_of(control).is_some_and(|p| p.in_window(self.popup_windows_on));
@@ -2024,6 +2029,9 @@ impl<S: 'static> Ui<S> {
     /// it, as from the keyboard (a slider moves one step, `Control::key`).
     pub fn accessibility_adjust(&mut self, id: u32, up: bool) {
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
+        if !tap_reaches(&self.tree, control) {
+            return;
+        }
         let Ui { tree, state, keyboard, state_dirty, .. } = self;
         let key = if up { "ArrowUp" } else { "ArrowDown" };
         let event = KeyEvent { kind: KeyKind::Down, key, text: "", repeat: false, keyboard, handled: false };
@@ -2477,7 +2485,7 @@ impl<S: 'static> Ui<S> {
                 break;
             }
             let can_interact = node.base.p.accessibility_can_interact.or_else(|| node.kind.as_deref().and_then(|k| k.accessibility_can_interact()));
-            let interactive = can_interact.unwrap_or(node.handlers.tapped.is_some());
+            let interactive = can_interact.unwrap_or(node.handlers.tapped.is_some()) && tap_reaches(tree, id);
             if interactive {
                 cursor = Cursor::Pointer;
                 break;
@@ -3006,8 +3014,8 @@ impl<S: 'static> Ui<S> {
                     None => continue,
                 },
             };
-            stack.push((seed_root, seed_matrix, None, false));
-        while let Some((id, matrix, parent, inside_look)) = stack.pop() {
+            stack.push((seed_root, seed_matrix, None, false, !tap_reaches_ancestors(&self.tree, seed_root)));
+        while let Some((id, matrix, parent, inside_look, cut_off)) = stack.pop() {
             let mut below_parent = parent;
             let Some(node) = self.tree.node(id) else { continue };
             if !node.base.p.is_visible || node.base.p.opacity <= 0.0 || node.base.offscreen {
@@ -3018,6 +3026,9 @@ impl<S: 'static> Ui<S> {
                 None => matrix,
             };
             let (p, kind) = (&node.base.p, node.kind.as_deref());
+            // .NET CanReceiveGesture(Tapped): no tap reaches an input-transparent control or one under
+            // an input-transparent ancestor or a lock that holds taps back; it is no Tab stop either.
+            let cut_off = cut_off || p.input_transparent;
             let is_modal = self.active_modal == Some(id);
             // Set on the control, else the app's default for its type, else the control's own;
             // the active modal is a dialog unless it has a role.
@@ -3061,7 +3072,7 @@ impl<S: 'static> Ui<S> {
                         label,
                         hint: p.accessibility_hint.clone(),
                         rect: Rect::new(rect.left / s, rect.top / s, rect.right / s, rect.bottom / s),
-                        can_interact: can_interact.unwrap_or(node.handlers.tapped.is_some()),
+                        can_interact: !cut_off && can_interact.unwrap_or(node.handlers.tapped.is_some()),
                         is_pressed: p.accessibility_is_pressed.or_else(|| kind.and_then(|k| k.accessibility_is_pressed())),
                         is_expanded: p.accessibility_is_expanded,
                         value: kind.and_then(|k| k.accessibility_value()),
@@ -3082,7 +3093,8 @@ impl<S: 'static> Ui<S> {
             let mut below = matrix;
             below.pre_translate(node.base.content_offset);
             // Reversed: children come off the stack in tree order, which equal positions keep.
-            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look)));
+            let children_cut_off = cut_off || locks_taps(p.lock_children_gestures);
+            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look, children_cut_off)));
         }
             if seed == 0 {
                 main_len = list.len();
@@ -3851,7 +3863,7 @@ impl Router<'_> {
         let has = node.handlers.input.as_ref().is_some_and(|h| if kind == GestureKind::Down { h.down.is_some() } else { h.up.is_some() });
         // A control switched off for the user (the one "can interact" answer) runs no press handlers.
         let can_interact = node.base.p.accessibility_can_interact.or_else(|| node.kind.as_deref().and_then(|k| k.accessibility_can_interact()));
-        if !has || can_interact == Some(false) {
+        if !has || can_interact == Some(false) || !tap_reaches(&self.tree, id) {
             return;
         }
         let (rect, scale) = (node.base.rect, node.base.scale.max(0.1));
@@ -4972,4 +4984,22 @@ mod page_font_tests {
             assert_eq!(ui.fonts.default_alias(), own.then_some("Default"), "own fonts: {own}");
         }
     }
+}
+
+/// A lock that holds a tap back from the children (.NET CheckChildrenGesturesLocked(Tapped)).
+fn locks_taps(lock: crate::types::LockTouch) -> bool {
+    matches!(lock, crate::types::LockTouch::Enabled | crate::types::LockTouch::PassNone)
+}
+
+/// No ancestor of `id` keeps a tap from it: none is input transparent or locks its children's taps.
+fn tap_reaches_ancestors(tree: &Tree, id: ControlId) -> bool {
+    std::iter::successors(tree.parent(id), |p| tree.parent(*p))
+        .filter_map(|p| tree.node(p))
+        .all(|n| !n.base.p.input_transparent && !locks_taps(n.base.p.lock_children_gestures))
+}
+
+/// A tap can reach `id` (.NET CanReceiveGesture(Tapped)): it is not input transparent, and neither
+/// is any ancestor nor holds taps back with a lock.
+fn tap_reaches(tree: &Tree, id: ControlId) -> bool {
+    tree.node(id).is_some_and(|n| !n.base.p.input_transparent) && tap_reaches_ancestors(tree, id)
 }
