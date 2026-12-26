@@ -12,6 +12,7 @@ const ROWS: usize = 100_000;
 struct App {
     scroll: Handle<SkiaScroll>,
     taps: usize,
+    tapped: Vec<String>,
 }
 
 fn host() -> Headless<App> {
@@ -26,7 +27,10 @@ fn host() -> Headless<App> {
                     |_: &App| ROWS,
                     || {
                         let mut button = Handle::default();
-                        (SkiaButton::new("").fill_x().height_request(40).on_tapped(|_me, app: &mut App, _cx| app.taps += 1).assign(&mut button), button)
+                        (SkiaButton::new("").fill_x().height_request(40).on_tapped(|me, app: &mut App, _cx| {
+                                app.taps += 1;
+                                app.tapped.push(me.p.text.clone());
+                            }).assign(&mut button), button)
                     },
                     |button: &Handle<SkiaButton>, _: &App, index, cx| {
                         if let Some(mut b) = cx.get_mut(*button) {
@@ -182,4 +186,27 @@ fn a_row_scrolled_back_stays_unfocused_and_tab_starts_on_screen() {
     // At most the row cut at the top comes fully into view; the old item stays where it is.
     assert!((offset(&host) - away).abs() <= 48.0, "Tab scrolled from {away} to {}", offset(&host));
     assert_ne!(keyboard_on(&host).unwrap().0, "Contact 2");
+}
+
+/// Enter while End or PageDown still scrolls: it acts on the item the keyboard is on at that
+/// moment, never on an old row that already shows another item.
+#[test]
+fn enter_during_a_key_scroll_never_taps_a_row_showing_another_item() {
+    for key in ["End", "PageDown"] {
+        let mut host = host();
+        press(&mut host, "Tab");
+        host.press_key(key);
+        for _ in 0..40 {
+            let on = keyboard_on(&host).map(|k| k.0);
+            let before = host.ui.state.tapped.len();
+            host.press_key("Enter");
+            host.frame_after(16.0);
+            let tapped = &host.ui.state.tapped[before..];
+            assert!(tapped.len() <= 1, "{key}: {tapped:?}");
+            if let Some(label) = tapped.first() {
+                assert_eq!(Some(label), on.as_ref(), "{key}: Enter tapped another item than the focused one");
+            }
+        }
+        assert!(!host.ui.state.tapped.is_empty(), "{key}: Enter tapped nothing");
+    }
 }
