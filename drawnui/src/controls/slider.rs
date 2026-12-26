@@ -198,10 +198,11 @@ impl SkiaSlider {
         if step > 0.0 { min + ((v - min) / step + 0.5).floor() * step } else { v }
     }
 
-    /// What `range_min` keeps between the two thumbs, as C# and React compute it: the value
-    /// divided by the step, used as points.
+    /// The points of travel `range_min` keeps between the two thumbs (C# divides it by
+    /// StepValue, the value of one point of travel); 0 when `max` is not above `min`.
     fn range_gap(&self) -> f32 {
-        self.p.range_min / if self.p.step != 0.0 { self.p.step } else { 1.0 }
+        let p = &self.p;
+        if p.max > p.min { p.range_min / (p.max - p.min) * self.total_length() } else { 0.0 }
     }
 
     fn set_start_offset_clamped(&mut self, x: f32) {
@@ -221,15 +222,19 @@ impl SkiaSlider {
 
     /// C# RecalculateValues: thumb positions to values in steps.
     fn recalculate(&mut self, tree: &mut Tree) {
-        if self.p.enable_range {
+        // A drag writes only the value of the thumb it moves: re-reading the other thumb would
+        // snap a value the app set between two steps (Start 83 with Step 10 becoming 80).
+        if self.p.enable_range && self.touch != RangeZone::End {
             let start = self.adjust_to_step(self.value_from_position(self.start_thumb_x));
             if start != self.p.start {
                 self.p.start = self.clamp(start);
             }
         }
-        let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
-        if end != self.p.end {
-            self.p.end = self.clamp(end);
+        if self.touch != RangeZone::Start {
+            let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
+            if end != self.p.end {
+                self.p.end = self.clamp(end);
+            }
         }
         self.report(tree);
     }
