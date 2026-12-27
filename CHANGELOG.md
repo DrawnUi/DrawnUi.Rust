@@ -26,6 +26,10 @@ written for the version before it. Commits in parentheses.
 - Starter template: macOS links with the newest Xcode; Windows builds put the Visual C++ runtime
   next to the exe.
 - Web: a long press on the canvas selects no text and opens no callout on phones.
+- Web: a frame asked for from outside the engine (`Waker::invalidate`) is drawn, also after a hot
+  swap.
+- iPhone in landscape gets its own safe area.
+- Soft keyboard: the focused field stays above it after the phone turns.
 
 ## 1.8.15 (crates.io, 2026-12-21)
 
