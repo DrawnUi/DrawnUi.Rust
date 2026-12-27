@@ -54,6 +54,7 @@ struct Host {
     particles: Vec<(NodeId, ParticleSystem3D)>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
+    marks: Marked,
     /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
     /// every frame builds its camera anew.
     ortho: Option<f32>,
@@ -126,6 +127,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     particles: vec![],
                     rain: vec![],
                     ribbons: vec![],
+                    marks: Default::default(),
                     ortho: None,
                 },
             );
@@ -187,7 +189,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],marks:Default::default(),ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -281,6 +283,7 @@ fn create(_angle:bool) -> u64 {
                     particles: Vec::new(),
                     rain: Vec::new(),
                     ribbons: Vec::new(),
+                    marks: Default::default(),
                     ortho: None,
                 },
             )
@@ -570,6 +573,7 @@ unsafe fn frame(
         }
         // A clip that plays or holds places its nodes, the app's matrices place the others.
         h.w.place_animations(true);
+        h.marks.place(&mut h.w);
         h.w.advance_sky();
         h.w.camera = cam;
         h.w.time = a[9];
@@ -1195,12 +1199,10 @@ pub extern "C" fn dui_world_surface_v1(
         m.exposure = exposure;
         m.alpha_cutoff = cutoff;
         m.double_sided = flags & 1 != 0;
-        m.blend = if flags & 16 != 0 {
-            Blend::Alpha
-        } else {
-            Blend::Opaque
-        };
-        m.depth_write = flags & 16 == 0;
+        let marks = h.marks.groups.iter().any(|(i, _)| *i == index);
+        let blended = flags & 16 != 0 || marks;
+        m.blend = if blended { Blend::Alpha } else { Blend::Opaque };
+        m.depth_write = !blended;
         m.shading = if flags & 2 != 0 {
             Shading::Unlit
         } else {
@@ -1219,7 +1221,7 @@ pub extern "C" fn dui_world_surface_v1(
         for &id in &h.nodes {
             let item = h.w.node(id);
             if item.geometry.is_some_and(|(_, material)| material == mat) {
-                item.casts_shadow = flags & 8 != 0;
+                item.casts_shadow = flags & 8 != 0 && !marks;
             }
         }
         1
@@ -1958,6 +1960,118 @@ pub unsafe extern "C" fn dui_world_ribbon_v1(id: u64, capacity: u32, params: *co
         let mesh = h.ribbons.last().unwrap().1.mesh();
         h.nodes.push(h.w.add(None, mesh, mat, Mat4::IDENTITY));
         1
+    })
+}
+
+/// Groups of projected marks by node index, and the marks to place at the next frame, when the
+/// app's matrices are in.
+#[derive(Default)]
+struct Marked {
+    groups: Vec<(usize, Marks)>,
+    waiting: Vec<(usize, u32, Mark3D, Vec<NodeId>)>,
+}
+impl Marked {
+    fn place(&mut self, w: &mut World3D) {
+        for (i, id, mark, on) in self.waiting.drain(..) {
+            // Nothing in reach: the mark is not there, as the C# side documents.
+            let _ = self.groups[i].1.place_as(w, id, &mark, &on);
+        }
+    }
+}
+
+/// World3D::marks as one more node: `args` = color, metallic, roughness. Maps and surface as for
+/// any group. 0 = refused.
+///
+/// # Safety
+/// `args` is null or points at 5 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_marks_v1(id: u64, triangles: u32, args: *const [f32; 5]) -> u32 {
+    // SAFETY: as the caller says.
+    let Some(&[r, g, b, metallic, roughness]) = (unsafe { args.as_ref() }) else {
+        return 0;
+    };
+    access(id, |h| {
+        if h.live.is_some() || !(1..=1_000_000).contains(&triangles) || ![r, g, b, metallic, roughness].iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        let m = Material3D {
+            shading: Shading::MetallicRoughness,
+            color: Vec4::new(r, g, b, 1.),
+            metallic: metallic.clamp(0., 1.),
+            roughness: roughness.clamp(0., 1.),
+            ..Default::default()
+        };
+        let marks = h.w.marks(None, m, triangles as usize);
+        let node = marks.node();
+        h.marks.groups.push((h.nodes.len(), marks));
+        h.nodes.push(node);
+        1
+    })
+}
+
+/// Marks::place at the next frame, on `count` nodes: `values` = position, direction, up, size,
+/// depth, color, cell. The mark's number, 0 = refused.
+///
+/// # Safety
+/// `on` points at `count` indices, `values` at 20 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_mark_v1(id: u64, index: u32, on: *const i32, count: u32, values: *const [f32; 20]) -> u32 {
+    // SAFETY: as the caller says.
+    let (Some(v), false, 1..=100_000) = (unsafe { values.as_ref() }, on.is_null(), count) else {
+        return 0;
+    };
+    // SAFETY: as the caller says.
+    let on = unsafe { std::slice::from_raw_parts(on, count as usize) };
+    access(id, |h| {
+        let at = |i: usize| Vec3::from_slice(&v[i..]);
+        let mark = Mark3D {
+            position: at(0),
+            direction: at(3),
+            up: at(6),
+            size: [v[9], v[10]],
+            depth: v[11],
+            color: Vec4::from_slice(&v[12..]),
+            cell: [v[16], v[17], v[18], v[19]],
+        };
+        let on: Option<Vec<NodeId>> = on.iter().map(|&i| h.nodes.get(usize::try_from(i).ok()?).copied()).collect();
+        let group = h.marks.groups.iter().position(|(i, _)| *i == index as usize);
+        let (Some(on), Some(group), Ok(()), None) = (on, group, mark.check(), &h.live) else {
+            return 0;
+        };
+        let number = h.marks.groups[group].1.reserve();
+        h.marks.waiting.push((group, number, mark, on));
+        number
+    })
+}
+
+/// Marks::set_opacity of mark `number`; an opacity below 0 removes it, number 0 clears the group.
+/// 1 = done, 2 = the mark is gone, 0 = refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_mark_opacity_v1(id: u64, index: u32, number: u32, opacity: f32) -> u32 {
+    access(id, |h| {
+        let Some(group) = h.marks.groups.iter().position(|(i, _)| *i == index as usize).filter(|_| h.live.is_none() && opacity.is_finite()) else {
+            return 0;
+        };
+        let marks = &mut h.marks.groups[group].1;
+        let waiting = h.marks.waiting.iter().position(|m| m.0 == group && m.1 == number);
+        let done = match (number, waiting) {
+            (0, _) => {
+                h.marks.waiting.retain(|m| m.0 != group);
+                marks.clear(&mut h.w);
+                true
+            }
+            (_, Some(i)) if opacity < 0. => {
+                h.marks.waiting.remove(i);
+                true
+            }
+            (_, Some(i)) => {
+                h.marks.waiting[i].2.color.w = opacity.clamp(0., 1.);
+                true
+            }
+            _ if opacity < 0. => marks.remove(&mut h.w, number),
+            _ => marks.set_opacity(&mut h.w, number, opacity),
+        };
+        2 - done as u32
     })
 }
 

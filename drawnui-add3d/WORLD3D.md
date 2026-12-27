@@ -616,6 +616,36 @@ world.set_particle_state(smoke, wheel, seconds, slip);
 - `exposure`: the same as `Material3D::exposure` of the ground, so smoke and road are toned alike.
 - Shadows are not read: in a tunnel, lower `lit` or the opacity.
 
+### Projected marks: dirt, cracks, paint, grime
+
+A mark is a picture thrown like a slide onto surfaces that are already there. It follows curved ground exactly and lies only on the nodes you name: a mark on the road leaves the cars on it clean.
+
+```rust
+// With the scene: room for the marks of one material, 4000 triangles in all, one draw.
+let mut material = Material3D { shading: Shading::MetallicRoughness, roughness: 0.8, exposure: 1., ..Default::default() };
+material.textures.insert("baseMap".into(), picture);
+let mut marks = world.marks(None, material, 4000);
+
+// Any time later:
+let crack = marks.place(&mut world, &Mark3D {
+    position: point,           // middle of the box, on the surface
+    direction: Vec3::NEG_Y,    // into the surface
+    up: Vec3::NEG_Z,           // where the top of the picture points
+    size: [2., 2.],
+    depth: 1.,                 // reach along `direction`
+    cell: [0.5, 0., 0.5, 0.5], // a part of the picture: many kinds of marks on one
+    ..Default::default()
+}, &[road])?;
+marks.set_opacity(&mut world, crack, 0.5);
+marks.remove(&mut world, crack);
+```
+
+- Straight alpha, with a transparent edge around each picture or cell. `color` multiplies it; its alpha is the strength of the mark. A normalMap on the material works too.
+- Dirt on a car: `world.marks(Some(body), ..)` and `place(.., &[body])`. The marks then travel with it.
+- `place` cuts the triangles of the named nodes, and of everything under them, where they stand at that moment. Receivers are opaque meshes without a skeleton or a vertex shader of their own. Steep sides fade out from 60 to 80 degrees, so nothing is smeared down a wall.
+- Newer marks lie on top. When the room is used up the oldest go, an eighth of the room at a time. A mark takes about as many triangles as the surface has under it, plus those cut at its edges: finer ground needs more room.
+- No depth is read and no pass is added; one group is one draw. Marks take light, shadow and fog like any surface, and cast none.
+
 ## Camera-relative object motion blur
 
 World3D GL / WebGL2. Rust set_object_motion(root, true) selects opaque rigid subtree. Nearest marked ancestor supplies motion, so animated wheel rotation stays in existing material. C# World3DGl.SetObjectMotion(index, true) selects mesh instance by transform index. Rust shutter and C# SetShutter(seconds) set exposure, capped at elapsed frame duration. Zero disables blur. Call reset_motion_history() / ResetMotionHistory() on camera cuts, scene swaps and teleports. Set SkiaWorld3D.SimulationTime for paused or fixed-step scenes. Keep steady motion across frames. Invalid dt (<= 0.1 ms or >= 100 ms), large jumps, new roots and target resize suppress history.
