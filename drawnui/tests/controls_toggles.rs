@@ -369,3 +369,31 @@ fn default_value_sets_the_state_without_on_toggled() {
     host.settle();
     assert_eq!(host.ui.state.toggled, vec![(0, true)]);
 }
+
+/// The caption is black in every look until the app sets `text_color`; a change while shown applies.
+#[test]
+fn radio_text_color_colors_the_caption_in_every_look() {
+    let red = Color::from_rgb(0xD0, 0x20, 0x20);
+    let mut host = host(1.0, |app: &mut App| {
+        let mut radios: Vec<_> = STYLES.iter().map(|s| SkiaRadioButton::new("One").control_style(*s).group_name(format!("{s:?}"))).collect();
+        radios.extend(STYLES.iter().map(|s| SkiaRadioButton::new("Two").control_style(*s).group_name(format!("b{s:?}")).text_color(red)));
+        app.ids = radios.iter().map(|r| r.id()).collect();
+        SkiaLayout::column().padding(20).spacing(10).children(radios)
+    });
+    let caption = |host: &Headless<App>, id: ControlId| {
+        let label = tagged(&host.ui.tree, id, "Text");
+        host.ui.tree.find::<SkiaLabel>(label).unwrap().p.text_color
+    };
+    let ids = host.ui.state.ids.clone();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(caption(&host, *id), if i < STYLES.len() { Color::BLACK } else { red }, "radio {i}");
+    }
+    let green = Color::from_rgb(0x20, 0xA0, 0x40);
+    for id in &ids[..STYLES.len()] {
+        host.ui.tree.find_mut::<SkiaRadioButton>(*id).unwrap().set_text_color(green);
+    }
+    host.settle();
+    for (i, id) in ids[..STYLES.len()].iter().enumerate() {
+        assert_eq!(caption(&host, *id), green, "style {i} after a change");
+    }
+}

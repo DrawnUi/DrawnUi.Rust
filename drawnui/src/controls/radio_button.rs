@@ -24,6 +24,8 @@ const DEFAULT_OUTLINE: Color = Color::from_rgb(0x8E, 0x95, 0x9D);
 props!(@table RadioProps, RadioBuild, RadioSet {
     /// The caption right of the circle.
     text / set_text: String = String::new(), APPLY;
+    /// The caption's color, in every look (DrawnUI TextColor).
+    text_color / set_text_color: Color = Color::BLACK, APPLY;
     /// Buttons with the same name are exclusive anywhere in the tree; empty = the siblings under
     /// the same parent are.
     group_name / set_group_name: String = String::new(), NONE;
@@ -159,6 +161,7 @@ impl SkiaRadioButton {
         }
         if let Some(mut label) = cx.get_mut(self.label) {
             label.set_text(self.p.text.clone());
+            label.set_text_color(self.p.text_color);
         }
     }
 
