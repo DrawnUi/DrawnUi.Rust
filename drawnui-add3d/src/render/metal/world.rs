@@ -2334,7 +2334,7 @@ impl Renderer {
     }
     /// The small fixed images `w`'s effects read, so that their first frame does not make them.
     fn fixed_images(&mut self, c: &Context, w: &World3D) -> Result<()> {
-        if w.smaa && w.feature_enabled(crate::world::WorldFeatures3D::SMAA) && self.smaa_tables.is_none() {
+        if w.smaa_on(world_samples(c, w) as u32) && self.smaa_tables.is_none() {
             self.smaa_tables = Some(smaa_tables(c.device())?);
         }
         if w.volume_settings().is_some() && self.noise.is_none() {
@@ -2407,7 +2407,7 @@ impl Renderer {
             }
         }
         let samples = world_samples(c, w);
-        let key = (samples as u32, w.smaa, c.epoch, 0, 0);
+        let key = (samples as u32, w.smaa_on(samples as u32), c.epoch, 0, 0);
         let mut list = w.prepared.borrow_mut();
         list.retain(|p| p.owner.strong_count() > 0);
         for p in list.iter_mut() {
