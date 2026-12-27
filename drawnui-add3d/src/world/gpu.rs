@@ -87,6 +87,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body=include_str!("finish.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/finish.sksl",&body).into();
     }
+    if out.contains("//!include world/look.sksl") {
+        let body = include_str!("look.sksl").replace("float4", "vec4").replace("float3", "vec3");
+        out = out.replace("//!include world/look.sksl", &body).into();
+    }
     if out.contains("//!include world/sky.sksl") {
         let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/sky.sksl", &body).into();
@@ -1419,7 +1423,7 @@ pub(crate) fn skinned(key: Key, on: bool) -> Key {
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m)) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | looks(w)) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1483,6 +1487,11 @@ pub(crate) fn fades(m: &Material3D) -> u8 {
     if m.depth_fade > 0. && m.blend != Blend::Opaque { FADE } else { 0 }
 }
 
+/// The color look of a world (`World3D::set_color_look`), after any material's own `main`.
+pub(crate) fn looks(w: &World3D) -> u8 {
+    match w.color_look { None => 0, Some(l) if l.table.is_none() => LOOK, _ => LOOK | TABLE }
+}
+
 /// How a material reads its maps: `UV2` for occlusion on the second UV set, `SRGB` for color maps
 /// to decode; `GLASS` for thin glass.
 fn maps(m: &Material3D) -> u8 {
@@ -1509,6 +1518,10 @@ pub(crate) const SRGB: u8 = 8;
 pub(crate) const GLASS: u8 = 16;
 /// A world lit by a sky picture (`World3D::set_sky`): `WORLD_SKY` in standard.frag.
 pub(crate) const SKY: u8 = 32;
+/// A color look: look.glsl after the text's own `main`, for every text that writes a color.
+pub(crate) const LOOK: u8 = 64;
+/// The look's color table: `WORLD_LOOK_TABLE` in look.glsl.
+pub(crate) const TABLE: u8 = 128;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1516,7 +1529,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1539,7 +1552,8 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             | if fs.contains("WORLD_UV2") { UV2 } else { 0 }
             | if fs.contains("SRGB_EMISSIVE_MAP") { SRGB } else { 0 }
             | if fs.contains("WORLD_GLASS") { GLASS } else { 0 }
-            | if fs.contains("WORLD_SKY") { SKY } else { 0 });
+            | if fs.contains("WORLD_SKY") { SKY } else { 0 }
+            | if super::look::output(fs).is_some() { LOOK | TABLE } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
     let t = if grid == 2 && options == 0 {
@@ -1547,7 +1561,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
     } else if let Some(t) = made {
         t
     } else {
-        let mut t = fs.to_string();
+        let mut t = if options & LOOK != 0 { super::look::wrap(fs) } else { fs.to_string() };
         if grid == 0 {
             t = t
                 .replacen(MARK, &format!("#define WORLD_SHADOW_GRID 0\n#define WORLD_SHADOW_GRID_0\nuniform int worldShadowGrid;\n{MARK}"), 1)
@@ -1563,7 +1577,8 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
-            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n")]
+            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n"),
+            (TABLE, "#define WORLD_LOOK_TABLE\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -1762,6 +1777,13 @@ pub(crate) fn batches_at(
             } else {
                 lighting.only(lights).uniforms(|name, value| set(name, value));
             }
+            if w.color_look.is_some() {
+                // The sea mirror is sampled by materials that get the look themselves. A planar mirror
+                // goes over the finished surface (ssr.frag), so it brings its own.
+                // ponytail: told apart by height; a planar mirror level with the sea keeps plain colors.
+                for (k, v) in w.material_look(m.blend, mirror && plane == w.active_mirror()) { set(k, v) }
+                int!("lookTable", 12);
+            }
             set("gloss", Uniform::Float(m.gloss));
             set("reflection", Uniform::Float(m.reflectivity));
             // Upload zero too: adjacent draws may share a program with coated paint.
@@ -1948,6 +1970,7 @@ impl Resources {
                         uniform(g, p, "cameraRight", &Uniform::Vec3(right));
                         uniform(g, p, "cameraUp", &Uniform::Vec3(cam.up));
                         uniform(g, p, "hasPlanar", &Uniform::Int(0));
+                        for (k, v) in w.material_look(m.blend, true) { uniform(g, p, k, &v) }
                         uniform(g, p, "scenery", &Uniform::Int(0));
                         if let Some(air) = w.active_air() {
                             uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
@@ -2228,6 +2251,10 @@ impl Renderer {
                 g.active_texture(gl::TEXTURE11);
                 g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(slot(1)));
             }
+            if let Some(table) = w.look_table() {
+                g.active_texture(gl::TEXTURE12);
+                g.bind_texture(gl::TEXTURE_2D, Some(r.maps[table.0]));
+            }
             g.active_texture(gl::TEXTURE7);
             g.bind_texture(gl::TEXTURE_2D, r.shadow.as_ref().map(|t| t.depth));
             if w.active_probe().is_some() || r.capture.is_some() {
@@ -2268,7 +2295,8 @@ impl Renderer {
             let fb = target.ms.map_or(target.fbo, |ms| ms.0);
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
             g.viewport(0, 0, x, y);
-            g.clear_color(w.clear.x, w.clear.y, w.clear.z, 1.);
+            let clear = w.clear_color();
+            g.clear_color(clear.x, clear.y, clear.z, 1.);
             g.depth_mask(true);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             // Resolve opaque geometry before drawing translucent overlays.

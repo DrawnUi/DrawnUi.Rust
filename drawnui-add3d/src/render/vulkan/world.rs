@@ -1488,7 +1488,7 @@ impl Resources {
                 bindings: vec![],
                 draws: vec![],
                 clear: if id == MAIN {
-                    w.clear.extend(1.).to_array()
+                    w.clear_color().extend(1.).to_array()
                 } else {
                     [0.; 4]
                 },
@@ -1640,6 +1640,7 @@ impl Resources {
                         ));
                         extra.push(("cameraUp", Uniform::Vec3(cam.up)));
                         extra.push(("hasPlanar", Uniform::Int(0)));
+                        if let Some(m) = m { extra.extend(w.material_look(m.blend, true)) }
                         extra.push(("scenery", Uniform::Int(0)));
                         &extra[..]
                     } else {
@@ -1673,6 +1674,7 @@ impl Resources {
                                     .unwrap_or(c.blank.view),
                                 3,
                             ),
+                            "lookTable" => (w.look_table().map_or(c.blank.view, |t| self.textures[t.0].view), 0),
                             "noiseField" if fullscreen => (self.noise.as_ref().unwrap().view, 1),
                             "imageColor" if fullscreen => (view(output), 0),
                             "imageBloom" if id == FINISH => (view(BLOOM), 0),
@@ -1883,11 +1885,12 @@ impl Resources {
                 let mut args = vec![];
                 gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
                 args.push(("stage", Uniform::Int((id == BLOOM) as i32)));
+                args.extend(w.finish_look(id == FINISH));
                 args.push((
                     "volumeSize",
                     Uniform::Vec2(fog_size.map_or([0., 0.], |d| [d.width as f32, d.height as f32])),
                 ));
-                emit(gpu::finish::FINISH, &args, None, 0, 255, &[])?;
+                emit(gpu::finish::key(w), &args, None, 0, 255, &[])?;
                 s.batches += 1;
             } else if fullscreen {
                 let mut values = vec![];

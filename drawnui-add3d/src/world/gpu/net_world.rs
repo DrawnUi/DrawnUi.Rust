@@ -1564,6 +1564,28 @@ pub unsafe extern "C" fn dui_world_finish_v1(id: u64, params: *const [f32; 11]) 
     })
 }
 
+/// World3D::set_color_look: `params` = exposure, contrast, saturation, balance r g b; `picture`
+/// from dui_world_picture_v1, 0 = no table. Null params = no look. 0 = refused.
+///
+/// # Safety
+/// `params` is null or points to 6 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_look_v1(id: u64, params: *const [f32; 6], picture: u32) -> u32 {
+    // SAFETY: as the caller says.
+    let params = unsafe { params.as_ref() };
+    access(id, |h| {
+        let Some(&[exposure, contrast, saturation, r, g, b]) = params else {
+            return h.w.set_color_look(None).is_ok() as u32;
+        };
+        let table = (picture as usize).checked_sub(1).map(|i| h.pictures.get(i).copied());
+        if table == Some(None) {
+            return 0;
+        }
+        let look = crate::world::ColorLook3D { balance: Vec3::new(r, g, b), exposure, contrast, saturation, table: table.flatten() };
+        h.w.set_color_look(Some(look)).is_ok() as u32
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_tint_v1(id: u64, index: u32, rgba: *const [f32; 4]) -> u32 {
     access(id, |h| {

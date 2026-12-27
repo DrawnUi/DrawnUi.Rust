@@ -1006,10 +1006,11 @@ impl Renderer {
                 depth.setTexture(Some(shadow));
             } else {
                 let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+                let clear = w.clear_color();
                 color.setClearColor(MTLClearColor {
-                    red: w.clear.x as f64,
-                    green: w.clear.y as f64,
-                    blue: w.clear.z as f64,
+                    red: clear.x as f64,
+                    green: clear.y as f64,
+                    blue: clear.z as f64,
                     alpha: 1.,
                 });
                 color.setLoadAction(MTLLoadAction::Clear);
@@ -1179,6 +1180,7 @@ impl Renderer {
                         ));
                         extra.push(("cameraUp", Uniform::Vec3(cam.up)));
                         extra.push(("hasPlanar", Uniform::Int(0)));
+                        if let Some(m) = m { extra.extend(w.material_look(m.blend, true)) }
                         extra.push(("scenery", Uniform::Int(0)));
                         &extra[..]
                     } else {
@@ -1216,6 +1218,7 @@ impl Renderer {
                                 self.post.get(&CameraDepth).unwrap_or(&c.blank),
                                 &self.nearest,
                             ),
+                            "lookTable" => (w.look_table().map_or(&c.blank, |t| &self.maps[t.0]), &self.clamp),
                             "noiseField" if pass == Fog => {
                                 (self.noise.as_ref().unwrap(), &c.sampler)
                             }
@@ -1486,13 +1489,14 @@ impl Renderer {
                     let mut args = vec![];
                     gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
                     args.push(("stage", Uniform::Int((pass == Bloom) as i32)));
+                    args.extend(w.finish_look(pass == Finish));
                     args.push((
                         "volumeSize",
                         Uniform::Vec2(
                             fog_size.map_or([0., 0.], |d| [d.width as f32, d.height as f32]),
                         ),
                     ));
-                    emit(gpu::finish::FINISH, &args, None, 0, 255, &[])?;
+                    emit(gpu::finish::key(w), &args, None, 0, 255, &[])?;
                     s.batches += 1;
                 } else if fullscreen {
                     let mut values = vec![];
@@ -2375,7 +2379,7 @@ impl Renderer {
             build(gpu::ray_key(w), Mode::Post, 1, false);
         }
         if fx.is_some() || fog {
-            build(gpu::finish::FINISH, Mode::Post, 1, false);
+            build(gpu::finish::key(w), Mode::Post, 1, false);
         }
         if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
             build(gpu::MOTION, Mode::Post, 1, false);

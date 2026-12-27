@@ -550,6 +550,27 @@ Local GL / WebGL2 and Android Vulkan implementation. Rebuild matching net-world 
 - Use set_particle_state / SetParticleState(handle, position, seconds, opacity) with simulation time. Negative time follows world clock. Zero opacity hides emitter. Create once in Build. SetTint(index, rgba) updates linear instance tint (Rust node.tint). SetEnvironmentLight(intensity, haze, sunHaze) after SetLighting scales reflections and colors active atmosphere (Rust environment_intensity, atmosphere.color and sun_color).
 - See C# src/Shared/Samples/Isles/Conditions.cs for weather, time, bow spray and rain. Exercise paused toggles, portrait resize, MSAA and SSR off/on. Test GPU cost at fixed resolution. No publication or native device validation implied.
 
+### Color look without a pass of its own
+
+`World3D::set_color_look` grades colors while materials draw: exposure, contrast, saturation, white balance and an optional color table. For phones and any world with `post_processing` off.
+
+```rust
+world.set_color_look(Some(ColorLook3D {
+    exposure: 0.35,
+    contrast: 1.15,
+    saturation: 1.2,
+    balance: Vec3::new(1.06, 1., 0.92),
+    ..Default::default()
+}))?;
+```
+
+- The numbers mean the same as in `PostProcessing3D` and look the same.
+- Colors are graded once. With a look set, its numbers take the place of the grading in `post_processing`; while a finishing pass runs (bloom, lens blur, volumetric fog) that pass applies them.
+- It covers every material, app shaders with their own `out vec4` and `main` included, particles, reflections and `clear`.
+- `table`: a texture with a strip of N tiles, N x N pixels each, red across a tile, green down, blue from tile to tile, applied last. 256 x 16 is quick to read and enough for most looks. PNG or raw RGBA.
+- Shaders are built for a look. When it comes later in the game, set `ColorLook3D::default()` before warm-up; numbers then change freely, every frame if you like. The same goes for a table: start with one.
+- `WorldFeatures3D::GRADING` switches it off without building anything.
+
 ### Picture particles: smoke, flames, dust
 
 `ParticleSystem3D::sheet` draws pictures in place of soft round dots: one picture, or the frames of an animation on a sheet, first frame top left, row by row. Frames blend into each other over the life of a particle.

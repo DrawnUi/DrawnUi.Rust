@@ -88,7 +88,8 @@ impl World3D {
         if !self.feature_enabled(WorldFeatures3D::DEPTH_OF_FIELD) {
             p.blur_pixels = 0.;
         }
-        if !self.feature_enabled(WorldFeatures3D::GRADING) {
+        // A color look stands in for this grading.
+        if !self.feature_enabled(WorldFeatures3D::GRADING) || self.color_look.is_some() {
             p.balance = Vec3::ONE;
             p.exposure = 0.;
             p.saturation = 1.;

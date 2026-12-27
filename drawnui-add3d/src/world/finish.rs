@@ -1,5 +1,9 @@
 use super::*;
 pub(crate) static FINISH: Key = (include_str!("motion.vert"), include_str!("finish.frag"));
+/// `FINISH`, with the color look of a world that has one.
+pub(crate) fn key(w: &World3D) -> Key {
+    (FINISH.0, variant(FINISH.1, 2, looks(w)))
+}
 #[cfg(not(world_metal))]
 #[derive(Default)]
 pub(super) struct Finish {
@@ -101,9 +105,11 @@ impl Resources {
             } else if let Some(old) = target.finish.fog.take() {
                 old.free(g);
             }
-            let p = match self.programs.entry(FINISH.into()) {
+            let table = w.look_table().map(|id| self.maps[id.0]);
+            let key = key(w);
+            let p = match self.programs.entry(key.into()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, FINISH)?),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
             };
             let t = &mut target.finish;
             let small = ((x + 3) / 4, (y + 3) / 4);
@@ -126,7 +132,14 @@ impl Resources {
                 g.bind_texture(gl::TEXTURE_2D, Some(tex));
                 uniform(g, p, key, &Uniform::Int(unit as i32));
             }
+            if let Some(table) = table {
+                g.active_texture(gl::TEXTURE12);
+                g.bind_texture(gl::TEXTURE_2D, Some(table));
+                uniform(g, p, "lookTable", &Uniform::Int(12));
+                g.active_texture(gl::TEXTURE2);
+            }
             if fx.bloom > 0. {
+                for (k, v) in w.finish_look(false) { uniform(g, p, k, &v) }
                 let low = t.low.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(low.fbo));
                 g.viewport(0, 0, small.0, small.1);
@@ -141,6 +154,7 @@ impl Resources {
             g.viewport(0, 0, x, y);
             g.bind_vertex_array(Some(full.vao));
             uniform(g, p, "stage", &Uniform::Int(0));
+            for (k, v) in w.finish_look(true) { uniform(g, p, k, &v) }
             g.draw_arrays(gl::TRIANGLES, 0, 3);
             s.batches += 1;
             g.active_texture(gl::TEXTURE0);
@@ -156,6 +170,7 @@ pub(crate) fn uniforms(
     fx: PostProcessing3D,
     mut set: impl FnMut(&'static str, Uniform),
 ) {
+    let fx = w.finish_grade(fx);
     let cam = w.render_camera();
     set("pixel", Uniform::Vec2([1. / x as f32, 1. / y as f32]));
     set("focus", Uniform::Vec2([fx.focus_distance, fx.focus_range]));

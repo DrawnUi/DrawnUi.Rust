@@ -22,6 +22,8 @@ pub(crate) mod particles;
 pub use particles::{ParticleSheet3D, ParticleSystem3D};
 mod post_processing;
 pub use post_processing::PostProcessing3D;
+pub(crate) mod look;
+pub use look::ColorLook3D;
 mod features;
 pub use features::WorldFeatures3D;
 mod lights;
@@ -986,6 +988,7 @@ impl World3D {
         copy.motion_roots = self.motion_roots.clone();
         copy.motion_epoch = self.motion_epoch;
         copy.post_processing = self.post_processing.clone();
+        copy.color_look = self.color_look;
         copy.heat_haze = self.heat_haze.clone();
         copy.scene_uniforms = self.scene_uniforms.clone();
         copy.smaa = self.smaa;
@@ -1127,6 +1130,7 @@ pub struct World3D {
     motion_roots: std::collections::BTreeSet<NodeId>,
     pub(crate) motion_epoch: u64,
     pub post_processing: Option<PostProcessing3D>,
+    pub(crate) color_look: Option<ColorLook3D>,
     /// Two optional plumes share motion pass in opaque perspective scenes.
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
@@ -1256,6 +1260,7 @@ impl World3D {
             motion_roots: Default::default(),
             motion_epoch: 0,
             post_processing: None,
+            color_look: None,
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
             smaa: false,

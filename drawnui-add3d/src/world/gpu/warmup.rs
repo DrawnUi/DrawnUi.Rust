@@ -67,7 +67,7 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
         add(smaa::EDGE_DEPTH, false)
     }
     if w.volume_settings().is_some() || w.enabled_post().is_some() {
-        add(finish::FINISH, false)
+        add(finish::key(w), false)
     }
     all
 }
