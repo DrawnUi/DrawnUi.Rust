@@ -123,15 +123,15 @@ impl Fonts {
     }
 
     /// A font at a weight (0 = regular) and slant, size in pixels. A weight of 600 or more on a
-    /// lighter face is emboldened; italic without an italic face is a skew, as DrawnUi.React.
+    /// lighter face is emboldened; italic without an italic face is a skew.
     pub fn font_for(&self, family: &str, weight: i32, italic: bool, size: f32) -> Option<Font> {
         let (typeface, has) = self.resolve(family, weight)?;
         Some(font(typeface, has, weight, italic, size))
     }
 
-    /// A system face with a glyph for `c`, for text no registered font can draw (C#
-    /// `SkiaFontManager.MatchCharacter`); none on the web, which has no system fonts. Cached per
-    /// character.
+    /// A system face with a glyph for `c`, for text no registered font can draw; none on the web,
+    /// which has no system fonts. Cached per character.
+    // Port: C# SkiaFontManager.MatchCharacter
     pub fn match_character(&self, c: char) -> Option<Typeface> {
         if let Some(found) = self.by_character.borrow().get(&c) {
             return found.clone();

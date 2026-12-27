@@ -73,8 +73,9 @@ pub enum KeyKind {
     Char,
 }
 
-/// The keyboard state the engine keeps (React KeyboardManager): the modifiers and which keys
+/// The keyboard state the engine keeps: the modifiers and which keys
 /// are held. Read it from a key event or from `Ui::keyboard`.
+// Port: React KeyboardManager
 #[derive(Default, Debug)]
 pub struct Keyboard {
     pub modifiers: Modifiers,
@@ -85,7 +86,7 @@ impl Keyboard {
     pub fn is_shift_pressed(&self) -> bool {
         self.modifiers.shift
     }
-    /// Ctrl, or Meta (React counts Command as Control).
+    /// Ctrl, or Meta (Command on a Mac).
     pub fn is_control_pressed(&self) -> bool {
         self.modifiers.ctrl || self.modifiers.meta
     }
@@ -139,7 +140,8 @@ impl KeyEvent<'_> {
     }
 }
 
-/// The mouse cursor the app asks the host for (React: `cursor: pointer` over interactive controls).
+/// The mouse cursor the app asks the host for.
+// Port: React: `cursor: pointer` over interactive controls
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Cursor {
     #[default]

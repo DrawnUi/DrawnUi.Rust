@@ -359,7 +359,7 @@ base_props! {
     lock_ratio / set_lock_ratio: f32 = 0.0, MEASURE;
     horizontal_fill_ratio / set_horizontal_fill_ratio: f32 = 1.0, MEASURE;
     vertical_fill_ratio / set_vertical_fill_ratio: f32 = 1.0, MEASURE;
-    /// The cell in a Grid parent (DrawnUI SkiaLayout.Column / Row / ColumnSpan / RowSpan).
+    /// The column in a Grid parent.
     column / set_column: i32 = 0, MEASURE;
     row / set_row: i32 = 0, MEASURE;
     column_span / set_column_span: i32 = 1, MEASURE;
@@ -369,35 +369,35 @@ base_props! {
     /// that realizes only what is visible.
     virtualisation_inflated / set_virtualisation_inflated: f32 = 0.0, MEASURE;
     background_color / set_background_color: Option<Color> = None, DRAW;
-    /// Painted instead of the plain background color (DrawnUI FillGradient). On a SkiaLabel it goes
-    /// to one place: the background when the label has one (a background color with alpha above 0),
-    /// where the glyphs keep `text_color`; else the glyphs.
+    /// Painted instead of the plain background color. On a SkiaLabel it goes to one place: the
+    /// background when the label has one (a background color with alpha above 0), where the glyphs
+    /// keep `text_color`; else the glyphs.
     fill_gradient / set_fill_gradient: Option<Box<SkiaGradient>> = None, DRAW;
     use_cache / set_use_cache: CacheType = CacheType::None, DRAW;
-    /// On a recycled list's cell (DrawnUI SkiaDynamicDrawnCell.DestroyCacheOnContextChange): bound to
-    /// another item, its ImageDoubleBuffered bitmaps (its own and inside it) show the placeholder
-    /// until the new item's are made. False keeps showing the last pixels meanwhile, for lists
-    /// where a rebind shows the same or a neighbouring item (a chat).
+    /// For the cell of a recycled list: when the cell is bound to another item, its
+    /// ImageDoubleBuffered bitmaps show the placeholder until the new item's are made. False keeps
+    /// showing the last pixels meanwhile, for lists where the next item looks the same or is a
+    /// neighbour, such as a chat.
     destroy_cache_on_context_change / set_destroy_cache_on_context_change: bool = true, NONE;
     is_clipped_to_bounds / set_is_clipped_to_bounds: bool = false, REPAINT;
-    /// True: `is_clipped_to_bounds` cuts at the rect, and overlay effects (the ripple) are clipped
-    /// to the control's shape. False: that clip is grown by what the subtree paints outside (a
-    /// child's shadow stays) and overlays are not clipped (DrawnUI ClipEffects, as DrawnUi.React).
+    /// True: `is_clipped_to_bounds` cuts at the control's rectangle, and overlay effects such as
+    /// the ripple are clipped to the control's shape. False: that clip grows by what children paint
+    /// outside, so a child's shadow stays, and overlays are not clipped.
     clip_effects / set_clip_effects: bool = true, REPAINT;
     translation_x / set_translation_x: f32 = 0.0, REPAINT;
     translation_y / set_translation_y: f32 = 0.0, REPAINT;
     /// Depth in points: positive comes toward the viewer and draws bigger, negative goes away and
-    /// draws smaller, turned or flat (scale 576 / (576 - z), DrawnUI TranslationZ).
+    /// draws smaller, turned or flat (scale 576 / (576 - z)).
     translation_z / set_translation_z: f32 = 0.0, REPAINT;
     /// Degrees, around the anchor.
     rotation / set_rotation: f32 = 0.0, REPAINT;
-    /// Degrees around the horizontal axis through the anchor, seen with perspective (DrawnUI
-    /// RotationX): the top goes away from the viewer for positive values.
+    /// Degrees around the horizontal axis through the anchor, seen with perspective: the top goes
+    /// away from the viewer for positive values.
     rotation_x / set_rotation_x: f32 = 0.0, REPAINT;
-    /// Degrees around the vertical axis through the anchor, seen with perspective (DrawnUI RotationY).
+    /// Degrees around the vertical axis through the anchor, seen with perspective.
     rotation_y / set_rotation_y: f32 = 0.0, REPAINT;
-    /// Degrees around the axis toward the viewer, applied after RotationX and RotationY (DrawnUI
-    /// RotationZ), the same way `rotation` turns.
+    /// Degrees around the axis toward the viewer, applied after `rotation_x` and `rotation_y`, the
+    /// same way `rotation` turns.
     rotation_z / set_rotation_z: f32 = 0.0, REPAINT;
     scale_x / set_scale_x: f32 = 1.0, REPAINT;
     scale_y / set_scale_y: f32 = 1.0, REPAINT;
@@ -413,21 +413,21 @@ base_props! {
     z_index / set_z_index: i32 = 0, REPAINT;
     input_transparent / set_input_transparent: bool = false, NONE;
     block_gestures_below / set_block_gestures_below: bool = false, NONE;
-    /// The control takes hover: `is_hovered` and `on_hovered` follow the mouse over it (DrawnUI
-    /// ReceivesHover). `None` = the control's default (`Control::receives_hover`: buttons, sliders,
-    /// toggles, radio buttons, carousels, drawers); a tapped handler does not make a control hover.
+    /// Makes the control follow the mouse: `is_hovered` and `on_hovered` change while it is over
+    /// the control. `None` = the control's default: on for buttons, sliders, toggles, radio
+    /// buttons, carousels and drawers. A tap handler alone does not turn it on.
     receives_hover / set_receives_hover: Option<bool> = None, NONE;
     lock_children_gestures / set_lock_children_gestures: LockTouch = LockTouch::Disabled, NONE;
     /// Color of touch feedback effects (the ripple).
     touch_effect_color / set_touch_effect_color: Color = Color::WHITE, NONE;
-    /// Feedback played where a tap lands when the control's tapped handler runs (DrawnUI
-    /// AnimationTapped): `Ripple` in `touch_effect_color`.
+    /// Feedback played where a tap lands when the control's tapped handler runs: `Ripple` in
+    /// `touch_effect_color`.
     animation_tapped / set_animation_tapped: crate::controls::button::SkiaTouchAnimation = crate::controls::button::SkiaTouchAnimation::None, NONE;
     /// Milliseconds of the tap feedback; 0 = the animator's default (500 for the ripple).
     animation_tapped_speed / set_animation_tapped_speed: f32 = 0.0, NONE;
     tag / set_tag: String = String::new(), NONE;
-    /// A tap makes the control `Ui::focused`; false: a tap on it leaves the focus where it is
-    /// (DrawnUI CanBeFocused). Controls that take focus themselves call `GestureCx::focus`.
+    /// A tap makes the control `Ui::focused`; false: a tap on it leaves the focus where it is.
+    /// Controls that take focus themselves call `GestureCx::focus`.
     can_be_focused / set_can_be_focused: bool = false, NONE;
     /// While focused, a tap on another control or on nothing does not take the focus away.
     lock_focus / set_lock_focus: bool = false, NONE;
@@ -437,7 +437,7 @@ base_props! {
     /// Spoken label; empty = the control's own text (`Control::accessibility_label`).
     accessibility_label / set_accessibility_label: String = String::new(), NONE;
     accessibility_hint / set_accessibility_hint: String = String::new(), NONE;
-    /// Shown in a small bubble when the mouse rests on the control (DrawnUI `Tooltip`); empty: none.
+    /// Shown in a small bubble when the mouse rests on the control; empty: none.
     tooltip / set_tooltip: String = String::new(), NONE;
     /// Tab stop and activation in the overlay; unset = true when the control has a tapped handler.
     accessibility_can_interact / set_accessibility_can_interact: Option<bool> = None, NONE;
@@ -446,11 +446,10 @@ base_props! {
     /// aria-expanded: the menu or list this control opens is open (`Some(true)`) or closed
     /// (`Some(false)`), as a menu bar title or a dropdown button; `None` = it opens nothing.
     accessibility_is_expanded / set_accessibility_is_expanded: Option<bool> = None, NONE;
-    /// Text the user can select and copy (C# AccessibilityTextSelectable, off by default): a mouse
-    /// drag (across labels too) or a double click, a touch long press; Ctrl/Cmd+C copies, a right
-    /// click or long press raises the context menu. The engine draws the selection on every host,
-    /// the browser included; the web overlay carries the text in its lines for screen readers
-    /// only (never selected by the browser). Never on gesture-driven controls.
+    /// Lets people select and copy the text: drag with the mouse, also across labels, double click
+    /// a word, or long press on touch. Ctrl+C or Cmd+C copies; a right click or long press raises
+    /// the context menu. Off by default. Leave it off on controls that react to gestures.
+    // Port: C# AccessibilityTextSelectable
     accessibility_text_selectable / set_accessibility_text_selectable: bool = false, NONE;
     /// aria-live: `Aria::LIVE_POLITE` or `Aria::LIVE_ASSERTIVE`; changes are announced.
     accessibility_live / set_accessibility_live: std::borrow::Cow<'static, str> = std::borrow::Cow::Borrowed(""), NONE;
@@ -776,7 +775,7 @@ pub struct Tree {
     /// way can move along, outermost first (scroll chaining).
     pub(crate) outer_scrolls: Vec<(bool, bool)>,
     /// During a main-button mouse press: the scrolls that hold selectable text, which leave a
-    /// mouse drag to the text selection instead of scrolling (drawnui-cross 6cc).
+    /// mouse drag to the text selection instead of scrolling.
     pub(crate) text_scrolls: Vec<ControlId>,
     /// The labels holding text selected on the page (a mouse drag across labels, a double click, a
     /// long press), page order: `Cx::selected_text`, Ctrl+C, a click elsewhere.
@@ -1405,7 +1404,8 @@ impl Cx<'_> {
     }
 
     /// Adds a subtree as the app's child number `index` of `parent` (past the end: the last).
-    /// It is drawn in that place (C# Children.Insert).
+    /// It is drawn in that place.
+    // Port: C# Children.Insert
     pub fn insert_child(&mut self, parent: impl Into<ControlId>, index: usize, child: impl Into<Detached>) -> ControlId {
         let parent = parent.into();
         let id = self.add_child(parent, child);
@@ -1416,8 +1416,9 @@ impl Cx<'_> {
         id
     }
 
-    /// Puts a subtree where `old` is and removes `old` (C# `Children[i] = child`). `None` when
+    /// Puts a subtree where `old` is and removes `old`. `None` when
     /// `old` has no parent.
+    // Port: C# `Children[i] = child`
     pub fn replace_child(&mut self, old: impl Into<ControlId>, child: impl Into<Detached>) -> Option<ControlId> {
         let old = old.into();
         let parent = self.tree.parent(old)?;
@@ -1465,7 +1466,8 @@ impl Cx<'_> {
         true
     }
 
-    /// Moves the app's child number `from` of `parent` to number `to` (C# Move).
+    /// Moves the app's child number `from` of `parent` to number `to`.
+    // Port: C# Move
     pub fn move_child(&mut self, parent: impl Into<ControlId>, from: usize, to: usize) {
         let parent = parent.into();
         let mut order = self.app_children(parent);
@@ -1478,7 +1480,8 @@ impl Cx<'_> {
     }
 
     /// Removes every child the app put under `parent` before the next layout; the parts the
-    /// control made itself stay (C# Children.Clear).
+    /// control made itself stay.
+    // Port: C# Children.Clear
     pub fn clear_children(&mut self, parent: impl Into<ControlId>) {
         for child in self.app_children(parent.into()) {
             self.remove(child);

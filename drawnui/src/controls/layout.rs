@@ -71,14 +71,14 @@ pub enum MeasureBudget {
 }
 
 props!(@table LayoutProps, LayoutBuild, LayoutSet {
-    /// DrawnUI `Type`.
+    /// How the children are placed: Absolute (on top of each other), Column, Row, Wrap, Grid or Masonry.
     layout_type / set_layout_type: LayoutType = LayoutType::Absolute, MEASURE;
     /// Points between children of a Column or a Row, and between the children and the lines of a Wrap.
     spacing / set_spacing: f32 = 8.0, MEASURE;
     /// Wrap: a fixed number of columns, a new line after that many children; 0 = as many as fit.
     /// Column: more than 1 lays the children out in rows of that many equal columns. Masonry: the
-    /// columns; 0 = as many as `minimum_column_width` allows. Grid with
-    /// `items`: the columns, item `i` in column `i % split` of row `i / split`.
+    /// columns; 0 = as many as `minimum_column_width` allows. Grid with `items`: the columns, item
+    /// `i` in column `i % split` of row `i / split`.
     split / set_split: i32 = 0, MEASURE;
     /// Masonry with `split` 0: as many columns as fit at least this wide (points); 0 = one column.
     minimum_column_width / set_minimum_column_width: f32 = 0.0, MEASURE;
@@ -104,8 +104,8 @@ props!(@table LayoutProps, LayoutBuild, LayoutSet {
     measure_items_strategy / set_measure_items_strategy: MeasuringStrategy = MeasuringStrategy::MeasureAll, MEASURE;
     /// Most cells a recycled list keeps, on screen and spare; -1 = four times the visible rows.
     item_template_pool_size / set_item_template_pool_size: i32 = -1, MEASURE;
-    /// Upstream measures on a background thread; here it is a slice of the frame (4 ms, as its
-    /// single-threaded browser build gives to cell preparation).
+    /// Time a list may spend in each frame on measuring rows ahead of the ones on screen.
+    /// `Millis(4.0)` by default; `Items(n)` counts rows instead, and `Items(0)` measures none ahead.
     measure_budget / set_measure_budget: MeasureBudget = MeasureBudget::Millis(4.0), NONE;
 });
 
@@ -352,7 +352,7 @@ impl SkiaLayout {
     /// Column and Row as DrawnUi.React (SkiaLayout.MeasureAbsolute): every child is measured
     /// unbounded along the stack, so it keeps its content size there and is never cut, and in the
     /// stack's own box across it; an auto side across is as large as the largest child, a Fill one
-    /// counting with its content up to the room (fit-content, drawnui-cross 6an) and then laid out
+    /// counting with its content up to the room (fit-content) and then laid out
     /// at that size. Kept from C#: a child that fills the main
     /// axis of a stack whose main axis is not auto-sized takes a share of what the others leave
     /// (React gives it its content size there too). Absolute stays C#: an auto side is as large as

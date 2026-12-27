@@ -19,7 +19,7 @@ use crate::types::Dirty;
 props!(@table ToggleProps, ToggleBuild, ToggleSet {
     /// The state. Set from code it changes the look and runs `on_toggled` like a tap does.
     is_toggled / set_is_toggled: bool = false, APPLY;
-    /// A change sets `is_toggled` to it without running `on_toggled` (DrawnUI DefaultValue).
+    /// A change sets `is_toggled` to it without running `on_toggled`.
     default_value / set_default_value: bool = false, APPLY;
     /// The look the content is built with. Changing it on a mounted control rebuilds the content.
     control_style / set_control_style: PrebuiltControlStyle = PrebuiltControlStyle::Unset, APPLY;

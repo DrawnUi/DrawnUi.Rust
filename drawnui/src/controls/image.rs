@@ -51,9 +51,9 @@ pub enum DrawImageAlignment {
     End,
 }
 
-/// Sampling of the scaled bitmap (DrawnUI FilterQuality). The default is `High`, the sampling
-/// React draws every bitmap with (`SkiaImage.ts`: linear between mip levels); upstream's default
-/// is `Low`, a linear filter that speckles a photo shrunk past half its size.
+/// Sampling of the scaled bitmap. The default is `High`: linear between mip levels. `Low` is a
+/// linear filter that speckles a photo shrunk past half its size.
+// Port: DrawnUI FilterQuality; High is what React draws every bitmap with (SkiaImage.ts), C# defaults to Low
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FilterQuality {
     /// Nearest neighbor.
@@ -131,9 +131,9 @@ props!(@table ImageProps, ImageBuild, ImageSet {
     saturation / set_saturation: f32 = 0.0, DRAW_APPLY;
     /// Blur sigma in points; 0 = off.
     blur / set_blur: f32 = 0.0, DRAW_APPLY;
-    /// A color filter of the app's own, used instead of the one of `add_effect` (DrawnUI PaintColorFilter).
+    /// A color filter of the app's own, used instead of the one of `add_effect`.
     paint_color_filter / set_paint_color_filter: AppFilter<ColorFilter> = AppFilter::default(), DRAW_APPLY;
-    /// An image filter of the app's own, used instead of `blur` (DrawnUI PaintImageFilter).
+    /// An image filter of the app's own, used instead of `blur`.
     paint_image_filter / set_paint_image_filter: AppFilter<ImageFilter> = AppFilter::default(), DRAW_APPLY;
 });
 
@@ -606,9 +606,10 @@ props!(@table TilesProps, TilesBuild, TilesSet {
     tile_offset_y / set_tile_offset_y: f32 = 0.0, DRAW;
 });
 
-/// SkiaImageTiles (React `SkiaImageTiles.ts`): the picture, fitted into one tile of
+/// SkiaImageTiles: the picture, fitted into one tile of
 /// `tile_width` x `tile_height` points by `tile_aspect`, repeated over the box and shifted by the
 /// offsets. The tile is rasterized once when the picture or the tile changes; every paint blits it.
+// Port: React `SkiaImageTiles.ts`
 pub struct SkiaImageTiles {
     image: SkiaImage,
     pub p: TilesProps,

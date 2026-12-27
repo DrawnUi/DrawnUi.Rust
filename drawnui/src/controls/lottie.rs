@@ -34,7 +34,7 @@ props!(@table LottieProps, LottieBuild, LottieSet {
     auto_play / set_auto_play: bool = true, APPLY;
     /// Runs after the first: > 0 that many more, < 0 forever.
     repeat / set_repeat: i32 = 0, APPLY;
-    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length, as upstream.
+    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length.
     speed_ratio / set_speed_ratio: f32 = 1.0, NONE;
     /// Frame shown while stopped; -1 = the last one.
     default_frame / set_default_frame: i32 = 0, APPLY;
@@ -158,7 +158,8 @@ impl SkiaLottie {
         build.source(source).use_cache(DEFAULT_CACHE)
     }
 
-    /// Frames from the in point to the out point, rounded (React `TotalFrames`); 0 until loaded.
+    /// Frames from the in point to the out point, rounded; 0 until loaded.
+    // Port: React `TotalFrames`
     pub fn total_frames(&self) -> f32 {
         self.animation.as_ref().map_or(0.0, |a| a.total_frames())
     }
@@ -178,7 +179,8 @@ impl SkiaLottie {
         self.animation.as_ref().map_or((0.0, 0.0), |a| (a.width, a.height))
     }
 
-    /// The range animator runs (React `IsPlaying`).
+    /// The range animator runs.
+    // Port: React `IsPlaying`
     pub fn is_playing(&self) -> bool {
         self.playing
     }
@@ -681,14 +683,16 @@ impl Build<SkiaLottie> {
     }
 
     /// Runs when the animation of the current source is set: `total_frames` is known then
-    /// (React Success). The last argument is the source.
+    ///. The last argument is the source.
+    // Port: React Success
     pub fn on_success<S: Any>(mut self, f: impl FnMut(Handle<SkiaLottie>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         let me = self.handle();
         self.control_mut().on_success = Some(loaded(me, f));
         self
     }
 
-    /// Runs when the source could not be loaded or parsed (React Error).
+    /// Runs when the source could not be loaded or parsed.
+    // Port: React Error
     pub fn on_error<S: Any>(mut self, f: impl FnMut(Handle<SkiaLottie>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         let me = self.handle();
         self.control_mut().on_error = Some(loaded(me, f));

@@ -149,7 +149,7 @@ pub trait Control: Any {
     }
 
     /// The control took a touch long press, and the context menu it raised was taken by a handler
-    /// (`true`: the app shows its own menu) or not (drawnui-cross 6cb).
+    /// (`true`: the app shows its own menu) or not.
     fn on_touch_context_menu(&mut self, cx: &mut GestureCx, taken: bool) {
         if let Some(inner) = self.inner_mut() {
             inner.on_touch_context_menu(cx, taken)
@@ -735,7 +735,7 @@ impl<'a> GestureCx<'a> {
 
 impl GestureCx<'_> {
     /// A scroll around this control moves on that axis (vertical or horizontal) now and would take
-    /// a pan this control leaves (scroll chaining, drawnui-cross 6bo). False with no scroll around.
+    /// a pan this control leaves (scroll chaining). False with no scroll around.
     pub fn scroll_around(&self, vertical: bool) -> bool {
         let moves = |(h, v): (bool, bool)| if vertical { v } else { h };
         // Offered by a scroll that routes it: its ancestors are out of the tree then.
@@ -758,11 +758,12 @@ impl GestureCx<'_> {
     }
 
     /// Routes the gesture into the children now, as the router would after this hook returned
-    /// `Handled::No` (React `super.ProcessGestures`): the lock check, the `content_offset`, top-most
+    /// `Handled::No`: the lock check, the `content_offset`, top-most
     /// child first, each child's hook, its children and its handlers. Returns the child that
     /// consumed it; answer `Handled::By(child)` to let it be the consumer. The router does not ask
     /// the children again after this hook, whatever it answers; with `Handled::No` the control's
     /// own handlers (tapped, long press, context menu) still run. `None` outside the router.
+    // Port: React `super.ProcessGestures`
     pub fn route_children(&mut self, gesture: &Gesture) -> Option<ControlId> {
         let routing = self.routing.as_mut()?;
         self.children_routed = true;

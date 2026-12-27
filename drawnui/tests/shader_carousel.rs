@@ -209,3 +209,35 @@ fn from_to_changed_runs_when_the_slides_of_the_transition_change() {
     assert!(seen.contains(&(Some(1), Some(2))), "{seen:?}");
     assert!(seen.windows(2).all(|w| w[0] != w[1]), "only changes: {seen:?}");
 }
+
+/// Slides whose caches hold room for a shadow: the transition lines the slides up with the
+/// carousel, to its edges, with no strip of the room showing.
+#[test]
+fn a_slide_whose_cache_holds_a_shadow_fills_the_carousel_to_its_edges() {
+    register_shader_source("fade.sksl", FADE);
+    let mut carousel = Handle::default();
+    let shadow = SkiaShadow { x: 0.0, y: 6.0, blur: 4.0, color: Color::BLACK, opacity: 1.0, shadow_only: false };
+    let slides: Vec<_> =
+        COLORS.iter().map(|c| SkiaShape::new().fill().background_color(*c).use_cache(CacheType::Image).shadows(shadow)).collect();
+    let built = SkiaShaderCarousel::new()
+        .horizontal_options(LayoutOptions::Start)
+        .width_request(100)
+        .height_request(60)
+        .margin(Thickness::new(40.0, 20.0, 0.0, 0.0))
+        .transition_shader("fade.sksl")
+        .children(slides)
+        .assign(&mut carousel);
+    let ui = Ui::new((), |_| SkiaLayout::new().fill().children(built)).background(Color::WHITE);
+    let mut host = Headless::new(ui, 200, 100, 1.0);
+    host.settle();
+    host.ui.tree.get_mut(carousel).unwrap().set_selected_index(1);
+    host.frame_after(16.0);
+    host.frame_after(100.0);
+    let (from, to, progress) = transition(&mut host, carousel);
+    assert_eq!((from, to), (0, 1));
+    assert!(progress > 0.0 && progress < 1.0, "{progress}");
+    let blend = mix(Color::RED, Color::GREEN, progress);
+    for (x, y) in [(40, 50), (139, 50), (90, 20), (90, 79), (40, 20), (139, 79)] {
+        assert!(near(host.pixel(x, y), blend, 3), "({x}, {y}): {:?} vs {blend:?}", host.pixel(x, y));
+    }
+}

@@ -1,4 +1,4 @@
-//! Tooltips (DrawnUI `SkiaControl.Tooltip`, drawnui-cross 6ar): the text of the innermost control
+//! Tooltips (DrawnUI `SkiaControl.Tooltip`): the text of the innermost control
 //! under a resting mouse, shown in a passive popup (no input, no accessibility node, past the
 //! window's edge where the host has popup windows).
 

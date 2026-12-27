@@ -56,8 +56,9 @@ impl SkiaLabelFps {
 
 impl Build<SkiaLabelFps> {
     /// Keeps the canvas drawing every frame, so the label measures the rate the screen can reach
-    /// (C# ForceRefresh). Off (the default), a still screen draws nothing and the label keeps its
+    ///. Off (the default), a still screen draws nothing and the label keeps its
     /// last value.
+    // Port: C# ForceRefresh
     pub fn force_refresh(mut self, on: bool) -> Self {
         self.control_mut().force_refresh = on;
         self

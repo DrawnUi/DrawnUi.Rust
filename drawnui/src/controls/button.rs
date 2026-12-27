@@ -22,8 +22,8 @@ const PAN_THRESHOLD: f32 = 5.0;
 const UNSET_FONT_SIZE: f32 = 15.0;
 const UNSET_CORNER_RADIUS: f32 = 8.0;
 
-/// What a style gives a button where the app left the value unset (the C# style builders, with
-/// the numbers of DrawnUI.React).
+/// What a style gives a button where the app left the value unset.
+// Port: the C# style builders, with the numbers of DrawnUI.React
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ButtonLook {
     pub background: Color,
@@ -76,13 +76,11 @@ props!(@table ButtonProps, ButtonBuild, ButtonSet {
     stroke_color / set_stroke_color: Color = Color::TRANSPARENT, DRAW;
     stroke_width / set_stroke_width: f32 = 0.0, DRAW;
     /// Off: the button takes no input. A tap on it does nothing and stops there (moves, the wheel
-    /// and hover pass on); keyboard and screen readers see it disabled (DrawnUI RespondsToGestures;
-    /// `is_disabled` is its obsolete opposite).
+    /// and hover pass on); keyboard and screen readers see it disabled.
     responds_to_gestures / set_responds_to_gestures: bool = true, NONE;
     /// Touch feedback played on Down, in the control's `touch_effect_color`.
     apply_effect / set_apply_effect: SkiaTouchAnimation = SkiaTouchAnimation::Ripple, NONE;
-    /// The button keeps every pan of its press: a scroll under it does not move (DrawnUI
-    /// LockPanning).
+    /// The button keeps every pan of its press: a scroll under it does not move.
     lock_panning / set_lock_panning: bool = false, NONE;
     /// The look for what the app left unset: fill, corners, font, minimum size, shadow.
     control_style / set_control_style: PrebuiltControlStyle = PrebuiltControlStyle::Unset, MEASURE_APPLY;

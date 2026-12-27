@@ -35,8 +35,9 @@ props!(@table ScrollBarProps, ScrollBarBuild, ScrollBarSet {
     edge_margin / set_edge_margin: f32 = 2.0, DRAW;
     /// The thumb is never shorter, points; half of it while the content is pulled past an edge.
     min_thumb_size / set_min_thumb_size: f32 = 32.0, DRAW;
-    /// The bar fades out after scrolling stops.
-    auto_hide / set_auto_hide: bool = true, NONE;
+    /// The bar fades out after scrolling stops. Off: it shows whenever the content is longer than
+    /// the viewport, from the first frame; switched off later, a hidden bar fades in.
+    auto_hide / set_auto_hide: bool = true, APPLY;
     /// Seconds after scrolling stopped before the bar fades out.
     hide_delay_secs / set_hide_delay_secs: f32 = 1.0, NONE;
     hide_duration_secs / set_hide_duration_secs: f32 = 0.25, NONE;
@@ -50,8 +51,12 @@ props!(@table ScrollBarProps, ScrollBarBuild, ScrollBarSet {
 #[derive(Default)]
 pub struct SkiaScrollBar {
     pub p: ScrollBarProps,
-    /// 0 hidden, 1 shown; hidden until the first scroll.
+    /// 0 hidden, 1 shown; with `auto_hide`, hidden until the first scroll.
     shown: f32,
+    /// `auto_hide` at the last step while the content travelled; `None` before.
+    auto_hide_was: Option<bool>,
+    /// The scroll the bar belongs to.
+    pub(crate) owner: Option<crate::tree::ControlId>,
     /// Frame time since which nothing holds the bar: the fade-out starts `hide_delay_secs` later.
     idle_since: Option<f64>,
     /// Frame time and visibility a fade-in started with.
@@ -125,7 +130,7 @@ pub(crate) fn step(
     let me = bar.control_mut();
     let kept = std::mem::replace(&mut me.keep, keep);
     if !travels {
-        (me.shown, me.idle_since, me.fade_in) = (0.0, None, None);
+        (me.shown, me.idle_since, me.fade_in, me.auto_hide_was) = (0.0, None, None, None);
     } else {
         // Shown at once, and the wait before it hides starts over.
         if changed {
@@ -134,6 +139,14 @@ pub(crate) fn step(
         if keep && !kept && me.shown < 1.0 {
             me.fade_in = Some((time_ms, me.shown));
         }
+        // Always visible: shown at once, or faded in when `auto_hide` was just switched off.
+        if !auto_hide && me.shown < 1.0 && me.fade_in.is_none() {
+            match me.auto_hide_was {
+                Some(true) => me.fade_in = Some((time_ms, me.shown)),
+                _ => me.shown = 1.0,
+            }
+        }
+        me.auto_hide_was = Some(auto_hide);
         if let Some((start, from)) = me.fade_in {
             me.shown = (from + (1.0 - from) * ((time_ms - start) / FADE_IN_MS) as f32).min(1.0);
             me.fade_in = (me.shown < 1.0).then_some((start, from));
@@ -172,6 +185,14 @@ impl Has<ScrollBarProps> for SkiaScrollBar {
 }
 
 impl Control for SkiaScrollBar {
+    /// `auto_hide` changed: the scroll steps its bars again now, also at rest.
+    fn on_props_changed(&mut self, cx: &mut crate::tree::Cx) {
+        if let Some(owner) = self.owner {
+            crate::animators::sleep(cx.tree, owner, 0.0);
+            cx.tree.needs_frame = true;
+        }
+    }
+
     /// Track and thumb for where its scroll stands now.
     fn paint(&self, cx: &mut PaintCx) {
         if self.shown <= 0.0 {

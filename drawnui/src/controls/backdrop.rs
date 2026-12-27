@@ -22,10 +22,10 @@ use crate::tree::{Build, Container};
 use crate::{effects, paint};
 
 props!(@table BackdropProps, BackdropBuild, BackdropSet {
-    /// Points of blur; 0 = none (DrawnUI default 5).
+    /// Points of blur; 0 = none.
     blur / set_blur: f32 = 5.0, DRAW;
-    /// Gamma of what is under the box: 1 = unchanged (DrawnUI SkiaImageEffects.Gamma: a value is
-    /// moved by 1 toward 1 first, so 0.5 gives 1.5 and 1.5 gives 0.5).
+    /// Brightness of what is under the box. 0, 1 and 2 leave it unchanged. 0.2 darkens it slightly
+    /// and 0.9 darkens it more. 1.9 brightens it slightly and 1.2 brightens it more.
     brightness / set_brightness: f32 = 1.0, DRAW;
 });
 

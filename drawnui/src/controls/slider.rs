@@ -37,7 +37,8 @@ props!(@table SliderProps, SliderBuild, SliderSet {
     click_on_trail_enabled / set_click_on_trail_enabled: bool = true, NONE;
     /// Off, the slider takes no gesture.
     responds_to_gestures / set_responds_to_gestures: bool = true, NONE;
-    /// Points around a thumb that still grab it (C# moreHotspotSize).
+    /// Points around a thumb that still grab it.
+    // Port: C# moreHotspotSize
     more_hotspot_size / set_more_hotspot_size: f32 = 10.0, NONE;
     /// Points: the thumb box and the control's height. -1 = the style's (35 default, 28
     /// Cupertino, 20 Material and Windows; 8 more in range mode except the default look).
@@ -50,8 +51,9 @@ props!(@table SliderProps, SliderBuild, SliderSet {
     track_selected_color / set_track_selected_color: Option<Color> = None, DRAW;
 });
 
-/// What a style draws (the C# style builders): thumb diameter and track height in points, the
+/// What a style draws: thumb diameter and track height in points, the
 /// palette, the thumb's shadow.
+// Port: the C# style builders
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct SliderLook {
     pub thumb: f32,
@@ -102,8 +104,9 @@ type Changed = Box<dyn FnMut(Raw<'_>, &mut dyn Any, &mut Cx<'_>, f32)>;
 pub struct SkiaSlider {
     pub p: SliderProps,
     id: ControlId,
-    /// Thumb positions in points from the left edge (C# StartThumbX / EndThumbX). A drag moves
+    /// Thumb positions in points from the left edge. A drag moves
     /// them freely; the values follow in steps.
+    // Port: C# StartThumbX / EndThumbX
     pub start_thumb_x: f32,
     pub end_thumb_x: f32,
     /// A press is on the slider.
@@ -164,7 +167,8 @@ impl SkiaSlider {
         look
     }
 
-    /// The thumb box and the control's height, points (C# SliderHeight).
+    /// The thumb box and the control's height, points.
+    // Port: C# SliderHeight
     pub fn slider_height(&self) -> f32 {
         if self.p.slider_height >= 0.0 {
             return self.p.slider_height;
@@ -198,10 +202,11 @@ impl SkiaSlider {
         if step > 0.0 { min + ((v - min) / step + 0.5).floor() * step } else { v }
     }
 
-    /// What `range_min` keeps between the two thumbs, as C# and React compute it: the value
-    /// divided by the step, used as points.
+    /// The points of travel `range_min` keeps between the two thumbs (C# divides it by
+    /// StepValue, the value of one point of travel); 0 when `max` is not above `min`.
     fn range_gap(&self) -> f32 {
-        self.p.range_min / if self.p.step != 0.0 { self.p.step } else { 1.0 }
+        let p = &self.p;
+        if p.max > p.min { p.range_min / (p.max - p.min) * self.total_length() } else { 0.0 }
     }
 
     fn set_start_offset_clamped(&mut self, x: f32) {
@@ -221,15 +226,19 @@ impl SkiaSlider {
 
     /// C# RecalculateValues: thumb positions to values in steps.
     fn recalculate(&mut self, tree: &mut Tree) {
-        if self.p.enable_range {
+        // A drag writes only the value of the thumb it moves: re-reading the other thumb would
+        // snap a value the app set between two steps (Start 83 with Step 10 becoming 80).
+        if self.p.enable_range && self.touch != RangeZone::End {
             let start = self.adjust_to_step(self.value_from_position(self.start_thumb_x));
             if start != self.p.start {
                 self.p.start = self.clamp(start);
             }
         }
-        let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
-        if end != self.p.end {
-            self.p.end = self.clamp(end);
+        if self.touch != RangeZone::Start {
+            let end = self.adjust_to_step(self.value_from_position(self.end_thumb_x));
+            if end != self.p.end {
+                self.p.end = self.clamp(end);
+            }
         }
         self.report(tree);
     }

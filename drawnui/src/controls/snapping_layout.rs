@@ -56,7 +56,7 @@ pub(crate) enum Duration {
     /// 0.7 s times 300 / speed within 0.1..0.8 for a speed over 10, else 0.3 s times the way over
     /// the control's height.
     Base,
-    /// SkiaCarousel: the time the speed takes over the way, times the way over the slide height,
+    /// SkiaCarousel: the time the speed takes over the way, times the way over the control's height,
     /// at most 0.25 s over `swipe_speed / 2`; `linear_speed_ms` per whole slide instead when set.
     /// `cell` is the slide size, points.
     Carousel { swipe_speed: f32, linear_speed_ms: f32, cell: Point, vertical: bool },
@@ -135,12 +135,14 @@ impl Snapping {
         self.motion.is_some()
     }
 
-    /// Stops a snap where it is, without counting as a finished one (React StopSnapAnimators).
+    /// Stops a snap where it is, without counting as a finished one.
+    // Port: React StopSnapAnimators
     pub fn stop(&mut self) {
         self.motion = None;
     }
 
-    /// The extent covered by the snap points (React BoundsFromSnapPoints).
+    /// The extent covered by the snap points.
+    // Port: React BoundsFromSnapPoints
     pub fn bounds_from_snap_points(&self) -> Rect {
         let Some(first) = self.snap_points.first() else { return Rect::default() };
         self.snap_points.iter().fold(Rect::new(first.x, first.y, first.x, first.y), |b, p| {
@@ -149,8 +151,10 @@ impl Snapping {
     }
 
     /// Inside the bounds; `rubber`: past them by the rubber band over the control's size instead
-    /// of stopping there (React ClampOffset, RubberBandUtils.ClampOnTrack).
-    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32) -> Point {
+    /// of stopping there. `over_track`: over the track's size instead, as SkiaCarousel does (the
+    /// extent of the snap points: along the axis the whole strip, across it 0, which gives 40).
+    // Port: React ClampOffset, RubberBandUtils.ClampOnTrack; C# SkiaCarousel
+    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32, over_track: bool) -> Point {
         let b = self.bounds;
         let hard = Point::new(x.clamp(b.left, b.right), y.clamp(b.top, b.bottom));
         if !rubber {
@@ -161,7 +165,8 @@ impl Snapping {
             let dim = if dim == 0.0 { 40.0 } else { dim };
             if over == 0.0 { hard } else { hard + over.signum() * (1.0 - 1.0 / (over.abs() * rubber_effect / dim + 1.0)) * dim }
         };
-        Point::new(band(x, hard.x, self.size.x), band(y, hard.y, self.size.y))
+        let dim = if over_track { Point::new(b.right - b.left, b.bottom - b.top) } else { self.size };
+        Point::new(band(x, hard.x, dim.x), band(y, hard.y, dim.y))
     }
 
     /// The snap point nearest to `current`, or `current` without any.
@@ -176,16 +181,17 @@ impl Snapping {
         best.0
     }
 
-    /// A release velocity as snapping counts it (C# SnappingLayout.SnapVelocityThreshold, 662cb81b):
+    /// A release velocity as snapping counts it:
     /// an axis under 100 points per second is no speed. A resting fingertip still drifts a little;
     /// that is not a flick toward the next snap point.
+    // Port: C# SnappingLayout.SnapVelocityThreshold, 662cb81b
     pub fn snap_velocity(velocity: Point) -> Point {
         let keep = |v: f32| if v.abs() < SNAP_VELOCITY_THRESHOLD { 0.0 } else { v };
         Point::new(keep(velocity.x), keep(velocity.y))
     }
 
-    /// The closest snap point that lies the way the velocity points, else `origin` (React
-    /// SelectNextAnchor).
+    /// The closest snap point that lies the way the velocity points, else `origin`.
+    // Port: React SelectNextAnchor
     pub fn select_next_anchor(&self, origin: Point, velocity: Point) -> Point {
         let len = velocity.length();
         if len == 0.0 {
@@ -216,8 +222,8 @@ impl Snapping {
             }
             Duration::Carousel { swipe_speed, linear_speed_ms, cell, vertical } => {
                 let max = 0.25 / (swipe_speed / 2.0);
-                // As C#: both axes over the height.
-                let height = if cell.y == 0.0 { 1.0 } else { cell.y };
+                // As C#: both axes over the control's height.
+                let height = if self.size.y == 0.0 { 1.0 } else { self.size.y };
                 let (velocity, displacement, way) = match vertical {
                     true => (velocity.y, displacement.y, (end.y - start.y).abs()),
                     false => (velocity.x, displacement.x, (end.x - start.x).abs()),
@@ -232,8 +238,9 @@ impl Snapping {
         }
     }
 
-    /// React ScrollToOffset: goes to `target`, by a spring with `bounces`, else eased over the
+    /// Goes to `target`, by a spring with `bounces`, else eased over the
     /// duration the velocity gives; `animate` off: jumps. False when `target` is the snap already.
+    // Port: React ScrollToOffset
     pub fn scroll_to_offset(&mut self, target: Point, mut velocity: Point, animate: bool, props: &SnappingProps, tuning: &Tuning) -> bool {
         if target == self.snap {
             return false;
@@ -260,7 +267,9 @@ impl Snapping {
                     };
                     Motion::Spring { x: spring(displacement.x, v.x, target.x), y: spring(displacement.y, v.y, target.y) }
                 } else {
-                    let ms = (self.duration_secs(start, target, velocity, displacement, tuning) * 1000.0).max(60.0);
+                    // C#'s carousel has no shortest snap; the base keeps 60 ms.
+                    let floor = if matches!(tuning.duration, Duration::Carousel { .. }) { 0.0 } else { 60.0 };
+                    let ms = (self.duration_secs(start, target, velocity, displacement, tuning) * 1000.0).max(floor);
                     Motion::Eased { from: start, to: target, ms, easing: tuning.easing }
                 });
                 self.start_ms = None;
@@ -273,7 +282,7 @@ impl Snapping {
     }
 
     /// One frame of the snap. The new position (also set), and whether the snap ended in this
-    /// frame; `None` when nothing moves. The first frame of a motion is its start (React: an
+    /// frame; `None` when nothing moves. The first frame of a motion is its start (an
     /// animator's first tick is at 0 s).
     pub fn animate(&mut self, time_ms: f64) -> Option<(Point, bool)> {
         let motion = self.motion?;
@@ -297,16 +306,17 @@ impl Snapping {
         Some((position, done))
     }
 
-    /// A snap started by code between frames (the app set a property): React starts its animator
-    /// at once, so its first frame is the next one at 0 s. Here the property is taken during that
-    /// next frame, after the animators ran: the snap counts from that frame instead.
+    /// A snap started by code between frames (the app set a property): the property is taken
+    /// during the next frame, after the animators ran, and the snap counts from that frame.
+    // Port: React starts its animator at once, its first frame is the next one at 0 s
     pub fn started_at(&mut self, time_ms: f64) {
         if self.motion.is_some() && self.start_ms.is_none() {
             self.start_ms = Some(time_ms);
         }
     }
 
-    /// React CheckTransitionEnded: at rest within a point of the snap, and nothing on its way.
+    /// At rest within a point of the snap, and nothing on its way.
+    // Port: React CheckTransitionEnded
     pub fn transition_ended(&self) -> bool {
         !self.is_animating() && near(self.position, self.snap)
     }

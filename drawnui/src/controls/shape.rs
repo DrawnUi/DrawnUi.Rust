@@ -93,7 +93,7 @@ impl IntoProp<Option<SkiaBevel>> for SkiaBevel {
 }
 
 props!(@table ShapeProps, ShapeBuild, ShapeSet {
-    /// DrawnUI `Type`.
+    /// The shape that is drawn: Rectangle, Circle, Ellipse, Line, Arc, Polygon or Path.
     shape_type / set_shape_type: ShapeType = ShapeType::Rectangle, DRAW_APPLY;
     /// Points, per corner; a number sets all four.
     corner_radius / set_corner_radius: CornerRadius = CornerRadius::uniform(0.0), DRAW;
@@ -107,7 +107,7 @@ props!(@table ShapeProps, ShapeBuild, ShapeSet {
     stroke_blend_mode / set_stroke_blend_mode: BlendMode = BlendMode::SrcOver, DRAW;
     /// Painted along the stroke instead of `stroke_color`, whose alpha still applies.
     stroke_gradient / set_stroke_gradient: Option<Box<SkiaGradient>> = None, DRAW;
-    /// Dashes in points: on, off, on, off... (DrawnUI StrokePath). Empty = a solid line.
+    /// Dashes in points: on, off, on, off, and so on. Empty = a solid line.
     stroke_path / set_stroke_path: Vec<f32> = Vec::new(), DRAW_APPLY;
     /// Drawn with the fill, so a shape without a background has none. A shadow is a blur: it
     /// runs on every paint, also when an Operations cache is replayed. `CacheType::Image` keeps
@@ -124,7 +124,7 @@ props!(@table ShapeProps, ShapeBuild, ShapeSet {
     /// Degrees: how far an Arc and a Sweep gradient go.
     value2 / set_value2: f32 = 0.0, DRAW;
     /// Raised or pressed-in edges over the fill (Rectangle, Circle, Ellipse, Path, Polygon); drawn
-    /// only with a `bevel`, as upstream.
+    /// only with a `bevel`.
     bevel_type / set_bevel_type: BevelType = BevelType::None, DRAW_APPLY;
     /// Depth, colors and opacity of the edges.
     bevel / set_bevel: Option<SkiaBevel> = None, DRAW_APPLY;

@@ -1611,8 +1611,9 @@ impl SkiaLayout {
         cells.chain(slots.filter_map(|(index, slot)| Some((index, slot.view.as_ref()?.id))))
     }
 
-    /// One line of diagnostics as DrawnUi.React DebugString: items, the rows with a cell, the
-    /// measured rows (MeasureVisible), cells in use, spare cells, cells made.
+    /// One line of diagnostics: items, the rows with a cell, the measured rows (MeasureVisible),
+    /// cells in use, spare cells, cells made.
+    // Port: DrawnUi.React DebugString
     pub fn debug_string(&self) -> String {
         let Some(items) = self.items.as_ref() else { return "no items".to_owned() };
         let (n, m) = (items.sizes.len, self.measured_items());
@@ -1647,9 +1648,9 @@ impl SkiaLayout {
 
 impl Cx<'_> {
     /// Where the row of item `index` is drawn right now, in canvas pixels (the scroll offsets of
-    /// the ancestors applied, render transforms not), while the row has a cell (DrawnUi.React
-    /// `GetExistingViewAtIndex(index).DrawingRect`). For a drag: where a floating copy of the row
-    /// starts, and the slot it glides into.
+    /// the ancestors applied, render transforms not), while the row has a cell. For a drag: where a
+    /// floating copy of the row starts, and the slot it glides into.
+    // Port: DrawnUi.React GetExistingViewAtIndex(index).DrawingRect
     pub fn item_rect(&self, list: impl Into<ControlId>, index: usize) -> Option<Rect> {
         let tree = &*self.tree;
         let cell = tree.find::<SkiaLayout>(list)?.cell_in_use(index)?;
@@ -1693,7 +1694,7 @@ impl Cx<'_> {
 
     /// The item at `from` is now at `to` (a drag to reorder): its measured size goes with it, the
     /// rows between shift, the cells keep their items and nothing is measured again. The scroll
-    /// keeps its offset (as upstream and DrawnUi.React): a move inside the viewport binds nothing,
+    /// keeps its offset: a move inside the viewport binds nothing,
     /// a move across its edge binds the one row that enters.
     pub fn items_moved(&mut self, list: impl Into<ControlId>, from: usize, to: usize) {
         self.items_change(list.into(), Change::Moved(from, to))

@@ -15,7 +15,8 @@ use crate::types::{Dirty, IntoProp};
 /// Maps linear progress 0..1 to eased progress (MAUI Easing).
 pub type Easing = fn(f32) -> f32;
 
-/// The MAUI easing set (React `Easing.ts` has Linear, the cubics, SinIn, SinOut and Default).
+/// The MAUI easing set.
+// Port: React `Easing.ts` has Linear, the cubics, SinIn, SinOut and Default
 pub mod easing {
     use std::f32::consts::FRAC_PI_2;
 
@@ -91,7 +92,7 @@ pub struct ValueAnimator {
     pub to: f32,
     /// Milliseconds for one run; 0 finishes on the first frame.
     pub duration_ms: f32,
-    /// Shapes the value between the ends, as React: `from + (to - from) * easing(progress)`.
+    /// Shapes the value between the ends, the result: `from + (to - from) * easing(progress)`.
     pub easing: Easing,
     /// How many more times it runs after the first; -1 = forever.
     pub repeat: i32,

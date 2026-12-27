@@ -50,12 +50,14 @@ impl SkiaDecoratedGrid {
         Build::new(grid).horizontal_options(LayoutOptions::Fill)
     }
 
-    /// The default `horizontal_line` (C# and React `HorizontalGradient`).
+    /// The default `horizontal_line`.
+    // Port: C# and React `HorizontalGradient`
     pub fn horizontal_gradient() -> SkiaGradient {
         line(true)
     }
 
-    /// The default `vertical_line` (C# and React `VerticalGradient`).
+    /// The default `vertical_line`.
+    // Port: C# and React `VerticalGradient`
     pub fn vertical_gradient() -> SkiaGradient {
         line(false)
     }

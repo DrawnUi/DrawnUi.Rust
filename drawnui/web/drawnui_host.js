@@ -923,10 +923,23 @@ ${drawnUiDecodeImage}
       overlay.scrollLeft = 0;
     });
     function placeOverlay() {
-      overlay.style.left = `${canvas.offsetLeft}px`;
-      overlay.style.top = `${canvas.offsetTop}px`;
-      overlay.style.width = `${canvas.clientWidth}px`;
-      overlay.style.height = `${canvas.clientHeight}px`;
+      // ResizeObserver runs after layout. Until it fires, the previous pixel size can
+      // create scrollbars, shrinking the canvas and triggering another resize.
+      // Let each fitting axis shrink with its containing block. Keep deliberately
+      // oversized canvases accessible across their full scrollable area.
+      const parent = overlay.offsetParent;
+      const viewport = !parent || (parent === document.body && getComputedStyle(parent).position === "static");
+      const bounds = viewport ? document.documentElement : parent;
+      const x = canvas.offsetLeft, y = canvas.offsetTop;
+      const w = canvas.clientWidth, h = canvas.clientHeight;
+      const fitsX = x + w <= bounds.clientWidth;
+      const fitsY = y + h <= bounds.clientHeight;
+      overlay.style.left = fitsX ? `min(100%, ${x}px)` : `${x}px`;
+      overlay.style.top = fitsY ? `min(100%, ${y}px)` : `${y}px`;
+      overlay.style.width = `${w}px`;
+      overlay.style.height = `${h}px`;
+      overlay.style.maxWidth = fitsX ? `calc(100% - ${x}px)` : "none";
+      overlay.style.maxHeight = fitsY ? `calc(100% - ${y}px)` : "none";
     }
     placeOverlay();
     // Selectable text takes pointer events: the wheel over it goes on to the canvas, so drawn
@@ -1084,9 +1097,12 @@ ${drawnUiDecodeImage}
         setAttribute(el, "aria-label", kind === "i" || (kind === "p" && role !== "text") ? label : null);
         setAttribute(el, "title", hint);
         const state = pressed === "-1" ? null : pressed === "1" ? "true" : "false";
-        setAttribute(el, "aria-pressed", role === "button" ? state : null);
-        const checkable = ["switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio", "option"].includes(role);
-        setAttribute(el, "aria-checked", checkable ? state : null);
+        // The attribute that carries the state (DrawnUI Aria.PressedStateAttribute): checked for the
+        // checkable roles, selected for options and tabs, pressed for the rest.
+        const stateAttribute = ["switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio"].includes(role)
+          ? "aria-checked"
+          : role === "option" || role === "tab" ? "aria-selected" : "aria-pressed";
+        for (const name of ["aria-checked", "aria-selected", "aria-pressed"]) setAttribute(el, name, name === stateAttribute ? state : null);
         setAttribute(el, "aria-live", live);
         setAttribute(el, "aria-disabled", interactive === "-" ? "true" : null);
         setAttribute(el, "aria-expanded", expanded === "-1" ? null : expanded === "1" ? "true" : "false");

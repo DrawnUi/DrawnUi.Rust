@@ -119,7 +119,8 @@ impl Has<RichLabelProps> for SkiaRichLabel {
 }
 
 impl Build<SkiaRichLabel> {
-    /// Runs when a `[text](url)` link is tapped, with the url (C# LinkTapped).
+    /// Runs when a `[text](url)` link is tapped, with the url.
+    // Port: C# LinkTapped
     pub fn on_link_tapped<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaRichLabel>, &mut S, &mut Cx<'_>, &str) + 'static) -> Self {
         self.control_mut().link_tapped = Some(Box::new(move |raw, state, cx, url| {
             let state = state.downcast_mut::<S>().unwrap_or_else(|| panic!("handler expects app state `{}`", type_name::<S>()));

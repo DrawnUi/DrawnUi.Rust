@@ -17,7 +17,7 @@ props!(@table FramesProps, FramesBuild, FramesSet {
     auto_play / set_auto_play: bool = true, APPLY;
     /// Runs after the first: > 0 that many more, < 0 forever, 0 none. Read when playing starts.
     repeat / set_repeat: i32 = 0, NONE;
-    /// Playback speed. Below 1 the run takes `1 + speed_ratio` times its length, as upstream.
+    /// Playback speed. Below 1 the run takes `1 + speed_ratio` times its length.
     speed_ratio / set_speed_ratio: f32 = 1.0, APPLY;
     /// Position shown while not playing, in the player's range (milliseconds for a GIF); -1 = the end.
     default_frame / set_default_frame: i32 = 0, DRAW_APPLY;

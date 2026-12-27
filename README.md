@@ -124,7 +124,7 @@ Please star ⭐ if you like it!
 
 | Crate | What it is | Version |
 |---|---|---|
-| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.15 |
+| [`drawnui`](https://crates.io/crates/drawnui) | engine: controls, layouts, caches, gestures, animations, accessibility, desktop, mobile and browser hosts | 1.8.16 |
 | [`drawnui-add3d`](https://crates.io/crates/drawnui-add3d) | 3D add-on: real 3D models in DrawnUI screens (glTF scenes with skeleton animations, many objects on one game field, shapes made in code); demo at [add3d.drawnui.net](https://add3d.drawnui.net) | 1.0.1 |
 | [`drawnui-maps`](https://crates.io/crates/drawnui-maps) | maps add-on: OpenStreetMap maps with pins, routes and areas, pan, pinch, fling and fly-to, on desktop, phones and browser | 0.1.0 |
 | [`drawnui-audio`](https://crates.io/crates/drawnui-audio) | sound add-on: channels that play samples in Impulse Tracker's model (volume, panning, loops, pitch), streams, generators and mixer, on desktop, phones and browser | 0.1.4 |
@@ -326,14 +326,14 @@ cd examples/bench && cargo run --release -- 2000 mesh # 2,000 animated SkMesh wa
 dev/build.ps1 -Example hellorust -WebOnly            # the browser build into target/web/hellorust
 ```
 
-The workspace builds against three checkouts next to this repository:
+The workspace builds against a checkout next to this repository:
 
 - `../rust-skia`: [DrawnUi/rust-skia](https://github.com/DrawnUi/rust-skia), branch
   `drawnui-crates` (`git clone -b drawnui-crates https://github.com/DrawnUi/rust-skia.git`). Skia
   downloads prebuilt, as it does for apps.
-- `../winit` and `../android-activity`: upstream plus one fix each; the commands are in
-  [`dev/winit-android`](dev/winit-android/README.md) and
-  [`dev/android-activity-null-text`](dev/android-activity-null-text/README.md).
+
+winit comes from [DrawnUi/winit](https://github.com/DrawnUi/winit), branch `drawnui-android`:
+0.30.13 plus the Android fixes in [`dev/winit-android`](dev/winit-android/README.md).
 
 To work on Skia itself, `dev/skia-binaries.ps1` builds it from source once per target and exports
 the archive every later build unpacks. Our notes on each platform, for anyone bringing a Rust + Skia
