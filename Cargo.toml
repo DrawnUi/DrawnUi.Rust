@@ -36,15 +36,11 @@ opt-level = 3
 drawnui-skia-safe = { path = "../rust-skia/skia-safe" }
 drawnui-skia-bindings = { path = "../rust-skia/skia-bindings" }
 
-# android-activity 0.6.1 with a null check (sibling checkout `../android-activity`,
-# branch `drawnui-null-text`): reading GameActivity's text state before it has one sliced a null
-# pointer (undefined behavior; a panic with debug assertions). Until the fix is upstream. A machine
-# without the checkout makes it from dev/android-activity-null-text (README there).
-android-activity = { path = "../android-activity/android-activity" }
 # winit 0.30.13 that ends its Android event loop when the activity is destroyed and lets the next
-# activity of the process build a new one (sibling checkout `../winit`, branch
-# `drawnui-android`). Without it a relaunched activity (navigation mode, wallpaper colors, locale)
-# stayed black: `onDestroy` waits on the Java main thread for `android_main` to return. It also
-# reports Android insets changes as a same-size `Resized` (solved-android.md 21, 22). A machine
-# without the checkout makes it from dev/winit-android (README there).
-winit = { path = "../winit" }
+# activity of the process build a new one (DrawnUi/winit, branch `drawnui-android`; upstream PR
+# rust-windowing/winit#4739). Without it a relaunched activity (navigation mode, wallpaper colors,
+# locale) stayed black: `onDestroy` waits on the Java main thread for `android_main` to return. It
+# also reports Android insets changes as a same-size `Resized` (solved-android.md 21, 22), onPause /
+# onResume as `Occluded`, and the dispatched motion event's time. The patches are in
+# dev/winit-android. Apps add the same line to their own `[patch.crates-io]`.
+winit = { git = "https://github.com/DrawnUi/winit", branch = "drawnui-android" }
