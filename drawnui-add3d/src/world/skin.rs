@@ -247,12 +247,19 @@ impl World3D {
     pub fn advance_animations(&mut self, seconds: f32) {
         assert!(seconds.is_finite(), "animation step must be finite");
         for a in &mut self.animators {
-            if !a.player.busy() && !a.changed {
-                continue;
-            }
+            a.tick(seconds);
+        }
+        self.place_animations(false);
+    }
+
+    /// Writes the nodes of the clips that changed, or (`all`) of every clip that shows: a host that
+    /// writes all nodes every frame.
+    pub(crate) fn place_animations(&mut self, all: bool) {
+        for a in &mut self.animators {
+            let due = if all { a.player.shows() } else { a.changed };
             a.changed = false;
-            if let Some(clip) = a.player.advance(&a.scene, seconds) {
-                a.ended = Some(clip);
+            if !due {
+                continue;
             }
             let locals = a.player.locals(&a.scene);
             for &(i, id) in &a.nodes {
@@ -292,6 +299,20 @@ impl Animator3D {
         moved.dedup();
         let nodes = moved.into_iter().filter_map(|i| Some((i, node(i)?))).collect();
         Self { player: Player::new(None), scene, nodes, changed: false, ended: None }
+    }
+
+    /// Time goes on; the nodes wait for `World3D::place_animations`.
+    pub(crate) fn tick(&mut self, seconds: f32) {
+        if self.player.busy() {
+            self.changed = true;
+            if let Some(clip) = self.player.advance(&self.scene, seconds) {
+                self.ended = Some(clip);
+            }
+        }
+    }
+
+    pub(crate) fn clips(&self) -> usize {
+        self.scene.animations.len()
     }
 
     fn known(&self, clip: usize) -> usize {

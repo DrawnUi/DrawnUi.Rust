@@ -564,6 +564,8 @@ unsafe fn frame(
             }
             h.w.node(node).local = m;
         }
+        // A clip that plays or holds places its nodes, the app's matrices place the others.
+        h.w.place_animations(true);
         h.w.camera = cam;
         h.w.time = a[9];
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.

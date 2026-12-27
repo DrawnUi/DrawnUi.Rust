@@ -96,6 +96,11 @@ impl Player {
         &mut self.mixes[at].1
     }
 
+    /// There is a pose to show, moving or not.
+    pub(super) fn shows(&self) -> bool {
+        self.main.is_some() || !self.layers.is_empty()
+    }
+
     /// Something moves: the frames go on.
     pub(super) fn busy(&self) -> bool {
         self.fading.is_some() || (self.playing && (self.main.is_some() || !self.layers.is_empty()))
