@@ -27,7 +27,7 @@ try {
     Write-Output "-p:Add3DWorldAndroidArm64=$($lib.FullName)"
 } finally {
     foreach ($key in $saved.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
+        if ($null -eq $saved[$key]) { Remove-Item "Env:$key" -ErrorAction SilentlyContinue } else { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
     }
     Pop-Location
 }
