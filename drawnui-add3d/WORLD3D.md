@@ -381,7 +381,7 @@ GLSL 330 core supports either stage override on Material3D. See src/world/standa
 
 Standard uniforms include vp, eye, time, cameraRight, cameraUp, lightVP and sun. Custom uniforms support float, vec2, vec3, vec4 and mat4. Bind up to six named 2D textures. Built-in names are baseMap, aoMap, emissiveMap, normalMap, metalRoughMap and decalMap. Units 6 and 7 serve environment and shadow maps. Unit 8 serves planarMap when hasPlanar is true. Custom vertex stages that cast shadows must output UV and C matching shadow.frag and use vp for projected positions. Custom fragment stages implement their own fog, lighting and shadow sampling.
 
-Directional shadows use texel-snapped orthographic projection, depth bias, normal offset and 3 x 3 PCF. Set center and span to cover relevant receivers and casters. Hemisphere illumination uses sky_light and ground_light. Fog blends over specified distance range.
+Directional shadows use texel-snapped orthographic projection, depth bias, normal offset and 3 x 3 PCF. Set center and span to cover relevant receivers and casters. `normal_bias` is in world units: where walls take the sun at a flat angle, start with about 3 texels of the map (`3. * span / resolution`, 0.3 for a span of 105 at 1024) for clean walls. Hemisphere illumination uses sky_light and ground_light. Fog blends over specified distance range.
 
 ## Diagnostics
 
