@@ -1061,7 +1061,21 @@ impl Resources {
         for (i, t) in w.textures.iter().enumerate() {
             let dirty = t.dirty.take();
             if i == self.textures.len() || dirty.is_some() {
-                let img = if t.coverage.is_some() {
+                t.reformed.take();
+                let img = if let Some((format, count, data)) = t.blocks(crate::world::packed::device()) {
+                    use crate::world::packed::Format;
+                    let sizes: Vec<_> = format.levels(t.w, t.h, count, &data).map(|(_, w, h, bytes)| (w, h, bytes.len())).collect();
+                    let format = match format {
+                        Format::Rgba => vk::Format::R8G8B8A8_UNORM,
+                        Format::Astc => vk::Format::ASTC_4X4_UNORM_BLOCK,
+                        Format::Bc7 => vk::Format::BC7_UNORM_BLOCK,
+                        Format::Etc2Rgba => vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
+                        Format::Etc2Rgb => vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
+                        Format::Bc1 => vk::Format::BC1_RGB_UNORM_BLOCK,
+                        Format::Bc3 => vk::Format::BC3_UNORM_BLOCK,
+                    };
+                    ok(c.level_texture(format, &sizes, 1, &data))?
+                } else if t.coverage.is_some() {
                     let mut pixels = Vec::with_capacity(t.rgba.len() * 2);
                     pixels.extend_from_slice(&t.rgba);
                     t.coverage_levels(|_, _, _, level| pixels.extend_from_slice(level));

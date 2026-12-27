@@ -117,6 +117,38 @@ pub(super) fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+#[cfg(feature = "ktx2")]
+fn open(data: &[u8]) -> Option<(basisu::Transcoder<'_>, u32, u32)> {
+    let (w, h) = dimensions(data)?;
+    let tex = basisu::Transcoder::new(data).ok()?;
+    (matches!(tex.source_format(), basisu::SourceFormat::Etc1s | basisu::SourceFormat::UastcLdr) && !tex.is_video()).then_some((tex, w, h))
+}
+
+/// Width, height, levels, ETC1S, alpha of a KTX2 picture.
+#[cfg(feature = "ktx2")]
+pub(super) fn describe(data: &[u8]) -> Option<[u32; 5]> {
+    let (tex, w, h) = open(data)?;
+    let etc1s = tex.source_format() == basisu::SourceFormat::Etc1s;
+    Some([w, h, tex.level_count().max(1), etc1s as u32, tex.has_alpha() as u32])
+}
+
+/// Every level of a KTX2 picture, one after another, as `world::packed::Format` numbers them.
+/// `out` has exactly their size.
+#[cfg(feature = "ktx2")]
+pub(super) fn transcode(data: &[u8], target: u32, out: &mut [u8]) -> Option<()> {
+    use basisu::TargetFormat::*;
+    let target = *[Rgba32, Astc4x4Rgba, Bc7Rgba, Etc2Rgba, Etc1Rgb, Bc1Rgb, Bc3Rgba].get(target as usize)?;
+    let (tex, ..) = open(data)?;
+    let mut rest = out;
+    for level in 0..tex.level_count().max(1) {
+        let size = tex.output_size(level, target).ok()?;
+        let (now, next) = rest.split_at_mut_checked(size)?;
+        tex.transcode_into(level, target, basisu::DecodeFlags::NONE, now).ok()?;
+        rest = next;
+    }
+    rest.is_empty().then_some(())
+}
+
 pub(super) fn decode(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     #[cfg(not(feature = "ktx2"))]
     {
@@ -125,16 +157,8 @@ pub(super) fn decode(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     }
     #[cfg(feature = "ktx2")]
     {
-        use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
-        let (w, h) = dimensions(data)?;
-        let tex = Transcoder::new(data).ok()?;
-        if !matches!(
-            tex.source_format(),
-            SourceFormat::Etc1s | SourceFormat::UastcLdr
-        ) || tex.is_video()
-        {
-            return None;
-        }
+        use basisu::{DecodeFlags, TargetFormat};
+        let (tex, w, h) = open(data)?;
         if !tex.supports(TargetFormat::Rgba32)
             || tex.output_size(0, TargetFormat::Rgba32).ok()? != (w * h * 4) as usize
         {

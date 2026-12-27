@@ -11,7 +11,10 @@ pub(super) enum ImageKind {
 
 pub(super) fn select(root: &mut gltf::json::Root) -> Result<Vec<ImageKind>, String> {
     let required = root.extensions_required.iter().any(|name| name == EXT);
-    if required && !cfg!(feature = "ktx2") {
+    if required && !super::world::packed::available() {
+        #[cfg(feature = "net-world")]
+        return Err("This model's pictures are KTX2. Add the NuGet package DrawnUi.Add3d.Ktx2.".into());
+        #[cfg(not(feature = "net-world"))]
         return Err(format!("{EXT} requires drawnui-add3d feature ktx2"));
     }
     let mut plan = vec![ImageKind::Normal; root.images.len()];
@@ -29,7 +32,7 @@ pub(super) fn select(root: &mut gltf::json::Root) -> Result<Vec<ImageKind>, Stri
         if core != u32::MAX as usize && core >= plan.len() {
             return Err(format!("invalid fallback source for texture {i}"));
         }
-        if cfg!(feature = "ktx2") {
+        if super::world::packed::available() {
             if core < plan.len() && plan[core] != ImageKind::Basis {
                 plan[core] = ImageKind::Unused;
             }
@@ -50,18 +53,14 @@ pub(super) fn select(root: &mut gltf::json::Root) -> Result<Vec<ImageKind>, Stri
 }
 
 pub(super) use super::codecs::decode;
-#[cfg(feature = "ktx2")]
-use super::codecs::dimensions;
 
-pub(super) fn charge(data: &[u8], remaining: &mut usize) -> Result<(), String> {
-    #[cfg(feature = "ktx2")]
-    if let Some((w, h)) = dimensions(data) {
+pub(super) fn charge(data: &[u8], remaining: &mut usize, share: u32) -> Result<(), String> {
+    if let Some([w, h, ..]) = super::world::packed::describe(data) {
         *remaining = remaining
-            .checked_sub((w * h * 4) as usize)
+            .checked_sub((w * h * 4 / share) as usize)
             .ok_or("KTX2 decoded image budget exceeded")?;
         return Ok(());
     }
-    let _ = (data, remaining);
     Err(format!("invalid or unsupported {EXT} image"))
 }
 
@@ -94,7 +93,7 @@ mod tests {
         if cfg!(feature = "ktx2") {
             assert_eq!(result.unwrap().0.images[0].0.len(), 256);
         } else {
-            assert!(result.err().unwrap().contains("feature ktx2"));
+            assert!(result.err().unwrap().to_lowercase().contains("ktx2"));
         }
     }
 
@@ -139,7 +138,7 @@ mod tests {
             assert!(super::decode(&bad).is_none());
         }
         let mut budget = 255;
-        assert!(super::charge(TINY, &mut budget).is_err());
+        assert!(super::charge(TINY, &mut budget, 1).is_err());
         assert_eq!(budget, 255);
     }
 }

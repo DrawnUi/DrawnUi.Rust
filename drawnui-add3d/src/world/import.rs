@@ -26,7 +26,37 @@ pub struct ImportedModel3D {
     pub animator: Option<AnimatorId>,
     pub warnings: Vec<String>,
 }
+/// A GLB with its meshes, images and clips already unpacked: the slow part of an import, done on
+/// any thread while the world draws on.
+///
+/// ```ignore
+/// let car = std::thread::spawn(move || GlbFile3D::read(bytes));
+/// // Later, on the world's thread:
+/// let models = world.import_file(car.join().unwrap()?, 12)?;
+/// ```
+pub struct GlbFile3D {
+    bytes: Vec<u8>,
+    scene: Scene,
+}
+
+impl GlbFile3D {
+    #[cfg(feature = "net-world")]
+    pub(crate) fn parts(self) -> (Vec<u8>, Scene) {
+        (self.bytes, self.scene)
+    }
+
+    pub fn read(bytes: Vec<u8>) -> Result<Self, String> {
+        let scene = Scene::for_world(&bytes)?;
+        Ok(Self { bytes, scene })
+    }
+}
+
 impl World3D {
+    /// `import_glb_copies` of a file read ahead.
+    pub fn import_file(&mut self, file: GlbFile3D, copies: usize) -> Result<Vec<ImportedModel3D>, String> {
+        self.import_static(&file.bytes, Some(file.scene), copies, 1_000_000)
+    }
+
     /// Import a self-contained GLB of triangles: opaque, cut out (alpha mask) and see-through
     /// (alpha blend, transmission) materials, occlusion on its own UV set, skins and animations
     /// (`ImportedModel3D::animator`). A second UV set of the file is in `Vertex::attributes[0]`
@@ -43,11 +73,13 @@ impl World3D {
         bytes: &[u8],
         copies: usize,
     ) -> Result<Vec<ImportedModel3D>, String> {
-        self.import_static(bytes, copies, 1_000_000)
+        self.import_static(bytes, None, copies, 1_000_000)
     }
+    /// `read`: the scene of `bytes`, when it is read already.
     pub(crate) fn import_static(
         &mut self,
         bytes: &[u8],
+        read: Option<Scene>,
         copies: usize,
         limit: usize,
     ) -> Result<Vec<ImportedModel3D>, String> {
@@ -79,7 +111,8 @@ impl World3D {
                     | "KHR_materials_volume"
                     | "EXT_meshopt_compression"
                     | "KHR_meshopt_compression"
-            ) {
+            ) && !(ext == "KHR_texture_basisu" && super::packed::available())
+            {
                 warnings.push(format!("Optional extension {ext} may be ignored"))
             }
         }
@@ -123,7 +156,10 @@ impl World3D {
         if size == order.len() + 1 || copies == 0 || size > limit / copies {
             return Err("No geometry or world capacity exceeded".into());
         }
-        let mut s = Scene::for_world(bytes)?;
+        let mut s = match read {
+            Some(s) => s,
+            None => Scene::for_world(bytes)?,
+        };
         for (i, skin) in s.skins.iter().enumerate() {
             if skin.joints.is_empty() || skin.joints.iter().any(|&j| !seen[j]) {
                 return Err(format!("Skin {i}: joints missing from the scene"));
@@ -276,12 +312,10 @@ impl World3D {
                                 .or_insert_with(|| {
                                     (
                                         next,
-                                        Texture::rgba(
-                                            *w as i32,
-                                            *h as i32,
-                                            std::mem::take(rgba),
-                                            true,
-                                        ),
+                                        match s.packed.remove(&index) {
+                                            Some(p) => Texture::packed(p, true),
+                                            None => Texture::rgba(*w as i32, *h as i32, std::mem::take(rgba), true),
+                                        },
                                     )
                                 })
                                 .0;

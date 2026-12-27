@@ -361,6 +361,8 @@ pub(super) struct Scene {
     pub(super) materials: Vec<Material>,
     /// Decoded RGBA, width, height.
     pub(super) images: Vec<(Vec<u8>, u32, u32)>,
+    /// For a world: the KTX2 images, by index, still compressed; their `images` have no pixels.
+    pub(super) packed: std::collections::HashMap<usize, crate::world::packed::Packed>,
     pub(super) skins: Vec<Skin>,
     pub(super) animations: Vec<Animation>,
     pub(super) morphs: crate::morph::Clips,
@@ -508,13 +510,15 @@ impl Scene {
             }
             gltf::image::Source::Uri { uri, .. } => resource(uri)?,
             };
-            if kind == ImageKind::Basis { super::basis::charge(&bytes, &mut budget)?; }
+            // A world keeps them compressed, at most a third of a pixel's four bytes with all levels.
+            if kind == ImageKind::Basis { super::basis::charge(&bytes, &mut budget, if viewer { 1 } else { 3 })?; }
             Ok((kind,bytes))
         }).collect::<Result<_, String>>()?;
         let decode = |(kind,bytes): &(ImageKind,Vec<u8>)| match kind {
-            ImageKind::Normal => decode_image(bytes),
-            ImageKind::Unused => Some((vec![255;4],1,1)),
-            ImageKind::Basis => super::basis::decode(bytes),
+            ImageKind::Normal => decode_image(bytes).map(|i| (i, None)),
+            ImageKind::Unused => Some(((vec![255;4],1,1), None)),
+            ImageKind::Basis if viewer => super::basis::decode(bytes).map(|i| (i, None)),
+            ImageKind::Basis => crate::world::packed::Packed::read(bytes).map(|p| ((Vec::new(), p.w, p.h), Some(p))),
         };
         // The textures are decoded side by side (most of a big file's read time), except in the
         // browser, which has no threads here.
@@ -531,8 +535,12 @@ impl Scene {
         if decoded.len() != encoded.len() {
             return Err("glTF image decoder stopped before completing all images".to_owned());
         }
+        let mut packed = std::collections::HashMap::new();
         let images = gltf.images().zip(decoded).map(|(image, pixels)| match (pixels, image.source()) {
-            (Some(rgba), _) => Ok(rgba),
+            (Some((rgba, blocks)), _) => {
+                packed.extend(blocks.map(|b| (image.index(), b)));
+                Ok(rgba)
+            }
             (None, _) if image_plan[image.index()] == ImageKind::Basis =>
                 Err(format!("cannot decode KHR_texture_basisu image {}",image.index())),
             (None, gltf::image::Source::Uri { uri, .. }) if !uri.starts_with("data:") =>
@@ -675,7 +683,7 @@ impl Scene {
         let extents = (0..=animations.len()).map(|_| Default::default()).collect();
         let lods = crate::lod::Lods::start(if viewer { &meshes } else { &[] });
         let name = gltf.scenes().next().and_then(|s| s.name()).unwrap_or("a glTF model").to_owned();
-        let mut scene = Scene { nodes, meshes, materials, images, skins, animations, morphs, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
+        let mut scene = Scene { nodes, meshes, materials, images, packed, skins, animations, morphs, bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name };
         if viewer { scene.bounds = scene.rest_bounds(); }
         Ok(scene)
     }
@@ -684,7 +692,7 @@ impl Scene {
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
         let lods = crate::lod::Lods::start(&meshes);
-        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), skins: Vec::new(), animations: Vec::new(), morphs: Default::default(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
+        let mut scene = Scene { nodes, meshes, materials, images: Vec::new(), packed: Default::default(), skins: Vec::new(), animations: Vec::new(), morphs: Default::default(), bounds: (Vec3::ZERO, Vec3::ZERO), extents, spheres: Default::default(), lods, name: "a model made in code".to_owned() };
         scene.bounds = scene.rest_bounds();
         scene
     }

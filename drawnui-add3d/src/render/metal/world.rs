@@ -490,6 +490,36 @@ pub(crate) struct Renderer {
 /// SkiaModel3D's shaders are made ahead (`make_ahead`) once a world has drawn this many frames: the
 /// interface's own shaders of the first frames come first.
 const MODEL_AFTER: u32 = 30;
+/// A KTX2 texture with the levels its file has.
+fn packed_texture(d: &Device, t: &crate::world::Texture, s: &mut Stats) -> Option<Texture> {
+    use crate::world::packed::{ASTC, BC7, ETC2, Format, S3TC, device_samples};
+    let formats = (ASTC | ETC2) * d.supportsFamily(objc2_metal::MTLGPUFamily::Apple2) as u32 | (BC7 | S3TC) * d.supportsBCTextureCompression() as u32;
+    device_samples(formats);
+    let (format, count, data) = t.blocks(formats)?;
+    let pixels = match format {
+        Format::Rgba => MTLPixelFormat::RGBA8Unorm,
+        Format::Astc => MTLPixelFormat::ASTC_4x4_LDR,
+        Format::Bc7 => MTLPixelFormat::BC7_RGBAUnorm,
+        Format::Etc2Rgba => MTLPixelFormat::EAC_RGBA8,
+        Format::Etc2Rgb => MTLPixelFormat::ETC2_RGB8,
+        Format::Bc1 => MTLPixelFormat::BC1_RGBA,
+        Format::Bc3 => MTLPixelFormat::BC3_RGBA,
+    };
+    // SAFETY: a format the device just named and a size above zero.
+    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(pixels, t.w as usize, t.h as usize, count > 1) };
+    unsafe { desc.setMipmapLevelCount(count as usize) };
+    desc.setStorageMode(cpu_storage());
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    let tex = d.newTextureWithDescriptor(&desc)?;
+    for (level, w, h, bytes) in format.levels(t.w, t.h, count, &data) {
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
+        // SAFETY: `bytes` holds this level, rows of blocks (or pixels) without gaps.
+        unsafe { tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, level as usize, NonNull::new(bytes.as_ptr() as *mut c_void)?, format.rows(w, h).0) };
+    }
+    s.uploads += data.len();
+    Some(tex)
+}
+
 /// What `environmentMap` (0) and `environmentNext` (1) read: a sky, or the cube of `environment_hdr`.
 fn sky_image<'a>(cube: &'a Option<(u64, Texture)>, skies: &'a [(u64, Texture)], w: &World3D, slot: usize) -> &'a Texture {
     let sky = w.sky_slots().and_then(|s| s[slot]).and_then(|s| skies.iter().find(|t| t.0 == s.id));
@@ -571,6 +601,17 @@ impl Renderer {
         }
         for (i, t) in w.textures.iter().enumerate() {
             if i == self.maps.len() || t.dirty.get().is_some() {
+                t.reformed.take();
+                if t.packed.is_some() {
+                    let tex = alloc(packed_texture(d, t, s))?;
+                    if i == self.maps.len() {
+                        self.maps.push(tex)
+                    } else {
+                        self.maps[i] = tex
+                    }
+                    t.dirty.set(None);
+                    continue;
+                }
                 let tex = alloc(upload_rgba(
                     d,
                     t.coverage.is_none().then_some(&*c.queue),

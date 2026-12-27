@@ -794,6 +794,22 @@ pub unsafe extern "C" fn dui_world_stats_v1(id: u64, out: *mut [u64; 8]) -> u32 
     })
 }
 
+/// The maps of a material by their slot in C#.
+const MAPS: [&str; 7] = ["baseMap", "normalMap", "metalRoughMap", "aoMap", "emissiveMap", "wearMap", "decalMap"];
+
+fn bind_map(h: &mut Host, mat: MaterialId, slot: u32, key: &str, mut tex: Texture) {
+    let cutoff = h.w.material_mut(mat).alpha_cutoff;
+    if slot == 0 && cutoff > 0. {
+        tex = tex.with_alpha_coverage(cutoff);
+    }
+    let t = h.w.texture(tex);
+    let m = h.w.material_mut(mat);
+    m.textures.insert(key.into(), t);
+    if slot == 5 {
+        m.uniforms.insert("wearRepeat".into(), Uniform::Vec2([1., 1.]));
+    }
+}
+
 // SAFETY: rgba points to length bytes pinned for this call. Each material owns its slots.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_map_v1(
@@ -808,16 +824,7 @@ pub unsafe extern "C" fn dui_world_map_v1(
 ) -> u32 {
     access(id, |h| {
         if h.live.is_some() { return 0; }
-        let Some(&key) = [
-            "baseMap",
-            "normalMap",
-            "metalRoughMap",
-            "aoMap",
-            "emissiveMap",
-            "wearMap",
-            "decalMap",
-        ]
-        .get(slot as usize) else {
+        let Some(&key) = MAPS.get(slot as usize) else {
             return 0;
         };
         let Some(&node) = h.nodes.get(index as usize) else {
@@ -842,19 +849,38 @@ pub unsafe extern "C" fn dui_world_map_v1(
             }
             image.update(0, 0, width, height, pixels);
         } else {
-            let mut tex = Texture::rgba(width, height, pixels.to_vec(), repeat != 0);
-            let cutoff = h.w.material_mut(mat).alpha_cutoff;
-            if slot == 0 && cutoff > 0. {
-                tex = tex.with_alpha_coverage(cutoff);
-            }
-            let t = h.w.texture(tex);
-            let m = h.w.material_mut(mat);
-            m.textures.insert(key.into(), t);
-            if slot == 5 {
-                m.uniforms
-                    .insert("wearRepeat".into(), Uniform::Vec2([1., 1.]));
-            }
+            let tex = Texture::rgba(width, height, pixels.to_vec(), repeat != 0);
+            bind_map(h, mat, slot, key, tex);
         }
+        1
+    })
+}
+
+/// dui_world_map_v1 from an image file: PNG, JPEG, WebP or KTX2.
+///
+/// # Safety
+/// `file` points at `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_map_file_v1(id: u64, index: u32, slot: u32, file: *const u8, length: u32, repeat: u32) -> u32 {
+    if file.is_null() {
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let file = unsafe { std::slice::from_raw_parts(file, length as usize) };
+    access(id, |h| {
+        let Some((_, mat)) = h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) else {
+            return 0;
+        };
+        let Some(&key) = MAPS.get(slot as usize) else {
+            return 0;
+        };
+        if h.live.is_some() {
+            return 0;
+        }
+        let Some(tex) = Texture::decode(file, repeat != 0) else {
+            return 0;
+        };
+        bind_map(h, mat, slot, key, tex);
         1
     })
 }
@@ -1182,6 +1208,7 @@ pub extern "C" fn dui_world_surface_v1(
             let image = h.w.texture_mut(t);
             let limit = (cutoff > 0.).then(|| (cutoff * 255.).ceil() as u8);
             if image.coverage != limit {
+                image.unpack();
                 image.coverage = limit;
                 image.dirty.set(Some([0, 0, image.w, image.h]));
             }

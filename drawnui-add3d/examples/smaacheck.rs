@@ -133,7 +133,9 @@ fn main() {
                     w.resolution.scale = 1.;
                     w.msaa = true;
                     let copies = std::env::var("SMAACHECK_COPIES").map_or(1, |n| n.parse().unwrap());
+                    let read = std::time::Instant::now();
                     let models = w.import_glb_copies(&std::fs::read(file).unwrap(), copies).unwrap_or_else(|e| panic!("{e}"));
+                    eprintln!("import {:.1} ms", read.elapsed().as_secs_f64() * 1000.);
                     let model = &models[0];
                     let (lo, mut hi) = model.bounds;
                     let step = (hi.x - lo.x) * 1.1;

@@ -301,6 +301,34 @@ world.advance_animations(delta_seconds);
 
 Also `play_once`, `hold`, `stop`, `set_time`, `set_playing`, `set_crossfade` (0.25 s at first), `playing()` and `take_ended()`. A playing clip writes the nodes it moves; every other node stays with the app. Shaders of skinned parts are made by `warm_up_shaders` with the rest. Morph targets are not imported here: use `SkiaModel3D`.
 
+### Reading ahead, on another thread
+
+`GlbFile3D::read(bytes)` does the slow part of an import on any thread: meshes, pictures, clips. The world draws on meanwhile; `import_file` then adds the result on its thread.
+
+```rust
+let reading = std::thread::spawn(move || GlbFile3D::read(bytes));
+// Later, on the world's thread:
+let cars = world.import_file(reading.join().unwrap()?, 12)?;
+```
+
+A browser build has no threads: read while the loading screen shows.
+
+### KTX2 pictures, compressed on the GPU
+
+With the crate feature `ktx2`, every map can be a KTX2 / Basis file: inside a GLB (`KHR_texture_basisu`) or through `Texture::decode(&file, repeat)`, normal maps included. It stays compressed in the format the device reads, with the mipmaps of the file.
+
+- Memory: a 1024 x 1024 map with mipmaps takes 1.3 MB, or 0.7 MB for ETC1S color without alpha where the device has ETC2, in place of 5.3 MB.
+- Make the files with all their mipmaps and with sides that are multiples of 4. UASTC for normal maps and anything seen close; ETC1S for color, a smaller download with a little less detail. With Khronos `toktx`:
+
+```
+toktx --t2 --encode uastc --uastc_quality 2 --uastc_rdo_l 1 --zcmp 18 --genmipmap --assign_oetf linear road_normal.ktx2 road_normal.png
+toktx --t2 --encode etc1s --clevel 4 --qlevel 192 --genmipmap --assign_oetf srgb road_color.ktx2 road_color.png
+```
+
+- UASTC goes to ASTC, BC7 or ETC2, ETC1S to BC7, ETC2, BC1 / BC3 or ASTC, the first the device has. A device with none of them gets RGBA.
+- A file without mipmaps, a cutout (`with_alpha_coverage`, alpha mask) and a texture changed with `update` are unpacked to RGBA.
+- `Texture::decode` works on any thread; move the texture to the world's.
+
 ## Metallic and rough materials
 
 Select `Shading::MetallicRoughness` for GGX highlights, Schlick Fresnel and hemisphere fill. Set `metallic` and `roughness` from 0 to 1. Optional `metalRoughMap` multiplies metallic by blue and roughness by green. `normalMap` uses tangent-space RGB with tangent frame derived from screen-space derivatives. Use nondegenerate UVs. `decalMap` blends straight-alpha ink over tinted paint without changing mesh opacity. To share texture atlases between instances, set `instance_uv` and assign node data as (offset U, offset V, scale U, scale V). Coast uses four numbered variants in one atlas.

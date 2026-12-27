@@ -693,6 +693,64 @@ unsafe fn texture(g: &Context, w:i32, h:i32, internal:u32, repeat:bool, data:Opt
     unsafe { texture_with_mips(g, w, h, internal, repeat, data, None) }
 }
 
+#[cfg(target_os = "emscripten")]
+fn compressed_formats(_: &Context) -> u32 {
+    let formats = super::packed::web_formats();
+    super::packed::device_samples(formats);
+    formats
+}
+
+/// What this context samples compressed, as `packed` counts it.
+#[cfg(not(any(world_metal, target_os = "emscripten")))]
+fn compressed_formats(g: &Context) -> u32 {
+    use super::packed::{ASTC, BC7, ETC2, S3TC};
+    let has = |name: &str| g.supported_extensions().contains(name);
+    let version = g.version();
+    let core = !version.is_embedded && (version.major, version.minor) >= (4, 2);
+    let formats = ASTC * has("GL_KHR_texture_compression_astc_ldr") as u32
+        | BC7 * (core || has("GL_ARB_texture_compression_bptc") || has("GL_EXT_texture_compression_bptc")) as u32
+        | ETC2 * (version.is_embedded && version.major >= 3) as u32
+        | S3TC * has("GL_EXT_texture_compression_s3tc") as u32;
+    super::packed::device_samples(formats);
+    formats
+}
+
+/// A KTX2 texture with the levels its file has.
+#[cfg(not(world_metal))]
+unsafe fn packed_texture(g: &Context, t: &Texture, s: &mut Stats) -> Result<gl::Texture, String> {
+    use super::packed::Format;
+    let (format, count, data) = t.blocks(compressed_formats(g)).ok_or("a texture without blocks")?;
+    unsafe {
+        let map = texture(g, t.w, t.h, gl::RGBA8, t.repeat, None)?;
+        let ty = gl::TEXTURE_2D;
+        for (level, w, h, bytes) in format.levels(t.w, t.h, count, &data) {
+            let (level, w, h) = (level as i32, w as i32, h as i32);
+            let internal = match format {
+                Format::Rgba => {
+                    g.tex_image_2d(ty, level, gl::RGBA8 as i32, w, h, 0, gl::RGBA, gl::UNSIGNED_BYTE, Slice(Some(bytes)));
+                    continue;
+                }
+                Format::Astc => 0x93B0,
+                Format::Bc7 => 0x8E8C,
+                Format::Etc2Rgba => 0x9278,
+                Format::Etc2Rgb => 0x9274,
+                Format::Bc1 => 0x83F0,
+                Format::Bc3 => 0x83F3,
+            };
+            g.compressed_tex_image_2d(ty, level, internal, w, h, 0, bytes.len() as i32, bytes);
+        }
+        s.uploads += data.len();
+        g.tex_parameter_i32(ty, gl::TEXTURE_MAX_LEVEL, count as i32 - 1);
+        if count > 1 {
+            g.tex_parameter_i32(ty, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+        }
+        if g.supported_extensions().contains("GL_EXT_texture_filter_anisotropic") {
+            g.tex_parameter_f32(ty, 0x84fe, g.get_parameter_f32(0x84ff).min(8.));
+        }
+        Ok(map)
+    }
+}
+
 /// Caller binds texture and resets UNPACK_ROW_LENGTH before supplying tightly packed levels.
 #[cfg(not(world_metal))]
 unsafe fn upload_coverage(g: &Context, t: &Texture) -> usize {
@@ -930,10 +988,17 @@ impl Resources {
                 }
             }
             for (i, t) in w.textures.iter().enumerate() {
-                if i == self.maps.len() {
-                    self.maps
-                        .push(texture_with_mips(g, t.w, t.h, gl::RGBA8, t.repeat, Some(&t.rgba),
-                            t.coverage.map(|_| t))?);
+                if i == self.maps.len() || t.reformed.take() {
+                    let map = if t.packed.is_some() {
+                        packed_texture(g, t, s)?
+                    } else {
+                        texture_with_mips(g, t.w, t.h, gl::RGBA8, t.repeat, Some(&t.rgba), t.coverage.map(|_| t))?
+                    };
+                    if i == self.maps.len() {
+                        self.maps.push(map)
+                    } else {
+                        g.delete_texture(std::mem::replace(&mut self.maps[i], map))
+                    }
                     t.dirty.set(None);
                 }
                 if let Some([x, y, r, b]) = t.dirty.take() {

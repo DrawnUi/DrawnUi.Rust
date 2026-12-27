@@ -921,22 +921,29 @@ impl Context {
 
     /// Half float levels as they are; with 6 `layers` a cube, its faces in a row in each level.
     fn env_texture(&self, data: &[(u32, u32, Vec<u16>)], layers: u32) -> Option<Img> {
-        let (w, h, _) = data[0];
-        let levels = data.len() as u32;
+        let bytes: Vec<u8> = data.iter().flat_map(|l| l.2.iter().flat_map(|v| v.to_le_bytes())).collect();
+        let sizes: Vec<_> = data.iter().map(|(w, h, px)| (*w, *h, px.len() * 2)).collect();
+        self.level_texture(HDR_FORMAT, &sizes, layers, &bytes)
+    }
+
+    /// Levels lying one after another in `bytes`: width, height and length of each.
+    fn level_texture(&self, format: vk::Format, sizes: &[(u32, u32, usize)], layers: u32, bytes: &[u8]) -> Option<Img> {
+        let (w, h, _) = sizes[0];
+        let levels = sizes.len() as u32;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let img = self.layered_image(HDR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR, layers)?;
-        let mut bytes = Vec::new();
+        let img = self.layered_image(format, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR, layers)?;
+        let mut offset = 0;
         let mut copies = Vec::new();
-        for (level, (w, h, px)) in data.iter().enumerate() {
+        for (level, (w, h, size)) in sizes.iter().enumerate() {
             copies.push(
                 vk::BufferImageCopy::default()
-                    .buffer_offset(bytes.len() as u64)
+                    .buffer_offset(offset as u64)
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level as u32).layer_count(layers))
                     .image_extent(vk::Extent3D { width: *w, height: *h, depth: 1 }),
             );
-            bytes.extend(px.iter().flat_map(|v| v.to_le_bytes()));
+            offset += size;
         }
-        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &bytes)?;
+        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, bytes)?;
         let device = self.device();
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(levels).layer_count(layers);
         let barrier = |from, to, src, dst| {
@@ -1925,6 +1932,16 @@ impl Prepared {
                 .find(|f| features(*f).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT))?;
             // A shadow map is drawn into and read, a 2 x 2 comparison per read where the device filters it.
             let map_features = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            {
+                use crate::world::packed::{ASTC, BC7, ETC2, S3TC, device_samples};
+                let reads = |f| features(f).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) as u32;
+                device_samples(
+                    ASTC * reads(vk::Format::ASTC_4X4_UNORM_BLOCK)
+                        | BC7 * reads(vk::Format::BC7_UNORM_BLOCK)
+                        | ETC2 * reads(vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK)
+                        | S3TC * reads(vk::Format::BC3_UNORM_BLOCK),
+                );
+            }
             let shadow_formats = [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::X8_D24_UNORM_PACK32];
             let shadow_format = shadow_formats
                 .into_iter()

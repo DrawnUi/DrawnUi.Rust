@@ -19,6 +19,7 @@ impl Texture {
     /// Match material discard threshold. For straight-alpha cutouts, not blended surfaces.
     pub fn with_alpha_coverage(mut self, cutoff: f32) -> Self {
         assert!(cutoff > 0. && cutoff <= 1., "alpha cutoff must be in (0,1]");
+        self.unpack();
         self.coverage = Some((cutoff * 255.).ceil() as u8);
         self
     }

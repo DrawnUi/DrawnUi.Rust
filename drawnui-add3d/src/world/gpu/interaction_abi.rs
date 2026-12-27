@@ -11,12 +11,85 @@ pub unsafe extern "C" fn dui_world_import_glb_copies_v2(
     copies: u32,
     out: *mut *const u8,
 ) -> u32 {
+    if len == 0 || len > i32::MAX as u32 || data.is_null() || out.is_null() {
+        return 0;
+    }
+    unsafe { import(id, std::slice::from_raw_parts(data, len as usize), None, copies, out) }
+}
+
+/// A GLB read ahead, or why it could not be.
+pub struct GlbRead(Result<crate::world::GlbFile3D, String>);
+
+/// Reads a GLB on the calling thread, any one. Never null for valid arguments: ask
+/// dui_glb_error_v1, then give it to dui_world_import_file_v1 or dui_glb_free_v1.
+///
+/// # Safety
+/// `data` points at `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_glb_read_v1(data: *const u8, len: u32) -> *mut GlbRead {
+    if len == 0 || len > i32::MAX as u32 || data.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: as the caller says.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
+    let read = std::panic::catch_unwind(|| crate::world::GlbFile3D::read(bytes)).unwrap_or_else(|_| Err("The file could not be read".into()));
+    Box::into_raw(Box::new(GlbRead(read)))
+}
+
+/// UTF-8 text of why reading failed, owned by `file`; 0 = it did not.
+///
+/// # Safety
+/// `file` comes from dui_glb_read_v1 and is not freed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_glb_error_v1(file: *const GlbRead, out: *mut *const u8) -> u32 {
+    // SAFETY: as the caller says.
+    match unsafe { file.as_ref() } {
+        Some(GlbRead(Err(e))) if !out.is_null() => {
+            unsafe { *out = e.as_ptr() };
+            e.len() as u32
+        }
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `file` comes from dui_glb_read_v1 and is used no more.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_glb_free_v1(file: *mut GlbRead) {
+    if !file.is_null() {
+        // SAFETY: as the caller says.
+        drop(unsafe { Box::from_raw(file) });
+    }
+}
+
+/// dui_world_import_glb_copies_v2 of a file read ahead. Takes `file` in every case.
+///
+/// # Safety
+/// `file` comes from dui_glb_read_v1 and is used no more; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_import_file_v1(id: u64, file: *mut GlbRead, copies: u32, out: *mut *const u8) -> u32 {
+    if file.is_null() || out.is_null() {
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let Ok(file) = unsafe { Box::from_raw(file) }.0 else { return 0 };
+    let (bytes, scene) = file.parts();
+    unsafe { import(id, &bytes, Some(scene), copies, out) }
+}
+
+/// KTX2 textures in a library built without them: dui_transcode_v1 of the one that has them.
+#[cfg(not(feature = "ktx2"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_transcoder_v1(f: crate::world::packed::external::Transcode) {
+    crate::world::packed::external::set(f);
+}
+
+unsafe fn import(id: u64, bytes: &[u8], read: Option<crate::scene::Scene>, copies: u32, out: *mut *const u8) -> u32 {
+    let mut read = Some(read);
     access(id, |h| {
-        if h.live.is_some() || len == 0 || len > i32::MAX as u32 || data.is_null() || out.is_null()
-        {
+        if h.live.is_some() {
             return 0;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
         let mut buf = Vec::new();
         fn string(buf: &mut Vec<u8>, s: &str) {
             buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -24,6 +97,7 @@ pub unsafe extern "C" fn dui_world_import_glb_copies_v2(
         }
         match h.w.import_static(
             bytes,
+            read.take().flatten(),
             copies as usize,
             1_000_000usize.saturating_sub(h.nodes.len()),
         ) {

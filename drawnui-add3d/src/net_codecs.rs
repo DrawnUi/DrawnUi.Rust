@@ -69,6 +69,37 @@ pub unsafe extern "C" fn dui_decode_v1(
     .unwrap_or(0)
 }
 
+/// Every level of a KTX2 picture in a GPU's block format: 0 RGBA, 1 ASTC 4x4, 2 BC7, 3 ETC2 RGBA,
+/// 4 ETC2 RGB, 5 BC1, 6 BC3, one level after another, `capacity` bytes in all. Target u32::MAX
+/// writes five u32 instead: width, height, levels, ETC1S, alpha. 1 = done, 0 = refused.
+///
+/// # Safety
+/// Input and output point to separate pinned slices valid for indicated lengths.
+#[cfg(feature = "ktx2")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_transcode_v1(src: *const u8, len: u32, target: u32, dst: *mut u8, capacity: u32) -> u32 {
+    std::panic::catch_unwind(|| {
+        if src.is_null() || dst.is_null() || len == 0 || len > LIMIT || capacity == 0 || capacity > LIMIT {
+            return 0;
+        }
+        // SAFETY: as the caller says.
+        let (data, out) = unsafe { (std::slice::from_raw_parts(src, len as usize), std::slice::from_raw_parts_mut(dst, capacity as usize)) };
+        let done = if target != u32::MAX {
+            codecs::transcode(data, target, out)
+        } else if out.len() == 20 {
+            codecs::describe(data).map(|info| {
+                for (o, v) in out.chunks_exact_mut(4).zip(info) {
+                    o.copy_from_slice(&v.to_le_bytes());
+                }
+            })
+        } else {
+            None
+        };
+        done.is_some() as u32
+    })
+    .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::dui_decode_v1;

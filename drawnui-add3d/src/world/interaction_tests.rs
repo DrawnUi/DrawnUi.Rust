@@ -62,7 +62,7 @@ fn glb_hierarchy_uv_and_selection() {
 fn rejected_import_does_not_add_nodes() {
     let mut w = world();
     assert!(w.import_glb(b"glTF").is_err());
-    assert!(w.import_static(&triangle(), 1, 2).is_err());
+    assert!(w.import_static(&triangle(), None, 1, 2).is_err());
     assert!(w.nodes.is_empty() && w.meshes.is_empty() && w.materials.is_empty());
 }
 #[test]

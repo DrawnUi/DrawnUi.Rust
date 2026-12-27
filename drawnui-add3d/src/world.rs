@@ -27,6 +27,7 @@ pub use features::WorldFeatures3D;
 mod lights;
 pub use lights::{PointLight3D,SpotLight3D,Glow3D};
 mod coverage;
+pub(crate) mod packed;
 mod scatter;
 pub use scatter::{Scatter2D, ScatterPoint};
 mod probe;
@@ -473,18 +474,16 @@ pub struct Texture {
     pub(crate) dirty: Cell<Option<[i32; 4]>>,
     pub(crate) repeat: bool,
     pub(crate) coverage: Option<u8>,
+    /// A KTX2 file in place of `rgba` (packed.rs).
+    pub(crate) packed: Option<packed::Packed>,
+    /// Turned from blocks to pixels after its upload: the GPU texture is made anew.
+    pub(crate) reformed: Cell<bool>,
 }
 impl Texture {
     /// Size and switches without pixels (`World3D::prepare_state`'s copy).
     pub(crate) fn size_copy(&self) -> Self {
-        Self { w: self.w, h: self.h, rgba: Vec::new(), dirty: Cell::new(None), repeat: self.repeat, coverage: self.coverage }
+        Self { w: self.w, h: self.h, rgba: Vec::new(), dirty: Cell::new(None), repeat: self.repeat, coverage: self.coverage, packed: None, reformed: Cell::new(false) }
     }
-    /// Decode embedded image data using same Skia path as glTF textures.
-    pub fn decode(encoded: &[u8], repeat: bool) -> Option<Self> {
-        let (rgba, w, h) = crate::scene::decode_image(encoded)?;
-        Some(Self::rgba(w as i32, h as i32, rgba, repeat))
-    }
-
     pub fn rgba(w: i32, h: i32, rgba: Vec<u8>, repeat: bool) -> Self {
         assert!(w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4);
         Self {
@@ -493,6 +492,8 @@ impl Texture {
             rgba,
             repeat,
             coverage: None,
+            packed: None,
+            reformed: Cell::new(false),
             dirty: Cell::new(None),
         }
     }
@@ -506,6 +507,7 @@ impl Texture {
                 && y <= self.h - h
                 && pixels.len() == w as usize * h as usize * 4
         );
+        self.unpack();
         for (j, line) in pixels.chunks_exact(w as usize * 4).enumerate() {
             let i = ((y as usize + j) * self.w as usize + x as usize) * 4;
             self.rgba[i..i + line.len()].copy_from_slice(line);
@@ -1648,7 +1650,7 @@ pub use gpu::picking::WorldHit3D;
 mod import;
 pub(crate) mod skin;
 pub use skin::{Animator3D, AnimatorId, Clip3D};
-pub use import::{ImportedModel3D, ImportedPart3D};
+pub use import::{GlbFile3D, ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;
