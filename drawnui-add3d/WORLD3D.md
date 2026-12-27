@@ -277,7 +277,7 @@ world.set_sky(Some(Sky3D { image: dusk, intensity: 0.8, rotation: 40. }), 8.);
 - `environment_intensity` multiplies reflections only, `Sky3D::intensity` both. `sun_direction` and `sun_radiance` stay as set: choose a sun that fits the picture, and fade it along.
 - The picture is not drawn as a background.
 - `None` goes back to `sky_light`, `ground_light` and `environment_hdr`. A world that never had a sky builds the same shaders as before.
-- Baked shadows: put a map in `aoMap` with `occlusion_uv2: true` and its coordinates in `Vertex::attributes[0]` (GLB files bring both). It dims fill light and reflections, never the sun, so a car stands on its ground with live shadows off.
+- Baked shadows: put a map in `aoMap` with `occlusion_uv2: true` and its coordinates in `Vertex::attributes[0]` (GLB files bring both). It dims fill light only, never the sun, so a car stands on its ground with live shadows off.
 
 ## Models from files (development branch)
 
