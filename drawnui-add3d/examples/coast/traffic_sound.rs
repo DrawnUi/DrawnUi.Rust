@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn passing_car_pans_fades_and_changes_pitch() {
         let mut drive = drive::Drive::default();
-        drive.progress = 1100.;
+        drive.progress = super::super::tunnel::ENTRY as f64 + 140.;
         drive.speed = 20.;
         drive.traffic[1].speed = 45.;
         let traffic = Traffic::default();
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn nearest_voices_keep_car_identity_and_shift_independently() {
         let mut drive = drive::Drive::default();
-        drive.progress = 1100.;
+        drive.progress = super::super::tunnel::ENTRY as f64 + 140.;
         let mut poses = scene();
         for i in 1..GRID {
             poses[i].0.z = (GRID - i) as f32 * 3.;
@@ -251,14 +251,14 @@ mod tests {
         for i in 0..GRID {
             assert_eq!(traffic.0[i].load(Relaxed) != 0, i >= GRID - NEAREST);
         }
-        let mut a = Engine::new(14);
-        let mut b = Engine::new(15);
+        let mut a = Engine::new(GRID - 2);
+        let mut b = Engine::new(GRID - 1);
         let mut out = [0.; 2048];
         for speed in [12., 14.] {
-            drive.traffic[14].speed = speed;
+            drive.traffic[GRID - 2].speed = speed;
             traffic.update(&drive, &poses, false);
-            a.mix(traffic.0[14].load(Relaxed), 1. / 48000., &mut out);
-            b.mix(traffic.0[15].load(Relaxed), 1. / 48000., &mut out);
+            a.mix(traffic.0[GRID - 2].load(Relaxed), 1. / 48000., &mut out);
+            b.mix(traffic.0[GRID - 1].load(Relaxed), 1. / 48000., &mut out);
         }
         assert_eq!((a.gear, b.gear), (1, 0));
         assert!(a.cut > 0. && b.cut == 0.);
@@ -389,8 +389,10 @@ fn cheers_follow_seating_and_fade_at_lap_boundary() {
     }
     assert_eq!(crowd_level(40.), 1.);
     assert!(crowd_level(-12.) > 0.5);
-    assert_eq!(crowd_level(-12.), crowd_level(1524.));
+    assert_eq!(crowd_level(-12.), crowd_level(super::LAP as f64 - 12.));
     assert_eq!(crowd_level(1152.), 0.);
+    assert_eq!(crowd_level(820.), 1.);
+    assert_eq!(crowd_level(2056.), 0.);
     assert_eq!(crowd_level(185.), 0.);
 }
 

@@ -3,6 +3,9 @@ uniform mat4 vp;
 uniform bool hasPlanar;
 uniform sampler2D waveMap,planarMap;
 vec2 slope(vec2 uv){return texture(waveMap,uv).rg*2.-1.;}
+uniform bool warmSky,sunsetSky;
+uniform float overcast;
+uniform float nightLevel;
 void main(){
     vec3 view=normalize(eye-P);
     float dist=distance(eye,P);
@@ -22,6 +25,9 @@ void main(){
     vec3 r=reflect(-view,n);
     r.y=abs(r.y);
     vec3 sky=skyRadiance(r);
+    sky=mix(sky,mix(vec3(.68,.74,.81),vec3(.36,.43,.52),clamp(r.y,0.,1.))+.11*(sky-.5),overcast);
+    if(sunsetSky)sky=pow(coastSunsetSky(sky,r,sun),vec3(1./2.2));
+    else if(warmSky)sky=pow(coastMorningSky(sky,r,sun),vec3(1./2.2));
     vec4 clip=vp*vec4(P,1.);
     vec2 screen=clip.xy/clip.w*.5+.5;
     float fade=1.-smoothstep(36.,180.,dist);
@@ -32,13 +38,19 @@ void main(){
     vec4 land=texture(planarMap,st)*.4+
               .3*(texture(planarMap,st-spread)+texture(planarMap,st+spread));
     // Reflected target clears to transparent sky. Fade uncovered samples into sky radiance.
+    if(nightLevel>0.)sky*=vec3(.21,.30,.45)*(1.45-nightLevel);
     vec3 reflected=hasPlanar?land.rgb+sky*(1.-land.a):sky;
     float facing=clamp(dot(view,n),0.,1.);
     float fresnel=.024+.976*pow(1.-facing,5.);
     float fleck=noise(p*.48+wave*.39+time*.017);
     vec3 depth=mix(vec3(.035,.32,.37),vec3(.035,.16,.23),smoothstep(9.,54.,dist));
     depth*=.84+.31*fleck;
+    if(nightLevel>0.)depth*=.22;
     vec3 col=mix(depth,reflected*vec3(.84,.94,.99),.14+.8*fresnel);
-    col+=vec3(1.,.98,.95)*pow(max(dot(r,sun),0.),480.)*1.65*sunPower;
-    outputColor=vec4(mix(col,vec3(.82,.88,.94),smoothstep(115.,385.,dist)*.68),1.);
+    col+=vec3(1.,.98,.95)*pow(max(dot(r,sun),0.),480.)*1.65*sunPower*(1.-.94*nightLevel);
+    if(airControl.x>0.){
+        vec3 water=pow(max(col,vec3(0.)),vec3(2.2))*vec3(.86,.77,.69);
+        col=pow(worldAtmosphere(water,eye,P,sun),vec3(1./2.2));
+    }else col=mix(col,vec3(.82,.88,.94),smoothstep(115.,385.,dist)*.68);
+    outputColor=vec4(col,1.);
 }

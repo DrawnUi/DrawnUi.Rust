@@ -47,8 +47,11 @@ pub(super) fn fabric() -> Mesh3D {
     Mesh3D::from_indexed(pos, vec![[0., 0., 1.]; uv.len()], uv, idx).unwrap()
 }
 
-fn elevation(k: f32, x: f32, d: f32) -> f32 {
-    let t = d.rem_euclid(LAP) / LAP;
+pub(super) fn elevation(k: f32, x: f32, d: f32) -> f32 {
+    // Keep terrain noise at pre-extension coordinates on both sides of insert.
+    let s = d.rem_euclid(LAP);
+    let coast = s - 768. * ((s - 560.) / (tunnel::ENTRY - 560.)).clamp(0., 1.);
+    let t = coast / 1536.;
     let f = |n: i32| field(x * n as f32 / 384. + 11. * k, t * n as f32 * 4., n * 4);
     let ridge = |n| 1. - (2. * f(n) - 1.).abs();
     let rock = 0.42 * f(5)
@@ -58,15 +61,21 @@ fn elevation(k: f32, x: f32, d: f32) -> f32 {
         + 0.055 * ridge(82)
         + 0.03 * ridge(157);
     if k < 0. {
+        let coast = ((d - crossing::MID).abs() - 126. - x * 0.42 + 9. * rock) / 38.;
+        if coast <= 0. { return -12. - altitude(d); }
         let z = d.rem_euclid(384.);
         let border = ((z - 54.).abs() - 54.)
             .min((z - 288.).abs() - 32.)
             .min(384. - z);
         let foot = 20. - 12. * (border / 18.).clamp(0., 1.);
         let climb = (x - foot).max(0.);
-        -0.35
+        let land = -0.35
             + climb.min(82.)
-                * (0.16 + 0.92 * rock + 0.58 * ((x - 28.) / 45.).clamp(0., 1.) * ridge(7))
+                * (0.16 + 0.92 * rock + 0.58 * ((x - 28.) / 45.).clamp(0., 1.) * ridge(7));
+        // Return exposed headlands to sea level beyond outer ridge.
+        let shore = ((110. - x + 10. * rock) / 44.).clamp(0.,1.);
+        let fall = shore.max((((d - crossing::MID).abs() - 280.) / 110.).clamp(0.,1.));
+        land - (1. - coast.min(1.) * fall) * (land + altitude(d) + 12.)
     } else {
         -8. + (x - 66.).clamp(0., 86.) * (0.11 + 1.18 * rock) * ((211. - x) / 54.).clamp(0., 1.)
     }
@@ -77,7 +86,7 @@ fn mountain(w: &mut World3D, mat: MaterialId, k: f32, start: i32) {
     let mut idx = vec![];
     let mut normals = vec![];
 
-    let n = if k < 0. { 55 } else { 68 };
+    let n = if k < 0. { 63 } else { 68 };
     for j in 0..=48u32 {
         let d = start as f32 + 2. * j as f32;
         for i in 0..=n {
@@ -126,7 +135,7 @@ fn pine(seed: i32) -> Vec<u8> {
     for y in 0..499 {
         dab(128, y, 5 - y / 110, [28, 17, 10, 255]);
     }
-    for i in 0..510 {
+    for i in 0..680 {
         let s = seed + i * 461;
         let h = 0.15 + 0.84 * noise(s);
         let radius = (1. - h).powf(0.71) * 127. * (0.55 + noise(s + 1) * 0.45);
@@ -260,7 +269,42 @@ fn spruce(seed: i32) -> Mesh3D {
     Mesh3D::from_indexed(pos, normals, uv, idx).unwrap()
 }
 
-pub(super) fn build(w: &mut World3D) {
+fn offshore(w: &mut World3D, rock: MaterialId, center: Vec3, radius: f32, height: f32) -> Vec<Vec3> {
+    const N: u32 = 48;
+    let (mut pts,mut idx)=(vec![],vec![]);
+    let mut normals=vec![Vec3::ZERO; ((N+1)*(N+1)) as usize];
+    for j in 0..=N {
+        for i in 0..=N {
+            let x = 2.*i as f32/N as f32-1.;
+            let z = 2.*j as f32/N as f32-1.;
+            let ridge = |scale| 1.-(2.*field(x*scale+center.x,z*scale,331)-1.).abs();
+            let foot = (1.-x*x-z*z).max(0.);
+            let y = height * foot * (0.21+0.53*ridge(3.)+0.19*ridge(8.)+0.13*ridge(17.))-10.;
+            pts.push(center+v(radius*x,y,radius*z));
+            if i<N && j<N {
+                let a = j*(N+1)+i;
+                let b = a+N+1;
+                idx.extend([a,b,a+1,b,b+1,a+1]);
+            }
+        }
+    }
+    for tri in idx.chunks_exact(3) {
+        let [a,b,c]=[tri[0] as usize,tri[1] as usize,tri[2] as usize];
+        let n=(pts[b]-pts[a]).cross(pts[c]-pts[a]);
+        for k in [a,b,c] { normals[k]+=n; }
+    }
+    let trees=pts.iter().copied().enumerate().filter_map(|(i,p)| {
+        (p.y>0.5 && p.y<64. && noise(i as i32 * 11)>0.71).then_some(p)
+    }).collect();
+    let uv=vec![[0.,0.];pts.len()];
+    let mesh=w.mesh(Mesh3D::from_indexed(pts.into_iter().map(|p|p.to_array()).collect(),
+        normals.into_iter().map(|n|n.normalize().to_array()).collect(),uv,idx).unwrap());
+    let id=w.add(None,mesh,rock,Mat4::IDENTITY);
+    w.node(id).casts_shadow=false;
+    trees
+}
+
+pub(super) fn build(w: &mut World3D, detail: &mut graphics::Scenery) -> Vec<Vec3> {
     let mut rocky = Material3D {
         reflected: true,
         fragment: Some(include_str!("ridge.frag")),
@@ -292,9 +336,20 @@ pub(super) fn build(w: &mut World3D) {
         .uniforms
         .insert("sunPower".into(), Uniform::Float(SUN_POWER));
     massif(w, rock);
+    // Leave channel axis open between rocky points. Keep peaks independent
+    // of road stations so ridgelines do not echo each turn.
+    let mut slopes=vec![];
+    for (x,z,radius,height) in [(-164.,225.,81.,76.),(-246.,-166.,159.,157.),(899.,225.,133.,89.),
+        (930.,-224.,88.,59.),(811.,192.,58.,36.)] {
+        let sites=offshore(w,rock,v(x,0.,z),radius,height);
+        if x == -164. { slopes=sites; }
+    }
     for i in 0..(LAP as i32 / 96) {
         mountain(w, rock, -1., i * 96);
     }
+    // Clusters of broadleaf crowns between exposed rock and taller pines.
+    let grove = slopes.iter().copied().filter(|p| p.y < 53.
+        && field(p.x * 0.047, p.z * 0.047, 331) > 0.53).collect();
     let tree = w.mesh(quad());
     let mut branches = Material3D {
         scenery: true,
@@ -307,7 +362,7 @@ pub(super) fn build(w: &mut World3D) {
     };
     branches.textures.insert(
         "baseMap".into(),
-        w.texture(Texture::rgba(256, 256, frond(), false)),
+        w.texture(Texture::rgba(256, 256, frond(), false).with_alpha_coverage(0.45)),
     );
     branches
         .uniforms
@@ -326,13 +381,26 @@ pub(super) fn build(w: &mut World3D) {
         };
         leaves.textures.insert(
             "baseMap".into(),
-            w.texture(Texture::rgba(256, 512, pine(91835 * variant), false)),
+            w.texture(Texture::rgba(256, 512, pine(91835 * variant), false).with_alpha_coverage(0.39)),
         );
         let mat = w.material(leaves);
-        for i in 0..510 {
+        for (i,p) in slopes.iter().enumerate().skip(variant as usize).step_by(3) {
+            let h=4.2+noise(i as i32+4)*8.;
+            for yaw in [0.47,2.04] {
+                let model=Mat4::from_scale_rotation_translation(
+                    v(h*0.55,h,1.),Quat::from_rotation_y(yaw+noise(i as i32)),*p+Vec3::Y*(h*0.5-1.4));
+                let tree_id=colored(w,None,tree,mat,model,[0x93b6a4,0xcaecbd,0x8fa495,0xa9c594][i%4]);
+                w.node(tree_id).casts_shadow=false;
+            }
+        }
+        for i in 0..680 {
             let key = variant * 4000 + i * 7;
-            let local = noise(key) * LAP;
+            // Original seeds stay tied to their old metre marks.
+            let old = noise(key) * 1536.;
+            let local = if i >= 510 { 560. + noise(key) * 768. }
+                else if old >= 560. { old + 768. } else { old };
             let x = 10.5 + noise(key + 1) * 48.;
+            if (local - crossing::MID).abs() < 170. + x * 0.42 { continue; }
             if (tunnel::ENTRY - 6.0..tunnel::EXIT + 6.).contains(&local) && x < 46. {
                 continue;
             }
@@ -355,6 +423,7 @@ pub(super) fn build(w: &mut World3D) {
                     model,
                     [0xcce6e2, 0xc4ccc4, 0xb0d1c8, 0xfff2b5][i as usize % 4],
                 );
+                detail.small.push((id, 320.));
                 w.node(id).casts_shadow = x < 25.;
                 continue;
             }
@@ -382,6 +451,7 @@ pub(super) fn build(w: &mut World3D) {
             }
         }
     }
+    grove
 }
 
 // Sum periodic, wind-oriented waves in slope space. Integer frequencies
@@ -551,6 +621,69 @@ pub(super) fn repair_height(s: f32, x: f32) -> f32 {
     0.024 * edge.clamp(0., 0.35) / 0.35 + 0.032 * joint * joint
 }
 
+// Water collects in low spots between worn tire paths. Evaluate in track
+// coordinates once so reflections stay on asphalt through turns and lap wrap.
+fn water_film(x: f32, s: f32, line: f32, coarse: f32, streak: f32, grit: f32) -> u8 {
+    let smooth = |v: f32| {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let t = s / LAP;
+    let basin = field(0.55 * x + 17. + 0.42 * coarse, t * 386., 386);
+    let broken = field(1.75 * x + 3. * basin, t * 1097., 1097);
+    let channel = ((x - line).abs() - 0.86).abs();
+    let swept = 1. - smooth((channel - 0.055) / 0.45);
+    let shoulder = smooth((x.abs() - 3.45) / 1.85);
+    // Continuous damp film around shallow pools. Sharpest reflections remain
+    // in still water. Shelter and drainage gradually dry tunnel interior.
+    // Bridge gutters collect broad pools, with drier crown and wheel paths.
+    let deck = smooth((174. - (s-crossing::MID).abs()) / 34.);
+    let level = 0.53 * basin + 0.24 * coarse + 0.17 * broken + 0.06 * grit
+        + deck * (0.045 + 0.065 * shoulder) + shoulder * 0.076 - swept * (0.14 + 0.09 * streak);
+    let film = 0.44 * smooth((level - 0.27) / 0.30);
+    // Keep small changes in water depth across a basin instead of clipping
+    // its whole centre to a perfect mirror. Bake once into wear alpha.
+    let relief = 0.055 * (1. - grit) + 0.035 * (1. - broken);
+    let pool = (0.56 - relief) * smooth((level - 0.56) / 0.095);
+    let drainage = tunnel::road_exposure(s);
+    // Drain only at seam. Wider margins leave a pale dry stripe beside wet curbs.
+    let margin = smooth((6. - x.abs()) / 0.025);
+    (255. * (film + pool) * drainage * margin).round() as u8
+}
+
+#[test]
+fn water_film_wraps_and_drains() {
+    let water = |x, s| water_film(x, s, 0., 0.8, 0.5, 0.6);
+    for i in -60..=60 {
+        let x = i as f32 / 10.;
+        assert_eq!(water(x, 0.), water(x, LAP));
+        assert_eq!(water(x, tunnel::ENTRY + 120.), 0);
+    }
+    assert_eq!(water(-6., 200.), 0);
+    assert_eq!(water(6., 200.), 0);
+    for x in [-5.9765625, 5.9765625] {
+        assert!((0..256).any(|i| water(x, i as f32) > 200));
+    }
+    let samples = (0..256).map(|i| water(2.1, i as f32)).collect::<Vec<_>>();
+    assert!(samples.iter().any(|v| *v < 64));
+    assert!(samples.iter().any(|v| *v > 224));
+}
+
+fn racing_line(s: f32) -> f32 {
+    let bend = (heading(s + 35.) - heading(s)).sin();
+    1.7 * bend + 1.1 * (s * std::f32::consts::TAU * 13. / LAP).sin()
+}
+
+// Match nearest wear texel at a tire contact without GPU readback.
+pub(super) fn tire_water(x: f32, station: f32) -> f32 {
+    let j = (station.rem_euclid(LAP) * 4096. / LAP).floor().min(4095.);
+    let i = ((x + 6.) * 256. / 12.).floor().clamp(0., 255.);
+    let s = (j + 0.5) * LAP / 4096.;
+    let x = (i + 0.5) * 12. / 256. - 6.;
+    let f = |rate: f32, n: i32| field(x * rate, j * n as f32 / 4096., n);
+    water_film(x, s, racing_line(s), f(0.46, 72), f(5.4, 131), f(12., 1471)) as f32 / 255.
+}
+
 // One lap per map. Slow changes in binder, dust, tire polish and isolated cut repairs.
 // Neutral multiplier is 128. Fine aggregate remains independent of this map.
 pub(super) fn wear() -> Texture {
@@ -560,7 +693,7 @@ pub(super) fn wear() -> Texture {
         let f = |x: f32, n: i32| field(x, j as f32 * n as f32 / 4096., n);
         let damp = ((s - tunnel::ENTRY).min(tunnel::EXIT - s) / 18.).clamp(0., 1.);
         let bend = (heading(s + 35.) - heading(s)).sin();
-        let line = 1.7 * bend + 1.1 * (s * std::f32::consts::TAU * 13. / LAP).sin();
+        let line = racing_line(s);
         let repair = repair_at(s);
         for i in 0..256 {
             let x = (i as f32 + 0.5) * 12. / 256. - 6.;
@@ -582,14 +715,48 @@ pub(super) fn wear() -> Texture {
                     y *= if bound > -0.12 { 0.48 } else { 0.76 };
                 }
             }
+            if crossing::span(s) && (x.abs()-5.71).abs()<0.066 {
+                y = 230. + 23. * dirt;
+            }
             let dust = edges * (dirt * 0.6 + streak * 0.4);
+            let contact = 0.64 + 0.36 * ((6. - x.abs()) / 0.105).clamp(0., 1.);
             bytes.extend([
-                (y + 34. * dust) as u8,
-                (y + 14. * dust) as u8,
-                (y - 6. * dust) as u8,
-                255,
+                ((y + 34. * dust) * contact) as u8,
+                ((y + 14. * dust) * contact) as u8,
+                ((y - 6. * dust) * contact) as u8,
+                water_film(x, s, line, coarse, streak, dirt),
             ]);
         }
     }
     Texture::rgba(256, 4096, bytes, true)
+}
+
+// Lane paint remains faintly visible under traffic-packed snow.
+pub(super) fn packed_snow(x: i32, y: i32) -> [u8; 4] {
+    let paint = asphalt(x * 2, y * 2)[0] > 90;
+    let shade = if paint { 220 } else { 147 + (noise(x + 256 * y) * 19.) as u8 };
+    [shade, shade + 3, shade + 8, 255]
+}
+
+// One lap, same UVs as wear. Windblown shoulders, paired compacted ruts
+// along racing line, bare pavement under cover. No water in alpha.
+pub(super) fn snow_cover() -> Texture {
+    let mut bytes = Vec::with_capacity(128 * 2048 * 4);
+    for j in 0..2048 {
+        let t = (j as f32 + 0.5) / 2048.;
+        let s = t * LAP;
+        let line = racing_line(s);
+        let shelter = 1. - tunnel::road_exposure(s);
+        for i in 0..128 {
+            let x = (i as f32 + 0.5) * 12. / 128. - 6.;
+            let wind = field(0.65 * x, 117. * t, 117);
+            let grain = field(4. * x, 739. * t, 739);
+            let rut = ((x - line + 0.21 * (wind - 0.5)).abs() - 0.91).abs();
+            let packed = (1. - rut / 0.52).clamp(0., 1.);
+            let exposed = 91. + wind * 38. + grain * 19. + x.abs() * 6. - packed * 69.;
+            let shade = (exposed * (1. - shelter) + 19. * shelter) as u8;
+            bytes.extend([shade, shade, shade + 4, 0]);
+        }
+    }
+    Texture::rgba(128, 2048, bytes, true)
 }

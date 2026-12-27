@@ -11,7 +11,7 @@ float noise(float2 p){
 float3 coastSky(float3 v, float3 sun, float sunPower){
     float h=max(v.y,0.);
     float3 c=mix(float3(.91,.92,.91),float3(.12,.53,.9),smoothstep(.0,.52,pow(h,.76)));
-    float2 p=v.xz/max(.02,h)*1.4;
+    float2 p=v.xz/max(.02,h)*1.4+float2(1.45,1.);
     float cloud=noise(p)*.59+noise(p*2.3)*.26+noise(p*5.)*.11+noise(p*11.)*.04;
     c=mix(c,float3(1.,.98,.96),smoothstep(.48,.76,cloud)*smoothstep(.025,.18,h)*.87);
     // Angular distance to same source used by shadow camera and paint probe.

@@ -1,0 +1,51 @@
+// Input from World3D is display encoded RGBA8. Depth stays in hardware space until sampled.
+float eyeDistance(float z, float2 clipRange, float ortho) {
+    float n=clipRange.x, f=clipRange.y;
+    return mix(n*f/(f-z*(f-n)),mix(n,f,z),ortho);
+}
+float3 bright(float3 c,float threshold){
+    float peak=max(c.x,max(c.y,c.z));
+    return c*smoothstep(threshold,1.0,peak);
+}
+float3 gradeColor(float3 c,float3 grade){
+    c=(c*balance*exp2(grade.x/2.2)-0.5)*grade.y+0.5;
+    return clamp(mix(float3(dot(c,float3(0.2126,0.7152,0.0722))),c,grade.z),0.0,1.0);
+}
+float3 finishWorld(float2 coord){
+    float3 c=sourceColor(coord);
+    if(stage==1){
+        float3 b=float3(0.0);
+        for(int i=0;i<4;i++){
+            float2 d=float2(float(i-2*(i/2))*2.0-1.0,float(i/2)*2.0-1.0);
+            b+=bright(sourceColor(coord+d*pixel),lens.y);
+        }
+        return b*0.25;
+    }
+    if(lens.z>0.0){
+        float z=eyeDistance(sourceDepth(coord),clip.xy,clip.z);
+        float radius=lens.z*smoothstep(focus.y,focus.y*3.0,abs(z-focus.x));
+        if(radius>0.35){
+            float weight=1.0;
+            float2 d=float2(1.0,0.0);
+            for(int i=0;i<12;i++){
+                float2 q=coord+pixel*d*(radius*sqrt((float(i)+0.5)/12.0));
+                float depth=eyeDistance(sourceDepth(q),clip.xy,clip.z);
+                float w=1.0-smoothstep(0.04,0.18,abs(depth-z)/max(z,0.001));
+                c+=sourceColor(q)*w;
+                weight+=w;
+                d=float2(-0.737369*d.x-0.67549*d.y,0.67549*d.x-0.737369*d.y);
+            }
+            c/=weight;
+        }
+    }
+    if(lens.x>0.0){
+        float3 glow=float3(0.0);
+        for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++){
+            float weight=(2.0-abs(float(i)))*(2.0-abs(float(j)));
+            glow+=weight*bloomColor(coord+float2(float(i),float(j))*pixel*5.75);
+        }
+        c+=glow*(lens.x/16.0);
+    }
+    if(volumeSize.x>0.0)c=fogComposite(coord,c);
+    return gradeColor(c,grade);
+}

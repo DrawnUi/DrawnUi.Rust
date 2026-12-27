@@ -1,6 +1,6 @@
 use super::*;
-pub const ENTRY: f32 = 960.;
-pub const EXIT: f32 = 1440.;
+pub const ENTRY: f32 = 1728.;
+pub const EXIT: f32 = 2208.;
 
 pub const APPROACH: f32 = ENTRY - 72.;
 const LENGTH: u32 = (EXIT - ENTRY) as u32;
@@ -12,7 +12,7 @@ pub fn build(
     receivers: &[MaterialId],
     cars: [MaterialId; 3],
     wheels: [MaterialId; 2],
-) {
+) -> [NodeId; 2] {
     let center = point((ENTRY + EXIT) * 0.5, 0., 0.);
     let mut data = [128, 128, 128, 255].repeat(SIDE * SIDE);
     let mut coords = vec![0u8; SIDE * SIDE * 4];
@@ -60,7 +60,7 @@ pub fn build(
                 "#version 330 core\n",
                 coast_stage!("headlights.glsl", "beam"),
                 "\n",
-                include_str!("../../src/world/standard.frag")
+                lit_stage!()
             ));
         }
         m.uniforms.insert(
@@ -107,19 +107,37 @@ pub fn build(
     }
     for id in cars {
         let m = w.material_mut(id);
-        m.uniforms.insert(
-            "lacquer".into(),
-            Uniform::Float(if id == cars[0] { 1. } else { 0. }),
-        );
+        if id != cars[2] {
+            // Rigid panels use same stage as wing, with zero flex.
+            m.vertex = Some(include_str!("wing.vert"));
+        }
+        m.uniforms.insert("raceMark".into(), Uniform::Float(0.));
+        m.uniforms.insert("useVinyl".into(), Uniform::Float(if id == cars[0] { 1. } else { 0. }));
+        m.uniforms.insert("windowPane".into(), Uniform::Float(if id == cars[1] { 1. } else { 0. }));
+        for (name, s) in [("portalA", crossing::MID - 60.), ("portalB", crossing::MID + 60.)] {
+            let p = point(s, 0., 0.);
+            let (sin, cos) = heading(s).sin_cos();
+            m.uniforms.insert(name.into(), Uniform::Vec4(Vec4::new(p.x, p.z, cos, -sin)));
+        }
+        // Shared program also draws glass and mirrors. Only paint_finish opts in.
+        m.uniforms.insert("lacquer".into(), Uniform::Float(0.));
         m.textures.insert("roadAmbient".into(), bounce);
         m.uniforms
             .insert("roadCenter".into(), Uniform::Vec2([origin.x, origin.z]));
         m.fragment = Some(concat!(
             coast_stage!("reflections.glsl", "paint"),
             "\n",
+            include_str!("shared/types.glsl"),
+            "\n",
+            include_str!("shared/surface.sksl"),
+            include_str!("shared/vinyl.sksl"),
+            "\n",
+            include_str!("shared/vinyl.glsl"),
+            include_str!("shared/surface.glsl"),
+            "\n",
             coast_stage!("headlights.glsl", "beam"),
             "\n",
-            include_str!("../../src/world/standard.frag")
+            lit_stage!()
         ));
     }
     let mut interior = Material3D {
@@ -130,6 +148,7 @@ pub fn build(
             "#version 330 core\n",
             coast_stage!("headlights.glsl", "beam"),
             "\n",
+            include_str!("shared/tunnel_air.glsl"),
             include_str!("tunnel.frag")
         )),
         ..Default::default()
@@ -156,7 +175,7 @@ pub fn build(
     );
     let lining = w.material(interior);
     services(w, steel);
-    light_channels(w);
+    let channels = light_channels(w);
     // Extrude barrel vault along same spline as track. UV.x is signed arch position.
     let mut pos = vec![];
     let mut uv = vec![];
@@ -189,15 +208,20 @@ pub fn build(
     let mesh = w.mesh(Mesh3D::from_indexed(pos, vec![[0., -1., 0.]; uv.len()], uv, idx).unwrap());
     let id = w.add(None, mesh, lining, Mat4::IDENTITY);
     w.node(id).casts_shadow = false;
+    [id, channels]
 }
 
 // Cross section runs from wall to beveled bezel, inset diffuser and lower lip.
 // One static mesh follows both sides of the vault. UV.x selects profile face.
-fn light_channels(w: &mut World3D) {
+fn light_channels(w: &mut World3D) -> NodeId {
     let mat = w.material(Material3D {
         scenery: true,
         double_sided: true,
-        fragment: Some(include_str!("channel.frag")),
+        fragment: Some(concat!(
+            "#version 330 core\n",
+            include_str!("shared/tunnel_air.glsl"),
+            include_str!("channel.frag")
+        )),
         ..Default::default()
     });
     let mut pos = vec![];
@@ -216,28 +240,20 @@ fn light_channels(w: &mut World3D) {
         (-0.035, -0.15),
     ];
     for side in [-1., 1.] {
-        for upper in [false, true] {
-            let a = 0.83 * FRAC_PI_2;
-            let (x, y, scale, slope, offset) = if upper {
-                (7.24 * a.sin(), 3.4 + 6.1 * a.cos(), 0.63, 0.31, 16.)
-            } else {
-                (7.24, 1.40, 1., 0., 0.)
-            };
-            let door = if side < 0. { 120 } else { 360 };
-            for j in 0..=LENGTH {
-                let d = ENTRY + j as f32;
-                let base = pos.len() as u32;
-                for (i, &(depth, h)) in profile.iter().enumerate() {
-                    let cross = x - scale * (depth + h * slope);
-                    pos.push(point(d, side * cross, y + scale * (h - depth * slope)).to_array());
-                    uv.push([offset + i as f32, d]);
-                    if i == 0 || j == 0 || (!upper && j > door - 3 && j <= door + 2) {
-                        continue;
-                    }
-                    let b = base + i as u32;
-                    let k = b - profile.len() as u32;
-                    idx.extend([k - 1, k, b, b, b - 1, k - 1]);
+        let door = if side < 0. { 120 } else { 360 };
+        for j in 0..=LENGTH {
+            let d = ENTRY + j as f32;
+            let base = pos.len() as u32;
+            for (i, &(depth, h)) in profile.iter().enumerate() {
+                let cross = 7.24 - depth;
+                pos.push(point(d, side * cross, 1.40 + h).to_array());
+                uv.push([i as f32, d]);
+                if i == 0 || j == 0 || (j > door - 3 && j <= door + 2) {
+                    continue;
                 }
+                let b = base + i as u32;
+                let k = b - profile.len() as u32;
+                idx.extend([k - 1, k, b, b, b - 1, k - 1]);
             }
         }
     }
@@ -245,6 +261,7 @@ fn light_channels(w: &mut World3D) {
     let mesh = w.mesh(Mesh3D::from_indexed(pos, normals, uv, idx).unwrap());
     let id = w.add(None, mesh, mat, Mat4::IDENTITY);
     w.node(id).casts_shadow = false;
+    id
 }
 
 fn services(w: &mut World3D, steel: MaterialId) {
@@ -258,7 +275,11 @@ fn services(w: &mut World3D, steel: MaterialId) {
     let icon = w.material(Material3D {
         scenery: true,
         double_sided: true,
-        fragment: Some(include_str!("sign.frag")),
+        fragment: Some(concat!(
+            "#version 330 core\n",
+            include_str!("shared/tunnel_air.glsl"),
+            include_str!("sign.frag")
+        )),
         ..Default::default()
     });
     for i in 0..2 {
@@ -340,8 +361,27 @@ fn services(w: &mut World3D, steel: MaterialId) {
     }
 }
 
+pub(super) fn low_beam(s: f32, night: bool) -> f32 {
+    if night { 1. } else { enclosure(s) }
+}
+
+#[test]
+fn low_beams_follow_each_car_through_portals() {
+    for (s, level) in [(ENTRY-2.,0.),(ENTRY+6.,0.5),(ENTRY+20.,1.),(EXIT-6.,0.5),(EXIT+2.,0.)] {
+        assert!((low_beam(s, false)-level).abs() < 0.001);
+        assert_eq!(low_beam(s, true), 1.);
+    }
+}
+
 pub(super) fn enclosure(s: f32) -> f32 {
     ((s - ENTRY).min(EXIT - s) / 12.).clamp(0., 1.)
+}
+
+// Flecks of water or snow carried through portals dry out over 12 m.
+// These traces are visual only. Covered pavement has dry grip.
+pub(super) fn road_exposure(s: f32) -> f32 {
+    let t = enclosure(s.rem_euclid(LAP));
+    1. - t * t * (3. - 2. * t)
 }
 
 // One instanced footprint for diffuse occlusion under overhead strips.
@@ -381,13 +421,32 @@ pub(super) fn shafts(w: &mut World3D) -> [NodeId; GRID] {
     })
 }
 
-pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID], shafts: &[NodeId; GRID]) {
-    let mut columns = [Vec4::ZERO; GRID];
-    let mut ranges = [0.; GRID];
+pub(super) fn headlights(
+    w: &mut World3D,
+    poses: &[(Vec3, Vec3); GRID],
+    shafts: &[NodeId; GRID],
+    budget: usize,
+) {
+    // beam.glsl packs 4 groups of 4 beams. Grid can exceed shader capacity.
+    const BEAMS: usize = 16;
+    let budget = budget.min(BEAMS);
+    let mut columns = [Vec4::ZERO; BEAMS];
+    let mut ranges = [0.; BEAMS];
+    let mut heights = [0.; BEAMS];
+    let mut slopes = [0.; BEAMS];
     let mut count = 0;
-    for (&(center, forward), &id) in poses.iter().zip(shafts) {
+    // Only limit projected light and volumetric shafts. Keep all visible
+    // lamp meshes and all occluders, including cars outside this budget.
+    let mut order: [usize; GRID] = std::array::from_fn(|i| i);
+    if budget < GRID {
+        let distance = |i: usize| poses[i].0.distance_squared(w.camera.eye);
+        order[1..].sort_unstable_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+    }
+    for i in order {
+        let (center, forward) = poses[i];
+        let id = shafts[i];
         w.node(id).visible = false;
-        if center.distance_squared(w.camera.eye) > 150. * 150. {
+        if w.node(id).tint.w <= 0. || count >= budget || center.distance_squared(w.camera.eye) > 150. * 150. {
             continue;
         }
         let origin = center + forward * 2.22;
@@ -405,17 +464,22 @@ pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID], shafts: 
             let length = (range - 2.1).clamp(0., 11.);
             shaft.visible = length > 0.3;
             let right = forward.cross(Vec3::Y);
-            let start = center + forward * 2.04;
+            // Place volume at projector plane. Match extent in coastShaft.
+            let start = center + forward * 2.24;
             shaft.local = Mat4::from_cols(
-                (right * (1.8 + length * 0.55)).extend(0.),
+                (right * (1.8 + length * 0.87)).extend(0.),
                 Vec3::Y.extend(0.),
                 (-forward * length).extend(0.),
                 (start + forward * (length * 0.5) + Vec3::Y * 0.5).extend(1.),
             );
             shaft.data = Vec4::new(start.x, start.z, forward.x, forward.z);
             shaft.tint.x = length;
+            shaft.tint.y = start.y;
+            shaft.tint.z = forward.y;
         }
         columns[count] = Vec4::new(origin.x, origin.z, forward.x, forward.z);
+        heights[count] = origin.y;
+        slopes[count] = forward.y;
         ranges[count] = range;
         count += 1;
     }
@@ -432,6 +496,8 @@ pub(super) fn headlights(w: &mut World3D, poses: &[(Vec3, Vec3); GRID], shafts: 
         }
     }
     for (name, value) in [
+        ("beamHeight", Uniform::Matrix(Mat4::from_cols_array(&heights))),
+        ("beamSlope", Uniform::Matrix(Mat4::from_cols_array(&slopes))),
         ("beamRange", Uniform::Matrix(Mat4::from_cols_array(&ranges))),
         ("beamCount", Uniform::Float(count as f32)),
     ] {

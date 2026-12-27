@@ -7,6 +7,7 @@ uniform vec2 fogRange;
 uniform vec4 lightBounds;
 uniform sampler2D lightField;
 out vec4 outputColor;
+//!include world/atmosphere.glsl
 void main(){
     float r=length(A.xy);
     float a=atan(A.y,A.x);
@@ -22,6 +23,7 @@ void main(){
     if(r>.286&&r<.316)c+=vec3(.94,.59,.04)*stripe;
     vec4 pool=textureLod(lightField,(P.xz-lightBounds.xy)*lightBounds.zw,0.);
     c*=mix(pool.rgb*1.42,vec3(.54+.6*sunPower*max(0.,dot(normalize(N),sun))),pool.a);
-    c=mix(c,fogColor,smoothstep(fogRange.x,fogRange.y,length(P-eye)));
+    if(airControl.x>0.)c=worldAtmosphere(c,eye,P,sun);
+    else c=mix(c,fogColor,smoothstep(fogRange.x,fogRange.y,length(P-eye)));
     outputColor=vec4(pow(c,vec3(1./2.2)),1.);
 }

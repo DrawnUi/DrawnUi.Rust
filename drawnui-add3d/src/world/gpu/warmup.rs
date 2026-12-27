@@ -1,0 +1,198 @@
+//! Incremental preparation on the same GL context and caches used by frame().
+use super::*;
+type Variant = (Key, bool);
+const COMPLETE: u32 = 0x91B1; // COMPLETION_STATUS_KHR
+
+pub(super) struct Queue {
+    todo: Vec<Variant>,
+    pending: Vec<(Variant, gl::Program)>,
+    progress: ShaderWarmup,
+}
+
+fn variants(w: &World3D) -> Vec<Variant> {
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |k: Key, probe: bool| {
+        if seen.insert((ProgramId::from(k), probe)) {
+            all.push((k, probe))
+        }
+    };
+    for node in &w.nodes {
+        for (_, id) in node
+            .geometry
+            .into_iter()
+            .chain(node.distant.as_ref().map(|lod| lod.geometry))
+        {
+            let m = &w.materials[id.0];
+            let key = material_key(w, m, false);
+            add(key, false);
+            if w.reflection_probe.is_some()
+                && m.probe_strength > 0.
+                && m.shading == Shading::MetallicRoughness
+            {
+                add(key, true)
+            }
+            if w.shadow.is_some() && node.casts_shadow {
+                add(material_key(w, m, true), false)
+            }
+        }
+    }
+    if w.screen_reflections.is_some() {
+        add(ssr::MASK, false);
+        add(ssr::KEY, false)
+    }
+    if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
+        add(MOTION, false)
+    }
+    if w.shutter > 0. && !w.motion_roots.is_empty() {
+        add(object_motion::KEY, false)
+    }
+    if w.volumetric_fog.is_some() {
+        add(volume_pass::RAY, false)
+    }
+    if w.volumetric_fog.is_some() || w.post_processing.is_some() {
+        add(finish::FINISH, false)
+    }
+    all
+}
+
+impl Queue {
+    pub(super) unsafe fn discard(self, g: &Context) {
+        for (_, p) in self.pending {
+            unsafe { g.delete_program(p) }
+        }
+    }
+}
+impl Renderer {
+    pub(super) fn cancel_queue(&mut self) {
+        if let Some(q) = self.res.warm.take() {
+            unsafe { q.discard(&self.ctx) }
+        }
+    }
+    pub(super) fn poll_queue(&mut self, w: &World3D) -> Result<ShaderWarmup, String> {
+        let g = &self.ctx;
+        let r = &mut self.res;
+        let mut q = r.warm.take().unwrap_or_else(|| {
+            let mut todo = variants(w);
+            let total = todo.len();
+            todo.retain(|(k, probe)| {
+                let cache = if *probe {
+                    &r.probe_programs
+                } else {
+                    &r.programs
+                };
+                !cache.contains_key(&ProgramId::from(*k))
+            });
+            let parallel = g.supported_extensions().iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "GL_KHR_parallel_shader_compile"
+                        | "KHR_parallel_shader_compile"
+                        | "GL_ARB_parallel_shader_compile"
+                )
+            });
+            Queue {
+                progress: ShaderWarmup {
+                    total,
+                    ready: total - todo.len(),
+                    parallel,
+                    complete: false,
+                },
+                todo,
+                pending: vec![],
+            }
+        });
+        // SAFETY: only called on owning GL thread while renderer context is current.
+        unsafe {
+            let mut submitted = false;
+            while let Some((k, probe)) = q.todo.pop() {
+                match submit_program(g, k, probe) {
+                    Ok(p) => q.pending.push(((k, probe), p)),
+                    Err(e) => {
+                        q.discard(g);
+                        return Err(e);
+                    }
+                }
+                submitted = true;
+                if !q.progress.parallel {
+                    break;
+                }
+            }
+            if submitted && q.progress.parallel {
+                g.flush();
+            } else {
+                let mut i = 0;
+                let mut budget = 4;
+                while i < q.pending.len() && budget > 0 {
+                    if q.progress.parallel
+                        && g.get_program_parameter_i32(q.pending[i].1, COMPLETE) == 0
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let ((key, probe), p) = q.pending.swap_remove(i);
+                    let cache = if probe {
+                        &mut r.probe_programs
+                    } else {
+                        &mut r.programs
+                    };
+                    match finish_program(g, p) {
+                        Ok(program) => {
+                            cache.insert(key.into(), program);
+                            q.progress.ready += 1;
+                        }
+                        Err(e) => {
+                            q.discard(g);
+                            return Err(e);
+                        }
+                    }
+                    budget -= 1;
+                }
+            }
+        }
+        let mut status = q.progress;
+        status.complete = status.ready == status.total;
+        if !status.complete {
+            r.warm = Some(q)
+        }
+        Ok(status)
+    }
+
+    pub(super) fn advance_warmup(&mut self, w: &World3D) -> bool {
+        let mut status = w.warmup.borrow_mut();
+        if !matches!(&*status,Some(Ok(s)) if !s.complete) {
+            self.cancel_queue();
+            return !matches!(&*status, Some(Err(_)));
+        }
+        let next = self.poll_queue(w);
+        let done = matches!(next,Ok(s) if s.complete);
+        *status = Some(next);
+        done
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn equivalent_sources_reuse_programs_across_allocations() {
+        let copy:&'static str=Box::leak(FS.to_owned().into_boxed_str());
+        assert_ne!(copy.as_ptr(),FS.as_ptr());
+        let keys=std::collections::HashSet::from([ProgramId::from((VS,FS))]);
+        assert!(keys.contains(&ProgramId::from((VS,copy))));
+        assert!(!keys.contains(&ProgramId::from((VS,DEPTH))));
+    }
+    #[test]
+    fn deduplicates_and_includes_optional_passes() {
+        let mut w = World3D::new(Camera3D::perspective(55., 0.1, 120.));
+        w.shutter = 0.;
+        assert!(variants(&w).is_empty());
+        let mat = w.material(Material3D::default());
+        w.add(None, MeshId(0), mat, Mat4::IDENTITY);
+        w.add(None, MeshId(0), mat, Mat4::IDENTITY);
+        assert_eq!(variants(&w).len(), 1);
+        w.shutter = 0.012;
+        w.screen_reflections = Some(Default::default());
+        w.post_processing = Some(Default::default());
+        assert_eq!(variants(&w).len(), 5);
+    }
+}

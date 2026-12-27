@@ -18,8 +18,9 @@ Files contain signed 16-bit little-endian mono PCM at 22,050 Hz, except for gran
 
 - `stands.pcm` contains 25 seconds of stereo stadium cheering, filtered from 145 to 6900 Hz with 500 ms crossfade. Playback starts 10.12 seconds into original recording and advances continuously between stands. Upper seating projects voices above track level while original stereo channels add width.
 - `gulls.pcm` uses 20 seconds of filtered Pacific gull calls starting at 1.6 seconds, with 500 ms crossfade. Runtime positioning follows moving birds, with full distance gain inside 34 m and final fade from 115 to 155 m.
-- `afterfire0.pcm`, `afterfire1.pcm` and `afterfire2.pcm` rotate between 3 recorded anti-lag bursts when exhaust flames ignite.
+- `afterfire0.pcm`, `afterfire1.pcm` and `afterfire2.pcm` rotate between 3 recorded anti-lag bursts when exhaust flames ignite. ABS pressure releases reuse short, pitch-lowered transients from these recordings with independent timing and fade.
 - `body.pcm` and `barrier.pcm` blend both crash recordings in different proportions with reduced pitch and treble. Collision speed controls intensity.
+- Wet skids blend rubber with filtered water noise. Packed snow uses granular friction noise. Local grip controls crossfade, including tunnel shelter.
 - `tires.pcm` combines hard cornering at 8.41 and 6.05 seconds with 100 ms crossfades. Speed, steering rate and braking control playback.
 - `scrape.pcm` loops filtered steel friction with crossfaded ends. Slip speed controls playback rate and gain.
 

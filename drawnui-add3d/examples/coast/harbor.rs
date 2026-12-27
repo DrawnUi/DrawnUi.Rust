@@ -1,42 +1,52 @@
 use super::*;
 use std::f32::consts::TAU;
 
+// Station, offshore distance and yaw relative to road. Keep hulls clear
+// of seawall while framing each yacht from approach to right-hand bend.
+pub(super) const START_YACHT: (f32, f32, f32) = (121., 27., -1.04);
+const BAY_YACHT: (f32, f32, f32) = (560., 29., 0.97);
+
 pub struct Harbor {
-    boats: [(NodeId, NodeId); 2],
+    boats: [(NodeId, NodeId); 3],
     birds: Vec<(NodeId, [NodeId; 2], [NodeId; 2])>,
 }
 
 // Superelliptical waterlines, swept bow, tucked stern and rising gunwale.
-fn hull() -> Mesh3D {
+fn hull(upper: bool) -> Mesh3D {
     let mut pos = vec![];
     let mut n = vec![];
     let mut uv = vec![];
     let mut idx = vec![];
-    let levels = [
-        (-1.35, 0.08),
-        (-0.55, 0.76),
-        (0., 0.88),
-        (1.31, 1.),
-        (1.48, 1.),
-        (1.49, 0.001),
-    ];
-    for (j, (y, r)) in levels.into_iter().enumerate() {
+    // Meet at one shared boot stripe. Scaling a second complete hull made
+    // both shells cross each other near bow and stern.
+    const STRIPE: (f32, f32, f32) = (0.22, 0.90, 0.08);
+    let levels = if upper {
+        &[
+            STRIPE,
+            (1.31, 1., 0.81),
+            (1.48, 1., 0.81),
+            (1.49, 0.001, 0.81),
+        ][..]
+    } else {
+        &[(-1.35, 0.08, 0.), (-0.55, 0.76, 0.), STRIPE][..]
+    };
+    for (j, &(y, r, sheer)) in levels.iter().enumerate() {
         for i in 0..=64u32 {
-            let (sn, cs) = (i as f32 * TAU / 64.).sin_cos();
+            let (sn, cs) = ((i % 64) as f32 * TAU / 64.).sin_cos();
             let z = cs.signum() * cs.abs().powf(0.62);
             let x = sn.signum() * sn.abs().powf(0.66) * (1. - 0.69 * (-z).max(0.).powi(2));
             pos.push([
                 x * r * 2.94,
-                y + 0.81 * (-z).max(0.).powi(3),
+                y + sheer * (-z).max(0.).powi(3),
                 z * (8.2 + r * 2.4),
             ]);
             n.push(
-                v(sn, if j > 3 { 1. } else { -0.21 }, cs * 0.34)
+                v(sn, if upper && j >= 2 { 1. } else { -0.21 }, cs * 0.34)
                     .normalize()
                     .to_array(),
             );
-            uv.push([i as f32 / 64., j as f32 / 5.]);
-            if i < 64 && j < 5 {
+            uv.push([i as f32 / 64., j as f32 / (levels.len() - 1) as f32]);
+            if i < 64 && j + 1 < levels.len() {
                 let a = j as u32 * 65 + i;
                 idx.extend([a, a + 1, a + 65, a + 65, a + 1, a + 66]);
             }
@@ -101,13 +111,17 @@ fn wing(tip: bool) -> Mesh3D {
     Mesh3D::from_indexed(pts, vec![[0., 1., 0.]; l], vec![[0., 0.]; l], ix).unwrap()
 }
 impl Harbor {
+    pub fn roots(&self) -> [NodeId; 3] { self.boats.map(|(id, _)| id) }
     pub fn new(w: &mut World3D, fabric: MeshId, flag_mat: MaterialId) -> Self {
         let mat = w.material(Material3D {
+            shading: Shading::MetallicRoughness,
+            roughness: 0.74,
             reflected: true,
             double_sided: true,
             ..Default::default()
         });
-        let shell = w.mesh(hull());
+        let shell = w.mesh(hull(false));
+        let topsides = w.mesh(hull(true));
         let cube = w.mesh(Mesh3D::cuboid(1., 1., 1.));
         let ball = w.mesh(Mesh3D::sphere(1.));
         let deck = w.mesh(loft(&[
@@ -163,7 +177,7 @@ impl Harbor {
                 Vec3::ONE,
                 if i == 0 { navy } else { 0x306276 },
             );
-            add(shell, v(0., 0.38, 0.), v(1.015, 0.91, 1.012), white);
+            add(topsides, Vec3::ZERO, Vec3::ONE, white);
             add(deck, Vec3::ZERO, Vec3::ONE, white);
             for (p, size) in [
                 (Vec3::ZERO, Vec3::ONE),
@@ -177,7 +191,7 @@ impl Harbor {
                     let z = j as f32 * 1.13;
                     add(
                         ball,
-                        v(side * (2.94 + 0.18 * z - 0.025 * z * z), 1.14, z),
+                        v(side * (2.88 - 0.018 * z.min(0.).powi(2)), 1.14, z),
                         v(0.105, 0.134, 0.42),
                         navy,
                     );
@@ -220,7 +234,7 @@ impl Harbor {
         });
         let arm = w.mesh(wing(false));
         let tip = w.mesh(wing(true));
-        let birds = (0..13)
+        let birds = (0..28)
             .map(|_| {
                 let id = w.group(None, Mat4::IDENTITY);
                 let body = colored(
@@ -244,18 +258,27 @@ impl Harbor {
             .collect();
         Self { boats, birds }
     }
-    pub fn update(&self, w: &mut World3D, t: f32) -> [Vec3; 2] {
-        let mut callers = [Vec3::ZERO; 2];
-        for (i, (s, x, yaw)) in [(121., 27., -1.04), (560., 29., 0.97)]
+    pub fn update(&self, w: &mut World3D, t: f32, air: u8) -> [Vec3; 3] {
+        let mut callers = [Vec3::ZERO; 3];
+        for (i, (s, x, yaw)) in [START_YACHT, BAY_YACHT, (crossing::MID, 0., 0.)]
             .into_iter()
             .enumerate()
         {
             let a = t * 1.08 + i as f32 * 3.7;
             let (boat, flag) = self.boats[i];
-            let rotation = Quat::from_rotation_y(heading(s) + yaw)
+            // Long elliptical course follows channel axis through both bridge spans.
+            let (pos, angle) = if i == 2 {
+                let (sn, cs) = (t * 0.032 + 0.45).sin_cos();
+                let mut p = point(s, 0., 0.) + Quat::from_rotation_y(heading(s))
+                    * v(152. * sn, 0., 34. * cs);
+                p.y = -4.5 + 0.09 * a.sin();
+                (p, heading(s) + (-152. * cs).atan2(34. * sn))
+            } else {
+                (point(s, x, -4.5 + 0.09 * a.sin()), heading(s) + yaw)
+            };
+            let rotation = Quat::from_rotation_y(angle)
                 * Quat::from_rotation_z(0.021 * a.sin())
                 * Quat::from_rotation_x(0.009 * (a * 0.7).sin());
-            let pos = point(s, x, -4.5 + 0.09 * a.sin());
             w.node(boat).local = Mat4::from_scale_rotation_translation(
                 Vec3::splat(if i == 0 { 1.62 } else { 1.78 }), rotation, pos,
             );
@@ -266,11 +289,18 @@ impl Harbor {
             w.node(flag).data = Vec4::new(wind_phase(pos), 0.85, 0.005, 0.016);
         }
         for (i, (id, arms, tips)) in self.birds.iter().enumerate() {
+            w.node(*id).visible = air < 5;
+            if air >= 5 { continue; }
             let k = i as f32;
-            let s = if i < 7 { 156. } else { 587. };
+            let s = match i {
+                0..=6 => START_YACHT.0 + 35.,
+                20.. => START_YACHT.0 - 14.,
+                7..=12 => BAY_YACHT.0 + 27.,
+                _ => crossing::MID,
+            };
             let a = t * (0.23 + 0.045 * noise(i as i32)) + k * 0.27;
             let path = Quat::from_rotation_y(heading(s));
-            let center = point(s, 23., 8.)
+            let center = point(s, if (13..20).contains(&i) { 0. } else { 23. }, 8.)
                 + path
                     * v(
                         21. * a.cos() + 4. * (k * 7.).sin(),
@@ -278,8 +308,8 @@ impl Harbor {
                         34. * a.sin(),
                     );
             // Follow 1 high-flying caller in each flock.
-            if i == 1 || i == 8 {
-                callers[usize::from(i == 8)] = center;
+            if matches!(i, 1 | 8 | 14) {
+                callers[i / 7] = center;
             }
             w.node(*id).local = Mat4::from_rotation_translation(
                 path * Quat::from_rotation_y((21. * a.sin()).atan2(-34. * a.cos()))
@@ -302,5 +332,25 @@ impl Harbor {
             }
         }
         callers
+    }
+}
+
+// Flocks roost after sundown. Keep both daylight callers anchored to their birds.
+pub(super) fn gull_gain(air: u8, weather: Weather) -> f32 {
+    let activity = match air {
+        5.. => 0.,
+        4 => 0.40,
+        1 | 2 => 1.,
+        _ => 0.88,
+    };
+    activity * if weather.storm() { 0.45 } else { 1. }
+}
+
+#[test]
+fn roost_after_sundown() {
+    for mode in [Weather::Dry, Weather::Wet, Weather::Rain, Weather::Snow] {
+        assert_eq!(gull_gain(5, mode), 0.);
+        assert_eq!(gull_gain(6, mode), 0.);
+        assert!(gull_gain(2, mode) > gull_gain(4, mode));
     }
 }

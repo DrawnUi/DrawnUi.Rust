@@ -2,7 +2,7 @@
 uniform float sunPower;
 in vec3 P,N;
 uniform sampler2D grass,grassNormal,cliff,cliffNormal;
-uniform vec3 eye,sun,fogColor,shadowSettings;
+uniform vec3 eye,sun,sunColor,skyLight,fogColor,shadowSettings;
 uniform sampler2DShadow shadowMap;
 uniform bool hasShadow;
 uniform mat4 lightVP;
@@ -14,6 +14,8 @@ float direct(vec3 n){
     if(any(lessThan(q,vec3(0)))||any(greaterThan(q,vec3(1))))return 1.;
     return texture(shadowMap,vec3(q.xy,q.z-shadowSettings.x));
 }
+#define WORLD_AIR_SHADOW_INPUTS
+//!include world/atmosphere.glsl
 void main(){
     vec3 n=normalize(N);
     // Project vertical strata on cliff faces and meadow across flatter shelves.
@@ -39,9 +41,13 @@ void main(){
     vec3 color=mix(mix(stone,turf,meadow),vec3(.87,.91,.94),snow);
     vec3 bump=mix(relief*1.65,vec3(blades.x,0.,-blades.y)*.83,meadow);
     vec3 normal=normalize(n+(bump-n*dot(n,bump))*(1.-.77*snow));
-    vec3 rgb=pow(color,vec3(2.2))*(vec3(.32,.39,.48)+max(dot(normal,sun),0.)*direct(n)*sunPower*vec3(1.02,.97,.85));
+    float sunlight=max(dot(normal,sun),0.)*direct(n);
+    vec3 light=airControl.x>0.?skyLight*.45+sunlight*sunColor*.79
+        :vec3(.32,.39,.48)+sunlight*sunPower*vec3(1.02,.97,.85);
+    vec3 rgb=pow(color,vec3(2.2))*light;
     float d=distance(eye,P);
     float fog=smoothstep(75.,515.,d)*.39;
     vec3 haze=mix(vec3(.16,.29,.45),vec3(.32,.46,.63),smoothstep(115.,320.,d));
-    outputColor=vec4(pow(mix(rgb,haze,fog),vec3(1./2.2)),1.);
+    rgb=airControl.x>0.?worldAtmosphere(rgb,eye,P,sun):mix(rgb,haze,fog);
+    outputColor=vec4(pow(rgb,vec3(1./2.2)),1.);
 }

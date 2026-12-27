@@ -1,0 +1,5 @@
+float3 particlePosition(float3 origin,float3 velocity,float3 acceleration,float t){
+    return origin+t*(velocity+0.5*t*acceleration);
+}
+float particleFade(float age){return smoothstep(0.0,0.065,age)*(1.0-smoothstep(0.48,1.0,age));}
+float particleCoverage(float2 pt){return 1.0-smoothstep(0.04,1.0,dot(pt,pt));}

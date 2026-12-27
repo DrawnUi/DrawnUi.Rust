@@ -1,0 +1,95 @@
+// Art coordinates match circuit::panel. Pixel widths are measured before
+// folding UVs into panels so atlas seams never inflate filter footprints.
+float vinylBand(float x, float lo, float hi, float width) {
+    return clamp(0.5 + (x-lo)/width,0.0,1.0) - clamp(0.5 + (x-hi)/width,0.0,1.0);
+}
+float4 vinylStripe(float x, float w, float3 accent, float3 navy, float3 ivory) {
+    float white = vinylBand(x,0.0,10.0,w) + vinylBand(x,42.0,54.0,w);
+    float blue = vinylBand(x,10.0,42.0,w);
+    float gold = vinylBand(x,54.0,101.0,w);
+    float alpha = white + blue + gold;
+    return float4((white*ivory + blue*navy + gold*accent)/max(alpha,0.00001),alpha);
+}
+
+// Solid strokes share corners. Diagonal on 7 runs continuously to baseline.
+float vinylDigit(float id, float2 p, float2 w) {
+    if (id == 1.) return vinylBand(p.x,1.,2.,w.x);
+    float top = vinylBand(p.y,0.0,0.94,w.y);
+    if (id == 7.0) {
+        float x = p.x + (p.y-0.9)*0.36;
+        return max(top,vinylBand(x,1.96,3.0,w.x+0.36*w.y)*vinylBand(p.y,0.5,5.0,w.y));
+    }
+    float left = vinylBand(p.x,0.0,1.0,w.x);
+    float right = vinylBand(p.x,2.0,3.0,w.x);
+    float middle = vinylBand(p.y,2.02,2.96,w.y);
+    float bottom = vinylBand(p.y,4.06,5.0,w.y);
+    float upper = max(id == 2.0 || id == 3.0 ? 0.0 : left,
+                      id == 5.0 || id == 6.0 ? 0.0 : right);
+    float lower = max(id == 2.0 || id == 6.0 || id == 8.0 ? left : 0.0,
+                      id == 2.0 ? 0.0 : right);
+    float bars = id == 0. ? max(top,bottom) : id == 4.0 ? middle : max(middle,max(top,bottom));
+    float sides = mix(upper,lower,step(2.5,p.y));
+    return max(bars,sides);
+}
+float4 vinylPlate(float2 p, float2 w, float number, float3 navy, float3 ivory) {
+    float tens = floor(number*0.1);
+    float2 ids = float2(tens, number-10.*tens);
+    p = (p-float2(0.06,0.07))*float2(7.0/0.88,5.0/0.86);
+    w *= float2(7.0/0.88,5.0/0.86);
+    float id = p.x < 3.5 ? ids.x : ids.y;
+    if (p.x >= 3.5) p.x -= 4.0;
+    float coverage = vinylBand(p.x,0.0,3.0,w.x)*vinylBand(p.y,0.0,5.0,w.y);
+    float digit = vinylDigit(id,p,w);
+    return float4(mix(navy,ivory,coverage*digit),1.0);
+}
+float4 coastVinyl(float2 uv, float2 w, float mark) {
+    float variant = floor(uv.x*2.0)+2.0*floor(uv.y*2.0);
+    float3 navy = float3(2.0,5.0,18.0)/255.0;
+    float3 ivory = float3(247.0,247.0,239.0)/255.0;
+    float3 accent = (variant < 1.0 ? float3(255.0,153.0,2.0) : variant < 2.0 ? float3(6.0,228.0,202.0)
+                   : variant < 3.0 ? float3(222.0,6.0,30.0) : float3(16.0,48.0,204.0))/255.0;
+    float2 panelUV = fract(uv*2.0)*1024.0;
+    float x = panelUV.x;
+    float u = abs(x-512.0);
+    float y = mod(panelUV.y,256.0);
+    float4 base;
+    float2 p;
+    float2 size;
+    float shear;
+    if (panelUV.y < 256.0) {
+        base = vinylStripe(u-130.0-0.5*abs(y-128.0),w.x+0.5*w.y,accent,navy,ivory);
+        p = float2(x-316.0+2.0*(y-127.0),y-98.0);
+        size = float2(392.0,58.0);
+        shear = 2.0;
+    } else if (panelUV.y < 512.0) {
+        if (y < 90.0) {
+            base = vinylStripe(u-180.0,w.x,accent,navy,ivory);
+            base.a *= vinylBand(y,-100.0,47.0,w.y);
+            return base;
+        }
+        float stripe = abs(mod(u+y+18.5,51.0)-25.5);
+        float a = vinylBand(u,166.0,419.0,w.x)*vinylBand(y,129.0,178.0,w.y);
+        return float4(mix(navy,accent,vinylBand(stripe,-30.0,7.0,w.x+w.y)),a);
+    } else if (panelUV.y < 768.0) {
+        base = vinylStripe(abs(x+2.0*y-755.0)-6.0,w.x+2.0*w.y,accent,navy,ivory);
+        float3 trim = mix(accent,navy,vinylBand(y,219.0,400.0,w.y));
+        base = mix(base,float4(trim,1.0),vinylBand(y,186.0,400.0,w.y));
+        shear = 1.0/3.0;
+        p = float2(x+shear*(y-128.0)-425.0,y-30.0);
+        // Sponsor starts at t=.665. Keep number clear of its upper edge.
+        size = float2(175.0,134.0);
+    } else {
+        float stripe = abs(mod(x+y/3.0+20.0,68.0)-34.0);
+        float3 color = mix(navy,accent,vinylBand(stripe,-40.0,14.0,w.x+w.y/3.0));
+        color = mix(color,ivory,vinylBand(u,151.0,600.0,w.x));
+        color = mix(color,navy,vinylBand(u,342.0,600.0,w.x));
+        return float4(mix(color,accent,vinylBand(u,370.0,427.0,w.x)),1.0);
+    }
+    float2 width = float2(w.x+shear*w.y,w.y);
+    float mask = vinylBand(p.x,0.0,size.x,width.x)*vinylBand(p.y,0.0,size.y,width.y);
+    if (mark > 0. && mask > 0.0) {
+        float4 plate = vinylPlate(p/size,width/size,mark-1.,navy,ivory);
+        base = mix(base,plate,mask);
+    }
+    return base;
+}

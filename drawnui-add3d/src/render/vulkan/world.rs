@@ -39,7 +39,7 @@ struct Program {
 }
 impl Program {
     fn new(d: &ash::Device, key: Key, pack: &[u8]) -> Result<Self> {
-        let code = vk_glsl::translate_with_pack(key.0, key.1, pack)?;
+        let code = vk_glsl::translate_with_pack(&gpu::world_fragment(key.0), &gpu::world_fragment(key.1), pack)?;
         let mut layouts = [vk::DescriptorSetLayout::null(); 2];
         let mut modules = [vk::ShaderModule::null(); 2];
         let mut layout = vk::PipelineLayout::null();
@@ -419,7 +419,14 @@ impl Resources {
         for (i, t) in w.textures.iter().enumerate() {
             let dirty = t.dirty.take();
             if i == self.textures.len() || dirty.is_some() {
-                let img = ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?;
+                let img = if t.coverage.is_some() {
+                    let mut pixels = Vec::with_capacity(t.rgba.len() * 2);
+                    pixels.extend_from_slice(&t.rgba);
+                    t.coverage_levels(|_, _, _, level| pixels.extend_from_slice(level));
+                    ok(c.upload_levels(&pixels, t.w as u32, t.h as u32, 1, true))?
+                } else {
+                    ok(c.upload_rgba(&t.rgba, t.w as u32, t.h as u32, 1))?
+                };
                 if i == self.textures.len() {
                     self.textures.push(img)
                 } else {
@@ -537,7 +544,7 @@ impl Resources {
     ) -> Result<vk::Image> {
         let vp = w.camera.view_projection(aspect);
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
-        let (draws, casters) = gpu::collect(w, vp, light, s);
+        let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, None);
         let mirror = w.mirror_y.filter(|h| w.camera.eye.y > *h);
         let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
             && w.camera.ortho_height.is_none();
@@ -685,17 +692,11 @@ impl Resources {
                     .collect();
                 emit(gpu::MOTION, &values, None, 0, 255, &[])?;
             } else {
-                let mut objects;
                 let (list, matrix) = if depth {
                     (&casters, light.unwrap_or_default())
                 } else if reflected {
                     let matrix = gpu::mirror_projection(vp, mirror.unwrap());
-                    objects = gpu::collect(w, matrix, None, &mut Stats::default()).0;
-                    objects.retain(|o| {
-                        let m = &w.materials[o.mat.0];
-                        m.reflected && m.blend == Blend::Opaque
-                    });
-                    (&objects, matrix)
+                    (&sea, matrix)
                 } else {
                     (&draws, vp)
                 };

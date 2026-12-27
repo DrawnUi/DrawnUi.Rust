@@ -345,6 +345,7 @@ All 7 recordings use [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0
 See [Coast sound files and processing](drawnui-add3d/examples/coast/audio/README.md) for details.
 
 - **Coast** uses [Aerial Grass Rock](https://polyhaven.com/a/aerial_grass_rock), [Cliff Side](https://polyhaven.com/a/cliff_side) and [Asphalt 05](https://polyhaven.com/a/asphalt_05) from [Poly Haven](https://polyhaven.com/license).
+- **Coast woodland** uses [Rock Moss Set 01](https://polyhaven.com/a/rock_moss_set_01) by Kless Gyzen, [Fern 02](https://polyhaven.com/a/fern_02) by Rob Tuytel and Rico Cilliers, and leaf textures from [Tree Small 02](https://polyhaven.com/a/tree_small_02) by Rico Cilliers. All 3 are [CC0](https://polyhaven.com/license). See [asset processing notes](drawnui-add3d/examples/coast/nature/README.md).
 - **Gallery3D and Model3D** use Chest, Animated Platformer Character, Pink Slime and [Dragon Evolved](examples/model3d/assets/dragon.glb.LICENSE.txt) by Quaternius. Gallery3D also uses Sofa 01, Mid Century Lounge Chair, Arm Chair 01, Ottoman 01, Modern Coffee Table 01, Vintage Wooden Drawer 01, Brown Leather, Poly Wool Herringbone, Velour Velvet and Rough Linen from Poly Haven. See [model and texture credits](examples/gallery3d/assets/MODELS-LICENSE.txt) for individual sources.
 
 ## Spatial audio credits

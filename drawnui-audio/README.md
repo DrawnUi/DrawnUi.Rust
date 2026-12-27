@@ -165,7 +165,13 @@ frames at 44.1 kHz from `diffuse.zip`. Generic ear geometry approximates perceiv
 
 Enable `web-long-buffer` if measured rendering stalls cause audio gaps. At 48 kHz this
 queues 14 × 512 frames (149 ms) instead of 8 × 512 (85 ms), trading about 64 ms of input
-response for extra scheduling time. Longer stalls can still interrupt playback.
+response for extra scheduling time. For heavy browser frames, call `audio.prepare_frame(0)`
+after updating sound parameters and before rendering. With `web-long-buffer`, use
+`audio.prepare_frame(400)` immediately before an unusually expensive operation such as
+resizing GPU targets. This requests 400 ms total coverage once. Extra queued sound can
+temporarily delay input response, so use zero on normal frames. Normal refills resume
+as this reserve drains. Native and offline outputs ignore this call.
+Stalls longer than queued audio can still interrupt playback.
 
 ## Tests
 

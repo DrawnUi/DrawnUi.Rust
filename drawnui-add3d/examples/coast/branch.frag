@@ -9,10 +9,12 @@ uniform samplerCube environmentMap;
 uniform float alphaCutoff;
 uniform bool scenery;
 out vec4 outputColor;
+//!include world/atmosphere.glsl
+uniform float nightLevel;
 void main(){
     vec4 texel=texture(baseMap,UV);
     if(texel.a<alphaCutoff) discard;
-    vec3 color=texel.rgb/max(texel.a,.34)*C.rgb;
+    vec3 color=texel.rgb*C.rgb;
     float lit=max(dot(normalize(N),sun),0.);
     float tips=UV.x<.06?.47:.31+.81*UV.y;
     vec3 rgb=color*tips*(vec3(.37,.45,.52)+vec3(.81,.78,.56)*sunPower*lit);
@@ -28,6 +30,9 @@ void main(){
         rgb+=wax*(sunColor*shine*.19*lit+min(reflected,vec3(1.))*vec3(.019,.032,.04)*(1.-facing));
     }
     vec3 haze=mix(vec3(.16,.29,.45),vec3(.32,.46,.63),smoothstep(115.,320.,d));
-    outputColor=vec4(pow(mix(rgb,haze,smoothstep(75.,515.,d)*.39),vec3(1./2.2)),1.);
+    rgb*=1.-.91*nightLevel;
+    if(airControl.x>0.)rgb=worldAtmosphere(rgb*vec3(.76,.67,.56),eye,P,sun);
+    else rgb=mix(rgb,haze,smoothstep(75.,515.,d)*.39);
+    outputColor=vec4(pow(rgb,vec3(1./2.2)),1.);
     if(scenery)outputColor.a=1.-min(.99,gl_FragCoord.w*3.);
 }
