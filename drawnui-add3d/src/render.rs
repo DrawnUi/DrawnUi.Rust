@@ -5261,13 +5261,17 @@ mod vk_tests {
             translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         }
         // Every shadow filter of World3D translates too, with and without spots and depth fade.
-        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB | crate::world::gpu::GLASS | crate::world::gpu::SKY), (g, crate::world::gpu::LOOK), (g, 255), (g, 1023)]) {
+        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB | crate::world::gpu::GLASS | crate::world::gpu::SKY), (g, crate::world::gpu::LOOK), (g, 255), (g, 2047)]) {
             let fs = crate::world::gpu::variant(include_str!("world/standard.frag"), g, options);
             translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
             translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));
         }
         // Skinned draws: the joints are a block of their own, 16 KB on every backend.
         use crate::world::gpu;
+        // The passes of ambient occlusion and of an HDR frame (Metal on a Mac).
+        for (vs, fs) in [gpu::ambient::shade(), gpu::ambient::BLUR, (gpu::finish::FINISH.0, gpu::variant(gpu::finish::FINISH.1, 2, gpu::HDR))] {
+            translate_msl(&gpu::world_fragment(vs), &gpu::world_fragment(fs)).unwrap_or_else(|e| panic!("desktop pass on Metal: {e}"));
+        }
         // The color look follows every text that writes a color.
         for (vs, fs) in [crate::world::particles::ROUND, crate::world::particles::SHEET, gpu::finish::FINISH,
             (include_str!("world/standard.vert"), include_str!("world/glow.frag")), (include_str!("world/rain.vert"), include_str!("world/rain.frag"))] {

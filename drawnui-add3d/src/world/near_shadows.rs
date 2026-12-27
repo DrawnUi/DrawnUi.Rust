@@ -6,11 +6,13 @@ use super::*;
 /// fades out in.
 const FULL: f32 = 0.85;
 
+/// The place of a map that is not there: outside of everything.
+pub(crate) const NOWHERE: Vec3 = Vec3::new(0., -1., -1.);
+
 impl World3D {
     /// The spans in use, the smaller first, 0 = no map; `None` = off, nothing is drawn or built.
     pub(crate) fn active_near_shadows(&self) -> Option<[f32; 2]> {
-        // Drawn on OpenGL and WebGL2.
-        if cfg!(any(world_metal, target_os = "android")) || !self.feature_enabled(WorldFeatures3D::NEAR_SHADOWS) {
+        if !features::DESKTOP || !self.feature_enabled(WorldFeatures3D::NEAR_SHADOWS) {
             return None;
         }
         let far = self.shadow?.span;
@@ -59,7 +61,7 @@ pub(crate) fn matrix(light: Mat4, place: Vec3) -> Mat4 {
     Mat4::from_translation(Vec3::new(shift(place.y), shift(place.z), 0.)) * Mat4::from_scale(Vec3::new(place.x, place.x, 1.)) * light
 }
 
-#[cfg(all(test, not(any(world_metal, target_os = "android"))))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 mod tests {
     use super::*;
 

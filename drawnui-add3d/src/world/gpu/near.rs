@@ -1,5 +1,6 @@
 //! The near shadow maps (`near_shadows`): the layers of one depth texture.
 use super::*;
+use near_shadows::NOWHERE;
 
 pub(super) struct Maps {
     fbo: gl::Framebuffer,
@@ -11,8 +12,6 @@ pub(super) struct Maps {
     /// outside of everything.
     pub places: [Vec3; 2],
 }
-
-const NOWHERE: Vec3 = Vec3::new(0., -1., -1.);
 
 impl Maps {
     unsafe fn new(g: &Context, size: i32, layers: i32) -> Result<Self, String> {

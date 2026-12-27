@@ -23,8 +23,7 @@ impl Default for AmbientOcclusion3D {
 impl World3D {
     /// The settings in use; `None` = off, and nothing is drawn or built for it.
     pub(crate) fn active_ambient(&self) -> Option<AmbientOcclusion3D> {
-        // Drawn on OpenGL and WebGL2.
-        if cfg!(any(world_metal, target_os = "android")) {
+        if !features::DESKTOP {
             return None;
         }
         self.ambient_occlusion.filter(|a| {

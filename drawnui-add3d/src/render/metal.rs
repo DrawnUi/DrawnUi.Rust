@@ -2085,12 +2085,17 @@ impl Context {
     /// The control's frame at `size` with `samples` a pixel for this context, made again when any
     /// of them changed: the level the app asks for can change while it runs.
     fn target<'a>(&self, slot: &'a mut Option<Target>, size: ISize, samples: usize, glass: bool) -> Option<&'a Target> {
-        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.samples == samples && t.glass == glass;
+        self.target_of(slot, size, samples, glass, MTLPixelFormat::RGBA8Unorm)
+    }
+
+    /// `target` with colors of `format`.
+    fn target_of<'a>(&self, slot: &'a mut Option<Target>, size: ISize, samples: usize, glass: bool, format: MTLPixelFormat) -> Option<&'a Target> {
+        let fits = |t: &Target| t.epoch == self.epoch && t.size == size && t.samples == samples && t.glass == glass && t.color.pixelFormat() == format;
         if !slot.as_ref().is_some_and(fits) {
             let device = self.device();
             let msaa = match samples > 1 {
                 true => Some((
-                    render_texture_in(device, MTLPixelFormat::RGBA8Unorm, size, samples, false, !glass)?,
+                    render_texture_in(device, format, size, samples, false, !glass)?,
                     render_texture_in(device, MTLPixelFormat::Depth32Float, size, samples, false, !glass)?,
                 )),
                 false => None,
@@ -2100,7 +2105,7 @@ impl Context {
                 epoch: self.epoch,
                 size,
                 samples,
-                color: render_texture(device, MTLPixelFormat::RGBA8Unorm, size, 1, true)?,
+                color: render_texture(device, format, size, 1, true)?,
                 depth: render_texture(device, DEPTH_FORMAT, size, 1, false)?,
                 msaa,
                 hdr: None,

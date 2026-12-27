@@ -1102,7 +1102,7 @@ pub(crate) struct Draw {
     /// The window of its joints in `World3D::palette`, from 1; 0 = not skinned.
     pub(crate) skin: u32,
     /// The near shadow maps it is in, a bit each.
-    near: u8,
+    pub near: u8,
 }
 impl Draw {
     /// Whether both can go in one call (material state aside).

@@ -50,6 +50,10 @@ impl std::ops::BitOr for WorldFeatures3D {
         Self(self.0 | rhs.0)
     }
 }
+/// Ambient occlusion, HDR frames and near shadows are drawn on computers and in the browser. Phones
+/// and tablets go without them, whatever the app sets.
+pub(crate) const DESKTOP: bool = !cfg!(any(target_os = "android", all(target_os = "ios", not(target_abi = "macabi"))));
+
 impl World3D {
     /// Replace excluded effects without changing materials, camera, LOD or authored state.
     pub fn set_disabled_features(&mut self, mask: WorldFeatures3D) {
@@ -100,9 +104,9 @@ impl World3D {
         }
         Some(p)
     }
-    /// The frame keeps light above white. Drawn on OpenGL and WebGL2.
+    /// The frame keeps light above white.
     pub(crate) fn active_hdr(&self) -> bool {
-        !cfg!(any(world_metal, target_os = "android")) && self.hdr && self.feature_enabled(WorldFeatures3D::HDR)
+        DESKTOP && self.hdr && self.feature_enabled(WorldFeatures3D::HDR)
     }
 
     /// What the finishing pass does besides fog, `None` when nothing asks for it. An HDR frame

@@ -7,6 +7,7 @@ use crate::render::vk_glsl::{self, MSL_BUFFERS, TranslatedMsl};
 use crate::world::{
     Blend, Stats, Uniform, Vertex, World3D,
     gpu::{self, Key, ProgramId},
+    near_shadows,
 };
 use drawnui::skia;
 use glam::Vec4;
@@ -74,6 +75,9 @@ impl From<Blend> for Mode {
     }
 }
 
+/// Added to a pipeline's sample count when it draws into half-float colors (an HDR frame).
+const FLOAT: usize = 16;
+
 struct Shader {
     code: TranslatedMsl,
     vs: Function,
@@ -111,7 +115,7 @@ impl Shader {
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(vs));
         desc.setFragmentFunction(Some(fs));
-        desc.setRasterSampleCount(samples);
+        desc.setRasterSampleCount(samples & !FLOAT);
         if mode != Mode::Post {
             desc.setVertexDescriptor(Some(&layout()));
         }
@@ -123,6 +127,8 @@ impl Shader {
             let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
             color.setPixelFormat(if mode == Mode::CameraDepth {
                 MTLPixelFormat::R32Float
+            } else if samples & FLOAT != 0 {
+                MTLPixelFormat::RGBA16Float
             } else {
                 MTLPixelFormat::RGBA8Unorm
             });
@@ -432,9 +438,16 @@ struct Probe {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Pass {
     Shadow,
+    /// A near shadow map (`World3D::near_shadows`), by its layer.
+    Near(u8),
     Face(u8),
     Mirror,
     Selected,
+    /// Ambient occlusion at half size: the depth, the shade, and its blur along rows and columns.
+    AmbientDepth,
+    Ambient,
+    AmbientRows,
+    AmbientColumns,
     Main,
     CameraDepth,
     Mask,
@@ -442,11 +455,42 @@ enum Pass {
     Motion,
     Fog,
     Bloom,
+    /// An HDR frame's bloom, blurred along rows and columns.
+    BloomRows,
+    BloomColumns,
     Finish,
     /// SMAA's three passes on the finished image: edges, blending weights, the blended image.
     SmaaEdge,
     SmaaWeight,
     SmaaBlend,
+}
+impl Pass {
+    /// The pass whose image this one draws into: a blur's second half goes back to where it began.
+    fn image(self) -> Self {
+        match self {
+            Self::AmbientColumns => Self::Ambient,
+            Self::BloomColumns => Self::Bloom,
+            own => own,
+        }
+    }
+}
+
+/// The near shadow maps: the layers of one depth texture, and what each shows
+/// (`gpu::sun_shadow_key`, `None` = draw it).
+struct NearMaps {
+    depth: Texture,
+    keys: [Option<u64>; 2],
+}
+impl NearMaps {
+    fn new(d: &Device, size: usize, layers: usize) -> Result<Self> {
+        // SAFETY: a valid format, a size and a count above zero.
+        let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::Depth32Float, size, size, false) };
+        desc.setTextureType(MTLTextureType::Type2DArray);
+        unsafe { desc.setArrayLength(layers) };
+        desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Private);
+        Ok(Self { depth: alloc(d.newTextureWithDescriptor(&desc))?, keys: [None; 2] })
+    }
 }
 
 pub(crate) struct Renderer {
@@ -458,10 +502,15 @@ pub(crate) struct Renderer {
     /// The sky cubes on the GPU, by `SkyCube::id`.
     skies: Vec<(u64, Texture)>,
     shadow: Option<Texture>,
+    near: Option<NearMaps>,
+    /// Meshes whose vertices changed this frame.
+    changed: Vec<usize>,
     targets: [Option<Target>; 2],
     post: HashMap<Pass, Texture>,
     selected: Option<Target>,
     camera_depth: Option<Texture>,
+    /// The depth buffer `AmbientDepth` draws with.
+    ambient_depth: Option<Texture>,
     noise: Option<Texture>,
     /// SMAA's area and search tables (RG / R in RGBA8), made the first time SMAA is on.
     smaa_tables: Option<[Texture; 2]>,
@@ -556,10 +605,13 @@ impl Renderer {
             cube: None,
             skies: Vec::new(),
             shadow: None,
+            near: None,
+            changed: vec![],
             targets: [None, None],
             post: HashMap::new(),
             selected: None,
             camera_depth: None,
+            ambient_depth: None,
             noise: None,
             smaa_tables: None,
             nearest: alloc(d.newSamplerStateWithDescriptor(&MTLSamplerDescriptor::new()))?,
@@ -581,6 +633,7 @@ impl Renderer {
     }
     fn prepare(&mut self, c: &Context, w: &World3D, size: ISize, s: &mut Stats) -> Result<()> {
         let d = c.device();
+        self.changed.clear();
         for (i, m) in w.meshes.iter().enumerate() {
             if i == self.meshes.len() || m.dirty.get().is_some() {
                 let v = bytes(&m.vertices);
@@ -597,6 +650,7 @@ impl Renderer {
                     self.meshes[i].0 = vb;
                 }
                 m.dirty.set(None);
+                self.changed.push(i);
             }
         }
         for (i, t) in w.textures.iter().enumerate() {
@@ -742,12 +796,8 @@ impl Renderer {
                 true,
             ))?);
         }
-        alloc(c.target(
-            &mut self.targets[0],
-            size,
-            world_samples(c, w),
-            false,
-        ))?;
+        let format = if w.active_hdr() { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm };
+        alloc(c.target_of(&mut self.targets[0], size, world_samples(c, w), false, format))?;
         if w.active_mirror().is_some() {
             alloc(c.target(
                 &mut self.targets[1],
@@ -792,9 +842,8 @@ impl Renderer {
             let d = f.divisor as i32;
             ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
         });
-        let fx = w
-            .enabled_post()
-            .and_then(crate::world::PostProcessing3D::active);
+        let hdr = w.active_hdr();
+        let fx = w.finishing();
         let finish = fx.is_some() || fog.is_some();
         // Motion also replaces packed depth in alpha with 1. Only skip the
         // stationary-camera copy when Finish consumes RGB and writes opaque alpha.
@@ -834,9 +883,9 @@ impl Renderer {
             self.selected = None;
         }
         self.fixed_images(c, w)?;
-        let mut target = |pass, dim: ISize, format| -> Result<()> {
+        let mut target = |pass, dim: ISize, format: MTLPixelFormat| -> Result<()> {
             if self.post.get(&pass).is_none_or(|t| {
-                t.width() != dim.width as usize || t.height() != dim.height as usize
+                t.pixelFormat() != format || t.width() != dim.width as usize || t.height() != dim.height as usize
             }) {
                 self.post
                     .insert(pass, alloc(render_texture(d, format, dim, 1, true))?);
@@ -858,7 +907,49 @@ impl Renderer {
                 ))?);
             }
         }
+        let occlusion = w.active_ambient();
+        let half = ISize::new((size.width + 1) / 2, (size.height + 1) / 2);
+        if occlusion.is_some() {
+            target(AmbientDepth, half, MTLPixelFormat::R32Float)?;
+            target(Ambient, half, MTLPixelFormat::RGBA8Unorm)?;
+            target(AmbientRows, half, MTLPixelFormat::RGBA8Unorm)?;
+            if self.ambient_depth.as_ref().is_none_or(|t| t.width() != half.width as usize || t.height() != half.height as usize) {
+                self.ambient_depth = Some(alloc(render_texture(d, MTLPixelFormat::Depth32Float, half, 1, false))?);
+            }
+        }
+        // Sky domes and overlays that leave no depth in the frame leave none here.
+        let solid: Vec<gpu::Draw> = draws.iter().filter(|d| {
+            let m = &w.materials[d.mat.0];
+            occlusion.is_some() && d.opacity == 255 && m.blend == Blend::Opaque && m.depth_test && m.depth_write
+        }).copied().collect();
         let mut passes = vec![Shadow];
+        // The near maps whose casters, sun or place changed.
+        let mut near_casters: [Vec<gpu::Draw>; 2] = [vec![], vec![]];
+        let near = match (w.active_near_shadows(), light, w.shadow) {
+            (Some(spans), Some(light), Some(map)) => {
+                let (side, layers) = (map.resolution.max(1) as usize, 1 + (spans[1] > 0.) as usize);
+                if self.near.as_ref().is_none_or(|n| n.depth.width() != side || n.depth.arrayLength() != layers) {
+                    self.near = Some(NearMaps::new(d, side, layers)?);
+                }
+                let maps = self.near.as_mut().unwrap();
+                let places = near_shadows::places(w, vp, light);
+                for (i, place) in places.into_iter().enumerate() {
+                    let Some(place) = place else { continue };
+                    let mine: Vec<_> = casters.iter().filter(|d| d.near & 1 << i != 0).copied().collect();
+                    let key = gpu::sun_shadow_key(w, near_shadows::matrix(light, place), &mine, |m| self.changed.contains(&m));
+                    if key.is_none() || key != maps.keys[i] {
+                        maps.keys[i] = key;
+                        near_casters[i] = mine;
+                        passes.push(Near(i as u8));
+                    }
+                }
+                Some(places.map(|p| p.unwrap_or(near_shadows::NOWHERE)))
+            }
+            _ => {
+                self.near = None;
+                None
+            }
+        };
         let cmd = alloc(c.queue.commandBuffer())?;
         let capture = w
             .active_probe()
@@ -921,6 +1012,9 @@ impl Renderer {
         if selected.is_some() {
             passes.push(Selected);
         }
+        if occlusion.is_some() {
+            passes.extend([AmbientDepth, Ambient, AmbientRows, AmbientColumns]);
+        }
         if fade {
             passes.push(CameraDepth);
         }
@@ -935,7 +1029,8 @@ impl Renderer {
             self.depth_copy = Some(depth_copy(d)?);
         }
         let mut add = |id, dim| -> Result<()> {
-            target(id, dim, MTLPixelFormat::RGBA8Unorm)?;
+            let light = hdr && matches!(id, Mask | Overlay | Motion | Bloom | BloomRows);
+            target(id, dim, if light { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm })?;
             passes.push(id);
             Ok(())
         };
@@ -951,11 +1046,13 @@ impl Renderer {
         if let Some(dim) = fog_size {
             add(Fog, dim)?;
         }
+        let quarter = ISize::new((size.width + 3) / 4, (size.height + 3) / 4);
         if fx.bloom > 0. {
-            add(
-                Bloom,
-                ISize::new((size.width + 3) / 4, (size.height + 3) / 4),
-            )?;
+            add(Bloom, quarter)?;
+        }
+        let spread = fx.bloom > 0. && hdr;
+        if spread {
+            add(BloomRows, quarter)?;
         }
         if finish {
             add(Finish, size)?;
@@ -966,6 +1063,11 @@ impl Renderer {
             for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
                 add(pass, size)?;
             }
+        }
+        if spread {
+            // Back into the image it started from.
+            let at = passes.iter().position(|p| *p == BloomRows).unwrap();
+            passes.insert(at + 1, BloomColumns);
         }
         let scene = self.targets[0].as_ref().unwrap();
         let mirror = self.targets[1].as_ref().filter(|_| plane.is_some());
@@ -983,10 +1085,11 @@ impl Renderer {
             } else {
                 None
             };
-            let camera_depth = pass == CameraDepth;
-            let is_shadow = pass == Shadow || camera_depth;
+            let camera_depth = matches!(pass, CameraDepth | AmbientDepth);
+            let sun_depth = matches!(pass, Shadow | Near(_));
+            let is_shadow = sun_depth || camera_depth;
             let reflected = matches!(pass, Mirror | Selected);
-            let fullscreen = matches!(pass, Motion | Fog | Bloom | Finish | Overlay | Mask | SmaaEdge | SmaaWeight | SmaaBlend);
+            let fullscreen = matches!(pass, Motion | Fog | Bloom | BloomRows | BloomColumns | Finish | Overlay | Mask | Ambient | AmbientRows | AmbientColumns | SmaaEdge | SmaaWeight | SmaaBlend);
             if pass == Shadow && light.is_none() {
                 continue;
             }
@@ -996,7 +1099,7 @@ impl Renderer {
             if !fullscreen {
                 depth.setLoadAction(MTLLoadAction::Clear);
                 depth.setClearDepth(1.);
-                depth.setStoreAction(if pass == Shadow {
+                depth.setStoreAction(if sun_depth {
                     MTLStoreAction::Store
                 } else {
                     MTLStoreAction::DontCare
@@ -1004,6 +1107,9 @@ impl Renderer {
             }
             if pass == Shadow {
                 depth.setTexture(Some(shadow));
+            } else if let Near(i) = pass {
+                depth.setTexture(self.near.as_ref().map(|n| &*n.depth));
+                depth.setSlice(i as usize);
             } else {
                 let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
                 let clear = w.clear_color();
@@ -1016,9 +1122,9 @@ impl Renderer {
                 color.setLoadAction(MTLLoadAction::Clear);
                 color.setStoreAction(MTLStoreAction::Store);
                 if fullscreen || camera_depth {
-                    color.setTexture(Some(&self.post[&pass]));
+                    color.setTexture(Some(&self.post[&pass.image()]));
                     if camera_depth {
-                        depth.setTexture(self.camera_depth.as_deref());
+                        depth.setTexture(if pass == CameraDepth { self.camera_depth.as_deref() } else { self.ambient_depth.as_deref() });
                         color.setClearColor(MTLClearColor {
                             red: 1.,
                             green: 1.,
@@ -1062,6 +1168,9 @@ impl Renderer {
                         depth.setTexture(Some(&t.depth));
                     }
                 }
+            }
+            if hdr && matches!(pass, Main | Mask | Overlay | Motion | Bloom | BloomRows | BloomColumns) {
+                samples |= FLOAT;
             }
             let enc = alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?;
             enc.setFrontFacingWinding(if reflected {
@@ -1141,38 +1250,27 @@ impl Renderer {
                 let binding = (ProgramId::from(key), batch.map(|b| (b.mat.0, b.lights)));
                 if fullscreen || last_binding != Some(binding) {
                     last_binding = Some(binding);
-                    let mut extra;
+                    let mut extra = Vec::new();
                     let fading = fade
                         && pass == Main
                         && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
-                    let values = if fading {
+                    if fading {
                         let rc = w.render_camera();
-                        extra = values.to_vec();
                         extra.push(("depthFade", Uniform::Float(m.unwrap().depth_fade)));
                         extra.push((
                             "depthCamera",
                             Uniform::Vec3(glam::Vec3::new(rc.near, rc.far, rc.ortho_height.is_some() as u8 as f32)),
                         ));
-                        if receive {
-                            let p = capture.unwrap();
-                            extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
-                            extra.push((
-                                "probeParams",
-                                Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
-                            ));
-                        }
-                        &extra[..]
-                    } else if receive {
+                    }
+                    if receive {
                         let p = capture.unwrap();
-                        extra = values.to_vec();
                         extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
                         extra.push((
                             "probeParams",
                             Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
                         ));
-                        &extra[..]
-                    } else if let Some(cam) = camera {
-                        extra = values.to_vec();
+                    }
+                    if let Some(cam) = camera {
                         extra.push(("eye", Uniform::Vec3(cam.eye)));
                         extra.push((
                             "cameraRight",
@@ -1182,9 +1280,22 @@ impl Renderer {
                         extra.push(("hasPlanar", Uniform::Int(0)));
                         if let Some(m) = m { extra.extend(w.material_look(m.blend, true)) }
                         extra.push(("scenery", Uniform::Int(0)));
-                        &extra[..]
-                    } else {
+                    }
+                    if let Some([a, b]) = near.filter(|_| !is_shadow && !fullscreen) {
+                        extra.push(("nearShadowA", Uniform::Vec3(a)));
+                        extra.push(("nearShadowB", Uniform::Vec3(b)));
+                    }
+                    // Only the main pass reads the shade; uniforms start at 0, which is off.
+                    if let Some(a) = occlusion.filter(|_| pass == Main) {
+                        extra.push(("ambientCamera", Uniform::Vec4(gpu::ambient::camera(w).extend(a.radius * 0.5))));
+                        extra.push(("ambientScale", Uniform::Vec2([half.width as f32 / size.width as f32, half.height as f32 / size.height as f32])));
+                    }
+                    let values = if extra.is_empty() {
                         values
+                    } else {
+                        // After the shared values: a pass's own ones win.
+                        extra.splice(0..0, values.iter().cloned());
+                        &extra[..]
                     };
                     shader.uniforms(c.device(), &enc, values)?;
                     for t in &shader.code.textures {
@@ -1192,6 +1303,10 @@ impl Renderer {
                             "environmentMap" => (sky_image(&self.cube, &self.skies, w, 0), &self.clamp),
                             "environmentNext" => (sky_image(&self.cube, &self.skies, w, 1), &self.clamp),
                             "shadowMap" if !is_shadow => (shadow, &self.compare),
+                            "nearShadowMap" if near.is_some() => (&self.near.as_ref().unwrap().depth, &self.compare),
+                            "ambientMap" => (self.post.get(&Ambient).unwrap_or(&c.blank), &self.nearest),
+                            "u_depth" => (&self.post[&AmbientDepth], &self.nearest),
+                            "u_ao" => (&self.post[if pass == AmbientRows { &Ambient } else { &AmbientRows }], &self.nearest),
                             "planarMap" if !reflected => {
                                 (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
                             }
@@ -1226,6 +1341,8 @@ impl Renderer {
                             "volumeMap" if fog.is_some() && matches!(pass, Bloom | Finish) => {
                                 (&self.post[&Fog], &self.clamp)
                             }
+                            "imageBloom" if pass == BloomRows => (&self.post[&Bloom], &self.clamp),
+                            "imageBloom" if pass == BloomColumns => (&self.post[&BloomRows], &self.clamp),
                             "imageBloom" if pass == Finish && fx.bloom > 0. => {
                                 (&self.post[&Bloom], &self.clamp)
                             }
@@ -1485,10 +1602,26 @@ impl Renderer {
                         emit(key, &[("metrics", metrics)], None, 0, 255, &[])?;
                     }
                     s.batches += 1;
-                } else if pass == Bloom || pass == Finish {
+                } else if let (Ambient | AmbientRows | AmbientColumns, Some(a)) = (pass, occlusion) {
+                    let args = [
+                        ("u_inverse", Uniform::Matrix(vp.inverse())),
+                        ("u_radius", Uniform::Float(a.radius)),
+                        ("u_intensity", Uniform::Float(a.intensity)),
+                        ("u_apart", Uniform::Float(a.radius * 0.5)),
+                        ("u_dir", Uniform::Vec2(if pass == AmbientRows { [1., 0.] } else { [0., 1.] })),
+                        ("u_camera", Uniform::Vec3(gpu::ambient::camera(w))),
+                    ];
+                    emit(if pass == Ambient { gpu::ambient::shade() } else { gpu::ambient::BLUR }, &args, None, 0, 255, &[])?;
+                    s.ssr_batches += 1;
+                } else if matches!(pass, Bloom | BloomRows | BloomColumns | Finish) {
                     let mut args = vec![];
                     gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
-                    args.push(("stage", Uniform::Int((pass == Bloom) as i32)));
+                    args.push(("stage", Uniform::Int(match pass {
+                        Bloom => 1,
+                        BloomRows => 2,
+                        BloomColumns => 3,
+                        _ => 0,
+                    })));
                     args.extend(w.finish_look(pass == Finish));
                     args.push((
                         "volumeSize",
@@ -1510,8 +1643,12 @@ impl Renderer {
                     emit(gpu::MOTION, &values, None, 0, 255, &[])?;
                 } else {
                     let objects;
-                    let (list, matrix) = if camera_depth {
+                    let (list, matrix) = if pass == AmbientDepth {
+                        (&solid, vp)
+                    } else if camera_depth {
                         (&draws, vp)
+                    } else if let (Near(i), Some(places)) = (pass, near) {
+                        (&near_casters[i as usize], near_shadows::matrix(light.unwrap(), places[i as usize]))
                     } else if is_shadow {
                         (&casters, light.unwrap_or_default())
                     } else if let Some(cam) = camera {
@@ -1598,7 +1735,9 @@ impl Renderer {
             if pass == Selected {
                 s.planar_batches += count;
             }
-            if camera_depth {
+            if pass == AmbientDepth {
+                s.ssr_batches += count;
+            } else if camera_depth {
                 s.batches += count;
             }
             if let Face(i) = pass {
@@ -1969,6 +2108,87 @@ mod tests {
         (rows, w, h)
     }
 
+    /// Ambient occlusion, an HDR frame and near shadow maps, alone and together, with 1 and 4
+    /// samples: each does its work, what is drawn was warmed up, and still maps are kept.
+    /// `ADD3D_SHOTS=<folder>` keeps the pictures.
+    #[test]
+    fn desktop_effects_on_metal() {
+        use crate::world::{AmbientOcclusion3D, Camera3D, Material3D, PostProcessing3D, Shading, ShadowMap3D};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
+        for samples in [1u32, 4] {
+            let mut world = World3D::new(Camera3D::perspective(50., 0.1, 400.));
+            world.camera.eye = Vec3::new(1., 2.2, 7.);
+            world.camera.target = Vec3::new(0., 0.8, 0.);
+            world.sun_direction = Vec3::new(0.5, 0.8, 0.35).normalize();
+            world.sun_color = Vec3::splat(1.2);
+            world.sky_light = Vec3::splat(0.5);
+            world.ground_light = Vec3::splat(0.4);
+            world.clear = Vec3::new(0.1, 0.2, 0.4);
+            world.msaa = samples > 1;
+            world.msaa_samples = samples as _;
+            world.shutter = 0.;
+            world.shadow = Some(ShadowMap3D { resolution: 1024, span: 150., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.2 });
+            world.screen_reflections = Some(Default::default());
+            world.post_processing = Some(PostProcessing3D { bloom: 0.5, blur_pixels: 0.5, focus_distance: 7., focus_range: 40., ..Default::default() });
+            let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+            let lit = |v: f32| Material3D { shading: Shading::MetallicRoughness, color: Vec4::new(v, v, v, 1.), roughness: 0.8, exposure: 1., ..Default::default() };
+            let ground = world.material(Material3D { roughness: 0.15, screen_reflection: 0.8, ..lit(0.35) });
+            let wall = world.material(lit(0.9));
+            let lamp = world.material(Material3D { emissive: Vec3::new(12., 3., 1.), ..lit(0.1) });
+            let mut put = |m, size: [f32; 3], at: [f32; 3]| world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at.into()));
+            put(ground, [120., 0.2, 120.], [0., -0.1, 0.]);
+            put(wall, [8., 3., 0.3], [0., 1.5, -2.]);
+            put(wall, [1.2, 1.2, 1.2], [-1.6, 0.6, -1.]);
+            put(lamp, [0.3, 0.3, 0.3], [1.8, 1.6, -1.6]);
+            for i in 0..12 {
+                put(wall, [0.05, 1., 0.05], [-1. + i as f32 * 0.3, 0.5, 2.]);
+            }
+            let mut shoot = |name: &str, ao: bool, hdr: bool, near: [f32; 2]| {
+                world.ambient_occlusion = ao.then_some(AmbientOcclusion3D { radius: 0.6, intensity: 2. });
+                world.hdr = hdr;
+                world.near_shadows = near;
+                let mut renderer = Renderer::new(&c).unwrap();
+                assert!(renderer.warm_now(&c, &world).unwrap().complete);
+                let pipelines = |r: &Renderer| r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
+                let warmed = pipelines(&renderer);
+                let mut frame = || {
+                    let mut stats = Stats::default();
+                    let out = renderer.frame(&c, &world, ISize::new(960, 640), 1.5, &mut stats).unwrap();
+                    (texture_bytes(&device, &queue, &out).0, stats.shadow_batches)
+                };
+                let (first, all) = frame();
+                let (second, again) = frame();
+                assert!(first == second, "{name}: two still frames are the same");
+                if near[0] > 0. {
+                    assert!(again < all, "{name}: near maps are kept ({again} of {all} draws)");
+                }
+                assert_eq!(pipelines(&renderer), warmed, "{name}: everything was warmed up");
+                if let Some(dir) = std::env::var_os("ADD3D_SHOTS") {
+                    let info = drawnui::skia::ImageInfo::new(ISize::new(960, 640), ColorType::RGBA8888, drawnui::skia::AlphaType::Opaque, None);
+                    let image = drawnui::skia::images::raster_from_data(&info, drawnui::skia::Data::new_copy(&first), 960 * 4).unwrap();
+                    let jpeg = image.encode(None, drawnui::skia::EncodedImageFormat::JPEG, 95).unwrap();
+                    std::fs::write(std::path::Path::new(&dir).join(format!("metal-{samples}x-{name}.jpg")), jpeg.as_bytes()).unwrap();
+                }
+                first
+            };
+            let plain = shoot("plain", false, false, [0.; 2]);
+            let differ = |a: &[u8], b: &[u8], by: i32| a.iter().zip(b).filter(|(a, b)| **a as i32 - **b as i32 >= by).count();
+            let ao = shoot("ambient", true, false, [0.; 2]);
+            assert!(differ(&plain, &ao, 15) > 1500, "corners are darker: {}", differ(&plain, &ao, 15));
+            assert!(differ(&ao, &plain, 15) < 200, "nothing gets brighter: {}", differ(&ao, &plain, 15));
+            let hdr = shoot("hdr", false, true, [0.; 2]);
+            assert!(differ(&hdr, &plain, 15) > 1500 || differ(&plain, &hdr, 15) > 1500, "the lamp glows on its own");
+            let near = shoot("near", false, false, [12., 45.]);
+            assert!(differ(&plain, &near, 25) > 500, "thin shadows are darker: {}", differ(&plain, &near, 25));
+            shoot("all", true, true, [12., 45.]);
+        }
+    }
+
     /// A selected sign and post in front of a wall, over a glossy planar receiver, with MSAA, at
     /// mirror divisors 1 and 2 and a few camera positions (agent-mac's wall scene): the mirror
     /// image has soft edges (partial coverage in its alpha) and is transparent elsewhere; under
@@ -2316,9 +2536,11 @@ impl Renderer {
         let ssr = w.feature_enabled(crate::world::WorldFeatures3D::SSR) && w.screen_reflections.is_some();
         let moving = gpu::object_motion::History::requested(w);
         let fog = w.volume_settings().is_some();
-        let fx = w
-            .enabled_post()
-            .and_then(crate::world::PostProcessing3D::active);
+        let fx = w.finishing();
+        let ambient = w.active_ambient().is_some();
+        // The main image of an HDR frame, and what is copied from it.
+        let float = if w.active_hdr() { FLOAT } else { 0 };
+        let main = samples | float;
         let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.)
             || w.materials.iter().any(|m| gpu::fades(m) != 0);
         let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
@@ -2336,11 +2558,11 @@ impl Renderer {
             let own = gpu::skinned(gpu::material_key(w, mat, false), skinned);
             // The view's own shadow filter, then the 4 and 9 taps ahead.
             for key in std::iter::once(own).chain(gpu::shadow_grids_ahead(w, own.1).map(|fs| (own.0, fs))) {
-                build(key, mat.blend.into(), samples, false);
+                build(key, mat.blend.into(), main, false);
                 if receives(mat) {
-                    build(key, mat.blend.into(), samples, true);
+                    build(key, mat.blend.into(), main, true);
                 }
-                if secondary && samples > 1 {
+                if secondary && main != 1 {
                     build(key, mat.blend.into(), 1, false);
                 }
             }
@@ -2348,31 +2570,31 @@ impl Renderer {
             if casts_shadow {
                 build(shadow, Mode::Shadow, 1, false);
             }
-            if depth && mat.depth_write {
+            if (depth || (ambient && mat.blend == Blend::Opaque && mat.depth_test)) && mat.depth_write {
                 build(depth_key(shadow), Mode::CameraDepth, 1, false);
             }
         }
         for (id, skinned) in gpu::fade_materials(w) {
             let mat = &w.materials[id.0];
             let key = gpu::skinned(gpu::material_key(w, mat, false), skinned);
-            build(key, Mode::Fade, samples, false);
+            build(key, Mode::Fade, main, false);
             if receives(mat) {
-                build(key, Mode::Fade, samples, true);
+                build(key, Mode::Fade, main, true);
             }
-            if secondary && samples > 1 {
+            if secondary && main != 1 {
                 build(key, Mode::Fade, 1, false);
             }
         }
         let skins: &[bool] = if w.skins.is_empty() { &[false] } else { &[false, true] };
         if ssr {
             for skinned in skins {
-                build(gpu::skinned(gpu::ssr::KEY, *skinned), Mode::Ssr, 1, false);
-                build(gpu::skinned(gpu::ssr::DEPTH_MASK, *skinned), Mode::Mask, 1, false);
+                build(gpu::skinned(gpu::ssr::KEY, *skinned), Mode::Ssr, 1 | float, false);
+                build(gpu::skinned(gpu::ssr::DEPTH_MASK, *skinned), Mode::Mask, 1 | float, false);
             }
         }
         if moving {
             for skinned in skins {
-                build(gpu::skinned(gpu::object_motion::KEY, *skinned), Mode::Object, 1, false);
+                build(gpu::skinned(gpu::object_motion::KEY, *skinned), Mode::Object, 1 | float, false);
             }
         }
         if fog {
@@ -2380,9 +2602,16 @@ impl Renderer {
         }
         if fx.is_some() || fog {
             build(gpu::finish::key(w), Mode::Post, 1, false);
+            if fx.is_some_and(|f| f.bloom > 0.) {
+                build(gpu::finish::key(w), Mode::Post, 1 | float, false);
+            }
         }
         if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
-            build(gpu::MOTION, Mode::Post, 1, false);
+            build(gpu::MOTION, Mode::Post, 1 | float, false);
+        }
+        if ambient {
+            build(gpu::ambient::shade(), Mode::Post, 1, false);
+            build(gpu::ambient::BLUR, Mode::Post, 1, false);
         }
         let smaa = w.smaa_on(samples as u32);
         if smaa {

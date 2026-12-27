@@ -523,8 +523,8 @@ fn declaration<'a>(t: &'a str, qualifier: &str) -> Option<(&'a str, &'a str)> {
 fn samplers(src: &str) -> Vec<(String, bool)> {
     src.lines()
         .filter_map(|l| declaration(l.trim(), "uniform "))
-        .filter(|(ty, _)| matches!(*ty, "sampler2D" | "sampler2DShadow" | "samplerCube"))
-        .map(|(ty, name)| (name.to_string(), ty == "sampler2DShadow"))
+        .filter(|(ty, _)| matches!(*ty, "sampler2D" | "sampler2DShadow" | "sampler2DArrayShadow" | "samplerCube"))
+        .map(|(ty, name)| (name.to_string(), ty.ends_with("Shadow")))
         .collect()
 }
 
@@ -603,10 +603,14 @@ fn vulkanize(src: &str, vertex: bool, varyings: &BTreeMap<String, u32>, textures
         if let Some((ty, name)) = declaration(&t, "uniform ") {
             let decl = t.trim_start_matches("uniform ").split_whitespace().collect::<Vec<_>>().join(" ");
             match ty {
-                "sampler2D" | "sampler2DShadow" | "samplerCube" => {
+                "sampler2D" | "sampler2DShadow" | "sampler2DArrayShadow" | "samplerCube" => {
                     let b = textures.iter().find(|x| x.name == name).map_or(0, |x| x.binding);
-                    let sampler = if ty == "sampler2DShadow" { "samplerShadow" } else { "sampler" };
-                    let image = if ty == "samplerCube" { "textureCube" } else { "texture2D" };
+                    let sampler = if ty.ends_with("Shadow") { "samplerShadow" } else { "sampler" };
+                    let image = match ty {
+                        "samplerCube" => "textureCube",
+                        "sampler2DArrayShadow" => "texture2DArray",
+                        _ => "texture2D",
+                    };
                     body.push_str(&format!("layout(set = 1, binding = {b}) uniform {image} {name}_t;\nlayout(set = 1, binding = {}) uniform {sampler} {name}_s;\n", b + 1));
                     renamed(&mut macros, name, format!("{ty}({name}_t, {name}_s)"));
                 }
