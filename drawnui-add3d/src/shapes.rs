@@ -692,6 +692,7 @@ impl Model3D {
                     // Only a mesh that gave one for every vertex keeps its own outline directions.
                     outline_normals: if p.mesh.outline.len() == n { p.mesh.outline.clone() } else { Vec::new() },
                     map_uvs: Default::default(),
+                    uv2: Vec::new(),
                     uvs: if p.mesh.uvs.len() == n { p.mesh.uvs.clone() } else { vec![[0.0, 0.0]; n] },
                     tangents: p.mesh.tangents.clone(),
                     joints: Vec::new(),

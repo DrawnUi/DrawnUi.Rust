@@ -183,6 +183,9 @@ pub struct Material3D {
     pub receives_shadow: bool,
     /// Apply instance data as UV offset (xy) and scale (zw) in built-in vertex stage.
     pub instance_uv: bool,
+    /// Read aoMap at the second UV set (`Vertex::attributes[0]` xy), as baked occlusion or a baked
+    /// shadow needs. It dims fill light only, never the sun. Every other map keeps the first set.
+    pub occlusion_uv2: bool,
     /// Texture travel during exposure in UV units. Zero keeps single-sample filtering.
     pub uv_motion: [f32; 2],
     /// Tag opaque scenery for camera motion blur.
@@ -261,6 +264,7 @@ impl Default for Material3D {
             shadow_ambient: 1.,
             receives_shadow: true,
             instance_uv: false,
+            occlusion_uv2: false,
             uv_motion: [0.; 2],
             scenery: false,
             reflected: false,
@@ -1358,6 +1362,17 @@ impl World3D {
             self.reset_motion_history();
         }
         true
+    }
+    /// Where a node is in the world: its `local` under every parent's.
+    pub fn world_transform(&self, id: NodeId) -> Mat4 {
+        let node = &self.nodes[id.0];
+        node.parent.map_or(node.local, |p| self.world_transform(p) * node.local)
+    }
+    /// Take a node out of its parent and leave it where it is in the world, its children with it:
+    /// a bumper that comes off a car. Move it from there through `node(id).local`.
+    pub fn detach(&mut self, id: NodeId) {
+        self.nodes[id.0].local = self.world_transform(id);
+        self.set_parent(id, None);
     }
     pub fn node(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[id.0]

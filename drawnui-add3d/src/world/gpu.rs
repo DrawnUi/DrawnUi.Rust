@@ -1277,7 +1277,7 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m)) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | uv2(m)) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1341,6 +1341,11 @@ pub(crate) fn fades(m: &Material3D) -> u8 {
     if m.depth_fade > 0. && m.blend != Blend::Opaque { FADE } else { 0 }
 }
 
+/// `UV2` for an occlusion map on the second UV set.
+fn uv2(m: &Material3D) -> u8 {
+    if m.occlusion_uv2 && m.textures.contains_key("aoMap") { UV2 } else { 0 }
+}
+
 /// The fog program of a world (`RAY`, with spot shafts when the world has spots).
 pub(crate) fn ray_key(w: &World3D) -> Key {
     (volume_pass::RAY.0, variant(volume_pass::RAY.1, 2, world_options(w)))
@@ -1350,6 +1355,8 @@ pub(crate) fn ray_key(w: &World3D) -> Key {
 pub(crate) const SPOTS: u8 = 1;
 /// Soft depth fade: `WORLD_DEPTH_FADE` in standard.frag and particles.frag.
 pub(crate) const FADE: u8 = 2;
+/// Occlusion on the second UV set: `WORLD_UV2` in standard.frag.
+pub(crate) const UV2: u8 = 4;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1357,7 +1364,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1375,7 +1382,9 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
     }
     let grid = if fs.contains(MARK) && (grid != 0 || fs.contains(LOOP)) { grid } else { 2 };
     let options = options
-        & (if fs.contains("WORLD_SPOTS") { SPOTS } else { 0 } | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 });
+        & (if fs.contains("WORLD_SPOTS") { SPOTS } else { 0 }
+            | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 }
+            | if fs.contains("WORLD_UV2") { UV2 } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
     let t = if grid == 2 && options == 0 {
@@ -1398,7 +1407,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
         } else if grid != 2 {
             t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
         }
-        let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n")]
+        let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };

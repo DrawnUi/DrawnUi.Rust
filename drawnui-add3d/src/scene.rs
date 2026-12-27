@@ -233,6 +233,8 @@ pub(super) struct Primitive {
     pub(super) uvs: Vec<[f32; 2]>,
     /// Additional UVs only when maps disagree. XY/ZW pair normal + MR, emissive + AO.
     pub(super) map_uvs: [Vec<[f32; 4]>; 2],
+    /// glTF TEXCOORD_1 as the file gives it, read for a world only; empty = none.
+    pub(super) uv2: Vec<[f32; 2]>,
     /// glTF TANGENT (xyz, w = the bitangent's sign); empty = none, the normal map takes its frame
     /// from the texture coordinates on screen.
     pub(super) tangents: Vec<[f32; 4]>,
@@ -589,6 +591,8 @@ impl Scene {
                             [1, 3].map(|i| read(uv[i]).into_iter().zip(read(uv[i+1]))
                                 .map(|([x,y],[u,v])| [x,y,u,v]).collect())
                         };
+                        let uv2 = reader.read_tex_coords(1).filter(|_| !viewer).map_or_else(Vec::new, |r| r.into_f32().collect::<Vec<_>>());
+                        let uv2 = if uv2.len() == n { uv2 } else { Vec::new() };
                         let tangents = reader.read_tangents().map_or_else(Vec::new, |r| r.collect::<Vec<_>>());
                         let tangents = if tangents.len() == n { tangents } else { Vec::new() };
                         let joints = reader.read_joints(0).map_or_else(Vec::new, |r| r.into_u16().map(|j| j.map(f32::from)).collect());
@@ -596,7 +600,7 @@ impl Scene {
                         let colors = reader.read_colors(0).map_or_else(Vec::new, |r| r.into_rgba_f32().collect::<Vec<_>>());
                         let colors = if colors.len() == n { colors } else { Vec::new() };
                         let indices = reader.read_indices().map_or_else(|| (0..n as u32).collect(), |r| r.into_u32().collect());
-                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, map_uvs, tangents, joints, weights, colors, indices, material };
+                        let mut primitive = Primitive { positions, normals, outline_normals: Vec::new(), uvs, map_uvs, uv2, tangents, joints, weights, colors, indices, material };
                         if primitive.joints.len() != n || primitive.weights.len() != n {
                             (primitive.joints, primitive.weights) = (Vec::new(), Vec::new());
                         }

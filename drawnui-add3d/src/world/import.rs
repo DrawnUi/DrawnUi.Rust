@@ -8,17 +8,26 @@ pub struct ImportedPart3D {
     pub node: NodeId,
     pub name: String,
     pub material: Option<String>,
+    /// The material this part draws with, for `World3D::material_mut`. Parts (and copies) that
+    /// share a material in the file give the same id: a change shows on all of them.
+    pub material_id: Option<MaterialId>,
     pub local: Mat4,
 }
 #[derive(Debug)]
 pub struct ImportedModel3D {
     pub root: NodeId,
+    /// Lowest and highest corner of the model in its own space (as `root` holds it, parts where
+    /// the file puts them).
+    pub bounds: (Vec3, Vec3),
     pub parts: Vec<ImportedPart3D>,
     pub warnings: Vec<String>,
 }
 impl World3D {
-    /// Import self-contained static GLB, opaque triangles only. Validation precedes
-    /// registration. Geometry and images are shared by instances within this import.
+    /// Import a self-contained static GLB of triangles: opaque, cut out (alpha mask) and
+    /// see-through (alpha blend, transmission) materials, occlusion on its own UV set. A second
+    /// UV set of the file is in `Vertex::attributes[0]` xy. A file that cannot be read returns an
+    /// error and leaves the world as it was. Geometry, images and materials are shared by the
+    /// instances within this import.
     pub fn import_glb(&mut self, bytes: &[u8]) -> Result<ImportedModel3D, String> {
         Ok(self.import_glb_copies(bytes, 1)?.remove(0))
     }
@@ -40,7 +49,8 @@ impl World3D {
         if self.list_all || !bytes.starts_with(b"glTF") {
             return Err("Expected GLB in a live world".into());
         }
-        let glb = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
+        // Refuses required extensions neither gltf nor this crate reads.
+        let glb = crate::meshopt::parse_images(bytes)?.0;
         if glb.buffers().any(|b|matches!(b.source(),gltf::buffer::Source::Uri(s) if !s.starts_with("data:"))) ||
             glb.images().any(|i| matches!(i.source(),gltf::image::Source::Uri{uri,..} if !uri.starts_with("data:"))){
             return Err("Embed buffers and images in GLB before import".into());
@@ -52,17 +62,6 @@ impl World3D {
         }) {
             warnings.push("World textures use repeat wrapping".into());
         }
-        for ext in glb.extensions_required() {
-            if !matches!(
-                ext,
-                "KHR_materials_unlit"
-                    | "KHR_materials_emissive_strength"
-                    | "KHR_texture_transform"
-                    | "KHR_materials_clearcoat"
-            ) {
-                return Err(format!("Unsupported required extension: {ext}"));
-            }
-        }
         for ext in glb.extensions_used() {
             if !matches!(
                 ext,
@@ -70,6 +69,11 @@ impl World3D {
                     | "KHR_materials_emissive_strength"
                     | "KHR_texture_transform"
                     | "KHR_materials_clearcoat"
+                    | "KHR_materials_transmission"
+                    | "KHR_materials_ior"
+                    | "KHR_materials_volume"
+                    | "EXT_meshopt_compression"
+                    | "KHR_meshopt_compression"
             ) {
                 warnings.push(format!("Optional extension {ext} may be ignored"))
             }
@@ -97,11 +101,11 @@ impl World3D {
             }
             if let Some(mesh) = node.mesh() {
                 for p in mesh.primitives() {
-                    if p.mode() != gltf::mesh::Mode::Triangles
-                        || p.morph_targets().next().is_some()
-                        || p.material().alpha_mode() != gltf::material::AlphaMode::Opaque
-                    {
-                        return Err(format!("Node {i}: expected opaque static triangles"));
+                    if p.mode() != gltf::mesh::Mode::Triangles {
+                        return Err(format!("Node {i}: expected triangles"));
+                    }
+                    if p.morph_targets().next().is_some() {
+                        warnings.push(format!("Node {i}: morph targets stay at rest"))
                     }
                     if p.get(&gltf::Semantic::Normals).is_none() {
                         warnings.push(format!(
@@ -120,6 +124,8 @@ impl World3D {
         let mut s = Scene::for_world(bytes)?;
         let mut pending = BTreeMap::new();
         let mut pixels = BTreeMap::new();
+        // One per file material (and per UV set of its occlusion map), whatever parts use it.
+        let mut looks = BTreeMap::new();
         for &(i, _, _) in &order {
             let Some(mi) = s.nodes[i].mesh else { continue };
             if pending.contains_key(&mi) {
@@ -133,13 +139,29 @@ impl World3D {
                 .into_iter()
                 .zip(glb.meshes().nth(mi).unwrap().primitives())
             {
-                if !p.map_uvs[0].is_empty() {
-                    return Err("World materials require one shared UV set".into());
+                // Occlusion has an UV set of its own in the shader, every other map shares one.
+                let base = |v: usize| p.uvs[v];
+                let differs = |pair: usize, at: usize| {
+                    p.map_uvs[pair].iter().enumerate().any(|(v, m)| [m[at], m[at + 1]] != base(v))
+                };
+                if differs(0, 0) || differs(0, 2) || differs(1, 0) {
+                    warnings.push(format!(
+                        "Node {i}: normal, roughness and emissive maps use the base map's UVs"
+                    ));
                 }
+                let occlusion_uv2 = differs(1, 2);
+                let second: Vec<[f32; 2]> = if occlusion_uv2 {
+                    p.map_uvs[1].iter().map(|m| [m[2], m[3]]).collect()
+                } else {
+                    p.uv2
+                };
                 let mesh = Mesh3D::from_indexed(p.positions, p.normals, p.uvs, p.indices)?;
                 let mut geo = mesh.into_world();
                 for (v, c) in geo.vertices.iter_mut().zip(&p.colors) {
                     v.color = *c
+                }
+                for (v, [x, y]) in geo.vertices.iter_mut().zip(second) {
+                    v.attributes[0] = [x, y, 0., 0.]
                 }
                 if source.get(&gltf::Semantic::Normals).is_none() {
                     // glTF calls for flat faces. Split shared corners after index validation,
@@ -161,7 +183,13 @@ impl World3D {
                     }
                     geo.vertices = vertices;
                 }
+                let look = (p.material, occlusion_uv2);
+                prims.push((geo, look));
+                if looks.contains_key(&look) {
+                    continue;
+                }
                 let mut m = Material3D::default();
+                m.occlusion_uv2 = occlusion_uv2;
                 m.shading = Shading::MetallicRoughness;
                 m.metallic = 1.;
                 m.roughness = 1.;
@@ -170,7 +198,18 @@ impl World3D {
                     let src = &s.materials[j];
                     let maps = &src.maps;
                     name = src.name.clone();
-                    m.color = Vec4::from(src.color).with_w(1.);
+                    m.color = Vec4::from(src.color);
+                    // ponytail: transmission shows as plain alpha; thin glass with full highlights
+                    // replaces it (ADD3D-SPEC A2).
+                    m.color.w *= 1. - 0.85 * maps.transmission[0];
+                    if src.blend {
+                        m.blend = Blend::Alpha;
+                        m.depth_write = false;
+                    } else if let Some(cutoff) = src.mask {
+                        m.alpha_cutoff = cutoff;
+                    } else {
+                        m.color.w = 1.;
+                    }
                     m.metallic = maps.metallic;
                     m.roughness = src.roughness;
                     m.emissive = Vec3::from(maps.emissive);
@@ -211,25 +250,49 @@ impl World3D {
                                 })
                                 .0;
                             m.textures.insert(key.into(), id);
+                            let cut = m.alpha_cutoff / m.color.w;
+                            if key == "baseMap" && cut > 0. && cut <= 1. {
+                                // Cutouts keep their share of solid pixels in the distance.
+                                let (id, t) = pixels.remove(&index).ok_or("Missing image")?;
+                                pixels.insert(index, (id, t.with_alpha_coverage(cut)));
+                            }
                         }
                     }
                 }
-                prims.push((geo, m, name));
+                looks.insert(look, (m, name));
             }
             pending.insert(mi, prims);
+        }
+        let mut bounds = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let mut placed = vec![Mat4::IDENTITY; seen.len()];
+        for &(i, parent, local) in &order {
+            placed[i] = parent.map_or(Mat4::IDENTITY, |j: usize| placed[j]) * local;
+            for (geo, _) in s.nodes[i].mesh.iter().flat_map(|mi| &pending[mi]) {
+                for v in &geo.vertices {
+                    let at = placed[i].transform_point3(v.position.into());
+                    bounds = (bounds.0.min(at), bounds.1.max(at));
+                }
+            }
+        }
+        if !(bounds.0.is_finite() && bounds.1.is_finite()) {
+            return Err("Invalid vertex positions".into());
         }
         let mut textures: Vec<_> = pixels.into_values().collect();
         textures.sort_by_key(|x| x.0);
         for (_, t) in textures {
             self.texture(t);
         }
+        let looks: BTreeMap<_, _> = looks
+            .into_iter()
+            .map(|(look, (m, name))| (look, (m.blend == Blend::Opaque, self.material(m), name)))
+            .collect();
         let mut resources = BTreeMap::new();
         for (mi, prims) in pending {
             let mut ids = vec![];
-            for (geo, m, name) in prims {
+            for (geo, look) in prims {
                 let id = MeshId(self.meshes.len());
                 self.meshes.push(geo);
-                ids.push((id, self.material(m), name))
+                ids.push((id, &looks[&look]))
             }
             resources.insert(mi, ids);
         }
@@ -246,15 +309,18 @@ impl World3D {
                     node,
                     name: name.clone(),
                     material: None,
+                    material_id: None,
                     local,
                 });
                 if let Some(mi) = s.nodes[i].mesh {
-                    for (mesh, mat, material) in &resources[&mi] {
+                    for (mesh, (solid, mat, material)) in &resources[&mi] {
                         let part = self.add(Some(node), *mesh, *mat, Mat4::IDENTITY);
+                        self.node(part).casts_shadow = *solid;
                         parts.push(ImportedPart3D {
                             node: part,
                             name: name.clone(),
                             material: Some(material.clone()),
+                            material_id: Some(*mat),
                             local: Mat4::IDENTITY,
                         });
                     }
@@ -262,6 +328,7 @@ impl World3D {
             }
             result.push(ImportedModel3D {
                 root,
+                bounds,
                 parts,
                 warnings: warnings.clone(),
             });

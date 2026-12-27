@@ -16,7 +16,8 @@ pub(super) fn parse_images(
     let mut root = file.document.into_json();
     // Extensions gltf-rs doesn't recognize but this crate reads itself. Validate all core fields
     // and other requirements.
-    const OWN: [&str; 4] = ["KHR_materials_variants", "KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_anisotropy"];
+    const OWN: [&str; 7] = ["KHR_materials_variants", "KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_anisotropy",
+        "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume"];
     root.extensions_required.retain(|ext| ext != EXT && ext != KHR && !OWN.contains(&ext.as_str()));
     let plan = super::basis::select(&mut root)?;
     file.document = gltf::Document::from_json(root).map_err(|e| e.to_string())?;

@@ -57,6 +57,13 @@ float worldSpotCone(vec4 axis, float scale, vec3 pos, vec3 lamp) {
 }
 #endif
 uniform sampler2D baseMap,aoMap,emissiveMap;
+#ifdef WORLD_UV2
+// Occlusion (or a baked shadow) on the second UV set, built only into the variant of a material
+// with occlusion_uv2.
+#define AO_UV A.xy
+#else
+#define AO_UV UV
+#endif
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
 #ifdef WORLD_DEPTH_FADE
@@ -237,7 +244,7 @@ void main(){
             float k=(rough+1.)*(rough+1.)*.125;
             float vis=.25/(mix(nv,1.,k)*mix(lambert,1.,k));
             vec3 diffusePart=rgb*(1.-metal);
-            rgb=diffusePart*hemi*(hasAO?texture(aoMap,UV).r:1.)+
+            rgb=diffusePart*hemi*(hasAO?texture(aoMap,AO_UV).r:1.)+
                 sunColor*lambert*direct*((1.-F)*diffusePart+d*vis*F);
             if(worldLightCount>0){
                 for(int j=0;j<4;++j){
@@ -306,7 +313,7 @@ void main(){
                 }
                 rgb+=strength*layer;
             }
-        }else rgb*=hemi*(hasAO?texture(aoMap,UV).r:1.)+sunColor*lambert*direct;
+        }else rgb*=hemi*(hasAO?texture(aoMap,AO_UV).r:1.)+sunColor*lambert*direct;
         if(shading==2 && lambert>0.)
             rgb+=sunColor*direct*pow(max(dot(n,normalize(sun+view)),0.),gloss)*.65;
     }

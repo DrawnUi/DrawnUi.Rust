@@ -2,7 +2,8 @@
 //! saved as PNG. SMAACHECK = none | smaa | msaa, SMAACHECK_OUT = png path, SMAACHECK_OFF = any of
 //! post, fog, ssr, motion, planar to leave that effect out. SMAACHECK_ADD = any of lamps (12 point
 //! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
-//! with soft depth edges).
+//! with soft depth edges). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
+//! the front and above (every effect of the scene off).
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
@@ -49,7 +50,7 @@ fn main() {
                 });
                 let mesh = w.mesh(Mesh3D::cuboid(0.05, 0.09, 0.72));
                 let pose = |f: u32| Mat4::from_rotation_y(f as f32 * 0.022) * Mat4::from_translation(Vec3::new(0., 0.20, 0.34));
-                let hand = w.add(None, mesh, mat, pose(0));
+                let mut hand = w.add(None, mesh, mat, pose(0));
                 w.sun_direction = Vec3::new(-1., 0.8, 0.1).normalize();
                 w.sun_color = Vec3::splat(3.);
                 w.sky_light = Vec3::splat(0.22);
@@ -114,6 +115,24 @@ fn main() {
                     });
                     let mesh = w.mesh(Mesh3D::cuboid(1.2, 0.9, 0.002));
                     w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.2, 0.2)));
+                }
+                if let Ok(file) = std::env::var("SMAACHECK_GLB") {
+                    let clear = w.clear;
+                    w = World3D::new(w.camera);
+                    w.clear = clear;
+                    w.sun_direction = Vec3::new(0.5, 0.8, 0.6).normalize();
+                    w.resolution.target_ms = None;
+                    w.resolution.scale = 1.;
+                    w.msaa = true;
+                    let model = w.import_glb(&std::fs::read(file).unwrap()).unwrap_or_else(|e| panic!("{e}"));
+                    let (lo, hi) = model.bounds;
+                    let (mid, size) = ((lo + hi) * 0.5, (hi - lo).length());
+                    println!("bounds {lo} {hi}, {} parts, {:?}", model.parts.len(), model.warnings);
+                    w.camera.target = mid;
+                    w.camera.eye = mid + Vec3::new(0.35, 0.55, 1.).normalize() * size * 1.5;
+                    w.camera.far = size * 10.;
+                    w.shadow = Some(ShadowMap3D { resolution: 2048, span: size * 1.2, center: mid, bias: 0.002, normal_bias: size * 0.002 });
+                    hand = w.group(None, Mat4::IDENTITY);
                 }
                 w.warm_up_shaders();
                 let mut i = 0;

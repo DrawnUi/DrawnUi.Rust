@@ -111,10 +111,8 @@ fn import_reuses_mesh_and_texture_across_nodes() {
     );
 }
 #[test]
-fn reject_transparency_and_external_resource() {
+fn reject_external_resource() {
     let mut w = world();
-    let bytes = fixture(|v| v["materials"][0]["alphaMode"] = "BLEND".into());
-    assert!(w.import_glb(&bytes).unwrap_err().contains("opaque"));
     let bytes = fixture(|v| v["images"] = drawnui::serde_json::json!([{"uri":"other.png"}]));
     assert!(w.import_glb(&bytes).unwrap_err().contains("Embed"));
     assert_eq!(w.node_total(), 0);
@@ -128,4 +126,48 @@ fn missing_normals_follow_winding_and_keep_uvs() {
     let g = &w.meshes[0];
     assert!(g.vertices.iter().all(|v| v.normal == [0., 0., 1.]));
     assert_eq!(g.vertices[2].uv, [0.5, 1.]);
+}
+
+#[test]
+fn see_through_cutout_and_second_uv_set() {
+    use drawnui::serde_json::json;
+    let mut w = world();
+    let bytes = fixture(|v| {
+        v["images"] = json!([{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]);
+        v["textures"] = json!([{"source":0}]);
+        v["materials"] = json!([
+            {"name":"Glass","alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,0.25]}},
+            {"name":"Fence","alphaMode":"MASK","alphaCutoff":0.4,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+            {"name":"Rear","extensions":{"KHR_materials_transmission":{"transmissionFactor":1}}},
+            {"name":"Ground","occlusionTexture":{"index":0,"texCoord":1}}]);
+        v["extensionsUsed"] = json!(["KHR_materials_transmission"]);
+        v["extensionsRequired"] = json!(["KHR_materials_transmission"]);
+        // The second set is the first one moved by 8 bytes: other values than the first.
+        v["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":0,"byteOffset":32,"byteLength":24}));
+        v["accessors"].as_array_mut().unwrap().push(json!({"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}));
+        let prim = |m: u32| json!({"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"material":m});
+        v["meshes"] = json!([{"primitives":[prim(0), prim(1), prim(2), prim(3), prim(0)]}]);
+    });
+    let copies = w.import_glb_copies(&bytes, 2).unwrap();
+    let parts = &copies[0].parts[2..];
+    assert_eq!(parts.len(), 5);
+    let look = |i: usize| w.materials[parts[i].material_id.unwrap().0].clone();
+    assert!(look(0).blend == Blend::Alpha && look(0).color.w == 0.25 && !look(0).depth_write);
+    assert!(look(1).alpha_cutoff == 0.4 && look(1).blend == Blend::Opaque && look(1).depth_write);
+    assert!(look(2).blend == Blend::Alpha && look(2).color.w < 0.5);
+    assert!(look(3).occlusion_uv2 && look(3).blend == Blend::Opaque);
+    let ground = w.meshes[3].vertices[1];
+    assert_eq!((ground.uv, ground.attributes[0][..2].to_vec()), ([1., 0.], vec![0., 1.]));
+    let casts: Vec<bool> = parts.iter().map(|p| w.nodes[p.node.0].casts_shadow).collect();
+    assert_eq!(casts, [false, true, false, true, false]);
+    // One id per file material, in every part and copy.
+    assert_eq!(parts[0].material_id, parts[4].material_id);
+    assert_eq!(parts[0].material_id, copies[1].parts[2].material_id);
+    assert_eq!(w.materials.len(), 4);
+    assert_eq!(copies[0].bounds, (Vec3::new(-1., -1., 1.), Vec3::new(1., 1., 1.)));
+    let face = parts[0].node;
+    w.node(copies[0].root).local = Mat4::from_translation(Vec3::X);
+    let at = w.world_transform(face);
+    w.detach(face);
+    assert_eq!((w.world_transform(face), w.nodes[face.0].parent), (at, None));
 }
