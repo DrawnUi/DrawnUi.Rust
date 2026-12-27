@@ -28,7 +28,7 @@ written for the version before it. Commits in parentheses.
 - Web: a long press on the canvas selects no text and opens no callout on phones.
 - Web: a frame asked for from outside the engine (`Waker::invalidate`) is drawn, also after a hot
   swap.
-- Web: a page that shrinks keeps without scrollbars while the canvas follows its new size.
+- Web: a page that shrinks shows no scrollbars while the canvas follows its new size.
 - iPhone in landscape gets its own safe area.
 - Soft keyboard: the focused field stays above it after the phone turns.
 
