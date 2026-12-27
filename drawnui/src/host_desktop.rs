@@ -4449,9 +4449,7 @@ mod gl {
     impl Presenter {
         #[cfg(not(target_os = "android"))]
         pub(super) fn new(event_loop: &EventLoop<Arrived>, attributes: WindowAttributes) -> (Window, Self) {
-            eprintln!("[ang] display");
             let (window, gl_config) = display!(event_loop, attributes);
-            eprintln!("[ang] display ok api {:?}", gl_config.api());
             Self::with(window, gl_config)
         }
 
@@ -4477,12 +4475,9 @@ mod gl {
             let window = window.expect("no window");
             let raw_handle = window.window_handle().expect("no window handle").as_raw();
             let context = gl_context_for(&gl_config, raw_handle);
-            eprintln!("[ang] context");
 
             let gl_surface = window_surface(&gl_config, &window);
-            eprintln!("[ang] surface");
             let gl_context = context.make_current(&gl_surface).expect("GL context not current");
-            eprintln!("[ang] current");
             if let Err(e) = gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap())) {
                 warn!("vsync not set: {e}");
             }
