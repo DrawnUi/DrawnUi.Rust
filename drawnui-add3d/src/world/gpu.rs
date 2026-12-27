@@ -57,7 +57,7 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         out=out.replace("//!include world/rain.sksl",&body).into();
     }
     if out.contains("//!include world/particles.sksl") {
-        let body=include_str!("particles.sksl").replace("float3","vec3").replace("float2","vec2");
+        let body=include_str!("particles.sksl").replace("float4","vec4").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/particles.sksl",&body).into();
     }
     if out.contains("//!include world/receiver_depth.sksl") {
@@ -3397,7 +3397,7 @@ fn options_off_leave_the_shaders_as_they_were() {
     // No option: the very same text (and program) as before the options existed.
     assert!(std::ptr::eq(variant(FS, 2, 0), FS));
     assert!(std::ptr::eq(variant(volume_pass::RAY.1, 2, 0), volume_pass::RAY.1));
-    let particles = include_str!("particles.frag");
+    let particles = particles::ROUND.1;
     assert!(std::ptr::eq(variant(particles, 2, SPOTS), particles), "particles have no spot code");
     // Each option adds only its define; the spot fog calls fogLamp instead of fogPoint.
     let spots = variant(FS, 2, SPOTS);

@@ -1,5 +1,27 @@
 float3 particlePosition(float3 origin,float3 velocity,float3 acceleration,float t){
     return origin+t*(velocity+0.5*t*acceleration);
 }
+// Random 0..1 of a particle, new each time it starts again.
+float particleRandom(float id,float cycle,float salt){return fract(id*0.7548777+cycle*0.3819660+salt);}
+// Picture particles: columns and rows of this frame and the next one. grid = columns, rows, frames.
+float4 particleCells(float frame,float3 grid,bool around){
+    float a=floor(frame);
+    float b=a+1.0;
+    a=around?mod(a,grid.z):min(a,grid.z-1.0);
+    b=around?mod(b,grid.z):min(b,grid.z-1.0);
+    return float4(mod(a,grid.x),floor((a+0.5)/grid.x),mod(b,grid.x),floor((b+0.5)/grid.x));
+}
+float2 particleTurn(float2 pt,float angle){
+    float c=cos(angle);
+    float s=sin(angle);
+    return float2(c*pt.x-s*pt.y,s*pt.x+c*pt.y);
+}
+float particleEnds(float age,float2 ends){
+    return smoothstep(0.0,max(ends.x,0.0001),age)*(1.0-smoothstep(1.0-max(ends.y,0.0001),1.0,age));
+}
+// Straight alpha in, premultiplied out: no dark or light seams between two frames.
+float4 particlePicture(float4 a,float4 b,float t){
+    return mix(float4(a.rgb*a.a,a.a),float4(b.rgb*b.a,b.a),t);
+}
 float particleFade(float age){return smoothstep(0.0,0.065,age)*(1.0-smoothstep(0.48,1.0,age));}
 float particleCoverage(float2 pt){return 1.0-smoothstep(0.04,1.0,dot(pt,pt));}

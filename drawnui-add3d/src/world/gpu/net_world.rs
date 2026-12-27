@@ -35,6 +35,7 @@ struct Host {
     import_info: Vec<u8>,
     /// The pictures of dui_world_sky_image_v1.
     skies: Vec<crate::EnvironmentImage>,
+    pictures: Vec<TextureId>,
     w: World3D,
     /// Between dui_world_prepare_begin_v1 and _end_v1: the live world, while `w` is the copy the
     /// setters change.
@@ -119,7 +120,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    import_info: vec![], skies: vec![], nodes: vec![],
+                    import_info: vec![], skies: vec![], pictures: vec![], nodes: vec![],
                     glows: vec![],
                     particles: vec![],
                     rain: vec![],
@@ -185,7 +186,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -274,7 +275,7 @@ fn create(_angle:bool) -> u64 {
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    import_info: Vec::new(), skies: Vec::new(), nodes: Vec::new(),
+                    import_info: Vec::new(), skies: Vec::new(), pictures: Vec::new(), nodes: Vec::new(),
                     glows: Vec::new(),
                     particles: Vec::new(),
                     rain: Vec::new(),
@@ -1392,6 +1393,52 @@ pub extern "C" fn dui_world_glass_v1(id: u64, index: u32, on: u32) -> u32 {
             m.depth_write = false;
         }
         1
+    })
+}
+
+/// A picture for particle sheets from an image file (PNG, JPEG, WebP, KTX2). Its number from 1, 0
+/// when it cannot be read.
+///
+/// # Safety
+/// `file` points at `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_picture_v1(id: u64, file: *const u8, length: u32) -> u32 {
+    if file.is_null() {
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let file = unsafe { std::slice::from_raw_parts(file, length as usize) };
+    access(id, |h| {
+        if h.live.is_some() {
+            return 0;
+        }
+        let Some(tex) = Texture::decode(file, false) else {
+            return 0;
+        };
+        let t = h.w.texture(tex);
+        h.pictures.push(t);
+        h.pictures.len() as u32
+    })
+}
+
+/// ParticleSheet3D of an emitter: `counts` = picture, columns, rows, frames, random start;
+/// `values` = loops, rotation, spin, fade in, fade out. 0 = refused.
+///
+/// # Safety
+/// Both pointers are null or point at their arrays.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_particle_sheet_v1(id: u64, index: u32, counts: *const [u32; 5], values: *const [f32; 5]) -> u32 {
+    // SAFETY: as the caller says.
+    let (Some(&[picture, columns, rows, frames, start]), Some(&[loops, rotation, spin, fade_in, fade_out])) = (unsafe { (counts.as_ref(), values.as_ref()) }) else {
+        return 0;
+    };
+    access(id, |h| {
+        let image = (picture as usize).checked_sub(1).and_then(|i| h.pictures.get(i));
+        let (Some(&node), Some(&image), None) = (h.particles.get(index as usize), image, &h.live) else {
+            return 0;
+        };
+        let sheet = crate::world::ParticleSheet3D { image, columns, rows, frames, loops, random_start: start != 0, rotation, spin, fade: [fade_in, fade_out] };
+        h.w.set_particle_sheet(node, sheet).is_ok() as u32
     })
 }
 

@@ -550,6 +550,31 @@ Local GL / WebGL2 and Android Vulkan implementation. Rebuild matching net-world 
 - Use set_particle_state / SetParticleState(handle, position, seconds, opacity) with simulation time. Negative time follows world clock. Zero opacity hides emitter. Create once in Build. SetTint(index, rgba) updates linear instance tint (Rust node.tint). SetEnvironmentLight(intensity, haze, sunHaze) after SetLighting scales reflections and colors active atmosphere (Rust environment_intensity, atmosphere.color and sun_color).
 - See C# src/Shared/Samples/Isles/Conditions.cs for weather, time, bow spray and rain. Exercise paused toggles, portrait resize, MSAA and SSR off/on. Test GPU cost at fixed resolution. No publication or native device validation implied.
 
+### Picture particles: smoke, flames, dust
+
+`ParticleSystem3D::sheet` draws pictures in place of soft round dots: one picture, or the frames of an animation on a sheet, first frame top left, row by row. Frames blend into each other over the life of a particle.
+
+```rust
+let image = world.texture(Texture::decode(&smoke_png, false).unwrap());
+let smoke = world.add_particles(None, wheel, ParticleSystem3D {
+    count: 100,
+    velocity: Vec3::new(0., 0.45, 0.5),
+    spread: Vec3::new(0.25, 0.2, 0.4),
+    lifetime: 1.2,
+    size: [0.3, 1.2],
+    color: Vec4::new(0.86, 0.86, 0.9, 0.3),
+    sheet: Some(ParticleSheet3D { rotation: PI, spin: 0.7, fade: [0.05, 0.6], ..ParticleSheet3D::new(image, 4, 4) }),
+    ..Default::default()
+})?;
+```
+
+- `color` multiplies the picture: a white or gray sheet with alpha becomes smoke, dust or, with `additive`, fire. Emitters can share one image.
+- `frames` (0 = every cell), `loops` (times through the frames in one life), `random_start` (each particle begins at its own frame), `rotation` and `spin` (random, either way, radians), `fade` (shares of the life for fading in and out).
+- Images with straight alpha: PNG, WebP or KTX2. Leave a few empty pixels around each frame.
+- Cost follows the pixels covered, not the count: keep particles small near the camera.
+- `depth_fade` softens the line where a picture meets the ground. It reads a copy of the depth, which screen reflections and object blur make anyway; without them the copy is an extra step for the whole picture. Leave it at 0 on phones.
+- An emitter moves all its particles with it. For smoke that stays behind a car, put emitters down along the way and fade each with the opacity of `set_particle_state`.
+
 ## Camera-relative object motion blur
 
 World3D GL / WebGL2. Rust set_object_motion(root, true) selects opaque rigid subtree. Nearest marked ancestor supplies motion, so animated wheel rotation stays in existing material. C# World3DGl.SetObjectMotion(index, true) selects mesh instance by transform index. Rust shutter and C# SetShutter(seconds) set exposure, capped at elapsed frame duration. Zero disables blur. Call reset_motion_history() / ResetMotionHistory() on camera cuts, scene swaps and teleports. Set SkiaWorld3D.SimulationTime for paused or fixed-step scenes. Keep steady motion across frames. Invalid dt (<= 0.1 ms or >= 100 ms), large jumps, new roots and target resize suppress history.

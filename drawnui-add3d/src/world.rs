@@ -18,8 +18,8 @@ impl Default for ScreenReflections {
 
 mod rain;
 pub use rain::Rain3D;
-mod particles;
-pub use particles::ParticleSystem3D;
+pub(crate) mod particles;
+pub use particles::{ParticleSheet3D, ParticleSystem3D};
 mod post_processing;
 pub use post_processing::PostProcessing3D;
 mod features;

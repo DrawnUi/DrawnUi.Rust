@@ -5249,11 +5249,13 @@ mod vk_tests {
         let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
         assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
         // Particles (depth fade reads the opaque depth).
-        let vs = concat!("#version 330 core\n", include_str!("world/particles.vert"));
-        let fs = crate::world::gpu::world_fragment(crate::world::gpu::variant(include_str!("world/particles.frag"), 2, crate::world::gpu::FADE));
-        let code = translate(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
-        assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
-        translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
+        for (vs, fs) in [crate::world::particles::ROUND, crate::world::particles::SHEET] {
+            let fs = crate::world::gpu::world_fragment(crate::world::gpu::variant(fs, 2, crate::world::gpu::FADE));
+            let code = translate(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
+            assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
+            assert_eq!(code.textures.iter().any(|t| t.name == "baseMap"), vs == crate::world::particles::SHEET.0);
+            translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
+        }
         // Every shadow filter of World3D translates too, with and without spots and depth fade.
         for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB | crate::world::gpu::GLASS | crate::world::gpu::SKY)]) {
             let fs = crate::world::gpu::variant(include_str!("world/standard.frag"), g, options);
