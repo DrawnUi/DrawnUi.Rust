@@ -190,6 +190,7 @@ impl World3D {
                 }
                 let mut m = Material3D::default();
                 m.occlusion_uv2 = occlusion_uv2;
+                m.srgb_maps = true;
                 m.shading = Shading::MetallicRoughness;
                 m.metallic = 1.;
                 m.roughness = 1.;

@@ -186,6 +186,9 @@ pub struct Material3D {
     /// Read aoMap at the second UV set (`Vertex::attributes[0]` xy), as baked occlusion or a baked
     /// shadow needs. It dims fill light only, never the sun. Every other map keeps the first set.
     pub occlusion_uv2: bool,
+    /// baseMap and emissiveMap hold sRGB colors, as image files and glTF do: they are decoded to
+    /// linear before lighting. Imported materials set it. False uses the texels as they are.
+    pub srgb_maps: bool,
     /// Texture travel during exposure in UV units. Zero keeps single-sample filtering.
     pub uv_motion: [f32; 2],
     /// Tag opaque scenery for camera motion blur.
@@ -265,6 +268,7 @@ impl Default for Material3D {
             receives_shadow: true,
             instance_uv: false,
             occlusion_uv2: false,
+            srgb_maps: false,
             uv_motion: [0.; 2],
             scenery: false,
             reflected: false,

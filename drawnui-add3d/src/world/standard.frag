@@ -337,7 +337,11 @@ void main(){
     }
 #endif
     rgb+=localSpecular;
-    rgb+=emissive*(hasEmission?texture(emissiveMap,UV).rgb:vec3(1.));
+    vec3 glow=hasEmission?texture(emissiveMap,UV).rgb:vec3(1.);
+#ifdef SRGB_EMISSIVE_MAP
+    glow=mix(glow/12.92,pow((glow+.055)/1.055,vec3(2.4)),step(vec3(.04045),glow));
+#endif
+    rgb+=emissive*glow;
     if(surfaceParams.z>0.){
         rgb*=surfaceParams.z;
         rgb=clamp((rgb*(2.51*rgb+.03))/(rgb*(2.43*rgb+.59)+.14),0.,1.);

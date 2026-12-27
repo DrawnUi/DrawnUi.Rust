@@ -5255,7 +5255,7 @@ mod vk_tests {
         assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
         translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         // Every shadow filter of World3D translates too, with and without spots and depth fade.
-        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2)]) {
+        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB)]) {
             let fs = crate::world::gpu::variant(include_str!("world/standard.frag"), g, options);
             translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
             translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));

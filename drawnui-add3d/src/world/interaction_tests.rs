@@ -156,6 +156,7 @@ fn see_through_cutout_and_second_uv_set() {
     assert!(look(1).alpha_cutoff == 0.4 && look(1).blend == Blend::Opaque && look(1).depth_write);
     assert!(look(2).blend == Blend::Alpha && look(2).color.w < 0.5);
     assert!(look(3).occlusion_uv2 && look(3).blend == Blend::Opaque);
+    assert!((0..4).all(|i| look(i).srgb_maps));
     let ground = w.meshes[3].vertices[1];
     assert_eq!((ground.uv, ground.attributes[0][..2].to_vec()), ([1., 0.], vec![0., 1.]));
     let casts: Vec<bool> = parts.iter().map(|p| w.nodes[p.node.0].casts_shadow).collect();
