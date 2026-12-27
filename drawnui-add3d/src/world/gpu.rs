@@ -1215,7 +1215,9 @@ fn collect_with(
             continue;
         };
         let m = &world.meshes[mesh.0];
-        if !visible || !n.visible || m.range.is_empty() {
+        // An emitter with nothing in the air (`advance_particles`).
+        let idle = n.data.w > 0.5 && n.effect == WorldFeatures3D::PARTICLES && !world.list_all;
+        if !visible || !n.visible || m.range.is_empty() || idle {
             continue;
         }
         let skin::Placed { matrix, center, radius, half, skin, model } = world.placed(&palette, n, (mesh, mat), matrix);
@@ -1759,7 +1761,10 @@ pub(crate) fn batches_at(
             set("sunColor", Uniform::Vec3(w.sun_color));
             set("skyLight", Uniform::Vec3(w.sky_light));
             set("groundLight", Uniform::Vec3(w.ground_light));
-            if let Some([a, b]) = sky {
+            // Lit particles read the two colors in the same form.
+            if let Some([a, b]) = sky.or_else(|| m.uniforms.contains_key(particles::LIGHT)
+                .then(|| super::sky::Skies::default().uniforms(w.sky_light, w.ground_light, 0., 0.)))
+            {
                 set("skyFillA", Uniform::Matrix(a));
                 set("skyFillB", Uniform::Matrix(b));
                 set("environmentNext", Uniform::Int(11));

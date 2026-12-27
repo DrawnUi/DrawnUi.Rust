@@ -50,7 +50,8 @@ struct Host {
     r: Back,
     nodes: Vec<NodeId>,
     glows: Vec<NodeId>,
-    particles: Vec<NodeId>,
+    /// Emitters, and what they were made with.
+    particles: Vec<(NodeId, ParticleSystem3D)>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
     /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
@@ -572,6 +573,7 @@ unsafe fn frame(
         h.w.advance_sky();
         h.w.camera = cam;
         h.w.time = a[9];
+        h.w.advance_particles();
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
         h.w.msaa = a[10] > 0.;
         h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
@@ -1434,7 +1436,7 @@ pub unsafe extern "C" fn dui_world_particle_sheet_v1(id: u64, index: u32, counts
     };
     access(id, |h| {
         let image = (picture as usize).checked_sub(1).and_then(|i| h.pictures.get(i));
-        let (Some(&node), Some(&image), None) = (h.particles.get(index as usize), image, &h.live) else {
+        let (Some(&(node, _)), Some(&image), None) = (h.particles.get(index as usize), image, &h.live) else {
             return 0;
         };
         let sheet = crate::world::ParticleSheet3D { image, columns, rows, frames, loops, random_start: start != 0, rotation, spin, fade: [fade_in, fade_out] };
@@ -1446,10 +1448,33 @@ pub unsafe extern "C" fn dui_world_particle_sheet_v1(id: u64, index: u32, counts
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_particle_fade_v1(id: u64, index: u32, units: f32) -> u32 {
     access(id, |h| {
-        let Some(&node) = h.particles.get(index as usize) else {
+        let Some(&(node, _)) = h.particles.get(index as usize) else {
             return 0;
         };
         fade(h, node, units)
+    })
+}
+
+/// ParticleSystem3D::world_space, lit and exposure of an emitter, before the first frame:
+/// `values` = 1 for world space, lit, exposure. 0 = refused.
+///
+/// # Safety
+/// `values` is null or points at 3 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_particle_space_v1(id: u64, index: u32, values: *const [f32; 3]) -> u32 {
+    // SAFETY: as the caller says.
+    let Some(&[space, lit, exposure]) = (unsafe { values.as_ref() }) else {
+        return 0;
+    };
+    access(id, |h| {
+        let (Some((node, p)), None) = (h.particles.get(index as usize).copied(), &h.live) else {
+            return 0;
+        };
+        if !(0. ..=1.).contains(&lit) || !(exposure >= 0. && exposure.is_finite()) {
+            return 0;
+        }
+        h.w.set_particle_space(node, ParticleSystem3D { world_space: space > 0., lit, exposure, ..p });
+        1
     })
 }
 
@@ -1642,7 +1667,7 @@ pub unsafe extern "C" fn dui_world_particles_v1(
         let Ok(n) = h.w.add_particles(root, v(0), opts) else {
             return 0;
         };
-        h.particles.push(n);
+        h.particles.push((n, opts));
         h.particles.len() as u32
     })
 }
@@ -1653,7 +1678,7 @@ pub unsafe extern "C" fn dui_world_particle_state_v1(
     params: *const [f32; 5],
 ) -> u32 {
     access(id, |h| {
-        let Some(&n) = h.particles.get(index as usize) else {
+        let Some(&(n, _)) = h.particles.get(index as usize) else {
             return 0;
         };
         if params.is_null() {

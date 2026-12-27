@@ -5249,11 +5249,12 @@ mod vk_tests {
         let code = translate(include_str!("world/standard.vert"), &frag).unwrap();
         assert!(code.textures.iter().any(|t| t.name == "dynamicCube"));
         // Particles (depth fade reads the opaque depth).
-        for (vs, fs) in [crate::world::particles::ROUND, crate::world::particles::SHEET] {
+        use crate::world::particles::{ROUND, ROUND_LIT, SHEET, SHEET_LIT};
+        for (vs, fs) in [ROUND, SHEET, ROUND_LIT, SHEET_LIT] {
             let fs = crate::world::gpu::world_fragment(crate::world::gpu::variant(fs, 2, crate::world::gpu::FADE));
             let code = translate(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
             assert!(code.textures.iter().any(|t| t.name == "opaqueDepthMap"));
-            assert_eq!(code.textures.iter().any(|t| t.name == "baseMap"), vs == crate::world::particles::SHEET.0);
+            assert_eq!(code.textures.iter().any(|t| t.name == "baseMap"), fs.contains("#define PARTICLE_SHEET"));
             translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         }
         // Every shadow filter of World3D translates too, with and without spots and depth fade.

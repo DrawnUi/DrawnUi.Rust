@@ -998,6 +998,7 @@ impl World3D {
         copy.mirror_y = self.mirror_y;
         copy.time = self.time;
         copy.nodes = self.nodes.clone();
+        // The copy's emitters add nothing: its meshes have no vertices.
         copy.skins = self.skins.clone();
         copy.meshes = self.meshes.iter().map(Geometry::shape_copy).collect();
         copy.materials = self.materials.clone();
@@ -1162,6 +1163,8 @@ pub struct World3D {
     pub(crate) skins: Vec<skin::Skin>,
     pub(crate) palette: RefCell<skin::Palette>,
     animators: Vec<Animator3D>,
+    /// Particles that stay in the world (`ParticleSystem3D::world_space`).
+    emitters: Vec<particles::Emitter>,
     pub(crate) meshes: Vec<Geometry>,
     pub(crate) materials: Vec<Material3D>,
     pub(crate) textures: Vec<Texture>,
@@ -1274,6 +1277,7 @@ impl World3D {
             skins: vec![],
             palette: RefCell::default(),
             animators: vec![],
+            emitters: vec![],
             meshes: vec![],
             materials: vec![],
             textures: vec![],
@@ -1576,6 +1580,7 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
         if let Some(step) = s.animate.as_mut() {
             touched = step(&mut s.world, dt);
         }
+        s.world.advance_particles();
         s.world.resolution.fit_density(s.viewport_area, s.viewport_density);
         me.mark(Dirty::DRAW);
     });

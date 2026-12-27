@@ -594,7 +594,27 @@ let smoke = world.add_particles(None, wheel, ParticleSystem3D {
 - Images with straight alpha: PNG, WebP or KTX2. Leave a few empty pixels around each frame.
 - Cost follows the pixels covered, not the count: keep particles small near the camera.
 - `depth_fade` softens the line where a picture meets the ground. It reads a copy of the depth, which screen reflections and object blur make anyway; without them the copy is an extra step for the whole picture. Leave it at 0 on phones.
-- An emitter moves all its particles with it. For smoke that stays behind a car, put emitters down along the way and fade each with the opacity of `set_particle_state`.
+
+#### Particles that stay behind, and light on them
+
+```rust
+let smoke = world.add_particles(Some(car), wheel, ParticleSystem3D {
+    // ... as above
+    world_space: true,
+    lit: 1.,
+    exposure: 1.,
+    ..Default::default()
+})?;
+// Every frame: place, clock, how strong the smoke of this moment is.
+world.set_particle_state(smoke, wheel, seconds, slip);
+```
+
+- `world_space`: particles stay where they were born while the emitter drives on. Births are spread evenly along the way between two frames, also at high speed. Position, rotation and the parents' transforms count at birth; `acceleration` runs along the world's axes.
+- The opacity of `set_particle_state` is the strength of what is born now. At 0 the emitter stops, what is in the air lives on, and an emitter with nothing in the air costs no draw.
+- Keep calling `set_particle_state` while the emitter is off: the emitter then knows its speed and tells a respawn from fast driving. A respawn leaves no line of smoke. A clock set back empties the air.
+- `lit`: 0 to 1, how much of the scene's light the particles take, as soft balls: the sky (`set_sky`, or its two colors), the sun, brighter on its side, and the point and spot lights in reach. Worked out at the corners of each particle. Flames and sparks stay at 0.
+- `exposure`: the same as `Material3D::exposure` of the ground, so smoke and road are toned alike.
+- Shadows are not read: in a tunnel, lower `lit` or the opacity.
 
 ## Camera-relative object motion blur
 
