@@ -112,6 +112,7 @@ impl World3D {
         let material = self.material(material);
         let node = self.add(parent, mesh, material, Mat4::IDENTITY);
         self.node(node).casts_shadow = false;
+        self.node(node).mark = true;
         Marks { node, mesh, capacity: n, list: vec![], last: 0 }
     }
 }

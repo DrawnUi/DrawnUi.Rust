@@ -61,7 +61,7 @@ impl World3D {
 
     /// A pass over the finished picture runs: it applies the look, materials do not.
     fn finishes(&self) -> bool {
-        self.volume_settings().is_some() || self.enabled_post().and_then(PostProcessing3D::active).is_some()
+        self.volume_settings().is_some() || self.finishing().is_some()
     }
 
     /// `lookGain` and `lookGrade` (look.glsl). `cover`: 0 additive, 1 opaque, 2 from alpha.

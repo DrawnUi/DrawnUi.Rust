@@ -81,6 +81,10 @@ float worldDepthFade(vec4 frag){
     return clamp(behind/depthFade,0.,1.);
 }
 #endif
+#ifdef WORLD_HDR
+// A frame that keeps light above white (World3D::hdr), built only while it is on.
+//!include world/range.sksl
+#endif
 #ifdef WORLD_AMBIENT
 // Ambient occlusion (World3D::ambient_occlusion), built only while it is on: the shade at half size,
 // the camera's near, far and projection with how far apart two depths are one surface (0 = off: a
@@ -424,7 +428,11 @@ void main(){
     rgb+=emissive*glow;
     if(surfaceParams.z>0.){
         rgb*=surfaceParams.z;
+#ifdef WORLD_HDR
+        rgb=worldWide(rgb);
+#else
         rgb=clamp((rgb*(2.51*rgb+.03))/(rgb*(2.43*rgb+.59)+.14),0.,1.);
+#endif
     }
 #ifdef WORLD_GLASS
     // Haze in front of the pane counts for the share the pane covers; the rest is on the background.

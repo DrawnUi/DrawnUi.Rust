@@ -5230,6 +5230,7 @@ mod vk_tests {
         use crate::world::gpu::{finish, volume_pass, world_fragment};
         for ((vs, fs), names) in [
             (finish::FINISH, &["imageColor", "imageDepth", "imageBloom", "volumeMap"][..]),
+            ((finish::FINISH.0, crate::world::gpu::variant(finish::FINISH.1, 2, crate::world::gpu::HDR | crate::world::gpu::LOOK)), &["imageColor", "imageBloom"][..]),
             (volume_pass::RAY, &["sceneDepth", "noiseField"][..]),
             (crate::world::gpu::ambient::shade(), &["u_depth"][..]),
             (crate::world::gpu::ambient::BLUR, &["u_ao"][..]),
@@ -5260,7 +5261,7 @@ mod vk_tests {
             translate_msl(&crate::world::gpu::world_fragment(vs), &fs).unwrap();
         }
         // Every shadow filter of World3D translates too, with and without spots and depth fade.
-        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB | crate::world::gpu::GLASS | crate::world::gpu::SKY), (g, crate::world::gpu::LOOK), (g, 255), (g, 511)]) {
+        for (g, options) in (1..=4).flat_map(|g| [(g, 0), (g, crate::world::gpu::SPOTS | crate::world::gpu::FADE | crate::world::gpu::UV2 | crate::world::gpu::SRGB | crate::world::gpu::GLASS | crate::world::gpu::SKY), (g, crate::world::gpu::LOOK), (g, 255), (g, 1023)]) {
             let fs = crate::world::gpu::variant(include_str!("world/standard.frag"), g, options);
             translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
             translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));

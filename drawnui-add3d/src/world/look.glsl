@@ -12,6 +12,10 @@ vec3 worldLookTable(vec3 c){
 #endif
 void main(){
     worldMain();
+#ifdef FINISH_LIGHT
+    // The bloom source of an HDR frame holds light, not colors to grade.
+    if(stage>0)return;
+#endif
     float cover=lookGrade.z>1.5?LOOK_OUT.a:lookGrade.z;
     vec3 c=worldLook(LOOK_OUT.rgb,cover,lookGain,lookGrade.x,lookGrade.y);
 #ifdef WORLD_LOOK_TABLE

@@ -225,7 +225,7 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch
             // is moving, or when it draws on a still camera too (`camera_pass`).
             let blur = r.camera_moved
                 || copy.heat_haze.iter().any(Option::is_some)
-                || (copy.shutter > 0. && copy.volume_settings().is_none() && copy.enabled_post().and_then(PostProcessing3D::active).is_none());
+                || (copy.shutter > 0. && copy.volume_settings().is_none() && copy.finishing().is_none());
             if !blur {
                 todo.retain(|(k, _)| ProgramId::from(*k) != ProgramId::from(MOTION));
             }

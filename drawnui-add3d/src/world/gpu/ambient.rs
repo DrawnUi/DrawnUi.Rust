@@ -14,6 +14,10 @@ pub(crate) fn shade() -> Key {
             ("uniform int u_ba;\n", ""),
             ("    vec4 t = texelFetch(u_depth, clamp(ivec2(px), ivec2(0), dui_size - 1), 0);\n    vec2 far = u_ba != 0 ? t.ba : t.rg;\n    return 1.0 - far.x * (1.0 + far.y / 256.0);\n",
                 "    return texelFetch(u_depth, clamp(ivec2(px), ivec2(0), dui_size - 1), 0).r;\n"),
+            // Whole pixels: a depth taken half a pixel aside makes steps on ground seen at a low angle.
+            ("vec2 d = spin * spiral[i] * reach;", "vec2 d = floor(spin * spiral[i] * reach + 0.5);"),
+            // Far away the radius covers a pixel or two and steps of the depth pass for creases.
+            ("1.0 - u_intensity * sum", "1.0 - smoothstep(2.0, 6.0, reach.y) * u_intensity * sum"),
             ("vec4(1.0, 0.0, 0.0, 1.0)", "vec4(0.0)"),
             ("distance(c, hn.xyz / hn.w), 1.0, 1.0)", "worldAmbientPack(worldAmbientEye(z, u_camera), u_camera), 1.0)"),
         ] {
@@ -44,7 +48,7 @@ impl Buffers {
     pub(super) unsafe fn new(g: &Context, x: i32, y: i32) -> Result<Self, String> {
         let size = ((x + 1) / 2, (y + 1) / 2);
         unsafe {
-            let depth = ssr::SceneCopy::new(g, size.0, size.1)?;
+            let depth = ssr::SceneCopy::new(g, size.0, size.1, gl::RGBA8)?;
             match finish::surface(g, size.0, size.1) {
                 Ok(shade) => Ok(Self { depth, shade, size }),
                 Err(e) => {

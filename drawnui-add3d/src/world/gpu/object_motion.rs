@@ -176,7 +176,7 @@ impl Resources {
             let main = t.ms.map_or(t.fbo, |ms| ms.0);
             g.active_texture(gl::TEXTURE0);
             if t.scene_copy.is_none() {
-                t.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
+                t.scene_copy = Some(ssr::SceneCopy::new(g, x, y, t.format)?);
             }
             let copy = t.scene_copy.as_ref().unwrap();
             if !ssr {

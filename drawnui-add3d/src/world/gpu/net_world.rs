@@ -260,6 +260,7 @@ fn create(_angle:bool) -> u64 {
             handle,
             samples,
             exact_two: None,
+            float_frames: None,
             res: Resources::default(),
             epoch: 0,
             failed: false,
@@ -1088,6 +1089,15 @@ pub extern "C" fn dui_world_occlusion_v1(id: u64, radius: f32, intensity: f32) -
             return 0;
         }
         h.w.ambient_occlusion = (radius > 0. && intensity > 0.).then_some(crate::world::AmbientOcclusion3D { radius, intensity });
+        1
+    })
+}
+
+/// World3D::hdr: 1 on, 0 off.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_hdr_v1(id: u64, on: u32) -> u32 {
+    access(id, |h| {
+        h.w.hdr = on != 0;
         1
     })
 }

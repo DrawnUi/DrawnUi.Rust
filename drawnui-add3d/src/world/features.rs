@@ -27,7 +27,8 @@ impl WorldFeatures3D {
     /// Skip legacy mirror_y capture without disabling selective planar reflections.
     pub const SEA_MIRROR: Self = Self(1 << 18);
     pub const AMBIENT_OCCLUSION: Self = Self(1 << 19);
-    pub const ALL: Self = Self((1 << 20) - 1);
+    pub const HDR: Self = Self(1 << 20);
+    pub const ALL: Self = Self((1 << 21) - 1);
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -98,6 +99,17 @@ impl World3D {
         }
         Some(p)
     }
+    /// The frame keeps light above white. Drawn on OpenGL and WebGL2.
+    pub(crate) fn active_hdr(&self) -> bool {
+        !cfg!(any(world_metal, target_os = "android")) && self.hdr && self.feature_enabled(WorldFeatures3D::HDR)
+    }
+
+    /// What the finishing pass does besides fog, `None` when nothing asks for it. An HDR frame
+    /// always needs it, for its tone curve.
+    pub(crate) fn finishing(&self) -> Option<PostProcessing3D> {
+        self.enabled_post().and_then(PostProcessing3D::active).or_else(|| self.active_hdr().then(Default::default))
+    }
+
     pub(crate) fn active_wetness(&self, m: &Material3D) -> Vec4 {
         if self.feature_enabled(WorldFeatures3D::WETNESS) {
             m.wetness
@@ -151,6 +163,7 @@ mod tests {
             F::SMAA,
             F::SEA_MIRROR,
             F::AMBIENT_OCCLUSION,
+            F::HDR,
         ];
         for (i, flag) in flags.into_iter().enumerate() {
             assert_eq!(flag.bits(), 1 << i);

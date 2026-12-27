@@ -96,6 +96,9 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/sky.sksl", &body).into();
     }
+    if out.contains("//!include world/range.sksl") {
+        out = out.replace("//!include world/range.sksl", &include_str!("range.sksl").replace("float3", "vec3")).into();
+    }
     if out.contains("//!include world/ambient.sksl") {
         let body = include_str!("ambient.sksl").replace("float3", "vec3").replace("float2", "vec2");
         out = out.replace("//!include world/ambient.sksl", &body).into();
@@ -313,6 +316,8 @@ struct Target {
     depth: Result<gl::Texture, gl::Renderbuffer>,
     ms: Option<(gl::Framebuffer, gl::Renderbuffer)>,
     size: (i32, i32, i32),
+    /// Of the color: RGBA8, or RGBA16F for an HDR frame.
+    format: u32,
 }
 #[cfg(not(world_metal))]
 struct Shadow {
@@ -370,6 +375,8 @@ pub(super) struct Renderer {
     check: bool,
     samples: i32,
     exact_two: Option<bool>,
+    /// `draws_floats`, asked once.
+    float_frames: Option<bool>,
 }
 #[cfg(windows)]
 #[link(name = "opengl32")]
@@ -803,6 +810,8 @@ unsafe fn texture_with_mips(
             if depth { gl::DEPTH_COMPONENT } else { gl::RGBA },
             if depth {
                 gl::UNSIGNED_INT
+            } else if internal == gl::RGBA16F {
+                gl::HALF_FLOAT
             } else {
                 gl::UNSIGNED_BYTE
             },
@@ -853,12 +862,12 @@ unsafe fn complete(g: &Context) -> Result<(), String> {
 }
 #[cfg(not(world_metal))]
 impl Target {
-    unsafe fn new(g: &Context, size: (i32, i32, i32)) -> Result<Self, String> {
+    unsafe fn new(g: &Context, size: (i32, i32, i32), format: u32) -> Result<Self, String> {
         unsafe {
             let (w, h, s) = size;
             let fbo = g.create_framebuffer()?;
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(fbo));
-            let color = texture(g, w, h, gl::RGBA8, false, None)?;
+            let color = texture(g, w, h, format, false, None)?;
             g.framebuffer_texture_2d(
                 gl::FRAMEBUFFER,
                 gl::COLOR_ATTACHMENT0,
@@ -874,7 +883,7 @@ impl Target {
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
                 let rb = g.create_renderbuffer()?;
                 g.bind_renderbuffer(gl::RENDERBUFFER, Some(rb));
-                g.renderbuffer_storage_multisample(gl::RENDERBUFFER, s, gl::RGBA8, w, h);
+                g.renderbuffer_storage_multisample(gl::RENDERBUFFER, s, format, w, h);
                 g.framebuffer_renderbuffer(
                     gl::FRAMEBUFFER,
                     gl::COLOR_ATTACHMENT0,
@@ -923,6 +932,7 @@ impl Target {
                 depth,
                 ms,
                 size,
+                format,
             })
         }
     }
@@ -1303,20 +1313,26 @@ fn collect_with(
     (main, shadow)
 }
 
+/// The order of a view: 0 opaque, 1 marks, 2 opaque fading with distance, 3 blended. Screen
+/// reflections go over the first two: paint on a wet road mirrors like the road it lies on.
+fn layer(w: &World3D, d: &Draw) -> u8 {
+    let blended = w.materials[d.mat.0].blend != Blend::Opaque;
+    if blended && d.opacity == 255 && w.nodes[d.node.0].mark && w.screen_reflections.is_some() && w.feature_enabled(WorldFeatures3D::SSR) {
+        1
+    } else if blended {
+        3
+    } else if d.opacity < 255 {
+        2
+    } else {
+        0
+    }
+}
+
 fn sort_view(world: &World3D, main: &mut [Draw]) {
     main.sort_by(|a, b| {
         let key = |d: &Draw| {
             let m = &world.materials[d.mat.0];
-            (
-                if m.blend != Blend::Opaque {
-                    2
-                } else if d.opacity < 255 {
-                    1
-                } else {
-                    0
-                },
-                m.order,
-            )
+            (layer(world, d), m.order)
         };
         key(a).cmp(&key(b)).then_with(|| {
             if key(a).0 != 0 {
@@ -1437,7 +1453,7 @@ pub(crate) fn skinned(key: Key, on: bool) -> Key {
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | looks(w)) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | if w.active_hdr() { 0 } else { looks(w) }) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1493,7 +1509,7 @@ pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Optio
 /// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
 /// shader at all, so a world without it runs the same program as before the option existed.
 pub(crate) fn world_options(w: &World3D) -> u16 {
-    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | (if w.sky.is_some() { SKY } else { 0 }) | if w.active_ambient().is_some() { AMBIENT } else { 0 }
+    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | (if w.sky.is_some() { SKY } else { 0 }) | (if w.active_ambient().is_some() { AMBIENT } else { 0 }) | if w.active_hdr() { HDR } else { 0 }
 }
 
 /// `FADE` for a blended material with depth_fade.
@@ -1538,6 +1554,8 @@ pub(crate) const LOOK: u16 = 64;
 pub(crate) const TABLE: u16 = 128;
 /// Ambient occlusion (`World3D::ambient_occlusion`): `WORLD_AMBIENT` in standard.frag.
 pub(crate) const AMBIENT: u16 = 256;
+/// An HDR frame (`World3D::hdr`): `WORLD_HDR` in standard.frag and finish.frag.
+pub(crate) const HDR: u16 = 512;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1545,7 +1563,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`, `HDR`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1570,6 +1588,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
             | if fs.contains("WORLD_GLASS") { GLASS } else { 0 }
             | if fs.contains("WORLD_SKY") { SKY } else { 0 }
             | if fs.contains("WORLD_AMBIENT") { AMBIENT } else { 0 }
+            | if fs.contains("WORLD_HDR") { HDR } else { 0 }
             | if super::look::output(fs).is_some() { LOOK | TABLE } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
@@ -1595,7 +1614,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
             (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n"),
-            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n")]
+            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n"), (HDR, "#define WORLD_HDR\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -1854,7 +1873,7 @@ fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bo
     if w.camera.ortho_height.is_some() { return false; }
     if w.heat_haze.iter().any(Option::is_some) { return true; }
     w.shutter > 0. && (previous.is_none_or(|(last, _, _)| last != vp)
-        || (w.volume_settings().is_none() && w.enabled_post().and_then(PostProcessing3D::active).is_none()))
+        || (w.volume_settings().is_none() && w.finishing().is_none()))
 }
 
 pub(crate) fn motion(
@@ -2098,6 +2117,13 @@ unsafe fn reset_after_frame(g: &Context) {
     }
 }
 
+/// Whether the context draws into half-float colors: desktop GL does, WebGL2 and GLES say so.
+/// Without them an HDR world draws the picture it has without HDR.
+#[cfg(not(world_metal))]
+fn draws_floats(g: &Context) -> bool {
+    !g.version().is_embedded || g.supported_extensions().iter().any(|e| e.ends_with("color_buffer_float") || e.ends_with("color_buffer_half_float"))
+}
+
 #[cfg(not(world_metal))]
 fn supports_two(g: &Context) -> bool {
     // GL may round 2 up to 4. Probe both target formats once per context.
@@ -2180,12 +2206,13 @@ impl Renderer {
                 2 if self.samples >= 2 && *self.exact_two.get_or_insert_with(|| supports_two(g)) => 2,
                 _ => 1,
             };
-            if r.target.as_ref().is_none_or(|t| t.size != (x, y, samples)) {
+            let format = if w.active_hdr() && *self.float_frames.get_or_insert_with(|| draws_floats(g)) { gl::RGBA16F } else { gl::RGBA8 };
+            if r.target.as_ref().is_none_or(|t| t.size != (x, y, samples) || t.format != format) {
                 if let Some(old) = r.target.take() {
                     old.free(g)
                 }
 
-                r.target = Some(Target::new(g, (x, y, samples))?);
+                r.target = Some(Target::new(g, (x, y, samples), format)?);
                 r.previous=None;
             }
             // WebGL validates comparison samplers before evaluating uniform branches.
@@ -2214,9 +2241,9 @@ impl Renderer {
             r.camera_moved = needs_motion;
             let target = r.target.as_mut().unwrap();
             if needs_motion && target.post.is_none() {
-                target.post = Some(finish::surface(g, x, y)?);
+                target.post = Some(finish::surface_of(g, x, y, format)?);
             }
-            let fx = w.enabled_post().and_then(PostProcessing3D::active);
+            let fx = w.finishing();
             let volume = w.volume_settings();
             if let Some(fog) = volume {
                 volume_pass::prepare(g, target, fog)?;
@@ -2229,12 +2256,12 @@ impl Renderer {
                 if target.ambient.is_none() { target.ambient = Some(ambient::Buffers::new(g, x, y)?); }
             } else if let Some(ao) = target.ambient.take() { ao.free(g); }
             if fx.is_some() || volume.is_some() {
-                target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
+                target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.), w.active_hdr(), format)?;
             }
             let fade = draws.iter().any(|d| { let m = &w.materials[d.mat.0]; m.depth_fade > 0. && m.blend != Blend::Opaque });
             if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled() || fade
                 || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
-                target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
+                target.scene_copy = Some(ssr::SceneCopy::new(g, x, y, format)?);
             }
             let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
             if w.active_mirror().is_some() {
@@ -2243,7 +2270,7 @@ impl Renderer {
                     if let Some(old) = r.mirror.take() {
                         old.free(g)
                     }
-                    r.mirror = Some(Target::new(g, dims)?);
+                    r.mirror = Some(Target::new(g, dims, gl::RGBA8)?);
                     g.bind_texture(gl::TEXTURE_2D, None);
                 }
             }
@@ -2334,7 +2361,7 @@ impl Renderer {
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             // Resolve opaque geometry before drawing translucent overlays.
             let split = if ssr_settings.is_some() || r.objects.enabled() || fade {
-                let end = draws.partition_point(|d| d.opacity == 255 && w.materials[d.mat.0].blend == Blend::Opaque);
+                let end = draws.partition_point(|d| layer(w, d) < 2);
                 r.pass(g, w, &draws[..end], vp, light.unwrap_or_default(), false, None, s)?;
                 if let Some(settings)=ssr_settings {r.screen_reflections(g, w, &draws[..end], subjects.as_deref(), vp, settings, s)?;}
                 r.blur_objects(g,w,vp,ssr_settings.is_some(),s)?;
@@ -2355,7 +2382,7 @@ impl Renderer {
                 }
                 end
             } else {
-                if !w.enabled_post().and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
+                if !w.finishing().is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
                     if let Some(copy) = r.target.as_mut().unwrap().scene_copy.take() { copy.free(g); }
                 }
                 0
@@ -2526,6 +2553,7 @@ impl World3D {
                 failed: false,
                 samples,
                 exact_two: None,
+                float_frames: None,
                 check: cfg!(debug_assertions) || std::env::var_os("WORLD_GL_CHECK").is_some(),
             });
         }
@@ -3249,6 +3277,23 @@ mod tests {
         w.node(parent).visible = false;
         assert!(collect(&w, vp, None, &mut Stats::default()).0.is_empty());
     }
+    #[test]
+    fn marks_come_before_screen_reflections() {
+        let (mut w, mesh, mat) = setup();
+        let glass = w.material(Material3D { blend: Blend::Alpha, order: -9, ..Default::default() });
+        w.add(None, mesh, glass, Mat4::from_translation(Vec3::Z * -3.));
+        let marks = w.marks(None, Material3D::default(), 10);
+        w.node(marks.node()).cull = false;
+        w.add(None, mesh, mat, Mat4::from_translation(Vec3::Z * -5.));
+        let layers = |w: &World3D| {
+            let (main, _) = collect(w, w.camera.view_projection(1.), None, &mut Stats::default());
+            main.iter().map(|d| (d.node == marks.node(), layer(w, d))).collect::<Vec<_>>()
+        };
+        assert_eq!(layers(&w), [(false, 0), (false, 3), (true, 3)], "in their own order without reflections");
+        w.screen_reflections = Some(Default::default());
+        assert_eq!(layers(&w), [(false, 0), (true, 1), (false, 3)]);
+    }
+
     #[test]
     fn transparency_sorted_after_opaque() {
         let (mut w, mesh, mat) = setup();

@@ -2,7 +2,7 @@ use super::*;
 pub(crate) static FINISH: Key = (include_str!("motion.vert"), include_str!("finish.frag"));
 /// `FINISH`, with the color look of a world that has one.
 pub(crate) fn key(w: &World3D) -> Key {
-    (FINISH.0, variant(FINISH.1, 2, looks(w)))
+    (FINISH.0, variant(FINISH.1, 2, looks(w) | if w.active_hdr() { HDR } else { 0 }))
 }
 #[cfg(not(world_metal))]
 #[derive(Default)]
@@ -10,16 +10,27 @@ pub(super) struct Finish {
     pub(super) fog: Option<volume_pass::FogTarget>,
     full: Option<Post>,
     low: Option<Post>,
+    /// Where an HDR frame's bloom blurs along the rows.
+    rows: Option<Post>,
 }
 #[cfg(not(world_metal))]
 impl Finish {
-    pub(super) unsafe fn prepare(&mut self, g: &Context, x: i32, y: i32, bloom: bool) -> Result<(), String> {
+    pub(super) unsafe fn prepare(&mut self, g: &Context, x: i32, y: i32, bloom: bool, hdr: bool, format: u32) -> Result<(), String> {
         unsafe {
             if self.full.is_none() {
                 self.full = Some(surface(g, x, y)?);
             }
-            if bloom && self.low.is_none() {
-                self.low = Some(surface(g, (x + 3) / 4, (y + 3) / 4)?);
+            let small = |slot: &mut Option<Post>| -> Result<(), String> {
+                if slot.is_none() {
+                    *slot = Some(surface_of(g, (x + 3) / 4, (y + 3) / 4, format)?);
+                }
+                Ok(())
+            };
+            if bloom {
+                small(&mut self.low)?;
+            }
+            if bloom && hdr {
+                small(&mut self.rows)?;
             }
         }
         Ok(())
@@ -30,7 +41,7 @@ impl Finish {
             if let Some(fog) = self.fog {
                 fog.free(g);
             }
-            for t in [self.full, self.low].into_iter().flatten() {
+            for t in [self.full, self.low, self.rows].into_iter().flatten() {
                 g.delete_texture(t.texture);
                 g.delete_framebuffer(t.fbo);
                 g.delete_vertex_array(t.vao);
@@ -40,8 +51,13 @@ impl Finish {
 }
 #[cfg(not(world_metal))]
 pub(super) unsafe fn surface(g: &Context, x: i32, y: i32) -> Result<Post, String> {
+    unsafe { surface_of(g, x, y, gl::RGBA8) }
+}
+
+#[cfg(not(world_metal))]
+pub(super) unsafe fn surface_of(g: &Context, x: i32, y: i32, format: u32) -> Result<Post, String> {
     unsafe {
-        let texture = texture(g, x, y, gl::RGBA8, false, None)?;
+        let texture = texture(g, x, y, format, false, None)?;
         let fbo = g
             .create_framebuffer()
             .inspect_err(|_| g.delete_texture(texture))?;
@@ -76,7 +92,7 @@ impl Resources {
         unsafe {
             let target = self.target.as_mut().unwrap();
             let volume = w.volume_settings();
-            let effect = w.enabled_post().and_then(PostProcessing3D::active);
+            let effect = w.finishing();
             if volume.is_none() && effect.is_none() {
                 std::mem::take(&mut target.finish).free(g);
                 return Ok(input);
@@ -85,7 +101,7 @@ impl Resources {
             let fx = effect.unwrap_or_default();
             let depth = if fx.blur_pixels > 0. || volume.is_some() {
                 if target.scene_copy.is_none() {
-                    target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
+                    target.scene_copy = Some(ssr::SceneCopy::new(g, x, y, target.format)?);
                 }
                 if !ssr_active {
                     let copy = target.scene_copy.as_ref().unwrap();
@@ -148,6 +164,16 @@ impl Resources {
                 g.draw_arrays(gl::TRIANGLES, 0, 3);
                 s.batches += 1;
                 g.bind_texture(gl::TEXTURE_2D, Some(low.texture));
+                if let Some(rows) = t.rows.as_ref().filter(|_| w.active_hdr()) {
+                    for (stage, from, into) in [(2, low, rows), (3, rows, low)] {
+                        g.bind_texture(gl::TEXTURE_2D, Some(from.texture));
+                        g.bind_framebuffer(gl::FRAMEBUFFER, Some(into.fbo));
+                        uniform(g, p, "stage", &Uniform::Int(stage));
+                        g.draw_arrays(gl::TRIANGLES, 0, 3);
+                        s.batches += 1;
+                    }
+                    g.bind_texture(gl::TEXTURE_2D, Some(low.texture));
+                }
             }
             let full = t.full.as_ref().unwrap();
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(full.fbo));

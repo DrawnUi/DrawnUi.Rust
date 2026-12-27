@@ -63,11 +63,11 @@ pub(super) struct SceneCopy {
 }
 #[cfg(not(world_metal))]
 impl SceneCopy {
-    pub(super) unsafe fn new(g: &Context, x: i32, y: i32) -> Result<Self, String> {
+    pub(super) unsafe fn new(g: &Context, x: i32, y: i32, format: u32) -> Result<Self, String> {
         unsafe {
             let fb = g.create_framebuffer()?;
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
-            let color = texture(g, x, y, gl::RGBA8, false, None)
+            let color = texture(g, x, y, format, false, None)
                 .inspect_err(|_| g.delete_framebuffer(fb))?;
             let depth = texture(g, x, y, gl::DEPTH_COMPONENT24, false, None).inspect_err(|_| {
                 g.delete_texture(color);
@@ -172,7 +172,8 @@ pub(crate) fn subjects(
             && !m.billboard
             && o.opacity == 255
     };
-    objects.retain(eligible);
+    // Marks come along: dirt on a car shows in its mirror image too.
+    objects.retain(|o| eligible(o) || (o.opacity == 255 && w.nodes[o.node.0].mark));
     mask.retain(eligible);
     mask.sort_unstable_by_key(|d| (d.mat, d.mesh, d.skin));
     (objects, mask)
@@ -219,7 +220,7 @@ impl Resources {
                 if let Some(t) = self.planar.take() {
                     t.free(g);
                 }
-                self.planar = Some(Target::new(g, dims)?);
+                self.planar = Some(Target::new(g, dims, gl::RGBA8)?);
                 g.bind_texture(gl::TEXTURE_2D, None);
             }
             Ok(Some(PlanarPass { objects, mask, reflected, height: plane.y }))
@@ -283,7 +284,7 @@ impl Resources {
             g.active_texture(gl::TEXTURE0);
             let copy = match &mut target.scene_copy {
                 Some(c) => c,
-                slot => slot.insert(SceneCopy::new(g, x, y)?),
+                slot => slot.insert(SceneCopy::new(g, x, y, target.format)?),
             };
             g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(main));
             g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(copy.fb));

@@ -124,6 +124,8 @@ fn composite_is_sksl(){
       "uniform int stage;uniform float3 grade,lens,balance,clip; uniform float2 pixel,focus,volumeSize;",
       "float3 sourceColor(float2 q){return float3(q,1.);}float3 bloomColor(float2 q){return float3(q,0.);}",
       "float sourceDepth(float2 p){return p.x;} float4 readVolume(float2 p){return float4(p,0.,1.);}",
+      include_str!("range.sksl"),
+      "float3 finishReal(float3 c){return worldReal(c);}float3 finishShow(float3 c){return worldWide(c);}float3 finishGain(float3 c,float3 g){return c*g;}float3 finishGlow(float3 c){return c;}float finishWeight(float3 c){return 1.;}float finishInside(float2 q,float d){return 1.;}",
       include_str!("volume_composite.sksl"),include_str!("finish.sksl"),
       "half4 main(float2 p){return half4(finishWorld(p),1.);}");
     drawnui::skia::RuntimeEffect::make_for_shader(program,None).unwrap();
