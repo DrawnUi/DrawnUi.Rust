@@ -39,6 +39,8 @@ mod atmosphere;
 pub use atmosphere::Atmosphere;
 mod environment;
 pub use environment::{LocalEnvironment, ReflectedStrip};
+mod sky;
+pub use sky::Sky3D;
 mod ribbon;
 pub use ribbon::Ribbon;
 use crate::Mesh3D;
@@ -996,6 +998,7 @@ impl World3D {
         copy.materials = self.materials.clone();
         copy.textures = self.textures.iter().map(Texture::size_copy).collect();
         copy.cube_version = self.cube_version;
+        copy.sky = self.sky.as_ref().map(|s| Box::new(s.look()));
         copy.environment_intensity = self.environment_intensity;
         copy.cube_range = self.cube_range;
         copy.lighting = self.lighting.clone();
@@ -1158,6 +1161,7 @@ pub struct World3D {
     pub(crate) textures: Vec<Texture>,
     pub(crate) cube: Option<(i32, [Vec<u8>; 6])>,
     pub(crate) cube_version: u64,
+    pub(crate) sky: Option<Box<sky::Skies>>,
     /// Multiplier for reflected environment radiance, independent of sky background.
     pub environment_intensity: f32,
     cube_range: f32,
@@ -1267,6 +1271,7 @@ impl World3D {
             materials: vec![],
             textures: vec![],
             cube: None,
+            sky: None,
             cube_version: 0,
             environment_intensity: 1.,
             cube_range: 1.,
@@ -1336,6 +1341,37 @@ impl World3D {
         self.environment(side, bytes);
         self.cube_range = peak;
     }
+    /// Light the world from one HDR sky picture: reflections, blurred by roughness, and daylight
+    /// fill in place of `sky_light` and `ground_light`. The change starts when the picture is read
+    /// and takes `fade_seconds`; a sky set during a fade waits for its end. `None` goes back to the
+    /// world without a sky. Set the first one before `warm_up_shaders`. The picture does not move
+    /// `sun_direction`: choose one that fits.
+    pub fn set_sky(&mut self, sky: Option<Sky3D>, fade_seconds: f32) {
+        self.sky.get_or_insert_default().set(sky, fade_seconds);
+    }
+
+    /// A sky is being read, made or faded in.
+    pub fn sky_busy(&self) -> bool {
+        self.sky.as_ref().is_some_and(|s| s.busy())
+    }
+
+    /// Once per drawn frame.
+    pub(crate) fn advance_sky(&mut self) {
+        if let Some(s) = &mut self.sky {
+            s.advance(crate::env::now_ms());
+        }
+    }
+
+    pub(crate) fn sky_uniforms(&self) -> Option<[Mat4; 2]> {
+        let base = if self.cube.is_some() { self.cube_range } else { 0. };
+        self.sky.as_ref().map(|s| s.uniforms(self.sky_light, self.ground_light, base, self.environment_intensity.max(0.)))
+    }
+
+    /// The skies of the two cube slots, `None` in one for the cube of `environment_hdr`.
+    pub(crate) fn sky_slots(&self) -> Option<[Option<&sky::SkyCube>; 2]> {
+        self.sky.as_ref().map(|s| s.slots())
+    }
+
     pub fn material(&mut self, m: Material3D) -> MaterialId {
         let id = MaterialId(self.materials.len());
         self.materials.push(m);
@@ -1419,6 +1455,7 @@ impl World3D {
         self.textures.clear();
         self.materials.clear();
         self.cube = None;
+        self.sky = None;
         self.stats.set(Stats::default());
     }
     /// Schedule one diagnostic JPEG readback on next draw.
@@ -1501,20 +1538,26 @@ fn tick(id: ControlId, time: f64, state: &mut dyn std::any::Any, cx: &mut Cx) ->
     let hidden = cx.visible_rect(id).is_empty();
     cx.with_control::<SkiaWorld3D, _>(id, state, |me, _, _| {
         let s = me.control_mut();
-        active=s.animate.is_some() || s.world.warming_shaders();
+        active=s.animate.is_some() || s.world.warming_shaders() || s.world.sky_busy();
         if hidden {
             s.last = None;
             s.world.resolution.reset();
             s.offscreen = true;
             return;
         }
+        s.world.advance_sky();
         if s.world.warming_shaders() {
             if let Some(step)=s.animate.as_mut(){touched=step(&mut s.world,0.);}
             s.last=None;
             me.mark(Dirty::DRAW);
             return;
         }
-        if s.animate.is_none() { return; }
+        if s.animate.is_none() {
+            if active {
+                me.mark(Dirty::DRAW);
+            }
+            return;
+        }
         let ms = s
             .last
             .replace(time)
@@ -1548,7 +1591,7 @@ impl Control for SkiaWorld3D {
             crate::follow_antialias(self.id, &waker);
             self.waker = Some(waker);
         }
-        if self.animate.is_some() || self.world.warming_shaders() {
+        if self.animate.is_some() || self.world.warming_shaders() || self.world.sky_busy() {
             cx.start_frame_loop(self.id, tick);
         }
     }

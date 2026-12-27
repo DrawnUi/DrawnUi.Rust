@@ -34,6 +34,12 @@ struct State {
     bias: bool,
     blend: u8,
 }
+/// What `environmentMap` (0) and `environmentNext` (1) read: a sky, or the cube of `environment_hdr`.
+fn sky_image<'a>(cube: &'a Option<(u64, Img)>, skies: &'a [(u64, Img)], w: &World3D, slot: usize) -> &'a Img {
+    let sky = w.sky_slots().and_then(|s| s[slot]).and_then(|s| skies.iter().find(|t| t.0 == s.id));
+    sky.map_or_else(|| &cube.as_ref().unwrap().1, |s| &s.1)
+}
+
 impl State {
     fn material(mut self, m: &crate::world::Material3D, fading: bool) -> Self {
         self.cull = !m.double_sided;
@@ -517,6 +523,8 @@ pub(super) struct Resources {
     meshes: Vec<(Buffer, Buffer, bool)>,
     textures: Vec<Img>,
     cube: Option<(u64, Img)>,
+    /// The sky cubes on the GPU, by `SkyCube::id`.
+    skies: Vec<(u64, Img)>,
     shadow: Option<Shadow>,
     scene_depth: Option<Shadow>,
     /// Single-sampled main pass: its own depth, kept and sampled by the post passes (see
@@ -609,6 +617,9 @@ impl Resources {
             c.free_image(&p.image);
         }
         if let Some((_, img)) = self.cube {
+            c.free_image(&img)
+        }
+        for (_, img) in self.skies {
             c.free_image(&img)
         }
     }
@@ -1073,6 +1084,19 @@ impl Resources {
             let img = ok(c.upload_rgba(&data, n, n, 6))?;
             if let Some((_, old)) = self.cube.replace((w.cube_version, img)) {
                 c.free_image(&old)
+            }
+        }
+        let shown: Vec<_> = w.sky_slots().into_iter().flatten().flatten().collect();
+        self.skies.retain(|(id, img)| {
+            let keep = shown.iter().any(|s| s.id == *id);
+            if !keep {
+                c.free_image(img);
+            }
+            keep
+        });
+        for sky in shown {
+            if !self.skies.iter().any(|s| s.0 == sky.id) {
+                self.skies.push((sky.id, ok(c.env_texture(&sky.levels, 6))?));
             }
         }
         Ok(())
@@ -1617,7 +1641,8 @@ impl Resources {
                                 self.scene_depth.as_ref().map_or(c.blank.view, |s| s.img.view),
                                 3,
                             ),
-                            "environmentMap" => (self.cube.as_ref().unwrap().1.view, 0),
+                            "environmentMap" => (sky_image(&self.cube, &self.skies, w, 0).view, 0),
+                            "environmentNext" => (sky_image(&self.cube, &self.skies, w, 1).view, 0),
                             "shadowMap" => (shadow.img.view, 2),
                             "planarMap" if !reflected && mirror.is_some() => (view(MIRROR), 0),
                             "sourceImage" if id == MOTION_PASS => (view(input), 0),

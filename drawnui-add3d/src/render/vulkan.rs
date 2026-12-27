@@ -909,8 +909,8 @@ impl Context {
 
     /// A panorama's textures: half floats, its levels and its rough bands as they were made (env.rs).
     fn env_textures(&self, data: &crate::env::EnvData) -> Option<(Img, Img)> {
-        let levels = self.env_texture(&data.levels)?;
-        match self.env_texture(std::slice::from_ref(&data.rough)) {
+        let levels = self.env_texture(&data.levels, 1)?;
+        match self.env_texture(std::slice::from_ref(&data.rough), 1) {
             Some(rough) => Some((levels, rough)),
             None => {
                 self.free_image(&levels);
@@ -919,25 +919,26 @@ impl Context {
         }
     }
 
-    fn env_texture(&self, data: &[(u32, u32, Vec<u16>)]) -> Option<Img> {
+    /// Half float levels as they are; with 6 `layers` a cube, its faces in a row in each level.
+    fn env_texture(&self, data: &[(u32, u32, Vec<u16>)], layers: u32) -> Option<Img> {
         let (w, h, _) = data[0];
         let levels = data.len() as u32;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let img = self.image(HDR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
+        let img = self.layered_image(HDR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR, layers)?;
         let mut bytes = Vec::new();
         let mut copies = Vec::new();
         for (level, (w, h, px)) in data.iter().enumerate() {
             copies.push(
                 vk::BufferImageCopy::default()
                     .buffer_offset(bytes.len() as u64)
-                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level as u32).layer_count(1))
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level as u32).layer_count(layers))
                     .image_extent(vk::Extent3D { width: *w, height: *h, depth: 1 }),
             );
             bytes.extend(px.iter().flat_map(|v| v.to_le_bytes()));
         }
         let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, &bytes)?;
         let device = self.device();
-        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(levels).layer_count(1);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(levels).layer_count(layers);
         let barrier = |from, to, src, dst| {
             [vk::ImageMemoryBarrier::default()
                 .image(img.image)

@@ -120,6 +120,45 @@ impl Capture {
 }
 
 impl Resources {
+    /// The cubes of the skies the world shows now: new ones uploaded, the others freed.
+    pub(super) unsafe fn upload_skies(&mut self, g: &Context, w: &World3D) -> Result<(), String> {
+        let shown: Vec<_> = w.sky_slots().into_iter().flatten().flatten().collect();
+        unsafe {
+            self.skies.retain(|(id, t)| {
+                let keep = shown.iter().any(|s| s.id == *id);
+                if !keep {
+                    g.delete_texture(*t);
+                }
+                keep
+            });
+            for sky in shown {
+                if self.skies.iter().any(|t| t.0 == sky.id) {
+                    continue;
+                }
+                let t = g.create_texture()?;
+                g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(t));
+                for (level, (side, _, px)) in sky.levels.iter().enumerate() {
+                    let bytes = std::slice::from_raw_parts(px.as_ptr().cast::<u8>(), px.len() * 2);
+                    for (face, data) in bytes.chunks_exact(bytes.len() / 6).enumerate() {
+                        g.tex_image_2d(gl::TEXTURE_CUBE_MAP_POSITIVE_X + face as u32, level as i32, gl::RGBA16F as i32, *side as i32, *side as i32, 0, gl::RGBA, gl::HALF_FLOAT, Slice(Some(data)));
+                    }
+                }
+                for k in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T, gl::TEXTURE_WRAP_R] {
+                    g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, k, gl::CLAMP_TO_EDGE as i32);
+                }
+                g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+                g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                g.tex_parameter_i32(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MAX_LEVEL, sky.levels.len() as i32 - 1);
+                // Small levels read across the edges of a face; ES and WebGL2 always do.
+                if !g.version().is_embedded {
+                    g.enable(gl::TEXTURE_CUBE_MAP_SEAMLESS);
+                }
+                self.skies.push((sky.id, t));
+            }
+        }
+        Ok(())
+    }
+
     /// A 1 x 1 black cube, made once, for cube units with nothing else to sample. Leaves it bound
     /// on the active unit.
     pub(super) unsafe fn blank_cube(&mut self, g: &Context) -> Result<gl::Texture, String> {

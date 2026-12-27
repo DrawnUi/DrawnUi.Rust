@@ -455,6 +455,8 @@ pub(crate) struct Renderer {
     meshes: Vec<(Buffer, Buffer)>,
     maps: Vec<Texture>,
     cube: Option<(u64, Texture)>,
+    /// The sky cubes on the GPU, by `SkyCube::id`.
+    skies: Vec<(u64, Texture)>,
     shadow: Option<Texture>,
     targets: [Option<Target>; 2],
     post: HashMap<Pass, Texture>,
@@ -488,6 +490,12 @@ pub(crate) struct Renderer {
 /// SkiaModel3D's shaders are made ahead (`make_ahead`) once a world has drawn this many frames: the
 /// interface's own shaders of the first frames come first.
 const MODEL_AFTER: u32 = 30;
+/// What `environmentMap` (0) and `environmentNext` (1) read: a sky, or the cube of `environment_hdr`.
+fn sky_image<'a>(cube: &'a Option<(u64, Texture)>, skies: &'a [(u64, Texture)], w: &World3D, slot: usize) -> &'a Texture {
+    let sky = w.sky_slots().and_then(|s| s[slot]).and_then(|s| skies.iter().find(|t| t.0 == s.id));
+    sky.map_or_else(|| &cube.as_ref().unwrap().1, |s| &s.1)
+}
+
 impl Renderer {
     fn new(c: &Context) -> Result<Self> {
         let d = c.device();
@@ -516,6 +524,7 @@ impl Renderer {
             meshes: vec![],
             maps: vec![],
             cube: None,
+            skies: Vec::new(),
             shadow: None,
             targets: [None, None],
             post: HashMap::new(),
@@ -649,6 +658,38 @@ impl Renderer {
                 cmd.commit();
             }
             self.cube = Some((w.cube_version, tex));
+        }
+        let shown: Vec<_> = w.sky_slots().into_iter().flatten().flatten().collect();
+        self.skies.retain(|(id, _)| shown.iter().any(|s| s.id == *id));
+        for sky in shown {
+            if self.skies.iter().any(|t| t.0 == sky.id) {
+                continue;
+            }
+            // SAFETY: a cube of `side` with the levels made for it, six square faces each.
+            let desc = unsafe {
+                MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(MTLPixelFormat::RGBA16Float, sky.levels[0].0 as usize, true)
+            };
+            unsafe { desc.setMipmapLevelCount(sky.levels.len()) };
+            desc.setStorageMode(cpu_storage());
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = alloc(d.newTextureWithDescriptor(&desc))?;
+            for (level, (side, _, px)) in sky.levels.iter().enumerate() {
+                let side = *side as usize;
+                let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: side, height: side, depth: 1 } };
+                for (face, data) in px.chunks_exact(side * side * 4).enumerate() {
+                    unsafe {
+                        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            region,
+                            level,
+                            face,
+                            NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                            side * 8,
+                            side * side * 8,
+                        )
+                    };
+                }
+            }
+            self.skies.push((sky.id, tex));
         }
         let n = w.shadow.map_or(1, |sh| sh.resolution.max(1));
         if self.shadow.as_ref().is_none_or(|t| t.width() != n as usize) {
@@ -1105,7 +1146,8 @@ impl Renderer {
                     shader.uniforms(c.device(), &enc, values)?;
                     for t in &shader.code.textures {
                         let (tex, sampler) = match t.name.as_str() {
-                            "environmentMap" => (&self.cube.as_ref().unwrap().1, &self.clamp),
+                            "environmentMap" => (sky_image(&self.cube, &self.skies, w, 0), &self.clamp),
+                            "environmentNext" => (sky_image(&self.cube, &self.skies, w, 1), &self.clamp),
                             "shadowMap" if !is_shadow => (shadow, &self.compare),
                             "planarMap" if !reflected => {
                                 (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
@@ -2123,7 +2165,7 @@ mod tests {
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
             ((gpu::volume_pass::RAY.0, gpu::variant(gpu::volume_pass::RAY.1, 2, gpu::SPOTS)), Mode::Post, false),
-            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE | gpu::UV2 | gpu::SRGB | gpu::GLASS)), Mode::Alpha, false),
+            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE | gpu::UV2 | gpu::SRGB | gpu::GLASS | gpu::SKY)), Mode::Alpha, false),
             (gpu::finish::FINISH, Mode::Post, false),
             (depth_key((vertex, depth)), Mode::CameraDepth, false),
             ((vertex, fragment), Mode::Opaque, true),

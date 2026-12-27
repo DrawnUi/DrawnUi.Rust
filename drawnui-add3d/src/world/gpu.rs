@@ -87,6 +87,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body=include_str!("finish.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/finish.sksl",&body).into();
     }
+    if out.contains("//!include world/sky.sksl") {
+        let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
+        out = out.replace("//!include world/sky.sksl", &body).into();
+    }
     if out.contains("//!include world/lights.sksl") {
         let body = include_str!("lights.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
         out = out.replace("//!include world/lights.sksl", &body).into();
@@ -322,6 +326,8 @@ struct Resources {
     capture_camera: Option<Camera3D>,
     /// 1x1 black cube on unit 6 while the world has no environment cube (see `blank_cube`).
     blank_cube: Option<gl::Texture>,
+    /// The sky cubes on the GPU, by `SkyCube::id`.
+    skies: Vec<(u64, gl::Texture)>,
     /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
     fade_depth: Option<Vec3>,
     probe_programs: HashMap<ProgramId, Program>,
@@ -528,6 +534,9 @@ impl Resources {
                 g.delete_texture(t)
             }
             if let Some((t, _)) = self.cube {
+                g.delete_texture(t)
+            }
+            for (_, t) in self.skies {
                 g.delete_texture(t)
             }
             for (_, (p, _)) in self.programs {
@@ -978,6 +987,7 @@ impl Resources {
                 g.generate_mipmap(gl::TEXTURE_CUBE_MAP);
                 self.cube = Some((id, w.cube_version));
             }
+            self.upload_skies(g, w)?;
             Ok(())
         }
     }
@@ -1400,7 +1410,7 @@ pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Optio
 /// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
 /// shader at all, so a world without it runs the same program as before the option existed.
 pub(crate) fn world_options(w: &World3D) -> u8 {
-    if w.active_lights().has_spots() { SPOTS } else { 0 }
+    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | if w.sky.is_some() { SKY } else { 0 }
 }
 
 /// `FADE` for a blended material with depth_fade.
@@ -1432,6 +1442,8 @@ pub(crate) const UV2: u8 = 4;
 pub(crate) const SRGB: u8 = 8;
 /// Thin glass (`Material3D::thin_glass`): `WORLD_GLASS` in standard.frag.
 pub(crate) const GLASS: u8 = 16;
+/// A world lit by a sky picture (`World3D::set_sky`): `WORLD_SKY` in standard.frag.
+pub(crate) const SKY: u8 = 32;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1439,7 +1451,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1461,7 +1473,8 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 }
             | if fs.contains("WORLD_UV2") { UV2 } else { 0 }
             | if fs.contains("SRGB_EMISSIVE_MAP") { SRGB } else { 0 }
-            | if fs.contains("WORLD_GLASS") { GLASS } else { 0 });
+            | if fs.contains("WORLD_GLASS") { GLASS } else { 0 }
+            | if fs.contains("WORLD_SKY") { SKY } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
     let t = if grid == 2 && options == 0 {
@@ -1485,7 +1498,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
-            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n")]
+            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -1537,6 +1550,7 @@ pub(crate) fn batches_at(
 ) -> Result<(), String> {
     let mirror = plane.is_some();
     let air = w.active_air().map(|a| a.uniforms(w.shadow.is_some()));
+    let sky = if depth { None } else { w.sky_uniforms() };
     let mut values = Vec::with_capacity(56);
     let mut data = Vec::new();
     let mut cam = w.camera;
@@ -1665,6 +1679,11 @@ pub(crate) fn batches_at(
             set("sunColor", Uniform::Vec3(w.sun_color));
             set("skyLight", Uniform::Vec3(w.sky_light));
             set("groundLight", Uniform::Vec3(w.ground_light));
+            if let Some([a, b]) = sky {
+                set("skyFillA", Uniform::Matrix(a));
+                set("skyFillB", Uniform::Matrix(b));
+                set("environmentNext", Uniform::Int(11));
+            }
             set("emissive", Uniform::Vec3(m.emissive));
             set(
                 "shadowAmbient",
@@ -2133,11 +2152,17 @@ impl Renderer {
             g.active_texture(gl::TEXTURE6);
             // Never an empty cube unit: macOS GL warns about it on every draw that declares the
             // sampler, even when hasCube keeps the shader from reading it.
-            let env = match r.cube {
+            let base = match r.cube {
                 Some(c) => c.0,
                 None => r.blank_cube(g)?,
             };
-            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(env));
+            let slots = w.sky_slots();
+            let slot = |i: usize| slots.and_then(|s| s[i]).and_then(|s| r.skies.iter().find(|t| t.0 == s.id)).map_or(base, |t| t.1);
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(slot(0)));
+            if slots.is_some() {
+                g.active_texture(gl::TEXTURE11);
+                g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(slot(1)));
+            }
             g.active_texture(gl::TEXTURE7);
             g.bind_texture(gl::TEXTURE_2D, r.shadow.as_ref().map(|t| t.depth));
             if w.active_probe().is_some() || r.capture.is_some() {

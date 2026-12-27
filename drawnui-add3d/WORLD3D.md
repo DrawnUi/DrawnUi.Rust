@@ -260,6 +260,25 @@ Use `SkiaWorld3D::fixed` for static scenes. Embed either control in normal Drawn
 
 `Material3D { shading: MetallicRoughness, blend: Blend::Alpha, depth_write: false, thin_glass: true, reflectivity: 1., color: tint with alpha 0.15, .. }` for car windows, lamp covers and shop windows. Alpha dims only the tint and what is seen through. Sun and lamp highlights, sky reflection and clear coat keep full strength, stronger at grazing angles. The sky reflection needs an environment (`environment_hdr` or `set_local_environment`). A node's tint alpha fades the whole pane. One blended draw, no refraction and no blur of the scene behind. Give each pane its own mesh so front and rear sort by distance.
 
+## Daylight from a sky picture (development branch)
+
+One Radiance .hdr panorama lights the world: reflections blurred by roughness, and directional fill in place of `sky_light` and `ground_light` (a white ball under a sunset is warm on the sun side, cool on the other).
+
+```rust
+let noon = EnvironmentImage::from_hdr(include_bytes!("noon.hdr").to_vec(), 1024);
+let dusk = EnvironmentImage::from_hdr(include_bytes!("dusk.hdr").to_vec(), 1024);
+world.set_sky(Some(Sky3D::new(noon)), 0.);                       // before warm_up_shaders
+// Later, over eight seconds:
+world.set_sky(Some(Sky3D { image: dusk, intensity: 0.8, rotation: 40. }), 8.);
+```
+
+- The file is read off the frame, then its cube is made in slices of about 2 ms a frame; the change starts when it is ready. The world draws on meanwhile. `sky_busy()` tells whether a sky is still being read, made or faded in. A sky set during a fade waits for its end; of several set, the last one counts.
+- Width of the panorama decides how sharp mirrors are: 1024 gives a cube of 256. Keep `EnvironmentImage` to show a sky again without reading its file.
+- `environment_intensity` multiplies reflections only, `Sky3D::intensity` both. `sun_direction` and `sun_radiance` stay as set: choose a sun that fits the picture, and fade it along.
+- The picture is not drawn as a background.
+- `None` goes back to `sky_light`, `ground_light` and `environment_hdr`. A world that never had a sky builds the same shaders as before.
+- Baked shadows: put a map in `aoMap` with `occlusion_uv2: true` and its coordinates in `Vertex::attributes[0]` (GLB files bring both). It dims fill light and reflections, never the sun, so a car stands on its ground with live shadows off.
+
 ## Models from files (development branch)
 
 `world.import_glb(&bytes)` adds a GLB; `import_glb_copies(&bytes, 12)` adds twelve that share geometry, textures and materials, each with its own nodes, pose and clip time. A file that cannot be used returns an error and leaves the world as it was.

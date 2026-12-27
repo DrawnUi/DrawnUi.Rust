@@ -94,6 +94,18 @@ uniform vec3 shadowSettings;
 //!include world/atmosphere.glsl
 out vec4 outputColor;
 //!world_dynamic_probe
+#ifdef WORLD_SKY
+// A world with a sky (World3D::set_sky): fill and strengths packed by sky.rs, the next sky's cube.
+uniform mat4 skyFillA,skyFillB;
+uniform samplerCube environmentNext;
+//!include world/sky.sksl
+vec3 skyRadiance(vec3 ray,float rough){
+    vec4 mixing=skyFillB[3];
+    vec3 sky=textureLod(environmentMap,ray,worldSkyLevel(rough,mixing.w)).rgb*mixing.y;
+    if(mixing.x>0.)sky=mix(sky,textureLod(environmentNext,ray,worldSkyLevel(rough,skyFillA[3].w)).rgb*mixing.z,mixing.x);
+    return sky;
+}
+#endif
 bool environmentActive(){
 #ifdef WORLD_ENVIRONMENT
     return reflection>0.;
@@ -101,17 +113,29 @@ bool environmentActive(){
 #ifdef WORLD_DYNAMIC_PROBE
     return reflection>0.;
 #else
+#ifdef WORLD_SKY
+    return reflection>0.;
+#else
     return hasCube;
+#endif
 #endif
 #endif
 }
 vec3 environmentRadiance(vec3 ray,float rough,float outdoor){
 #ifdef WORLD_ENVIRONMENT
     // Outdoor visibility attenuates sky, never indoor emitters.
-    vec3 sky=hasCube?textureLod(environmentMap,ray,rough*rough*7.).rgb*surfaceParams.w:vec3(0.);
-    return worldEnvironment(P,ray,rough,sky*outdoor);
+#ifdef WORLD_SKY
+    vec3 sky=skyRadiance(ray,rough);
 #else
     vec3 sky=hasCube?textureLod(environmentMap,ray,rough*rough*7.).rgb*surfaceParams.w:vec3(0.);
+#endif
+    return worldEnvironment(P,ray,rough,sky*outdoor);
+#else
+#ifdef WORLD_SKY
+    vec3 sky=skyRadiance(ray,rough);
+#else
+    vec3 sky=hasCube?textureLod(environmentMap,ray,rough*rough*7.).rgb*surfaceParams.w:vec3(0.);
+#endif
 #ifdef LOCAL_REFLECTION
     return sky; // Custom hook computes its own sky visibility.
 #else
@@ -222,7 +246,11 @@ void main(){
     if(shading!=0){
         float lambert=max(dot(n,sun),0.);
         float direct=visibility(n);
+#ifdef WORLD_SKY
+        vec3 hemi=worldSkyFill(skyFillA,skyFillB,n)*mix(shadowAmbient,1.,direct);
+#else
         vec3 hemi=mix(groundLight,skyLight,n.y*.5+.5)*mix(shadowAmbient,1.,direct);
+#endif
 #ifdef LOCAL_REFLECTION
         float fill=reflectionFill(A.z,field,direct,n);
         vec3 bounce;
@@ -331,10 +359,17 @@ void main(){
         if(shading==2 && lambert>0.)
             rgb+=sunColor*direct*pow(max(dot(n,normalize(sun+view)),0.),gloss)*.65;
     }
+#ifdef WORLD_SKY
+    if(shading!=3 && reflection>0.){
+        float f=pow(1.-max(0.,dot(view,n)),3.);
+        rgb=mix(rgb,skyRadiance(reflect(-view,n),0.),field.a*reflection*(.27+.73*f));
+    }
+#else
     if(shading!=3 && hasCube && reflection>0.){
         float f=pow(1.-max(0.,dot(view,n)),3.);
         rgb=mix(rgb,texture(environmentMap,reflect(-view,n)).rgb*surfaceParams.w,field.a*reflection*(.27+.73*f));
     }
+#endif
 #ifndef LOCAL_REFLECTION
     rgb*=field.rgb*2.;
 #endif

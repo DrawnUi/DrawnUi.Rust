@@ -6,9 +6,11 @@
 //! the front and above (every effect of the scene off): SMAACHECK_COPIES of them in a row, each
 //! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=studio adds a sky
 //! and a lamp strip to reflect; SMAACHECK_ADD=effects puts
-//! them on a wet floor with motion blur, bloom and fog.
+//! them on a wet floor with motion blur, bloom and fog. SMAACHECK_SKY = a .hdr lighting that scene,
+//! with five balls (matte, then metal from polished to rough); "a.hdr;b.hdr" fades into the second
+//! over SMAACHECK_FADE seconds.
 use drawnui::prelude::*;
-use drawnui_add3d::{Mesh3D, world::*};
+use drawnui_add3d::{EnvironmentImage, Mesh3D, world::*};
 use glam::{Mat4, Vec3};
 use std::{cell::Cell, rc::Rc};
 
@@ -120,6 +122,8 @@ fn main() {
                     w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.2, 0.2)));
                 }
                 let mut animators = vec![];
+                let mut skies: Vec<Sky3D> = vec![];
+                let mut fade = None;
                 if let Ok(file) = std::env::var("SMAACHECK_GLB") {
                     let clear = w.clear;
                     w = World3D::new(w.camera);
@@ -151,6 +155,22 @@ fn main() {
                     w.camera.far = size * 10.;
                     w.shadow = Some(ShadowMap3D { resolution: 2048, span: size * 1.2, center: mid, bias: 0.002, normal_bias: size * 0.002 });
                     hand = w.group(None, Mat4::IDENTITY);
+                    // Two skies as "a.hdr" or "a.hdr;b.hdr": the second fades in over SMAACHECK_FADE seconds.
+                    if let Ok(files) = std::env::var("SMAACHECK_SKY") {
+                        skies = files.split(';').map(|f| Sky3D::new(EnvironmentImage::from_hdr(std::fs::read(f).unwrap(), 1024))).collect();
+                        w.set_sky(Some(skies.remove(0)), 0.);
+                        for i in 0..5 {
+                            let ball = w.mesh(Mesh3D::sphere(size * 0.09));
+                            let mat = w.material(Material3D {
+                                shading: Shading::MetallicRoughness,
+                                metallic: (i > 0) as i32 as f32,
+                                roughness: [1., 0., 0.25, 0.5, 1.][i],
+                                reflectivity: (i > 0) as i32 as f32,
+                                ..Default::default()
+                            });
+                            w.add(None, ball, mat, Mat4::from_translation(Vec3::new(mid.x + (i as f32 - 2.) * size * 0.2, hi.y + size * 0.15, mid.z)));
+                        }
+                    }
                     if std::env::var("SMAACHECK_ADD").is_ok_and(|v| v.contains("studio")) {
                         let mut room = LocalEnvironment::new(mid, Vec3::splat(size * 4.), size, Vec3::splat(0.05), Vec3::new(0.35, 0.5, 0.8)).unwrap();
                         let strip = ReflectedStrip::new(mid + Vec3::Y * size * 2., Vec3::X * size * 1.5, Vec3::Z * size * 0.15, Vec3::splat(4.)).unwrap();
@@ -185,8 +205,14 @@ fn main() {
                 let mut i = 0;
                 let count = count.clone();
                 let dial = SkiaWorld3D::animated(w, move |w, _| {
-                    if w.warming_shaders() {
+                    if w.warming_shaders() || w.sky_busy() && skies.is_empty() && fade.is_none() {
                         return;
+                    }
+                    // The second sky, once the first one shows; the picture is taken after `seconds`.
+                    if !skies.is_empty() && !w.sky_busy() {
+                        let seconds: f32 = std::env::var("SMAACHECK_FADE").map_or(2., |s| s.parse().unwrap());
+                        w.set_sky(Some(skies.remove(0)), seconds);
+                        fade = Some(());
                     }
                     // Holds at frame 120 so the saved frame is the same in every run.
                     let f = i.min(120);

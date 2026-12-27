@@ -33,6 +33,8 @@ mod interaction_abi;
 
 struct Host {
     import_info: Vec<u8>,
+    /// The pictures of dui_world_sky_image_v1.
+    skies: Vec<crate::EnvironmentImage>,
     w: World3D,
     /// Between dui_world_prepare_begin_v1 and _end_v1: the live world, while `w` is the copy the
     /// setters change.
@@ -117,7 +119,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    import_info: vec![], nodes: vec![],
+                    import_info: vec![], skies: vec![], nodes: vec![],
                     glows: vec![],
                     particles: vec![],
                     rain: vec![],
@@ -183,7 +185,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -272,7 +274,7 @@ fn create(_angle:bool) -> u64 {
                     r: Back::Gl(r),
                     live: None,
                     states: Default::default(),
-                    import_info: Vec::new(), nodes: Vec::new(),
+                    import_info: Vec::new(), skies: Vec::new(), nodes: Vec::new(),
                     glows: Vec::new(),
                     particles: Vec::new(),
                     rain: Vec::new(),
@@ -566,6 +568,7 @@ unsafe fn frame(
         }
         // A clip that plays or holds places its nodes, the app's matrices place the others.
         h.w.place_animations(true);
+        h.w.advance_sky();
         h.w.camera = cam;
         h.w.time = a[9];
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
@@ -1254,6 +1257,93 @@ pub extern "C" fn dui_world_depth_fade_v1(id: u64, index: u32, units: f32) -> u3
             return 0;
         };
         fade(h, node, units)
+    })
+}
+
+/// A Radiance .hdr panorama for dui_world_sky_v1, read off the frame. Its number from 1, 0 when it
+/// is no such file.
+///
+/// # Safety
+/// `bytes` points at `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_sky_image_v1(id: u64, bytes: *const u8, length: u32, max_width: u32) -> u32 {
+    if bytes.is_null() || !(64..=8192).contains(&max_width) {
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+    if crate::env::header(bytes).is_err() {
+        return 0;
+    }
+    access(id, |h| {
+        h.skies.push(crate::EnvironmentImage::from_hdr(bytes.to_vec(), max_width));
+        h.skies.len() as u32
+    })
+}
+
+/// World3D::set_sky with a picture of dui_world_sky_image_v1, 0 = no sky.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_sky_v1(id: u64, image: u32, intensity: f32, rotation: f32, fade: f32) -> u32 {
+    if ![intensity, rotation, fade].iter().all(|v| v.is_finite()) || intensity < 0. || fade < 0. {
+        return 0;
+    }
+    access(id, |h| {
+        let sky = match image {
+            0 => None,
+            n => match h.skies.get(n as usize - 1) {
+                Some(image) => Some(crate::world::Sky3D { image: image.clone(), intensity, rotation }),
+                None => return 0,
+            },
+        };
+        h.w.set_sky(sky, fade);
+        1
+    })
+}
+
+/// 1 = the sky is as set, 2 = still being read, made or faded in.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_sky_state_v1(id: u64) -> u32 {
+    access(id, |h| 1 + h.w.sky_busy() as u32)
+}
+
+/// The second UV set of a mesh node (every copy of the mesh), read by its occlusion map:
+/// Material3D::occlusion_uv2. `count` must be the mesh's vertex count.
+///
+/// # Safety
+/// `uv` points at `count` pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_occlusion_uv_v1(id: u64, index: u32, uv: *const [f32; 2], count: u32) -> u32 {
+    access(id, |h| {
+        let Some((mesh, mat)) = h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) else {
+            return 0;
+        };
+        let geo = h.w.geometry(mesh);
+        if h.live.is_some() || uv.is_null() || geo.vertices.len() != count as usize {
+            return 0;
+        }
+        // SAFETY: as the caller says.
+        let uv = unsafe { std::slice::from_raw_parts(uv, count as usize) };
+        if !uv.iter().flatten().all(|v| v.is_finite()) {
+            return 0;
+        }
+        for (v, [x, y]) in geo.vertices.iter_mut().zip(uv) {
+            v.attributes[0] = [*x, *y, 0., 0.];
+        }
+        geo.dirty.set(Some((0, count as usize)));
+        h.w.material_mut(mat).occlusion_uv2 = true;
+        1
+    })
+}
+
+/// Material3D::srgb_maps of a mesh node's material.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_srgb_v1(id: u64, index: u32, on: u32) -> u32 {
+    access(id, |h| {
+        let Some((_, mat)) = h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) else {
+            return 0;
+        };
+        h.w.material_mut(mat).srgb_maps = on != 0;
+        1
     })
 }
 

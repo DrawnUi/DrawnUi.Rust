@@ -171,6 +171,19 @@ impl EnvironmentImage {
         false
     }
 
+    /// The panorama if it is read already; nothing is redrawn for it.
+    pub(crate) fn peek(&self) -> Option<Arc<EnvData>> {
+        match &*self.0.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            State::Ready(data) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    /// It could not be read.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.0.state.lock().unwrap_or_else(|e| e.into_inner()), State::Failed)
+    }
+
     /// Read and ready to draw with.
     pub(crate) fn ready(&self) -> bool {
         matches!(*self.0.state.lock().unwrap_or_else(|e| e.into_inner()), State::Ready(_))
@@ -268,7 +281,7 @@ impl Reader {
     }
 }
 
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     #[cfg(target_os = "emscripten")]
     {
         unsafe extern "C" {
@@ -285,7 +298,7 @@ fn now_ms() -> f64 {
 }
 
 /// The header of a Radiance file: where its pixels start, its width and height (rows top down).
-fn header(bytes: &[u8]) -> Result<(usize, usize, usize), String> {
+pub(crate) fn header(bytes: &[u8]) -> Result<(usize, usize, usize), String> {
     if !bytes.starts_with(b"#?") {
         return Err("not a Radiance .hdr file".into());
     }
@@ -531,7 +544,7 @@ pub(crate) fn direction(u: f32, v: f32) -> [f32; 3] {
 }
 
 /// The 9 real spherical harmonics at `d` (the shaders' `dui_env_diffuse` order).
-fn basis(d: [f32; 3]) -> [f32; 9] {
+pub(crate) fn basis(d: [f32; 3]) -> [f32; 9] {
     let [x, y, z] = d;
     [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3.0 * z * z - 1.0), 1.092548 * x * z, 0.546274 * (x * x - y * y)]
 }
