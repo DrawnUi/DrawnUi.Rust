@@ -56,7 +56,7 @@ pub(crate) enum Duration {
     /// 0.7 s times 300 / speed within 0.1..0.8 for a speed over 10, else 0.3 s times the way over
     /// the control's height.
     Base,
-    /// SkiaCarousel: the time the speed takes over the way, times the way over the slide height,
+    /// SkiaCarousel: the time the speed takes over the way, times the way over the control's height,
     /// at most 0.25 s over `swipe_speed / 2`; `linear_speed_ms` per whole slide instead when set.
     /// `cell` is the slide size, points.
     Carousel { swipe_speed: f32, linear_speed_ms: f32, cell: Point, vertical: bool },
@@ -151,9 +151,10 @@ impl Snapping {
     }
 
     /// Inside the bounds; `rubber`: past them by the rubber band over the control's size instead
-    /// of stopping there.
-    // Port: React ClampOffset, RubberBandUtils.ClampOnTrack
-    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32) -> Point {
+    /// of stopping there. `over_track`: over the track's size instead, as SkiaCarousel does (the
+    /// extent of the snap points: along the axis the whole strip, across it 0, which gives 40).
+    // Port: React ClampOffset, RubberBandUtils.ClampOnTrack; C# SkiaCarousel
+    pub fn clamp(&self, x: f32, y: f32, rubber: bool, rubber_effect: f32, over_track: bool) -> Point {
         let b = self.bounds;
         let hard = Point::new(x.clamp(b.left, b.right), y.clamp(b.top, b.bottom));
         if !rubber {
@@ -164,7 +165,8 @@ impl Snapping {
             let dim = if dim == 0.0 { 40.0 } else { dim };
             if over == 0.0 { hard } else { hard + over.signum() * (1.0 - 1.0 / (over.abs() * rubber_effect / dim + 1.0)) * dim }
         };
-        Point::new(band(x, hard.x, self.size.x), band(y, hard.y, self.size.y))
+        let dim = if over_track { Point::new(b.right - b.left, b.bottom - b.top) } else { self.size };
+        Point::new(band(x, hard.x, dim.x), band(y, hard.y, dim.y))
     }
 
     /// The snap point nearest to `current`, or `current` without any.
@@ -220,8 +222,8 @@ impl Snapping {
             }
             Duration::Carousel { swipe_speed, linear_speed_ms, cell, vertical } => {
                 let max = 0.25 / (swipe_speed / 2.0);
-                // As C#: both axes over the height.
-                let height = if cell.y == 0.0 { 1.0 } else { cell.y };
+                // As C#: both axes over the control's height.
+                let height = if self.size.y == 0.0 { 1.0 } else { self.size.y };
                 let (velocity, displacement, way) = match vertical {
                     true => (velocity.y, displacement.y, (end.y - start.y).abs()),
                     false => (velocity.x, displacement.x, (end.x - start.x).abs()),
@@ -265,7 +267,9 @@ impl Snapping {
                     };
                     Motion::Spring { x: spring(displacement.x, v.x, target.x), y: spring(displacement.y, v.y, target.y) }
                 } else {
-                    let ms = (self.duration_secs(start, target, velocity, displacement, tuning) * 1000.0).max(60.0);
+                    // C#'s carousel has no shortest snap; the base keeps 60 ms.
+                    let floor = if matches!(tuning.duration, Duration::Carousel { .. }) { 0.0 } else { 60.0 };
+                    let ms = (self.duration_secs(start, target, velocity, displacement, tuning) * 1000.0).max(floor);
                     Motion::Eased { from: start, to: target, ms, easing: tuning.easing }
                 });
                 self.start_ms = None;
