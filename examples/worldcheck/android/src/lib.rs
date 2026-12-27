@@ -4,9 +4,19 @@ use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
 
+fn prop(name: &std::ffi::CStr) -> String {
+    unsafe extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+    }
+    let mut value = [0u8; 92];
+    let n = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
+    String::from_utf8_lossy(&value[..n.max(0) as usize]).trim().to_string()
+}
+
 #[unsafe(no_mangle)]
 fn android_main(app: drawnui::AndroidApp) {
     drawnui::set_android_app(app);
+    drawnui_add3d::set_log_enabled(true);
     drawnui::run_sized("WorldCheck", 360., 715., || {
         Box::new(Ui::new((), |_| {
             let mut camera = Camera3D::perspective(45., 0.05, 100.);
@@ -14,8 +24,13 @@ fn android_main(app: drawnui::AndroidApp) {
             camera.target = Vec3::ZERO;
             let mut w = World3D::new(camera);
             w.resolution.target_ms = None;
-            w.resolution.scale = 1.;
-            w.msaa = true;
+            // Comparison switches: debug.worldcheck.aa = smaa | msaa (4x) | none, debug.worldcheck.scale.
+            let aa = prop(c"debug.worldcheck.aa");
+            w.resolution.scale = prop(c"debug.worldcheck.scale").parse().unwrap_or(1.);
+            w.msaa = aa == "msaa";
+            w.msaa_samples = 4;
+            w.smaa = aa == "smaa";
+            eprintln!("WorldCheck aa {aa} scale {}", w.resolution.scale);
             let mut dial = Material3D {
                 shading: Shading::MetallicRoughness,
                 color: Vec3::new(0.46, 0.49, 0.52).extend(1.),
@@ -99,9 +114,7 @@ fn android_main(app: drawnui::AndroidApp) {
                 w.node(hand).local = pose(i);
                 i += 1;
             })
-            .width_request(360.)
-            .height_request(715.)
-            .center();
+            .fill();
             SkiaLayout::new().fill().children(dial)
         }))
     });
