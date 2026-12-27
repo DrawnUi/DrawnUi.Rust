@@ -34,7 +34,7 @@ props!(@table LottieProps, LottieBuild, LottieSet {
     auto_play / set_auto_play: bool = true, APPLY;
     /// Runs after the first: > 0 that many more, < 0 forever.
     repeat / set_repeat: i32 = 0, APPLY;
-    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length, as upstream.
+    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length.
     speed_ratio / set_speed_ratio: f32 = 1.0, NONE;
     /// Frame shown while stopped; -1 = the last one.
     default_frame / set_default_frame: i32 = 0, APPLY;

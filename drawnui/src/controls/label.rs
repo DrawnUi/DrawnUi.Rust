@@ -114,18 +114,19 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     text / set_text: String = String::new(), MEASURE;
     /// Points.
     font_size / set_font_size: f32 = 12.0, MEASURE;
-    /// The font size follows the room (DrawnUI AutoSize).
+    /// The font size follows the room.
     auto_size / set_auto_size: AutoSizeType = AutoSizeType::None, MEASURE;
     /// A registered font alias; empty = the default font.
     font_family / set_font_family: String = String::new(), MEASURE;
-    /// Aliases tried in order, comma separated, for a character the font has no glyph for.
+    /// Font aliases tried in order, comma separated, for a character the main font has no glyph
+    /// for.
     // Port: DrawnUi.React chain; C# takes one alias
     font_family_fallback / set_font_family_fallback: String = String::new(), MEASURE;
     /// 100..900; 0 = the family's regular face. The nearest registered weight is used.
     font_weight / set_font_weight: i32 = 0, MEASURE;
     /// Bold and italic; `font_weight` wins over Bold.
     font_attributes / set_font_attributes: FontAttributes = FontAttributes::None, MEASURE;
-    /// GreenYellow by default, as upstream.
+    /// Text color. GreenYellow by default.
     text_color / set_text_color: Color = Color::from_argb(255, 0xAD, 0xFF, 0x2F), DRAW;
     /// -1 = no limit.
     max_lines / set_max_lines: i32 = -1, MEASURE;
@@ -133,25 +134,25 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     line_break_mode / set_line_break_mode: LineBreakMode = LineBreakMode::TailTruncation, MEASURE;
     /// Multiplies the step from one line to the next.
     line_spacing / set_line_spacing: f32 = 1.0, MEASURE;
-    /// Multiplies the height of a line (ascent + descent, rounded to whole pixels as DrawnUi.Net's
-    /// LineHeightPixels); the text sits a little above the middle of the extra room, as there.
+    /// Multiplies the height of a line (ascent + descent, rounded to whole pixels). The text sits a
+    /// little above the middle of the extra room.
     line_height / set_line_height: f32 = 1.0, MEASURE;
     /// Every line as tall as the tallest one; off (the default), each line takes its own height.
     line_height_uniform / set_line_height_uniform: bool = false, MEASURE;
-    /// Extra space above a paragraph (a line after `\n`), in line heights with spacing (DrawnUi.Net's
-    /// default 0.25).
+    /// Extra space above a paragraph (a line after `\n`), in line heights with spacing. Default
+    /// 0.25.
     paragraph_spacing / set_paragraph_spacing: f32 = 0.25, MEASURE;
     /// 1 = the font's own advances; every 1.0 above adds a point between characters.
     character_spacing / set_character_spacing: f32 = 1.0, MEASURE;
     /// Upper, lower or title case, applied at layout time.
     text_transform / set_text_transform: TextTransform = TextTransform::None, MEASURE;
-    /// Drawn instead of a character no font has a glyph for. `None` draws
-    /// the font's missing-glyph box.
+    /// Drawn instead of a character no font has a glyph for. `None` draws the font's missing-glyph
+    /// box.
     // Port: C# FallbackCharacter; C# default: a space
     fallback_character / set_fallback_character: Option<char> = None, MEASURE;
-    /// A character that neither the font nor `font_family_fallback` has is drawn with a system
-    /// font that has it (the web has no system fonts). SkiaRichLabel and SkiaEditor
-    /// (`use_unicode`) turn it on.
+    /// Draws a character that neither the font nor `font_family_fallback` has with a system font
+    /// that has it. On the web there are no system fonts, so add your own fallback fonts there.
+    /// SkiaRichLabel and SkiaEditor (`use_unicode`) turn it on.
     // Port: C# SkiaRichLabel, SkiaFontManager.MatchCharacter
     system_font_fallback / set_system_font_fallback: bool = false, MEASURE;
     /// Where each line sits in the label. Start and End follow each paragraph's direction (its first
@@ -176,9 +177,9 @@ props!(@table LabelProps, LabelBuild, LabelSet {
     drop_shadow_offset_y / set_drop_shadow_offset_y: f32 = 2.0, MEASURE;
     /// `fill_gradient` and `stroke_gradient` span each line (true) or the whole text box.
     gradient_by_lines / set_gradient_by_lines: bool = true, DRAW;
-    /// Every character is laid out as typed, as an editor needs it: runs of spaces are kept,
-    /// spaces at a wrap hang at the end of the line, an empty text has its empty line.
-    /// Lines break after spaces only, also between spans.
+    /// Lays out every character as typed, as an editor needs it: runs of spaces are kept, spaces at
+    /// a wrap hang at the end of the line, and an empty text keeps its empty line. Lines break
+    /// after spaces only, also between spans.
     // Port: C# KeepSpacesOnLineBreaks
     keep_spaces_on_line_breaks / set_keep_spaces_on_line_breaks: bool = false, MEASURE;
 });

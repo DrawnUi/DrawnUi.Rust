@@ -131,9 +131,9 @@ props!(@table ImageProps, ImageBuild, ImageSet {
     saturation / set_saturation: f32 = 0.0, DRAW_APPLY;
     /// Blur sigma in points; 0 = off.
     blur / set_blur: f32 = 0.0, DRAW_APPLY;
-    /// A color filter of the app's own, used instead of the one of `add_effect` (DrawnUI PaintColorFilter).
+    /// A color filter of the app's own, used instead of the one of `add_effect`.
     paint_color_filter / set_paint_color_filter: AppFilter<ColorFilter> = AppFilter::default(), DRAW_APPLY;
-    /// An image filter of the app's own, used instead of `blur` (DrawnUI PaintImageFilter).
+    /// An image filter of the app's own, used instead of `blur`.
     paint_image_filter / set_paint_image_filter: AppFilter<ImageFilter> = AppFilter::default(), DRAW_APPLY;
 });
 

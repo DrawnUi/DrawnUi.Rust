@@ -34,7 +34,7 @@ props!(@table SpriteProps, SpriteBuild, SpriteSet {
     max_frames / set_max_frames: i32 = 0, DRAW_APPLY;
     /// Frames shown per second.
     frames_per_second / set_frames_per_second: f32 = 24.0, DRAW_APPLY;
-    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length, as upstream.
+    /// Playback speed. Below 1 a run takes `1 + speed_ratio` times its length.
     speed_ratio / set_speed_ratio: f32 = 1.0, DRAW_APPLY;
     /// Sheet frames to play, in this order, instead of all of them.
     frame_sequence / set_frame_sequence: Vec<u32> = Vec::new(), DRAW_APPLY;

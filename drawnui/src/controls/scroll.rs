@@ -96,9 +96,9 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     change_velocity_scrolled / set_change_velocity_scrolled: f32 = 1.33, NONE;
     /// Multiplies the distance a pan moves the content.
     change_distance_panned / set_change_distance_panned: f32 = 1.0, NONE;
-    /// Points per second above which a fling holds new picture loads back (DrawnUI
-    /// VelocityImageLoaderLock): cells that fly by start no downloads; the ones where it slows below
-    /// this or stops load then. A finger drag never holds them.
+    /// Points per second above which a fling holds new picture loads back: cells that fly by start
+    /// no downloads; the ones where it slows below this or stops load then. A finger drag never
+    /// holds them.
     velocity_image_loader_lock / set_velocity_image_loader_lock: f32 = 2500.0, NONE;
     /// Limit of the release velocity, points per second (8000: Android's limit for a fling).
     max_velocity / set_max_velocity: f32 = 8000.0, NONE;
@@ -121,8 +121,8 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// Points from the end of the content where the load-more handler fires.
     load_more_offset / set_load_more_offset: f32 = 0.0, NONE;
     /// Milliseconds a page takes to arrive after the load-more handler asked for it; 0 = measured
-    /// from the pages this scroll got. During a fling the handler fires when a fling as fast as
-    /// this one would reach the end zone from where this one stops within that time.
+    /// from the pages this scroll got. During a fling the handler fires early enough for the page
+    /// to arrive before the end is reached.
     load_more_latency_ms / set_load_more_latency_ms: f32 = 0.0, NONE;
     /// Points from the start of the content where the load-more-top handler fires.
     load_more_top_offset / set_load_more_top_offset: f32 = 0.0, NONE;
@@ -135,9 +135,9 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     header_parallax_ratio / set_header_parallax_ratio: f32 = 1.0, MEASURE;
     /// Off: while the content is pulled past its start the header goes with it, without parallax.
     parallax_overscroll_enabled / set_parallax_overscroll_enabled: bool = true, MEASURE;
-    /// Points added between the header and the content; negative lets the content cover a
-    /// `header_behind` header. As upstream: it moves the content only under a sticky or behind
-    /// header, but always counts for the scrolled length and for where the footer stands.
+    /// Points added between the header and the content; a negative value lets the content cover a
+    /// `header_behind` header. It moves the content only under a sticky or behind header, but
+    /// always counts for the scrolled length and for where the footer stands.
     content_offset / set_content_offset: f32 = 0.0, MEASURE;
     /// Thumb and track color given to the scroll bars; `None` leaves them their own.
     scroll_bar_thumb_color / set_scroll_bar_thumb_color: Option<Color> = None, APPLY;
@@ -156,18 +156,18 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// A pull past the start shows the `refresh_indicator`; held further than
     /// `refresh_distance_limit` it starts a refresh. Vertical scrolls only.
     refresh_enabled / set_refresh_enabled: bool = false, NONE;
-    /// A pull that starts a refresh sets it and runs `on_refresh`; released, the content comes
-    /// back to `refresh_show_distance` and stays there until the app sets it back (a pan still
-    /// moves it). Set by the app, it starts a refresh too.
+    /// A pull that starts a refresh sets it and runs `on_refresh`. After the release the content
+    /// comes back to `refresh_show_distance` and stays there until your app sets it to false; a pan
+    /// still moves it. Setting it from your app starts a refresh too.
     is_refreshing / set_is_refreshing: bool = false, APPLY;
     /// Points the content must be pulled for a refresh, `refresh_show_distance` at least.
     refresh_distance_limit / set_refresh_distance_limit: f32 = 150.0, NONE;
     /// Points of pull at which the indicator is all there.
     refresh_show_distance / set_refresh_show_distance: f32 = 50.0, NONE;
-    /// Follows a phone's soft keyboard: the focused text field's nearest scroll
-    /// with this on moves it `adapt_to_keyboard_gap` above the keyboard, and while the keyboard is
-    /// up the part of its viewport the keyboard covers (plus the gap) is room at its content end, so
-    /// the last field rises too. Off: the keyboard moves nothing.
+    /// Follows a phone's soft keyboard: the nearest scroll with this on moves the focused text
+    /// field `adapt_to_keyboard_gap` above the keyboard. While the keyboard is up, the part of the
+    /// viewport it covers (plus the gap) becomes room at the end of the content, so the last field
+    /// rises too. Off: the keyboard moves nothing.
     adapt_to_keyboard_auto / set_adapt_to_keyboard_auto: bool = false, NONE;
     /// Points between the focused field and the keyboard (`adapt_to_keyboard_auto`).
     adapt_to_keyboard_gap / set_adapt_to_keyboard_gap: f32 = 8.0, NONE;

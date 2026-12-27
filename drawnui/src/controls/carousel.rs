@@ -30,8 +30,7 @@ props!(@table CarouselProps, CarouselBuild, CarouselSet {
     sides_offset / set_sides_offset: f32 = 0.0, MEASURE;
     /// From the last slide on to the first and back.
     is_looped / set_is_looped: bool = false, MEASURE;
-    /// Neighbors that are off screen but next to it are drawn too, so their images are there
-    /// when they come in (a slide loads its images when it is measured, and every slide is).
+    /// Draws the neighbors too while they are off screen but next to the current slide.
     preload_neighboors / set_preload_neighboors: bool = true, DRAW;
     /// A carousel without a size along an axis takes the size of the selected slide, not of the
     /// largest one, and is measured again when the slide changes.

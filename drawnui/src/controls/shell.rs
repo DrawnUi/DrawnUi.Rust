@@ -250,13 +250,12 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     nav_bar_height / set_nav_bar_height: f32 = 56.0, NONE;
     /// Nav bar background; with `nav_bar_template` it fills the strip under the status bar.
     nav_bar_color / set_nav_bar_color: Color = PAGE, NONE;
-    /// Pushed pages get a nav bar; false = none, the page starts at the top of the
+    /// Gives pushed pages a navigation bar; false = none, and the page starts at the top of the
     /// safe area. Read when a page is built.
     // Port: C# ShowNavBar
     show_nav_bar / set_show_nav_bar: bool = true, NONE;
-    /// A shell with tabs shows a tab bar; false = none, the tab roots reach the
-    /// bottom of the safe area and the app switches tabs with `Cx::select_tab`. Read when the shell
-    /// is mounted.
+    /// Shows the tab bar of a shell with tabs; false = none, the tab roots reach the bottom of the
+    /// safe area and your app switches tabs with `Cx::select_tab`. Read when the shell is mounted.
     // Port: C# ShowTabBar
     show_tab_bar / set_show_tab_bar: bool = true, NONE;
     /// The nav bar's Back button text; screen readers get it without the leading arrow. Read when
@@ -264,7 +263,7 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     back_text / set_back_text: String = String::from("‹  Back"), NONE;
     /// The nav bar's Home button text. Read when a page is built.
     home_text / set_home_text: String = String::from("Home"), NONE;
-    /// Milliseconds a page takes to slide in or out (DrawnUI SkiaViewSwitcher.PagesAnimationSpeed).
+    /// Milliseconds a page takes to slide in or out.
     pages_animation_speed / set_pages_animation_speed: f32 = 200.0, NONE;
     /// Background of pushed pages: they slide over what is below.
     page_background_color / set_page_background_color: Color = PAGE, NONE;
@@ -272,19 +271,19 @@ props!(@table ShellProps, ShellBuild, ShellSet {
     tab_bar_height / set_tab_bar_height: f32 = 56.0, NONE;
     /// Tab bar background.
     tab_bar_color / set_tab_bar_color: Color = PAGE, NONE;
-    /// Slide and fade between tabs (DrawnUI SkiaViewSwitcher.AnimateTabs).
+    /// Slide and fade between tabs.
     animate_tabs / set_animate_tabs: bool = false, NONE;
-    /// Milliseconds of a tab switch (DrawnUI TabsAnimationSpeed).
+    /// Milliseconds of a tab switch.
     tabs_animation_speed / set_tabs_animation_speed: f32 = 150.0, NONE;
-    /// Safe area, points: the nav bar grows by the top one, the tab bar by the
-    /// bottom one, pages and overlays keep out of the sides and the bottom. `None` = the safe area
-    /// content keeps out of itself (`Cx::content_insets`: the platform's when
-    /// `Ui::mobile_fullscreen`, zero otherwise), followed when it changes; setting it fixes them.
+    /// Safe area in points: the navigation bar grows by the top one, the tab bar by the bottom one,
+    /// and pages and overlays keep out of the sides and the bottom. `None` = the safe area content
+    /// keeps out of itself (`Cx::content_insets`: the platform's when `Ui::mobile_fullscreen`, zero
+    /// otherwise), followed when it changes. Setting it fixes them.
     // Port: React `Insets`
     insets / set_insets: Option<Thickness> = None, APPLY;
-    /// The pages live in the URL hash (`#/a/b`) and the browser's Back button closes the top
-    /// popup, then the top modal, then pops the page. Only on a host
-    /// with a history (the browser); read when the shell is mounted.
+    /// The pages live in the URL hash (`#/a/b`) and the browser's Back button closes the top popup,
+    /// then the top modal, then pops the page. Only on a host with a history (the browser); read
+    /// when the shell is mounted.
     // Port: React UseBrowserHistory
     use_browser_history / set_use_browser_history: bool = true, NONE;
 });

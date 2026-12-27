@@ -85,13 +85,13 @@ props!(@table EditorProps, EditorBuild, EditorSet {
     font_family / set_font_family: String = String::new(), MEASURE_APPLY;
     /// Aliases for glyphs the font lacks, comma separated (the label's `font_family_fallback`).
     font_family_fallback / set_font_family_fallback: String = String::new(), MEASURE_APPLY;
-    /// What the fonts lack (CJK, emoji, symbols) is drawn with a system font that has it, on by
-    /// default: the editor's label is a SkiaRichLabel without markdown.
+    /// Draws characters your font lacks (CJK, emoji, symbols) with a system font that has them. On
+    /// by default.
     // Port: C# UseUnicode
     use_unicode / set_use_unicode: bool = true, MEASURE_APPLY;
     /// 100..900; 0 = regular.
     font_weight / set_font_weight: i32 = 0, MEASURE_APPLY;
-    /// Black by default.
+    /// Text color. Black by default.
     text_color / set_text_color: Color = Color::BLACK, APPLY;
     /// Painted on the glyphs instead of `text_color`.
     text_gradient / set_text_gradient: Option<Box<SkiaGradient>> = None, APPLY;
@@ -108,7 +108,7 @@ props!(@table EditorProps, EditorBuild, EditorSet {
     auto_height / set_auto_height: bool = false, MEASURE;
     /// Every character is shown as a bullet.
     is_password / set_is_password: bool = false, MEASURE_APPLY;
-    /// Characters the text may hold; -1 = no limit. Typing and pasting stop there.
+    /// How many characters the text may hold; -1 = no limit. Typing and pasting stop there.
     // Port: not in DrawnUi.React nor C#: MAUI Entry.MaxLength
     max_length / set_max_length: i32 = -1, MEASURE_APPLY;
     /// Send makes Enter submit a multiline editor.
