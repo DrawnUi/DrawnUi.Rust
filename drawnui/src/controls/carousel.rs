@@ -706,6 +706,13 @@ impl SkiaCarousel {
         self.s.accumulator.clear();
         self.fix_position();
         (self.panning_offset, self.panning_start) = (self.s.position, self.s.position);
+        // A swipe that catches a snap in flight starts from the slide that snap was going to. Read
+        // after fix_position: a looped snap toward the copy past an end is moved by a whole strip
+        // there, and a home read before it lay strips away, so the release crossed several slides.
+        self.gesture_home = match self.snap_if_no_pan_on_up && self.s.snap_points.contains(&self.s.snap) {
+            true => self.s.snap,
+            false => self.s.nearest_anchor(self.s.position),
+        };
     }
 }
 
@@ -1017,12 +1024,7 @@ impl Control for SkiaCarousel {
         match gesture.kind {
             GestureKind::Down => {
                 self.had_down = true;
-                // A swipe that catches a snap in flight starts from the slide that snap was going to.
                 let in_flight = self.s.is_animating() || self.s.in_transition;
-                self.gesture_home = match in_flight && self.s.snap_points.contains(&self.s.snap) {
-                    true => self.s.snap,
-                    false => self.s.nearest_anchor(self.s.position),
-                };
                 self.reset_pan();
                 // C# SkiaShaderCarousel: read after the reset (a looped virtual position is fixed);
                 // while phase 1 still runs, the origin is the queued phase-2 slide.
