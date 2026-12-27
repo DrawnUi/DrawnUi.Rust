@@ -102,6 +102,7 @@ impl Selection {
                 opacity: 255,
                 lights: w.active_lights().reaching(n, m, matrix, center, radius, half),
                 skin,
+                near: 0,
             },
             center,
             radius,

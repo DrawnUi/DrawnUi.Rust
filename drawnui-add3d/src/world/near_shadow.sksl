@@ -1,0 +1,5 @@
+// How much a near shadow map counts at a place in it, 1 inside to 0 at its edge. The outer band is
+// wide: its sharp shadows turn into the softer ones of the next map without a line.
+float worldNearShadow(float x, float y) {
+    return smoothstep(0.0, 0.2, min(min(x, 1.0 - x), min(y, 1.0 - y)));
+}

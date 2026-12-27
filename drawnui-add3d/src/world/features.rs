@@ -28,7 +28,8 @@ impl WorldFeatures3D {
     pub const SEA_MIRROR: Self = Self(1 << 18);
     pub const AMBIENT_OCCLUSION: Self = Self(1 << 19);
     pub const HDR: Self = Self(1 << 20);
-    pub const ALL: Self = Self((1 << 21) - 1);
+    pub const NEAR_SHADOWS: Self = Self(1 << 21);
+    pub const ALL: Self = Self((1 << 22) - 1);
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -164,6 +165,7 @@ mod tests {
             F::SEA_MIRROR,
             F::AMBIENT_OCCLUSION,
             F::HDR,
+            F::NEAR_SHADOWS,
         ];
         for (i, flag) in flags.into_iter().enumerate() {
             assert_eq!(flag.bits(), 1 << i);

@@ -66,6 +66,12 @@ uniform sampler2D baseMap,aoMap,emissiveMap;
 #endif
 uniform sampler2DShadow shadowMap;
 uniform samplerCube environmentMap;
+#ifdef WORLD_NEAR_SHADOWS
+// The near shadow maps, one a layer, and where each lies in the far one (scale, shift).
+uniform sampler2DArrayShadow nearShadowMap;
+uniform vec3 nearShadowA,nearShadowB;
+//!include world/near_shadow.sksl
+#endif
 #ifdef WORLD_DEPTH_FADE
 // Soft depth fade, built only into the variant of a blended material with depth_fade: the
 // opaque scene's depth and the camera's near, far and projection (1 = ortho).
@@ -172,6 +178,9 @@ vec3 environmentRadiance(vec3 ray,float rough,float outdoor){
 #endif
 #endif
 }
+#ifdef WORLD_NEAR_SHADOWS
+#define visibility farVisibility
+#endif
 float visibility(vec3 n) {
     if(!hasShadow) return 1.;
     vec3 q=(lightVP*vec4(P+n*shadowSettings.y,1.)).xyz*.5+.5;
@@ -194,6 +203,37 @@ float visibility(vec3 n) {
     return mix(1.,v/float(g*g),worldShadowCoverage(q.x,q.y,q.z));
 #endif
 }
+#ifdef WORLD_NEAR_SHADOWS
+#undef visibility
+// The light one near map lets through, times its share of what is `left`. Both biases shrink with
+// its texels, so shadows start closer to what casts them.
+float nearVisibility(vec3 at,vec3 lift,vec3 place,float layer,inout float left) {
+    vec3 q=at+lift/place.x;
+    q.xy=q.xy*place.x+place.yz;
+    float share=left*worldNearShadow(q.x,q.y);
+    if(share<=0.||q.z<0.||q.z>1.) return 0.;
+    left-=share;
+    float z=q.z-shadowSettings.x/place.x,v=0.;
+#ifdef WORLD_SHADOW_GRID_0
+    int g=worldShadowGrid;
+#else
+    const int g=WORLD_SHADOW_GRID;
+#endif
+    // As the far map's filter: 2 x 2 taps between the texels of the 3 x 3 kernel, else on them.
+    float k=(g==4?2./3.:g==2?1.5:1.)*shadowSettings.z;
+    for(int y=0;y<g;y++) for(int x=0;x<g;x++)
+        v+=texture(nearShadowMap,vec4(q.xy+(vec2(x,y)-.5*float(g-1))*k,layer,z));
+    return share*v/float(g*g);
+}
+float visibility(vec3 n) {
+    if(!hasShadow) return 1.;
+    float left=1.;
+    vec3 at=(lightVP*vec4(P,1.)).xyz*.5+.5,lift=(lightVP*vec4(n*shadowSettings.y*.5,0.)).xyz;
+    float v=nearVisibility(at,lift,nearShadowA,0.,left);
+    if(left>0.) v+=nearVisibility(at,lift,nearShadowB,1.,left);
+    return left>0.?v+left*farVisibility(n):v;
+}
+#endif
 // Integrate along texture motion with overlapping filtered footprints.
 // Keep projected shadows, geometry and unrelated material maps sharp.
 vec4 movingSample(sampler2D src,vec2 coords,vec2 flow){

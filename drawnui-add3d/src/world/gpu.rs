@@ -24,6 +24,8 @@ pub(crate) mod object_motion;
 pub(crate) mod volume_pass;
 pub(crate) mod ambient;
 #[cfg(not(world_metal))]
+mod near;
+#[cfg(not(world_metal))]
 mod warmup;
 #[cfg(not(world_metal))]
 mod ahead;
@@ -44,6 +46,7 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
     for (marker, body) in [
         ("//!include world/atmosphere.glsl", include_str!("atmosphere.glsl")),
         ("//!include world/shadow_edge.sksl", include_str!("shadow_edge.sksl")),
+        ("//!include world/near_shadow.sksl", include_str!("near_shadow.sksl")),
         ("//!include world/wetness.sksl", include_str!("wetness.sksl")),
         ("//!include world/clearcoat.sksl", include_str!("clearcoat.sksl")),
         ("//!include world/reflection.sksl", include_str!("reflection.sksl")),
@@ -353,6 +356,7 @@ struct Resources {
     mirror: Option<Target>,
     planar: Option<Target>,
     shadow: Option<Shadow>,
+    near: Option<near::Maps>,
     /// `World3D::palette` on the GPU, and its revision.
     joints: Option<(gl::Buffer, u64)>,
     /// What `shadow` shows (`sun_shadow_key`); `None` = draw it.
@@ -542,6 +546,7 @@ impl Resources {
             if let Some(t) = self.shadow {
                 t.free(g)
             }
+            if let Some(t) = self.near { t.free(g) }
             for m in self.meshes {
                 if let Some(vao) = m.unused_vao { g.delete_vertex_array(vao); }
                 g.delete_buffer(m.vbo);
@@ -638,7 +643,7 @@ unsafe fn program_sources(g:&Context,key:Key,receive:bool)->[(u32,String);2]{
         format!("{before}layout(std140) uniform DuiJoints{{vec4 u_joints[1024];}};{after}")
     } else { src.to_string() };
     let web = |src: &str| if g.version().is_embedded {
-        src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1)
+        src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;\nprecision highp sampler2DArrayShadow;", 1)
     } else { src.to_string() };
     [(gl::VERTEX_SHADER, web(&block(&world_fragment(key.0)))), (gl::FRAGMENT_SHADER, web(&fragment_variant(key.1,receive)))]
 }
@@ -1096,6 +1101,8 @@ pub(crate) struct Draw {
     lights: u16,
     /// The window of its joints in `World3D::palette`, from 1; 0 = not skinned.
     pub(crate) skin: u32,
+    /// The near shadow maps it is in, a bit each.
+    near: u8,
 }
 impl Draw {
     /// Whether both can go in one call (material state aside).
@@ -1218,6 +1225,7 @@ fn collect_with(
             Vec4::new(p.x, -p.y, p.z, p.w + 2. * h * p.y)
         });
     let shadow_planes = light.map(planes);
+    let near_planes = light.map_or([None; 2], |l| near_shadows::places(world, view, l).map(|p| p.map(|p| planes(near_shadows::matrix(l, p)))));
     let mut transforms: Vec<(Mat4, bool)> = Vec::with_capacity(world.nodes.len());
     let mut main = Vec::new();
     let mut shadow = Vec::new();
@@ -1270,6 +1278,7 @@ fn collect_with(
             opacity,
             lights,
             skin,
+            near: 0,
         };
         // Asked once per listed node, however many views list it.
         let mut reaching = None;
@@ -1305,7 +1314,8 @@ fn collect_with(
         // Test against the light's own frustum, including off-camera casters.
         // The sphere alone admits long, narrow meshes entirely outside the map.
         if n.casts_shadow && shadow_planes.as_ref().is_some_and(visible_in) {
-            shadow.push(draw(255, 0))
+            let near = near_planes.iter().enumerate().map(|(i, p)| (p.as_ref().is_some_and(visible_in) as u8) << i).sum();
+            shadow.push(Draw { near, ..draw(255, 0) })
         }
     }
     sort_view(world, &mut main);
@@ -1509,7 +1519,7 @@ pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Optio
 /// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
 /// shader at all, so a world without it runs the same program as before the option existed.
 pub(crate) fn world_options(w: &World3D) -> u16 {
-    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | (if w.sky.is_some() { SKY } else { 0 }) | (if w.active_ambient().is_some() { AMBIENT } else { 0 }) | if w.active_hdr() { HDR } else { 0 }
+    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | (if w.sky.is_some() { SKY } else { 0 }) | (if w.active_ambient().is_some() { AMBIENT } else { 0 }) | (if w.active_hdr() { HDR } else { 0 }) | if w.active_near_shadows().is_some() { NEAR } else { 0 }
 }
 
 /// `FADE` for a blended material with depth_fade.
@@ -1556,6 +1566,8 @@ pub(crate) const TABLE: u16 = 128;
 pub(crate) const AMBIENT: u16 = 256;
 /// An HDR frame (`World3D::hdr`): `WORLD_HDR` in standard.frag and finish.frag.
 pub(crate) const HDR: u16 = 512;
+/// Near shadow maps (`World3D::near_shadows`): `WORLD_NEAR_SHADOWS` in standard.frag.
+pub(crate) const NEAR: u16 = 1024;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1563,7 +1575,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`, `HDR`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`, `HDR`, `NEAR`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1589,6 +1601,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
             | if fs.contains("WORLD_SKY") { SKY } else { 0 }
             | if fs.contains("WORLD_AMBIENT") { AMBIENT } else { 0 }
             | if fs.contains("WORLD_HDR") { HDR } else { 0 }
+            | if fs.contains("WORLD_NEAR_SHADOWS") { NEAR } else { 0 }
             | if super::look::output(fs).is_some() { LOOK | TABLE } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
@@ -1614,7 +1627,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
             (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n"),
-            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n"), (HDR, "#define WORLD_HDR\n")]
+            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n"), (HDR, "#define WORLD_HDR\n"), (NEAR, "#define WORLD_NEAR_SHADOWS\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -2025,6 +2038,11 @@ impl Resources {
                             uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
                         }
                     }
+                    if let Some(near) = self.near.as_ref().filter(|_| !depth) {
+                        uniform(g, p, "nearShadowMap", &Uniform::Int(14));
+                        uniform(g, p, "nearShadowA", &Uniform::Vec3(near.places[0]));
+                        uniform(g, p, "nearShadowB", &Uniform::Vec3(near.places[1]));
+                    }
                     // Every pass of a world with ambient occlusion sets it: only the main one has it on.
                     if !depth && w.active_ambient().is_some() {
                         let (camera, scale) = self.ambient.filter(|_| !mirror).unwrap_or_default();
@@ -2296,6 +2314,7 @@ impl Renderer {
                     s,
                 )?;
             }
+            r.draw_near(g, w, &casters, vp, light, s)?;
             g.active_texture(gl::TEXTURE6);
             // Never an empty cube unit: macOS GL warns about it on every draw that declares the
             // sampler, even when hasCube keeps the shader from reading it.

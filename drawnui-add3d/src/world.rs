@@ -23,6 +23,7 @@ pub use particles::{ParticleSheet3D, ParticleSystem3D};
 mod post_processing;
 pub use post_processing::PostProcessing3D;
 mod ambient;
+pub(crate) mod near_shadows;
 pub use ambient::AmbientOcclusion3D;
 pub(crate) mod look;
 pub use look::ColorLook3D;
@@ -999,6 +1000,7 @@ impl World3D {
         copy.scene_uniforms = self.scene_uniforms.clone();
         copy.ambient_occlusion = self.ambient_occlusion;
         copy.hdr = self.hdr;
+        copy.near_shadows = self.near_shadows;
         copy.smaa = self.smaa;
         copy.smaa_auto = self.smaa_auto;
         copy.specialized_shaders = self.specialized_shaders;
@@ -1151,6 +1153,11 @@ pub struct World3D {
     /// exposure then tell a lamp from a white wall. Without them the picture stays the same. Off by
     /// default. Set it before the shaders warm up.
     pub hdr: bool,
+    /// One or two sharper shadow maps near the camera (OpenGL, WebGL2): the width of each in world
+    /// units, 0 = none (default). They follow the camera inside `shadow`, share its resolution and
+    /// blend into it without a line. About a quarter of the next one each: `[12., 50.]` in a
+    /// `shadow` of 200. Set them before the shaders warm up.
+    pub near_shadows: [f32; 2],
     /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Combines with MSAA; off by default.
     /// Without MSAA it reads the main pass's depth (no extra draw): edges are found where colour
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
@@ -1283,6 +1290,7 @@ impl World3D {
             scene_uniforms: BTreeMap::new(),
             ambient_occlusion: None,
             hdr: false,
+            near_shadows: [0.; 2],
             smaa: false,
             smaa_auto: false,
             specialized_shaders: false,

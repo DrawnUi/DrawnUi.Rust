@@ -1102,6 +1102,18 @@ pub extern "C" fn dui_world_hdr_v1(id: u64, on: u32) -> u32 {
     })
 }
 
+/// World3D::near_shadows: the widths of the near shadow maps, 0 = none.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_near_shadows_v1(id: u64, near: f32, middle: f32) -> u32 {
+    if !(near.is_finite() && middle.is_finite()) {
+        return 0;
+    }
+    access(id, |h| {
+        h.w.near_shadows = [near, middle];
+        1
+    })
+}
+
 /// World3D::prepare_state for .NET: setter calls after this go to a copy of the world, until
 /// dui_world_prepare_end_v1. Frames and uploads (meshes, textures, panoramas) answer 0 meanwhile.
 #[unsafe(no_mangle)]
