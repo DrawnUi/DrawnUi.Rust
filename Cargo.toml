@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["drawnui", "drawnui-add3d", "drawnui-add3d-glsl", "drawnui-net-native", "drawnui-audio", "drawnui-maps", "examples/ahead", "examples/audio", "examples/bench", "examples/coast/android", "examples/dungeon", "examples/dungeon/android", "examples/gallery3d", "examples/gallery3d/android", "examples/hello", "examples/hellorust", "examples/hellorust/android", "examples/images", "examples/maps", "examples/maps/android", "examples/model3d", "examples/popups", "examples/retrybench", "examples/retrybench/android", "examples/shaders3d", "examples/shaders3d/android", "examples/worldcheck", "examples/worldcheck/android"]
+# drawnui-net-native is a workspace of its own: it needs the private DrawnUi.Audio sibling.
+exclude = ["drawnui-net-native"]
+members = ["drawnui", "drawnui-add3d", "drawnui-add3d-glsl", "drawnui-audio", "drawnui-maps", "examples/ahead", "examples/audio", "examples/bench", "examples/coast/android", "examples/dungeon", "examples/dungeon/android", "examples/gallery3d", "examples/gallery3d/android", "examples/hello", "examples/hellorust", "examples/hellorust/android", "examples/images", "examples/maps", "examples/maps/android", "examples/model3d", "examples/popups", "examples/retrybench", "examples/retrybench/android", "examples/shaders3d", "examples/shaders3d/android", "examples/worldcheck", "examples/worldcheck/android"]
 
 [workspace.package]
 edition = "2024"
@@ -11,7 +13,7 @@ license = "MIT"
 # (branch `drawnui-crates`) as drawnui-skia-safe / drawnui-skia-bindings; the code says skia_safe.
 # The prebuilt Skia archives are keyed by the commit they were published from (53f72c4e...) and
 # served by DrawnUi/rust-skia's release of the crate version, the crate's default address.
-skia-safe = { package = "drawnui-skia-safe", version = "=0.153.8", features = ["gl"] }
+skia-safe = { package = "drawnui-skia-safe", version = "=0.153.7", features = ["gl"] }
 
 [profile.release]
 opt-level = 3
@@ -29,13 +31,12 @@ debug-assertions = true
 [profile.dev.package.drawnui-skia-bindings]
 opt-level = 3
 
-# Here the Skia crates come from the sibling checkout of DrawnUi/rust-skia (`../rust-skia`,
-# branch `drawnui-crates`, at the published commit), so they can be changed and Skia built from
-# source (keep target dirs on short paths: Skia's build fails on long ones).
+# To change Skia itself, put a checkout of DrawnUi/rust-skia (branch `drawnui-crates`) next to this
+# repository and add to the section below:
+#   drawnui-skia-safe = { path = "../rust-skia/skia-safe" }
+#   drawnui-skia-bindings = { path = "../rust-skia/skia-bindings" }
+# Without them the published crates and their prebuilt archives are used, so a clone builds alone.
 [patch.crates-io]
-drawnui-skia-safe = { path = "../rust-skia/skia-safe" }
-drawnui-skia-bindings = { path = "../rust-skia/skia-bindings" }
-
 # winit 0.30.13 that ends its Android event loop when the activity is destroyed and lets the next
 # activity of the process build a new one (DrawnUi/winit, branch `drawnui-android`; upstream PR
 # rust-windowing/winit#4739). Without it a relaunched activity (navigation mode, wallpaper colors,

@@ -7,8 +7,9 @@
 #                                      -> plus a static HTML page per shell route (search engines)
 # Web output: target\web\<example>\ (serve that folder over http).
 #
-# The browser build takes Skia from the wasm binaries archive of skia-binaries.ps1 -Web, else
-# compiles it from source (about 6 minutes, once): the prebuilt Skia that rust-skia publishes for
+# The browser build downloads the prebuilt Skia of the published Skia crates. With them patched to a
+# ../rust-skia checkout it takes the archive of skia-binaries.ps1 -Web, else
+# compiles it from source (about 6 minutes, once): the prebuilt Skia the upstream rust-skia publishes for
 # wasm uses the old emscripten exception ABI, which cannot be linked with Rust 1.93+ (rust-skia
 # issue 1287). Needs emsdk 5+; a source build also needs Python, Ninja and LLVM (libclang).
 param(
@@ -39,7 +40,7 @@ try {
     # -Web; only for the default features), else compiled from source (about 6 minutes, once).
     $archive = if ($Features) { $null } else { Get-WebSkiaArchive $root }
     if ($archive) { Write-Host "wasm Skia: $($archive.Name)" }
-    $saved = Set-WebEnv -Root $root -Emsdk $Emsdk -BuildSkia:(-not $archive)
+    $saved = Set-WebEnv -Root $root -Emsdk $Emsdk -BuildSkia:($Features -or ((Test-SkiaCheckout $root) -and -not $archive))
     $code = 1
     try {
         cargo @common --target wasm32-unknown-emscripten

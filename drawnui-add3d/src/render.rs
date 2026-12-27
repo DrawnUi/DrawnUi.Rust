@@ -988,8 +988,6 @@ pub(super) fn debug_flag(name: &str) -> bool {
                 let n = unsafe { __system_property_get(c"debug.drawnui.3d".as_ptr(), value.as_mut_ptr().cast()) };
                 String::from_utf8_lossy(&value[..n.max(0) as usize]).into_owned()
             }
-            #[cfg(target_os = "emscripten")]
-            return crate::render::bench_query("DRAWNUI_3D_DEBUG").unwrap_or_default();
             #[cfg(not(target_os = "android"))]
             std::env::var("DRAWNUI_3D_DEBUG").unwrap_or_default()
         })
@@ -5420,13 +5418,4 @@ struct Seen {
     velocity: Option<i32>,
     mouse: Option<[f32; 4]>,
     field: Option<Mat4>,
-}
-
-// TEMP bench (never commit)
-#[cfg(target_os = "emscripten")]
-pub fn bench_query(key: &str) -> Option<String> {
-    unsafe extern "C" { fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char; }
-    let js = std::ffi::CString::new(format!("new URLSearchParams(location.search).get('{key}')||''")).ok()?;
-    let v = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned();
-    (!v.is_empty()).then_some(v)
 }

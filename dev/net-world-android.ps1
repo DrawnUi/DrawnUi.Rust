@@ -16,7 +16,7 @@ try {
             $env:ANDROID_NDK = $ndk.FullName
         }
     }
-    if (!$env:SKIA_BINARIES_URL -and (Test-Path 'target/skia-bin/skia-binaries-*-aarch64-linux-android-*.tar.gz')) {
+    if (!$env:SKIA_BINARIES_URL -and (Select-String -Quiet '^drawnui-skia-bindings = \{ path' Cargo.toml) -and (Test-Path 'target/skia-bin/skia-binaries-*-aarch64-linux-android-*.tar.gz')) {
         # Bindings expand {key} from checkout commit, target and features.
         $env:SKIA_BINARIES_URL = "file://$($PWD.Path.Replace('\','/'))/target/skia-bin/skia-binaries-{key}.tar.gz"
     }
