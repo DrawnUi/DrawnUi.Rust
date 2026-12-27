@@ -4,6 +4,29 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.16 (crates.io, 2026-12-27)
+
+### Added
+
+- `SkiaRadioButton::text_color`: the caption's color, in every look.
+
+### Changed
+
+- SkiaCarousel and SkiaShaderCarousel work as in DrawnUI for .NET: one slide per swipe, also
+  when the swipe comes while a slide is still moving, looped carousels included.
+- SkiaShaderCarousel: a swipe during a transition finishes it quickly, then plays the next one
+  (`interrupted_transition_ms`, 50 by default).
+- SkiaSlider range: the thumbs keep `range_min` between them at any step and width; a value the
+  app set stays as set.
+- Input-transparent and locked controls take taps, keys and screen-reader actions as in DrawnUI
+  for .NET.
+- A scroll bar with `auto_hide(false)` shows from the first frame.
+- Recycled lists: the keyboard focus stays with its item, the arrow keys reach every row.
+- Android: android-activity 0.6.2 from crates.io; only winit needs a patch line.
+- Starter template: macOS links with the newest Xcode; Windows builds put the Visual C++ runtime
+  next to the exe.
+- Web: a long press on the canvas selects no text and opens no callout on phones.
+
 ## 1.8.15 (crates.io, 2026-12-21)
 
 ### Changed
