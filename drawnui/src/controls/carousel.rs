@@ -100,8 +100,6 @@ pub struct SkiaCarousel {
     /// The slide a finger gesture started on (the target of a snap it caught in flight), and that
     /// slide while its release snaps: a release moves at most one slide from it (`limit_to_neighbours`).
     gesture_home: Point,
-    /// The gesture caught a snap on its way: `gesture_home` is where that snap was going.
-    home_in_flight: bool,
     release_home: Option<Point>,
     /// The frame animator is registered.
     ticking: bool,
@@ -147,7 +145,6 @@ impl Default for SkiaCarousel {
             snap_if_no_pan_on_up: false,
             had_down: false,
             gesture_home: Point::default(),
-            home_in_flight: false,
             release_home: None,
             ticking: false,
             moved: false,
@@ -469,9 +466,8 @@ impl SkiaCarousel {
                     (true, _) => home + step * k,
                     // C# without a loop: a flick goes on from the slide nearest the release, never
                     // more than one slide from home (a drag past the middle, then a flick back,
-                    // stays on home). A swipe that caught a snap goes on from home itself, or the
-                    // swipe made during the animation would be lost.
-                    (false, Some(i)) if vel != 0.0 && !self.home_in_flight => {
+                    // stays on home).
+                    (false, Some(i)) if vel != 0.0 => {
                         let nearest = points.iter().position(|p| *p == self.s.nearest_anchor(location)).unwrap_or(i);
                         let to = (nearest as i64 + k as i64).clamp(i as i64 - 1, i as i64 + 1);
                         points[to.clamp(0, points.len() as i64 - 1) as usize]
@@ -1023,8 +1019,7 @@ impl Control for SkiaCarousel {
                 self.had_down = true;
                 // A swipe that catches a snap in flight starts from the slide that snap was going to.
                 let in_flight = self.s.is_animating() || self.s.in_transition;
-                self.home_in_flight = in_flight && self.s.snap_points.contains(&self.s.snap);
-                self.gesture_home = match self.home_in_flight {
+                self.gesture_home = match in_flight && self.s.snap_points.contains(&self.s.snap) {
                     true => self.s.snap,
                     false => self.s.nearest_anchor(self.s.position),
                 };
