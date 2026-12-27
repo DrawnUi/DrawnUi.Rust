@@ -22,6 +22,7 @@ mod probe_capture;
 pub(crate) mod probe_selection;
 pub(crate) mod object_motion;
 pub(crate) mod volume_pass;
+pub(crate) mod ambient;
 #[cfg(not(world_metal))]
 mod warmup;
 #[cfg(not(world_metal))]
@@ -94,6 +95,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
     if out.contains("//!include world/sky.sksl") {
         let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/sky.sksl", &body).into();
+    }
+    if out.contains("//!include world/ambient.sksl") {
+        let body = include_str!("ambient.sksl").replace("float3", "vec3").replace("float2", "vec2");
+        out = out.replace("//!include world/ambient.sksl", &body).into();
     }
     if out.contains("//!include world/lights.sksl") {
         let body = include_str!("lights.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
@@ -298,6 +303,7 @@ struct Post {
 struct Target {
     scene_copy: Option<ssr::SceneCopy>,
     smaa: Option<smaa::Buffers>,
+    ambient: Option<ambient::Buffers>,
     finish: finish::Finish,
     post: Option<Post>,
     fbo: gl::Framebuffer,
@@ -334,6 +340,10 @@ struct Resources {
     skies: Vec<(u64, gl::Texture)>,
     /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
     fade_depth: Option<Vec3>,
+    /// `ambientCamera` and `ambientScale` while the main pass draws with ambient occlusion.
+    ambient: Option<(Vec4, [f32; 2])>,
+    /// The depth being drawn is the view's own (ambient occlusion), not a light's.
+    prepass: bool,
     probe_programs: HashMap<ProgramId, Program>,
     mirror: Option<Target>,
     planar: Option<Target>,
@@ -905,6 +915,7 @@ impl Target {
             Ok(Self {
                 scene_copy: None,
                 smaa: None,
+                ambient: None,
                 finish: Default::default(),
                 post: None,
                 fbo,
@@ -919,6 +930,7 @@ impl Target {
         unsafe {
             if let Some(copy) = self.scene_copy { copy.free(g); }
             if let Some(aa) = self.smaa { aa.free(g); }
+            if let Some(ao) = self.ambient { ao.free(g); }
             self.finish.free(g);
             if let Some(post) = self.post {
                 g.delete_texture(post.texture);
@@ -1480,23 +1492,23 @@ pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Optio
 
 /// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
 /// shader at all, so a world without it runs the same program as before the option existed.
-pub(crate) fn world_options(w: &World3D) -> u8 {
-    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | if w.sky.is_some() { SKY } else { 0 }
+pub(crate) fn world_options(w: &World3D) -> u16 {
+    (if w.active_lights().has_spots() { SPOTS } else { 0 }) | (if w.sky.is_some() { SKY } else { 0 }) | if w.active_ambient().is_some() { AMBIENT } else { 0 }
 }
 
 /// `FADE` for a blended material with depth_fade.
-pub(crate) fn fades(m: &Material3D) -> u8 {
+pub(crate) fn fades(m: &Material3D) -> u16 {
     if m.depth_fade > 0. && m.blend != Blend::Opaque { FADE } else { 0 }
 }
 
 /// The color look of a world (`World3D::set_color_look`), after any material's own `main`.
-pub(crate) fn looks(w: &World3D) -> u8 {
+pub(crate) fn looks(w: &World3D) -> u16 {
     match w.color_look { None => 0, Some(l) if l.table.is_none() => LOOK, _ => LOOK | TABLE }
 }
 
 /// How a material reads its maps: `UV2` for occlusion on the second UV set, `SRGB` for color maps
 /// to decode; `GLASS` for thin glass.
-fn maps(m: &Material3D) -> u8 {
+fn maps(m: &Material3D) -> u16 {
     let has = |name| m.textures.contains_key(name);
     (if m.occlusion_uv2 && has("aoMap") { UV2 } else { 0 })
         | if m.srgb_maps && (has("baseMap") || has("emissiveMap")) { SRGB } else { 0 }
@@ -1509,21 +1521,23 @@ pub(crate) fn ray_key(w: &World3D) -> Key {
 }
 
 /// Spot lights: `WORLD_SPOTS` in standard.frag and volume.frag.
-pub(crate) const SPOTS: u8 = 1;
+pub(crate) const SPOTS: u16 = 1;
 /// Soft depth fade: `WORLD_DEPTH_FADE` in standard.frag and particles.frag.
-pub(crate) const FADE: u8 = 2;
+pub(crate) const FADE: u16 = 2;
 /// Occlusion on the second UV set: `WORLD_UV2` in standard.frag.
-pub(crate) const UV2: u8 = 4;
+pub(crate) const UV2: u16 = 4;
 /// Color maps in sRGB: `SRGB_BASE_MAP` and `SRGB_EMISSIVE_MAP` in standard.frag.
-pub(crate) const SRGB: u8 = 8;
+pub(crate) const SRGB: u16 = 8;
 /// Thin glass (`Material3D::thin_glass`): `WORLD_GLASS` in standard.frag.
-pub(crate) const GLASS: u8 = 16;
+pub(crate) const GLASS: u16 = 16;
 /// A world lit by a sky picture (`World3D::set_sky`): `WORLD_SKY` in standard.frag.
-pub(crate) const SKY: u8 = 32;
+pub(crate) const SKY: u16 = 32;
 /// A color look: look.glsl after the text's own `main`, for every text that writes a color.
-pub(crate) const LOOK: u8 = 64;
+pub(crate) const LOOK: u16 = 64;
 /// The look's color table: `WORLD_LOOK_TABLE` in look.glsl.
-pub(crate) const TABLE: u8 = 128;
+pub(crate) const TABLE: u16 = 128;
+/// Ambient occlusion (`World3D::ambient_occlusion`): `WORLD_AMBIENT` in standard.frag.
+pub(crate) const AMBIENT: u16 = 256;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1531,11 +1545,11 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
-pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
+pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str {
     const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
     const LOOP: &str = "    const int g=WORLD_SHADOW_GRID;\n";
     // 0: taps per side from `worldShadowGrid`.
@@ -1555,6 +1569,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             | if fs.contains("SRGB_EMISSIVE_MAP") { SRGB } else { 0 }
             | if fs.contains("WORLD_GLASS") { GLASS } else { 0 }
             | if fs.contains("WORLD_SKY") { SKY } else { 0 }
+            | if fs.contains("WORLD_AMBIENT") { AMBIENT } else { 0 }
             | if super::look::output(fs).is_some() { LOOK | TABLE } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
@@ -1580,7 +1595,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
             (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n"),
-            (TABLE, "#define WORLD_LOOK_TABLE\n")]
+            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -1606,9 +1621,9 @@ pub(super) fn set_dynamic_shadow_grid(on: bool) {
 thread_local! {
     static DYNAMIC_GRID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `variant`'s texts, by their source text, grid and options.
-    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8, u8), &'static str>> = Default::default();
+    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8, u16), &'static str>> = Default::default();
     /// The source text and options of each text `variant` made.
-    static BASE: std::cell::RefCell<HashMap<usize, (&'static str, u8)>> = Default::default();
+    static BASE: std::cell::RefCell<HashMap<usize, (&'static str, u16)>> = Default::default();
 }
 
 /// The texts of `fs` (a material's fragment key) with the filters built ahead, 4 and 9 taps
@@ -1991,6 +2006,13 @@ impl Resources {
                             uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
                         }
                     }
+                    // Every pass of a world with ambient occlusion sets it: only the main one has it on.
+                    if !depth && w.active_ambient().is_some() {
+                        let (camera, scale) = self.ambient.filter(|_| !mirror).unwrap_or_default();
+                        uniform(g, p, "ambientMap", &Uniform::Int(13));
+                        uniform(g, p, "ambientCamera", &Uniform::Vec4(camera));
+                        uniform(g, p, "ambientScale", &Uniform::Vec2(scale));
+                    }
                     if let Some(probe) = receiver {
                         if !probe_bound {
                             self.capture.as_ref().unwrap().bind(g);
@@ -2047,7 +2069,8 @@ impl Resources {
                     }
                 }
                 let b = &mut self.meshes[mesh.0];
-                b.draw_instances(g, w, mesh, mat, depth, data, s)?;
+                // The view's depth draws the main pass's instances: one stream for both.
+                b.draw_instances(g, w, mesh, mat, depth && !self.prepass, data, s)?;
                 Ok(())
             })?;
             g.blend_color(0., 0., 0., 0.);
@@ -2201,6 +2224,10 @@ impl Renderer {
             if w.smaa_on(samples as u32) {
                 if target.smaa.is_none() { target.smaa = Some(smaa::Buffers::new(g, x, y)?); }
             } else if let Some(aa) = target.smaa.take() { aa.free(g); }
+            let occlusion = w.active_ambient();
+            if occlusion.is_some() {
+                if target.ambient.is_none() { target.ambient = Some(ambient::Buffers::new(g, x, y)?); }
+            } else if let Some(ao) = target.ambient.take() { ao.free(g); }
             if fx.is_some() || volume.is_some() {
                 target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
             }
@@ -2296,6 +2323,7 @@ impl Renderer {
             } else if w.mirror_y.is_none() {
                 if let Some(old) = r.mirror.take() { old.free(g); }
             }
+            if let Some(a) = occlusion { r.draw_ambient(g, w, &draws, vp, a, s)?; }
             let target = r.target.as_ref().unwrap();
             let fb = target.ms.map_or(target.fbo, |ms| ms.0);
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
@@ -2336,6 +2364,7 @@ impl Renderer {
                 r.pass(g, w, &draws[split..], vp, light.unwrap_or_default(), false, None, s)?;
             }
             r.fade_depth = None;
+            r.ambient = None;
             let target = r.target.as_ref().unwrap();
             if target.ms.is_some() {
                 g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(target.fbo));

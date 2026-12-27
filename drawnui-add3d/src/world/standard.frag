@@ -81,6 +81,31 @@ float worldDepthFade(vec4 frag){
     return clamp(behind/depthFade,0.,1.);
 }
 #endif
+#ifdef WORLD_AMBIENT
+// Ambient occlusion (World3D::ambient_occlusion), built only while it is on: the shade at half size,
+// the camera's near, far and projection with how far apart two depths are one surface (0 = off: a
+// mirror's or a probe's pass), and half size over full.
+uniform sampler2D ambientMap;
+uniform vec4 ambientCamera;
+uniform vec2 ambientScale;
+//!include world/ambient.sksl
+float worldAmbient(vec4 frag){
+    if(ambientCamera.w<=0.)return 1.;
+    float d=worldAmbientEye(frag.z,ambientCamera.xyz),apart=ambientCamera.w+d*.01+fwidth(d)*2.;
+    vec2 at=frag.xy*ambientScale-.5,f=fract(at);
+    ivec2 p=ivec2(floor(at)),last=textureSize(ambientMap,0)-1;
+    // Where nothing around lies on this surface there is no shade.
+    float sum=.001,weight=.001;
+    for(int i=0;i<4;++i){
+        ivec2 o=ivec2(i&1,i>>1);
+        vec4 s=texelFetch(ambientMap,clamp(p+o,ivec2(0),last),0);
+        float w=s.a*(o.x==1?f.x:1.-f.x)*(o.y==1?f.y:1.-f.y)*worldAmbientSame(worldAmbientUnpack(s.gb,ambientCamera.xyz),d,apart);
+        sum+=s.r*w;
+        weight+=w;
+    }
+    return sum/weight;
+}
+#endif
 uniform mat4 lightVP;
 uniform vec3 shadowSettings;
 // Compared taps per side of the shadow filter (`shadow_samples`): 1 to 4, a define so the
@@ -250,6 +275,9 @@ void main(){
         vec3 hemi=worldSkyFill(skyFillA,skyFillB,n)*mix(shadowAmbient,1.,direct);
 #else
         vec3 hemi=mix(groundLight,skyLight,n.y*.5+.5)*mix(shadowAmbient,1.,direct);
+#endif
+#ifdef WORLD_AMBIENT
+        hemi*=worldAmbient(gl_FragCoord);
 #endif
 #ifdef LOCAL_REFLECTION
         float fill=reflectionFill(A.z,field,direct,n);

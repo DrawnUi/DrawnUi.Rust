@@ -30,7 +30,7 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
                 add(key, true)
             }
         }
-        if casts_shadow {
+        if casts_shadow || (w.active_ambient().is_some() && m.blend == Blend::Opaque) {
             add(skinned(material_key(w, m, true), skin), false)
         }
     }
@@ -48,6 +48,10 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
         if material_uses(w).any(|(m, _, skin)| skin && ssr::receiver(m)) {
             add(skinned(ssr::KEY, true), false);
         }
+    }
+    if w.active_ambient().is_some() {
+        add(ambient::shade(), false);
+        add(ambient::BLUR, false);
     }
     if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
         add(MOTION, false)

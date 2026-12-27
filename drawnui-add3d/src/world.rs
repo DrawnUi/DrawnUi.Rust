@@ -22,6 +22,8 @@ pub(crate) mod particles;
 pub use particles::{ParticleSheet3D, ParticleSystem3D};
 mod post_processing;
 pub use post_processing::PostProcessing3D;
+mod ambient;
+pub use ambient::AmbientOcclusion3D;
 pub(crate) mod look;
 pub use look::ColorLook3D;
 mod features;
@@ -993,6 +995,7 @@ impl World3D {
         copy.color_look = self.color_look;
         copy.heat_haze = self.heat_haze.clone();
         copy.scene_uniforms = self.scene_uniforms.clone();
+        copy.ambient_occlusion = self.ambient_occlusion;
         copy.smaa = self.smaa;
         copy.smaa_auto = self.smaa_auto;
         copy.specialized_shaders = self.specialized_shaders;
@@ -1138,6 +1141,9 @@ pub struct World3D {
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
     pub scene_uniforms: BTreeMap<String, Uniform>,
+    /// Soft shade in corners and under objects, on the fill light only (OpenGL, WebGL2). `None`
+    /// (default): nothing is drawn or built for it. Set it before the shaders warm up.
+    pub ambient_occlusion: Option<AmbientOcclusion3D>,
     /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Combines with MSAA; off by default.
     /// Without MSAA it reads the main pass's depth (no extra draw): edges are found where colour
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
@@ -1268,6 +1274,7 @@ impl World3D {
             color_look: None,
             heat_haze: [None; 2],
             scene_uniforms: BTreeMap::new(),
+            ambient_occlusion: None,
             smaa: false,
             smaa_auto: false,
             specialized_shaders: false,

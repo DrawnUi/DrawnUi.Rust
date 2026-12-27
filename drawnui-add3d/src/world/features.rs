@@ -26,7 +26,8 @@ impl WorldFeatures3D {
     pub const SMAA: Self = Self(1 << 17);
     /// Skip legacy mirror_y capture without disabling selective planar reflections.
     pub const SEA_MIRROR: Self = Self(1 << 18);
-    pub const ALL: Self = Self((1 << 19) - 1);
+    pub const AMBIENT_OCCLUSION: Self = Self(1 << 19);
+    pub const ALL: Self = Self((1 << 20) - 1);
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -149,6 +150,7 @@ mod tests {
             F::WETNESS,
             F::SMAA,
             F::SEA_MIRROR,
+            F::AMBIENT_OCCLUSION,
         ];
         for (i, flag) in flags.into_iter().enumerate() {
             assert_eq!(flag.bits(), 1 << i);

@@ -1080,6 +1080,18 @@ pub extern "C" fn dui_world_disabled_features_v1(id: u64, bits: u32) -> u32 {
     })
 }
 
+/// World3D::ambient_occlusion; a radius or intensity of 0 turns it off.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_occlusion_v1(id: u64, radius: f32, intensity: f32) -> u32 {
+    access(id, |h| {
+        if !(radius >= 0. && radius.is_finite() && intensity >= 0. && intensity.is_finite()) {
+            return 0;
+        }
+        h.w.ambient_occlusion = (radius > 0. && intensity > 0.).then_some(crate::world::AmbientOcclusion3D { radius, intensity });
+        1
+    })
+}
+
 /// World3D::prepare_state for .NET: setter calls after this go to a copy of the world, until
 /// dui_world_prepare_end_v1. Frames and uploads (meshes, textures, panoramas) answer 0 meanwhile.
 #[unsafe(no_mangle)]

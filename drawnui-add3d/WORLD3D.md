@@ -646,6 +646,22 @@ marks.remove(&mut world, crack);
 - Newer marks lie on top. When the room is used up the oldest go, an eighth of the room at a time. A mark takes about as many triangles as the surface has under it, plus those cut at its edges: finer ground needs more room.
 - No depth is read and no pass is added; one group is one draw. Marks take light, shadow and fog like any surface, and cast none.
 
+### Ambient occlusion: soft shade in corners and under objects
+
+```rust
+world.ambient_occlusion = Some(AmbientOcclusion3D {
+    radius: 0.6,    // how far a surface shades the ones around it, world units
+    intensity: 1.,  // how dark, up to about 3
+});
+```
+
+- It dims the light from all around only: the sky and ground colors, or the picture of `set_sky`. Sun, lamps, glow and reflections keep their full strength, so sunny ground stays as bright as it was.
+- The opaque scene is drawn once more at half size, depth only, before the frame; three small passes work out and smooth the shade, and each material reads it while it draws. Glass, particles and marks give no shade.
+- It sees what the camera sees: a wall hidden behind an edge gives none.
+- Measured in Full HD on an Intel Arc in a small street scene: about 0.65 ms without MSAA, about 1.6 ms with MSAA 4x. Meant for High and Ultra on desktop.
+- Off, no shader and no pass is made for it, and the picture is the same to the pixel. Set it before the shaders warm up; `WorldFeatures3D` switches it at run time.
+- OpenGL and WebGL2 draw it. Metal and Vulkan draw the scene without it.
+
 ## Camera-relative object motion blur
 
 World3D GL / WebGL2. Rust set_object_motion(root, true) selects opaque rigid subtree. Nearest marked ancestor supplies motion, so animated wheel rotation stays in existing material. C# World3DGl.SetObjectMotion(index, true) selects mesh instance by transform index. Rust shutter and C# SetShutter(seconds) set exposure, capped at elapsed frame duration. Zero disables blur. Call reset_motion_history() / ResetMotionHistory() on camera cuts, scene swaps and teleports. Set SkiaWorld3D.SimulationTime for paused or fixed-step scenes. Keep steady motion across frames. Invalid dt (<= 0.1 ms or >= 100 ms), large jumps, new roots and target resize suppress history.
@@ -784,6 +800,7 @@ world.set_disabled_features(F::NONE);
 | `WETNESS` | `Wetness` | Built-in wear alpha response in standard and reflection passes. Does not remove surface textures. |
 | `SMAA` | `Smaa` | SMAA edge antialiasing pass (when `world.smaa` / `Smaa` is on). MSAA unchanged. |
 | `SEA_MIRROR` | `SeaMirror` | Horizontal mirror only. Selective planar, probes and screen reflections remain independent. |
+| `AMBIENT_OCCLUSION` | `AmbientOcclusion` | Shade in corners and under objects. |
 
 Mask filters renderer work. App simulation, custom shader logic, handmade precipitation, LOD, visibility, shadows, camera settings and resolution remain app-controlled. Turning off wetness alone can still leave reflective receivers. For comparable measurements lock camera, traffic, time, internal dimensions and AA. Record frame times and pass counts. Enabling previously excluded effects may require shader compilation on first use.
 
@@ -803,4 +820,4 @@ view.DisabledFeatures = hidden
 world.set_disabled_features(if hidden { baseline | F::SEA_MIRROR } else { baseline });
 ```
 
-While excluded, renderer skips reflected collection and capture, sets `hasPlanar=0` and retains existing target while configured. Restoring at same size reuses storage. Resize or context loss can require allocation. Clear height with `None` or `null` to release on subsequent render. Check Rust `world.stats.get().reflection_batches` or C# `world.MirrorBatches` on render thread. Bit 18 is 262144. Historical mask 262143 leaves mirror enabled. All 19 bits total 524287. Requires matching bridge including `dui_world_mirror_v1`, `dui_world_reflected_v1` and `dui_world_mirror_batches_v1`.
+While excluded, renderer skips reflected collection and capture, sets `hasPlanar=0` and retains existing target while configured. Restoring at same size reuses storage. Resize or context loss can require allocation. Clear height with `None` or `null` to release on subsequent render. Check Rust `world.stats.get().reflection_batches` or C# `world.MirrorBatches` on render thread. Bit 18 is 262144. Historical mask 262143 leaves mirror enabled. Mask 524287 leaves ambient occlusion enabled. All 20 bits total 1048575. Requires matching bridge including `dui_world_mirror_v1`, `dui_world_reflected_v1` and `dui_world_mirror_batches_v1`.
