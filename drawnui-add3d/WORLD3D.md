@@ -272,7 +272,7 @@ world.set_sky(Some(Sky3D::new(noon)), 0.);                       // before warm_
 world.set_sky(Some(Sky3D { image: dusk, intensity: 0.8, rotation: 40. }), 8.);
 ```
 
-- The file is read off the frame, then its cube is made in slices of about 2 ms a frame; the change starts when it is ready. The world draws on meanwhile. `sky_busy()` tells whether a sky is still being read, made or faded in. A sky set during a fade waits for its end; of several set, the last one counts.
+- The file is read off the frame, then its cube is made in slices of about 2 ms a frame; the change starts when it is ready. The world draws on meanwhile. `sky_busy()` tells whether a sky is still being read, made or faded in. A sky set during a fade goes on from the light of that moment, once it is ready (panoramas of one size; with another size, or to and from no sky, it waits for the end of the fade). Of several set, the last one counts.
 - Width of the panorama decides how sharp mirrors are: 1024 gives a cube of 256. Keep `EnvironmentImage` to show a sky again without reading its file.
 - `environment_intensity` multiplies reflections only, `Sky3D::intensity` both. `sun_direction` and `sun_radiance` stay as set: choose a sun that fits the picture, and fade it along.
 - The picture is not drawn as a background.
@@ -311,7 +311,17 @@ let reading = std::thread::spawn(move || GlbFile3D::read(bytes));
 let cars = world.import_file(reading.join().unwrap()?, 12)?;
 ```
 
-A browser build has no threads: read while the loading screen shows.
+A browser build has no threads. There, open the file and read it a step per frame, so a loading screen goes on moving:
+
+```rust
+let mut reading = GlbFile3D::open(bytes)?;
+// Every frame:
+if let Some(file) = reading.step(4.)? {
+    let cars = world.import_file(file, 12)?;
+}
+```
+
+A step works for about the milliseconds given, and always finishes the picture it started: about 10 to 25 ms for a 1K JPEG, 20 to 70 ms for a 1K KTX2 picture on a desktop. `progress()` gives the pictures read and their count. Load during a loading screen, not while the player drives.
 
 ### KTX2 pictures, compressed on the GPU
 

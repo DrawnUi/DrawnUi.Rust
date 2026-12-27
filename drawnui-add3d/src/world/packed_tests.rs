@@ -71,4 +71,23 @@ fn a_model_file_is_read_ahead_on_another_thread() {
     assert_eq!(format!("{got:?}"), format!("{same:?}"));
     assert_eq!(later.textures.len(), now.textures.len());
     assert!(GlbFile3D::read(b"glTF".to_vec()).is_err());
+
+    // The same a step at a time, one picture each.
+    let bytes = include_bytes!("../../tests/assets/snake100.glb").to_vec();
+    assert!(GlbFile3D::open(b"glTF".to_vec()).is_err());
+    let mut reading = GlbFile3D::open(bytes).unwrap();
+    let count = reading.progress().1;
+    let mut steps = 0;
+    let file = loop {
+        steps += 1;
+        if let Some(file) = reading.step(0.).unwrap() {
+            break file;
+        }
+        assert_eq!(reading.progress(), (steps, count));
+    };
+    assert_eq!(steps, count + 1);
+    assert!(reading.step(0.).unwrap().is_none(), "done once");
+    let mut stepped = World3D::new(Camera3D::perspective(45., 0.1, 10.));
+    assert_eq!(format!("{:?}", stepped.import_file(file, 2).unwrap()), format!("{same:?}"));
+    assert_eq!(stepped.textures.len(), now.textures.len());
 }

@@ -17,8 +17,8 @@ pub unsafe extern "C" fn dui_world_import_glb_copies_v2(
     unsafe { import(id, std::slice::from_raw_parts(data, len as usize), None, copies, out) }
 }
 
-/// A GLB read ahead, or why it could not be.
-pub struct GlbRead(Result<crate::world::GlbFile3D, String>);
+/// A GLB read ahead, or why it could not be; the second is one being read in steps.
+pub struct GlbRead(Result<crate::world::GlbFile3D, String>, Option<crate::world::GlbReading3D>);
 
 /// Reads a GLB on the calling thread, any one. Never null for valid arguments: ask
 /// dui_glb_error_v1, then give it to dui_world_import_file_v1 or dui_glb_free_v1.
@@ -33,7 +33,45 @@ pub unsafe extern "C" fn dui_glb_read_v1(data: *const u8, len: u32) -> *mut GlbR
     // SAFETY: as the caller says.
     let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
     let read = std::panic::catch_unwind(|| crate::world::GlbFile3D::read(bytes)).unwrap_or_else(|_| Err("The file could not be read".into()));
-    Box::into_raw(Box::new(GlbRead(read)))
+    Box::into_raw(Box::new(GlbRead(read, None)))
+}
+
+/// dui_glb_read_v1 in steps, for the browser: call dui_glb_step_v1 until it returns 1, then go on
+/// as with dui_glb_read_v1.
+///
+/// # Safety
+/// `data` points at `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_glb_open_v1(data: *const u8, len: u32) -> *mut GlbRead {
+    if len == 0 || len > i32::MAX as u32 || data.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: as the caller says.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
+    let file = match std::panic::catch_unwind(|| crate::world::GlbFile3D::open(bytes)) {
+        Ok(Ok(reading)) => GlbRead(Err("The file is not read yet".into()), Some(reading)),
+        Ok(Err(e)) => GlbRead(Err(e), None),
+        Err(_) => GlbRead(Err("The file could not be read".into()), None),
+    };
+    Box::into_raw(Box::new(file))
+}
+
+/// Reads on for about `budget_ms`; 1 = done, well or not (dui_glb_error_v1 tells).
+///
+/// # Safety
+/// `file` comes from dui_glb_open_v1 and is not freed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_glb_step_v1(file: *mut GlbRead, budget_ms: f32) -> u32 {
+    // SAFETY: as the caller says.
+    let Some(GlbRead(result, reading)) = (unsafe { file.as_mut() }) else { return 1 };
+    let Some(open) = reading else { return 1 };
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open.step(budget_ms))).unwrap_or_else(|_| Err("The file could not be read".into()));
+    if matches!(step, Ok(None)) {
+        return 0;
+    }
+    *result = step.map(Option::unwrap);
+    *reading = None;
+    1
 }
 
 /// UTF-8 text of why reading failed, owned by `file`; 0 = it did not.
@@ -44,7 +82,7 @@ pub unsafe extern "C" fn dui_glb_read_v1(data: *const u8, len: u32) -> *mut GlbR
 pub unsafe extern "C" fn dui_glb_error_v1(file: *const GlbRead, out: *mut *const u8) -> u32 {
     // SAFETY: as the caller says.
     match unsafe { file.as_ref() } {
-        Some(GlbRead(Err(e))) if !out.is_null() => {
+        Some(GlbRead(Err(e), _)) if !out.is_null() => {
             unsafe { *out = e.as_ptr() };
             e.len() as u32
         }

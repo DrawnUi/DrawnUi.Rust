@@ -42,6 +42,63 @@ struct Fade {
     spent: f32,
 }
 
+impl Fade {
+    /// How far it is, 0 to 1, slow at both ends.
+    fn share(&self) -> f32 {
+        let t = (self.spent / self.seconds).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+}
+
+/// The light in the middle of a fade as one sky, so that another fade can start from it.
+struct Mix {
+    from: Arc<SkyCube>,
+    to: Arc<SkyCube>,
+    share: f32,
+    levels: Vec<(u32, u32, Vec<u16>)>,
+}
+
+impl Mix {
+    /// `None`: a side is the world without a sky, or the cubes differ in size.
+    // ponytail: such a fade is waited for; resample the smaller cube when games mix picture sizes.
+    fn new(from: &Option<Arc<SkyCube>>, fade: &Fade) -> Option<Self> {
+        let (from, to) = (from.clone()?, fade.to.clone()?);
+        (from.levels[0].0 == to.levels[0].0).then(|| Self { from, to, share: fade.share(), levels: Vec::new() })
+    }
+
+    /// Works for about `budget_ms`; true once every level is made.
+    fn step(&mut self, budget_ms: f32) -> bool {
+        const PART: usize = 8192;
+        let started = now_ms();
+        let values = half_values();
+        let (a, b) = (self.from.intensity * (1. - self.share), self.to.intensity * self.share);
+        loop {
+            if self.levels.last().is_none_or(|l| l.2.len() == self.from.levels[self.levels.len() - 1].2.len()) {
+                let Some((w, h, px)) = self.from.levels.get(self.levels.len()) else { return true };
+                self.levels.push((*w, *h, Vec::with_capacity(px.len())));
+            }
+            let level = self.levels.len() - 1;
+            let out = &mut self.levels[level].2;
+            let range = out.len()..(out.len() + PART).min(self.from.levels[level].2.len());
+            let pairs = self.from.levels[level].2[range.clone()].iter().zip(&self.to.levels[level].2[range]);
+            out.extend(pairs.map(|(x, y)| f16(values[*x as usize] * a + values[*y as usize] * b)));
+            if (now_ms() - started) as f32 > budget_ms {
+                return false;
+            }
+        }
+    }
+
+    fn finish(self) -> SkyCube {
+        let sh = |s: &SkyCube, i: usize| s.sh[i] * s.intensity;
+        SkyCube {
+            id: next_id(),
+            sh: std::array::from_fn(|i| sh(&self.from, i).lerp(sh(&self.to, i), self.share)),
+            levels: self.levels,
+            intensity: 1.,
+        }
+    }
+}
+
 struct Queued {
     sky: Option<Sky3D>,
     seconds: f32,
@@ -55,6 +112,8 @@ struct Queued {
 pub(crate) struct Skies {
     shown: Option<Arc<SkyCube>>,
     fade: Option<Fade>,
+    /// The fade stands still while its light is made into one sky.
+    mix: Option<Mix>,
     queued: Option<Queued>,
     last: Option<f64>,
 }
@@ -77,7 +136,12 @@ impl Skies {
     pub fn advance(&mut self, now: f64) {
         // A long frame does not jump the fade.
         let dt = self.last.replace(now).map_or(0., |t| (now - t).clamp(0., 50.) as f32 / 1000.);
-        if let Some(f) = &mut self.fade {
+        if let Some(m) = &mut self.mix {
+            if m.step(SLICE_MS) {
+                self.shown = self.mix.take().map(|m| Arc::new(m.finish()));
+                self.fade = None;
+            }
+        } else if let Some(f) = &mut self.fade {
             f.spent += dt;
             if f.spent >= f.seconds {
                 self.shown = self.fade.take().unwrap().to;
@@ -99,7 +163,16 @@ impl Skies {
                 sky.image.step(SLICE_MS);
             }
         }
-        if self.fade.is_none() && (q.sky.is_none() || q.cube.is_some()) {
+        let ready = q.sky.is_none() || q.cube.is_some();
+        if ready && self.mix.is_none() && let Some(f) = &self.fade {
+            // Ready in the middle of a fade: go on from the light of this moment.
+            if q.seconds > 0. {
+                self.mix = Mix::new(&self.shown, f);
+            } else {
+                self.fade = None;
+            }
+        }
+        if ready && self.fade.is_none() {
             let q = self.queued.take().unwrap();
             if q.seconds > 0. {
                 self.fade = Some(Fade { to: q.cube, seconds: q.seconds, spent: 0. });
@@ -132,8 +205,7 @@ impl Skies {
         let sh = |s: Option<&SkyCube>| s.map_or_else(hemisphere, |s| s.sh.map(|c| c * s.intensity));
         let mirror = |s: Option<&SkyCube>| s.map_or((base * gain, -1.), |s| (s.intensity * gain, s.levels.len() as f32 - 1.));
         let [a, b] = self.slots();
-        let t = self.fade.as_ref().map_or(0., |f| (f.spent / f.seconds).clamp(0., 1.));
-        let t = t * t * (3. - 2. * t);
+        let t = self.fade.as_ref().map_or(0., Fade::share);
         let mut s = sh(a);
         if t > 0. {
             for (s, n) in s.iter_mut().zip(sh(b)) {
@@ -216,18 +288,28 @@ impl Job {
     }
 
     fn finish(self) -> SkyCube {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut sh = self.data.sh.map(|c| Vec3::new(c[0], c[1], c[2]));
         if self.turn.0 != 0. {
             sh = project(|d| light(&sh, self.turned(d)));
         }
         SkyCube {
-            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_id(),
             sh: without_ringing(sh),
             levels: self.levels,
             intensity: self.intensity,
         }
     }
+}
+
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every half float's value, by its bits.
+fn half_values() -> &'static [f32] {
+    static VALUES: OnceLock<Vec<f32>> = OnceLock::new();
+    VALUES.get_or_init(|| (0..=u16::MAX).map(from_half).collect())
 }
 
 /// The direction of a point (-1..1, rows down) of a cube face, +X -X +Y -Y +Z -Z.
@@ -268,8 +350,7 @@ fn radiance(data: &EnvData, d: Vec3, rough: f32) -> Vec3 {
 
 /// `h` rows from `top` of half floats read between pixels: around in x, clamped at the poles.
 fn read(px: &[u16], w: usize, top: usize, h: usize, u: f32, v: f32) -> Vec3 {
-    static VALUES: OnceLock<Vec<f32>> = OnceLock::new();
-    let values = VALUES.get_or_init(|| (0..=u16::MAX).map(from_half).collect());
+    let values = half_values();
     let (x, y) = (u * w as f32 - 0.5, (v * h as f32 - 0.5).clamp(0., (h - 1) as f32));
     let (fx, fy) = (x - x.floor(), y.fract());
     let x0 = (x.floor() as i32).rem_euclid(w as i32) as usize;

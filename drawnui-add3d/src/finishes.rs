@@ -93,7 +93,7 @@ impl Uv {
         })
     }
 }
-type Plan = Vec<Vec<(Option<usize>, [Uv; 5])>>;
+pub(super) type Plan = Vec<Vec<(Option<usize>, [Uv; 5])>>;
 pub(super) fn plan(g: &gltf::Gltf, name: Option<&str>) -> Result<Plan, String> {
     let list = names(g)?;
     let chosen = name

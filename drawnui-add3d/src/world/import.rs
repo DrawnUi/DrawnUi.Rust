@@ -1,5 +1,5 @@
 use super::*;
-use crate::scene::Scene;
+use crate::scene::{OpenGltf, Scene};
 use std::collections::BTreeMap;
 
 /// A named primitive or transform group. Indices, not names, are unique.
@@ -48,6 +48,52 @@ impl GlbFile3D {
     pub fn read(bytes: Vec<u8>) -> Result<Self, String> {
         let scene = Scene::for_world(&bytes)?;
         Ok(Self { bytes, scene })
+    }
+
+    /// `read` a step at a time, for the browser, which has no threads: the page goes on between
+    /// the steps.
+    ///
+    /// ```ignore
+    /// let mut car = GlbFile3D::open(bytes)?;
+    /// // Then every frame, for about 4 ms, until it is there:
+    /// if let Some(file) = car.step(4.)? {
+    ///     let models = world.import_file(file, 1)?;
+    /// }
+    /// ```
+    pub fn open(bytes: Vec<u8>) -> Result<GlbReading3D, String> {
+        let file = OpenGltf::for_world(&bytes)?;
+        Ok(GlbReading3D { bytes, images: Vec::with_capacity(file.images()), file: Some(file) })
+    }
+}
+
+/// A GLB being read a step at a time (`GlbFile3D::open`).
+pub struct GlbReading3D {
+    bytes: Vec<u8>,
+    file: Option<OpenGltf>,
+    images: Vec<crate::scene::DecodedImage>,
+}
+
+impl GlbReading3D {
+    /// Works for about `budget_ms`, at least one picture, or the meshes and clips once all pictures
+    /// are there; the file when it is done. `None` after that too.
+    // ponytail: a picture is one piece (up to 70 ms for a 1K KTX2 one), as the decoder takes it;
+    // read in a web worker if a game loads while the player drives.
+    pub fn step(&mut self, budget_ms: f32) -> Result<Option<GlbFile3D>, String> {
+        let started = crate::env::now_ms();
+        while let Some(file) = self.file.as_ref().filter(|f| self.images.len() < f.images()) {
+            self.images.push(file.decode(self.images.len()));
+            if (crate::env::now_ms() - started) as f32 >= budget_ms {
+                return Ok(None);
+            }
+        }
+        let Some(file) = self.file.take() else { return Ok(None) };
+        let scene = file.scene(std::mem::take(&mut self.images))?;
+        Ok(Some(GlbFile3D { bytes: std::mem::take(&mut self.bytes), scene }))
+    }
+
+    /// Pictures read, and how many there are.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.images.len(), self.file.as_ref().map_or(0, |f| f.images()))
     }
 }
 

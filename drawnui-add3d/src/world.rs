@@ -1379,7 +1379,7 @@ impl World3D {
     }
     /// Light the world from one HDR sky picture: reflections, blurred by roughness, and daylight
     /// fill in place of `sky_light` and `ground_light`. The change starts when the picture is read
-    /// and takes `fade_seconds`; a sky set during a fade waits for its end. `None` goes back to the
+    /// and takes `fade_seconds`; a sky set during a fade goes on from the light of that moment. `None` goes back to the
     /// world without a sky. Set the first one before `warm_up_shaders`. The picture does not move
     /// `sun_direction`: choose one that fits.
     pub fn set_sky(&mut self, sky: Option<Sky3D>, fade_seconds: f32) {
@@ -1686,7 +1686,7 @@ pub use gpu::picking::WorldHit3D;
 mod import;
 pub(crate) mod skin;
 pub use skin::{Animator3D, AnimatorId, Clip3D};
-pub use import::{GlbFile3D, ImportedModel3D, ImportedPart3D};
+pub use import::{GlbFile3D, GlbReading3D, ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;

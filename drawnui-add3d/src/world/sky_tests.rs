@@ -104,6 +104,60 @@ fn a_fade_starts_and_ends_exactly_and_never_jumps() {
 }
 
 #[test]
+fn a_new_sky_in_the_middle_of_a_fade_starts_from_the_light_of_that_moment() {
+    let (mut s, mut clock) = (Skies::default(), 0.);
+    let sky = |rotation: f32, intensity: f32| Some(Sky3D { rotation, intensity, ..Sky3D::new(sunset()) });
+    let of = |s: &Skies| fill(s.uniforms(Vec3::ZERO, Vec3::ZERO, 0., 1.), Vec3::X);
+    s.set(sky(0., 1.), 0.);
+    ready(&mut s, &mut clock);
+    s.set(sky(180., 1.), 40.);
+    ready(&mut s, &mut clock);
+    let first = s.fade.as_ref().unwrap().to.as_ref().unwrap().id;
+    // Twenty seconds in, half way, a third one is asked for.
+    let mut last = of(&s);
+    for _ in 0..400 {
+        clock += 50.;
+        s.advance(clock);
+        last = of(&s);
+    }
+    let level = |s: &Skies, i: usize| {
+        let [a, b] = s.slots().map(|c| c.map_or(0., |c| from_half(c.levels[1].2[i]) * c.intensity));
+        let t = s.fade.as_ref().map_or(0., Fade::share);
+        a + (b - a) * t
+    };
+    s.set(sky(90., 0.5), 1.);
+    let (mut frames, mut started) = (0, None);
+    while s.busy() {
+        clock += 16.;
+        let before: Vec<f32> = (0..40).map(|i| level(&s, i * 97)).collect();
+        s.advance(clock);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let c = of(&s);
+        assert!((c - last).abs().max_element() < 0.15, "{frames} {last} {c}");
+        // What mirrors show does not jump either.
+        let jump = (0..40).map(|i| (level(&s, i * 97) - before[i]).abs() / before[i].max(0.1)).fold(0., f32::max);
+        assert!(jump < 0.15, "{frames} {jump}");
+        last = c;
+        frames += 1;
+        if started.is_none() && s.queued.is_none() {
+            started = Some(s.slots()[0].unwrap().id);
+        }
+    }
+    assert!(started.is_some_and(|id| id != first), "from a sky of its own, not from the end of the first fade");
+    let mut own = Skies::default();
+    own.set(sky(90., 0.5), 0.);
+    ready(&mut own, &mut clock);
+    assert!((of(&own) - last).length() < 1e-4);
+
+    // Without a duration it is there as soon as it is ready.
+    s.set(sky(0., 1.), 9.);
+    ready(&mut s, &mut clock);
+    s.set(None, 0.);
+    s.advance(clock + 16.);
+    assert!(!s.busy() && s.slots()[0].is_none());
+}
+
+#[test]
 fn a_broken_picture_keeps_the_world_as_it_is() {
     let mut w = World3D::new(Camera3D::perspective(45., 0.1, 10.));
     assert!(w.sky_uniforms().is_none());

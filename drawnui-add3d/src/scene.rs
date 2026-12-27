@@ -466,6 +466,52 @@ impl Scene {
     }
 
     fn read_scene<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>, viewer: bool) -> Result<Scene, String> {
+        let file = OpenGltf::open(bytes, variant, resolve, viewer)?;
+        // The textures are decoded side by side (most of a big file's read time), except in the
+        // browser, which has no threads here.
+        #[cfg(target_os = "emscripten")]
+        let decoded = (0..file.encoded.len()).map(|i| file.decode(i)).collect();
+        #[cfg(not(target_os = "emscripten"))]
+        let decoded = std::thread::scope(|scope| {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(file.encoded.len().max(1));
+            let chunk = file.encoded.len().div_ceil(workers).max(1);
+            let all: Vec<usize> = (0..file.encoded.len()).collect();
+            let file = &file;
+            let parts: Vec<_> = all.chunks(chunk).map(|part| {
+                let part = part.to_vec();
+                scope.spawn(move || part.into_iter().map(|i| file.decode(i)).collect::<Vec<_>>())
+            }).collect();
+            parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
+        });
+        file.scene(decoded)
+    }
+}
+
+/// A picture of a file: its pixels (or its size alone) and, in a world, its compressed blocks.
+pub(super) type DecodedImage = Option<((Vec<u8>, u32, u32), Option<crate::world::packed::Packed>)>;
+
+/// A glTF file on its way to a `Scene`: checked and its buffers unpacked, then its pictures one by
+/// one, then the rest.
+pub(super) struct OpenGltf {
+    gltf: gltf::Gltf,
+    image_plan: Vec<super::basis::ImageKind>,
+    finishes: super::finishes::Plan,
+    buffers: Vec<Vec<u8>>,
+    encoded: Vec<(super::basis::ImageKind, Vec<u8>)>,
+    viewer: bool,
+}
+
+impl OpenGltf {
+    /// How many pictures `scene` wants.
+    pub(super) fn images(&self) -> usize {
+        self.encoded.len()
+    }
+
+    pub(super) fn for_world(bytes: &[u8]) -> Result<Self, String> {
+        Self::open(bytes, None, &mut |_| None, false)
+    }
+
+    fn open<'a>(bytes: &[u8], variant: Option<&str>, resolve: &mut dyn FnMut(&str) -> Option<&'a [u8]>, viewer: bool) -> Result<Self, String> {
         use super::basis::ImageKind;
         let (gltf, image_plan) = super::meshopt::parse_images(bytes)?;
         let finishes = super::finishes::plan(&gltf, variant)?;
@@ -498,7 +544,6 @@ impl Scene {
         }
         super::asset::validate_ranges(&gltf.document)?;
         super::meshopt::expand(&gltf.document, &mut buffers)?;
-        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
         let mut budget = 256 * 1024 * 1024;
         let encoded: Vec<_> = gltf.images().map(|image| -> Result<_,String> {
             let kind = image_plan[image.index()];
@@ -514,24 +559,25 @@ impl Scene {
             if kind == ImageKind::Basis { super::basis::charge(&bytes, &mut budget, if viewer { 1 } else { 3 })?; }
             Ok((kind,bytes))
         }).collect::<Result<_, String>>()?;
-        let decode = |(kind,bytes): &(ImageKind,Vec<u8>)| match kind {
+        Ok(Self { gltf, image_plan, finishes, buffers, encoded, viewer })
+    }
+
+    pub(super) fn decode(&self, image: usize) -> DecodedImage {
+        use super::basis::ImageKind;
+        let (kind, bytes) = &self.encoded[image];
+        match kind {
             ImageKind::Normal => decode_image(bytes).map(|i| (i, None)),
             ImageKind::Unused => Some(((vec![255;4],1,1), None)),
-            ImageKind::Basis if viewer => super::basis::decode(bytes).map(|i| (i, None)),
+            ImageKind::Basis if self.viewer => super::basis::decode(bytes).map(|i| (i, None)),
             ImageKind::Basis => crate::world::packed::Packed::read(bytes).map(|p| ((Vec::new(), p.w, p.h), Some(p))),
-        };
-        // The textures are decoded side by side (most of a big file's read time), except in the
-        // browser, which has no threads here.
-        #[cfg(target_os = "emscripten")]
-        let decoded: Vec<_> = encoded.iter().map(decode).collect();
-        #[cfg(not(target_os = "emscripten"))]
-        let decoded: Vec<_> = std::thread::scope(|scope| {
-            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(encoded.len().max(1));
-            let chunk = encoded.len().div_ceil(workers).max(1);
-            let parts: Vec<_> = encoded.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(decode).collect::<Vec<_>>())).collect();
-            parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
-        });
+        }
+    }
 
+    /// The scene, with every picture `decode`d, in order.
+    pub(super) fn scene(self, decoded: Vec<DecodedImage>) -> Result<Scene, String> {
+        use super::basis::ImageKind;
+        let Self { gltf, image_plan, finishes, buffers, encoded, viewer } = self;
+        let get = |b: gltf::Buffer| buffers.get(b.index()).map(|v| v.as_slice());
         if decoded.len() != encoded.len() {
             return Err("glTF image decoder stopped before completing all images".to_owned());
         }
@@ -687,7 +733,9 @@ impl Scene {
         if viewer { scene.bounds = scene.rest_bounds(); }
         Ok(scene)
     }
+}
 
+impl Scene {
     /// A scene from parts made in code (`Model3D`): no skins, no animations, no images.
     pub(super) fn assemble(nodes: Vec<Node>, meshes: Vec<Vec<Primitive>>, materials: Vec<Material>) -> Scene {
         let extents = vec![Default::default()];
