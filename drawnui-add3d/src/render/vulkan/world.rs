@@ -1165,11 +1165,15 @@ fn push(data: &mut Vec<u8>, v: &[u8], alignment: u64) -> u64 {
     data.extend_from_slice(v);
     start
 }
-fn blocks(p: &Program, data: &mut Vec<u8>, alignment: u64, values: &[(&str, Uniform)]) -> [u64; 4] {
+/// `joints`: where the joints of a skinned draw are in `data` (its window of the palette).
+fn blocks(p: &Program, data: &mut Vec<u8>, alignment: u64, values: &[(&str, Uniform)], joints: u64) -> [u64; 4] {
     std::array::from_fn(|i| {
         let b = &p.code.blocks[i];
         if b.size == 0 {
             return 0;
+        }
+        if i == vk_glsl::JOINTS {
+            return joints;
         }
         let start = align(data.len() as u64, alignment) as usize;
         data.resize(start + b.size as usize, 0);
@@ -1344,6 +1348,8 @@ impl Resources {
                 dynamic.insert(i, push(&mut data, bytes(&w.meshes[i].vertices), 16));
             }
         }
+        // Every skin's joints, once per frame; a skinned draw binds its window of them.
+        let joints = push(&mut data, bytes(&w.palette.borrow().rows), c.prep.uniform_align);
         // A still sun over still casters: last frame's map is this frame's.
         let sun_key = light.and_then(|l| gpu::sun_shadow_key(w, l, &casters, |m| self.meshes[m].2));
         let keep_sun = !w.warming_shaders() && sun_key.is_some() && sun_key == self.shadow_key;
@@ -1454,15 +1460,15 @@ impl Resources {
             if self.listed.is_some() && matches!(id, MAIN | SUN_DEPTH | MIRROR) {
                 // Distant LODs of every visible node, whichever one the camera picked, in each
                 // pass that draws them: the view, the sun's shadow (casters) and the mirror.
-                for mat in gpu::distant_materials(w, id == SUN_DEPTH) {
+                for (mat, skinned) in gpu::distant_materials(w, id == SUN_DEPTH) {
                     let m = &w.materials[mat.0];
-                    request(gpu::material_key(w, m, depth), state.material(m, false));
+                    request(gpu::skinned(gpu::material_key(w, m, depth), skinned), state.material(m, false));
                 }
             }
             if id == MAIN && (self.previous.is_none() || self.listed.is_some()) {
-                for mat in gpu::fade_materials(w) {
+                for (mat, skinned) in gpu::fade_materials(w) {
                     let m = &w.materials[mat.0];
-                    let source = gpu::material_key(w, m, false);
+                    let source = gpu::skinned(gpu::material_key(w, m, false), skinned);
                     let variant = state.material(m, true);
                     if !request(source, variant) {
                         pipeline(
@@ -1480,6 +1486,8 @@ impl Resources {
             // pipeline and instance offsets stay per draw, including transparent draws.
             // Point lights differ per draw (`Batch::lights`), so they are part of the key.
             let lights = std::cell::Cell::new(0u16);
+            // `Draw::skin` of the draw being emitted: its joints are bound with the uniforms.
+            let window = std::cell::Cell::new(0u32);
             let mut by_material = HashMap::new();
             // The specialised text per (material, general text) within the pass.
             let mut spec_text: HashMap<(Option<usize>, usize), Option<&'static str>> = HashMap::new();
@@ -1490,6 +1498,7 @@ impl Resources {
                             opacity: u8,
                             instances: &[[f32; 24]]|
              -> Result<()> {
+                let key = gpu::skinned(key, window.get() > 0);
                 let m = mat.map(|i| &w.materials[i]);
                 let bias = m.and_then(|m| m.polygon_offset).filter(|_| !depth);
                 let mut state = m.map_or(state, |m| state.material(m, opacity < 255));
@@ -1503,7 +1512,7 @@ impl Resources {
                     state.post = false;
                     state.test = false;
                     state.write = false;
-                    state.blend = if ProgramId::from(key) == gpu::ssr::KEY.into() {
+                    state.blend = if key.1 == gpu::ssr::KEY.1 {
                         4
                     } else {
                         0
@@ -1556,7 +1565,7 @@ impl Resources {
                 let fading = fade
                     && id == MAIN
                     && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
-                let bindings = *by_material.entry((mat, unique, lights.get(), key)).or_insert_with(|| {
+                let bindings = *by_material.entry((mat, unique, lights.get(), window.get(), key)).or_insert_with(|| {
                     let mut extra;
                     let values = if fading {
                         let rc = w.render_camera();
@@ -1598,7 +1607,8 @@ impl Resources {
                     } else {
                         values
                     };
-                    let blocks = blocks(program, &mut data, c.prep.uniform_align, values);
+                    let joints = joints + window.get().saturating_sub(1) as u64 * (crate::world::skin::WINDOW * 16) as u64;
+                    let blocks = blocks(program, &mut data, c.prep.uniform_align, values, joints);
                     let mut textures = Vec::new();
                     for t in &program.code.textures {
                         let (image, sampler) = match t.name.as_str() {
@@ -1684,8 +1694,9 @@ impl Resources {
                     .as_ref()
                     .unwrap()
                     .3
-                    .chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat)
+                    .chunk_by(gpu::Draw::joins)
                 {
+                    window.set(group[0].skin);
                     instances.clear();
                     instances.extend(group.iter().map(|d| d.instance));
                     emit(
@@ -1713,8 +1724,9 @@ impl Resources {
                 s.batches += 1;
                 if let Some(opts) = ssr {
                     let mut instances = Vec::new();
-                    for group in draws.chunk_by(|a, b| a.mat == b.mat && a.mesh == b.mesh) {
+                    for group in draws.chunk_by(gpu::Draw::joins) {
                         let first = &group[0];
+                        window.set(first.skin);
                         let m = &w.materials[first.mat.0];
                         if !gpu::ssr::receiver(m) {
                             continue;
@@ -1784,11 +1796,15 @@ impl Resources {
                             && m.blend == Blend::Opaque
                             && m.polygon_offset.is_none()
                         {
-                            emit(gpu::object_motion::KEY, &[], Some(i), 0, 255, &[])?;
+                            for skin in 0..=!w.skins.is_empty() as u32 {
+                                window.set(skin);
+                                emit(gpu::object_motion::KEY, &[], Some(i), 0, 255, &[])?;
+                            }
                         }
                     }
                 } else {
                     for (draw, prior, exposure) in self.objects.projected() {
+                        window.set(draw.skin);
                         let args = [
                             ("vp", Uniform::Matrix(vp)),
                             ("prior", Uniform::Matrix(prior)),
@@ -1899,6 +1915,7 @@ impl Resources {
                             return Ok(());
                         }
                         lights.set(b.lights);
+                        window.set(b.skin);
                         emit(
                             b.key,
                             b.values,

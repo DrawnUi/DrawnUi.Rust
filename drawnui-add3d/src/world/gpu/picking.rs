@@ -23,6 +23,7 @@ impl World3D {
         {
             return None;
         }
+        self.pose_skins(false);
         let vp = self.render_camera().view_projection(aspect);
         let inv = vp.inverse();
         let at = |z| inv.project_point3(Vec3::new(x * 2. - 1., 1. - y * 2., z));
@@ -44,7 +45,9 @@ impl World3D {
                 continue;
             }
             let mesh = &self.meshes[d.mesh.0];
-            let m = Mat4::from_cols_slice(&d.instance[..16]);
+            // A skinned mesh is tested where its joints put it, in the world.
+            let posed = (d.skin > 0).then(|| self.posed_vertices(d.node, d.mesh));
+            let m = if posed.is_some() { Mat4::IDENTITY } else { Mat4::from_cols_slice(&d.instance[..16]) };
             let det = m.determinant();
             if !det.is_finite() || det == 0. {
                 continue;
@@ -55,9 +58,14 @@ impl World3D {
             // Slab test in mesh space. Keep v unnormalized so t stays in world units.
             let mut lo = 0f32;
             let mut hi = best;
-            let p = o - mesh.center;
+            let (center, half) = posed.as_ref().map_or((mesh.center, mesh.half_extents), |points| {
+                let lo = points.iter().copied().reduce(Vec3::min).unwrap_or_default();
+                let hi = points.iter().copied().reduce(Vec3::max).unwrap_or_default();
+                ((lo + hi) * 0.5, (hi - lo) * 0.5)
+            });
+            let p = o - center;
             for i in 0..3 {
-                let h = mesh.half_extents[i];
+                let h = half[i];
                 if v[i] == 0. {
                     if p[i].abs() > h {
                         hi = -1.;
@@ -74,7 +82,7 @@ impl World3D {
             }
             for (i, tri) in mesh.indices[mesh.range.clone()].chunks_exact(3).enumerate() {
                 let vert = |j: usize| &mesh.vertices[tri[j] as usize];
-                let pos = |j| Vec3::from(vert(j).position);
+                let pos = |j: usize| posed.as_ref().map_or_else(|| Vec3::from(vert(j).position), |p| p[tri[j] as usize]);
                 let a = pos(0);
                 let e = pos(1) - a;
                 let f = pos(2) - a;

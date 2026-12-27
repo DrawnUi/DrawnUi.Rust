@@ -721,11 +721,21 @@ impl Scene {
         };
         for c in &a.channels {
             let Some(l) = local.get_mut(c.node) else { continue };
+            let (mut three, mut four) = ([0.0; 3], [0.0; 4]);
             match c.path {
-                Path::Translation => l.0 = Vec3::from_slice(&sample(c, t, 3)),
-                Path::Rotation => l.1 = Quat::from_slice(&sample(c, t, 4)).normalize(),
-                Path::Weights => {},
-                Path::Scale => l.2 = Vec3::from_slice(&sample(c, t, 3)),
+                Path::Translation => {
+                    sample_into(c, t, &mut three);
+                    l.0 = three.into();
+                }
+                Path::Rotation => {
+                    sample_into(c, t, &mut four);
+                    l.1 = Quat::from_array(four).normalize();
+                }
+                Path::Weights => {}
+                Path::Scale => {
+                    sample_into(c, t, &mut three);
+                    l.2 = three.into();
+                }
             }
         }
     }
@@ -971,24 +981,32 @@ pub(super) fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
 
 /// The value of a channel at `t`, `width` floats.
 pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
+    let mut out = vec![0.0; width];
+    sample_into(c, t, &mut out);
+    out
+}
+
+/// `sample` without an allocation: a rig asks for hundreds of channels per frame.
+fn sample_into(c: &Channel, t: f32, out: &mut [f32]) {
+    let width = out.len();
     let keys = c.times.len();
     // A cubic spline key: in tangent, value, out tangent.
     let stride = if c.cubic { width * 3 } else { width };
     if keys == 0 || c.values.len() < keys * stride {
-        return vec![0.0; width];
+        return out.fill(0.0);
     }
     let next = c.times.partition_point(|k| *k <= t);
     let off = if c.cubic { width } else { 0 };
     let at = |k: usize| &c.values[k * stride + off..k * stride + off + width];
     if next == 0 {
-        return at(0).to_vec();
+        return out.copy_from_slice(at(0));
     }
     if next >= keys {
-        return at(keys - 1).to_vec();
+        return out.copy_from_slice(at(keys - 1));
     }
     let (k0, k1) = (next - 1, next);
     if c.step {
-        return at(k0).to_vec();
+        return out.copy_from_slice(at(k0));
     }
     let span = (c.times[k1] - c.times[k0]).max(1e-6);
     let f = ((t - c.times[k0]) / span).clamp(0.0, 1.0);
@@ -999,17 +1017,21 @@ pub(super) fn sample(c: &Channel, t: f32, width: usize) -> Vec<f32> {
         let in1 = &c.values[k1 * stride..k1 * stride + width];
         let (f2, f3) = (f * f, f * f * f);
         let (h00, h10, h01, h11) = (2.0 * f3 - 3.0 * f2 + 1.0, f3 - 2.0 * f2 + f, -2.0 * f3 + 3.0 * f2, f3 - f2);
-        let v: Vec<f32> = (0..width).map(|i| h00 * at(k0)[i] + h10 * span * out0[i] + h01 * at(k1)[i] + h11 * span * in1[i]).collect();
-        if matches!(c.path, Path::Rotation) {
-            return Quat::from_slice(&v).normalize().to_array().to_vec();
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = h00 * at(k0)[i] + h10 * span * out0[i] + h01 * at(k1)[i] + h11 * span * in1[i];
         }
-        return v;
+        if matches!(c.path, Path::Rotation) {
+            out.copy_from_slice(&Quat::from_slice(out).normalize().to_array());
+        }
+        return;
     }
     if matches!(c.path, Path::Rotation) {
         let (a, b) = (Quat::from_slice(at(k0)), Quat::from_slice(at(k1)));
-        return a.slerp(b, f).to_array().to_vec();
+        return out.copy_from_slice(&a.slerp(b, f).to_array());
     }
-    at(k0).iter().zip(at(k1)).map(|(a, b)| a + (b - a) * f).collect()
+    for (v, (a, b)) in out.iter_mut().zip(at(k0).iter().zip(at(k1))) {
+        *v = a + (b - a) * f;
+    }
 }
 
 /// `data:...;base64,` contents.

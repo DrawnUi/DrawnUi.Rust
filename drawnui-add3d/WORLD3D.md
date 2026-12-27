@@ -256,6 +256,28 @@ Use `SkiaWorld3D::fixed` for static scenes. Embed either control in normal Drawn
 - `Texture::rgba` takes tightly packed RGBA8. `texture_mut(id).update` uploads changed rectangle and regenerates mipmaps. Cubemap face order is +X, -X, +Y, -Y, +Z, -Z.
 - IDs belong to one world. Reuse hidden objects for pools. Call `clear()` to release all scene resources and discard IDs. GPU caches are retained per world until clear, drop or context replacement. No individual asset eviction.
 
+## Models from files (development branch)
+
+`world.import_glb(&bytes)` adds a GLB; `import_glb_copies(&bytes, 12)` adds twelve that share geometry, textures and materials, each with its own nodes, pose and clip time. A file that cannot be used returns an error and leaves the world as it was.
+
+- `ImportedModel3D`: `root`, `parts` (`node`, `name`, `material`, `material_id`, `local`), `bounds`, `warnings`, `clips`, `animator`. Turn a wheel, hide a bumper or change paint through the part's node and `material_id`; `world.detach(node)` leaves a part where it is and frees it from its parent.
+- Materials: alpha blend, alpha mask, `KHR_materials_transmission` as see-through, a second UV set for occlusion. Base color and emissive textures are read as sRGB, as glTF says.
+- Skins of up to 341 joints. Skinned parts cast shadows, take part in culling, distant levels, reflections, picking and object motion blur. Copies draw together: one draw call per part for as many copies as fit 1,024 rows of joints (3 rows a joint, 11 copies of 30 joints), then the next one.
+
+```rust
+let model = world.import_glb(&bytes)?;
+let id = model.animator.expect("the file has clips");
+let player = world.animator(id);
+let (walk, run) = (player.clip("walk").unwrap(), player.clip("run").unwrap());
+player.play(walk);
+player.blend(run, 0.4);     // 0 = walk only, 1 = run only
+player.set_speed(1.2);
+// Once per frame:
+world.advance_animations(delta_seconds);
+```
+
+Also `play_once`, `hold`, `stop`, `set_time`, `set_playing`, `set_crossfade` (0.25 s at first), `playing()` and `take_ended()`. A playing clip writes the nodes it moves; every other node stays with the app. Shaders of skinned parts are made by `warm_up_shaders` with the rest. Morph targets are not imported here: use `SkiaModel3D`.
+
 ## Metallic and rough materials
 
 Select `Shading::MetallicRoughness` for GGX highlights, Schlick Fresnel and hemisphere fill. Set `metallic` and `roughness` from 0 to 1. Optional `metalRoughMap` multiplies metallic by blue and roughness by green. `normalMap` uses tangent-space RGB with tangent frame derived from screen-space derivatives. Use nondegenerate UVs. `decalMap` blends straight-alpha ink over tinted paint without changing mesh opacity. To share texture atlases between instances, set `instance_uv` and assign node data as (offset U, offset V, scale U, scale V). Coast uses four numbered variants in one atlas.

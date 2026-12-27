@@ -154,8 +154,9 @@ impl Shader {
             .map_err(|e| e.localizedDescription().to_string())
     }
     fn uniforms(&self, device: &Device, enc: &Encoder, values: &[(&str, Uniform)]) -> Result<()> {
-        for (block, slot) in self.code.blocks.iter().zip(MSL_BUFFERS) {
-            if block.size == 0 {
+        for (i, (block, slot)) in self.code.blocks.iter().zip(MSL_BUFFERS).enumerate() {
+            // The joints are bound per draw (`gpu::Draw::skin`), from the frame's buffer.
+            if block.size == 0 || i == vk_glsl::JOINTS {
                 continue;
             }
             let mut out = vec![0; block.size as usize];
@@ -695,6 +696,14 @@ impl Renderer {
         let light = w.shadow.map(|sh| sh.matrix(w.sun_direction.normalize()));
         let probe = w.active_probe().map(|p| (&mut self.selection, p));
         let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
+        // Every skin's joints, once per frame; a skinned draw binds its window of them.
+        let joints = match &w.palette.borrow().rows[..] {
+            [] => None,
+            rows => {
+                s.uploads += rows.len() * 16;
+                Some(alloc(buffer(c.device(), bytes(rows)))?)
+            }
+        };
         let plane = w.active_mirror();
         let fog = w.volume_settings();
         let fog_size = fog.map(|f| {
@@ -979,7 +988,9 @@ impl Renderer {
             });
             // Point lights differ per draw (`Batch::lights`), so they are part of the binding.
             let lights = std::cell::Cell::new(0u16);
+            let skin = std::cell::Cell::new(0u32);
             let mut last_binding = None;
+            let mut window = 0;
             // The fitted text of each material's program, looked up once a pass.
             let mut fitted_text = HashMap::new();
             let mut count = 0;
@@ -989,6 +1000,7 @@ impl Renderer {
                               stats: &mut Stats|
              -> Result<()> {
                 let m = batch.map(|b| &w.materials[b.mat.0]);
+                let key = gpu::skinned(key, batch.is_some_and(|b| b.skin > 0));
                 let key = if camera_depth { depth_key(key) } else { key };
                 let receive = pass == Main
                     && capture.is_some()
@@ -1001,7 +1013,7 @@ impl Renderer {
                 } else if pass == Mask && m.is_some() {
                     Mode::Mask
                 } else if pass == Overlay && m.is_some() {
-                    if ProgramId::from(key) == gpu::ssr::KEY.into() {
+                    if key.1 == gpu::ssr::KEY.1 {
                         Mode::Ssr
                     } else {
                         Mode::Object
@@ -1193,6 +1205,12 @@ impl Renderer {
                 if mode == Mode::Fade {
                     enc.setBlendColorRed_green_blue_alpha(0., 0., 0., b.opacity as f32 / 255.);
                 }
+                if b.skin > 0 && window != b.skin {
+                    window = b.skin;
+                    let at = (window as usize - 1) * crate::world::skin::WINDOW * 16;
+                    // SAFETY: the buffer holds whole windows, `Draw::skin` counts them.
+                    unsafe { enc.setVertexBuffer_offset_atIndex(joints.as_deref(), at, MSL_BUFFERS[vk_glsl::JOINTS] as usize) };
+                }
                 let (vb, ib) = &self.meshes[b.mesh.0];
                 let data = bytes(b.instances);
                 stats.uploads += data.len();
@@ -1228,6 +1246,7 @@ impl Renderer {
                         mat: crate::world::MaterialId(i),
                         opacity,
                         lights: lights.get(),
+                        skin: skin.get(),
                         instances,
                     });
                     encode(key, values, batch.as_ref(), &mut stats)
@@ -1247,8 +1266,9 @@ impl Renderer {
                         .as_ref()
                         .unwrap()
                         .3
-                        .chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat)
+                        .chunk_by(gpu::Draw::joins)
                     {
+                        skin.set(group[0].skin);
                         instances.clear();
                         instances.extend(group.iter().map(|d| d.instance));
                         emit(
@@ -1276,8 +1296,9 @@ impl Renderer {
                     s.batches += 1;
                     if let Some(opts) = ssr {
                         let mut instances = Vec::new();
-                        for group in draws.chunk_by(|a, b| a.mat == b.mat && a.mesh == b.mesh) {
+                        for group in draws.chunk_by(gpu::Draw::joins) {
                             let first = &group[0];
+                            skin.set(first.skin);
                             let m = &w.materials[first.mat.0];
                             if !gpu::ssr::receiver(m) {
                                 continue;
@@ -1341,6 +1362,7 @@ impl Renderer {
                         }
                     }
                     for (draw, prior, exposure) in self.objects.projected() {
+                        skin.set(draw.skin);
                         let args = [
                             ("vp", Uniform::Matrix(vp)),
                             ("prior", Uniform::Matrix(prior)),
@@ -1450,6 +1472,7 @@ impl Renderer {
                                 return Ok(());
                             }
                             lights.set(b.lights);
+                            skin.set(b.skin);
                             emit(
                                 b.key,
                                 b.values,
@@ -2218,12 +2241,12 @@ impl Renderer {
                 && m.shading == crate::world::Shading::MetallicRoughness
         };
         let mut seen = std::collections::HashSet::new();
-        for (mat, casts_shadow) in gpu::material_uses(w) {
+        for (mat, casts_shadow, skinned) in gpu::material_uses(w) {
             // Many nodes share a material.
-            if !seen.insert((std::ptr::from_ref(mat), casts_shadow)) {
+            if !seen.insert((std::ptr::from_ref(mat), casts_shadow, skinned)) {
                 continue;
             }
-            let own = gpu::material_key(w, mat, false);
+            let own = gpu::skinned(gpu::material_key(w, mat, false), skinned);
             // The view's own shadow filter, then the 4 and 9 taps ahead.
             for key in std::iter::once(own).chain(gpu::shadow_grids_ahead(w, own.1).map(|fs| (own.0, fs))) {
                 build(key, mat.blend.into(), samples, false);
@@ -2234,7 +2257,7 @@ impl Renderer {
                     build(key, mat.blend.into(), 1, false);
                 }
             }
-            let shadow = gpu::material_key(w, mat, true);
+            let shadow = gpu::skinned(gpu::material_key(w, mat, true), skinned);
             if casts_shadow {
                 build(shadow, Mode::Shadow, 1, false);
             }
@@ -2242,9 +2265,9 @@ impl Renderer {
                 build(depth_key(shadow), Mode::CameraDepth, 1, false);
             }
         }
-        for id in gpu::fade_materials(w) {
+        for (id, skinned) in gpu::fade_materials(w) {
             let mat = &w.materials[id.0];
-            let key = gpu::material_key(w, mat, false);
+            let key = gpu::skinned(gpu::material_key(w, mat, false), skinned);
             build(key, Mode::Fade, samples, false);
             if receives(mat) {
                 build(key, Mode::Fade, samples, true);
@@ -2253,12 +2276,17 @@ impl Renderer {
                 build(key, Mode::Fade, 1, false);
             }
         }
+        let skins: &[bool] = if w.skins.is_empty() { &[false] } else { &[false, true] };
         if ssr {
-            build(gpu::ssr::KEY, Mode::Ssr, 1, false);
-            build(gpu::ssr::DEPTH_MASK, Mode::Mask, 1, false);
+            for skinned in skins {
+                build(gpu::skinned(gpu::ssr::KEY, *skinned), Mode::Ssr, 1, false);
+                build(gpu::skinned(gpu::ssr::DEPTH_MASK, *skinned), Mode::Mask, 1, false);
+            }
         }
         if moving {
-            build(gpu::object_motion::KEY, Mode::Object, 1, false);
+            for skinned in skins {
+                build(gpu::skinned(gpu::object_motion::KEY, *skinned), Mode::Object, 1, false);
+            }
         }
         if fog {
             build(gpu::ray_key(w), Mode::Post, 1, false);

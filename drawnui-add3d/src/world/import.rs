@@ -20,19 +20,24 @@ pub struct ImportedModel3D {
     /// the file puts them).
     pub bounds: (Vec3, Vec3),
     pub parts: Vec<ImportedPart3D>,
+    /// The file's animations, in its order.
+    pub clips: Vec<Clip3D>,
+    /// Plays them on this copy: `World3D::animator(id)`. `None` = the file has none.
+    pub animator: Option<AnimatorId>,
     pub warnings: Vec<String>,
 }
 impl World3D {
-    /// Import a self-contained static GLB of triangles: opaque, cut out (alpha mask) and
-    /// see-through (alpha blend, transmission) materials, occlusion on its own UV set. A second
-    /// UV set of the file is in `Vertex::attributes[0]` xy. A file that cannot be read returns an
+    /// Import a self-contained GLB of triangles: opaque, cut out (alpha mask) and see-through
+    /// (alpha blend, transmission) materials, occlusion on its own UV set, skins and animations
+    /// (`ImportedModel3D::animator`). A second UV set of the file is in `Vertex::attributes[0]`
+    /// xy, joints and weights are in `attributes[2]` and `[3]`. A file that cannot be read returns an
     /// error and leaves the world as it was. Geometry, images and materials are shared by the
     /// instances within this import.
     pub fn import_glb(&mut self, bytes: &[u8]) -> Result<ImportedModel3D, String> {
         Ok(self.import_glb_copies(bytes, 1)?.remove(0))
     }
-    /// Register multiple independent transforms and tints while sharing geometry,
-    /// images and materials. Each returned root may be hidden separately.
+    /// Register multiple independent transforms, tints, poses and clip times while sharing
+    /// geometry, images and materials. Each returned root may be hidden separately.
     pub fn import_glb_copies(
         &mut self,
         bytes: &[u8],
@@ -78,9 +83,6 @@ impl World3D {
                 warnings.push(format!("Optional extension {ext} may be ignored"))
             }
         }
-        if glb.animations().len() != 0 || glb.skins().len() != 0 {
-            return Err("Static GLB only. Use model viewer for animations or skins".into());
-        }
         let scene = glb
             .default_scene()
             .or_else(|| glb.scenes().next())
@@ -122,6 +124,23 @@ impl World3D {
             return Err("No geometry or world capacity exceeded".into());
         }
         let mut s = Scene::for_world(bytes)?;
+        for (i, skin) in s.skins.iter().enumerate() {
+            if skin.joints.is_empty() || skin.joints.iter().any(|&j| !seen[j]) {
+                return Err(format!("Skin {i}: joints missing from the scene"));
+            }
+            if skin.joints.len() > skin::MAX_JOINTS {
+                return Err(format!("Skin {i}: {} joints, at most {}", skin.joints.len(), skin::MAX_JOINTS));
+            }
+            if skin.inverse_bind.len() < skin.joints.len() || skin.inverse_bind.iter().any(|m| !m.is_finite()) {
+                return Err(format!("Skin {i}: invalid inverse bind matrices"));
+            }
+        }
+        for a in &s.animations {
+            let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+            if !a.channels.iter().all(|c| finite(&c.times) && finite(&c.values)) {
+                return Err(format!("Animation {}: invalid keys", a.name));
+            }
+        }
         let mut pending = BTreeMap::new();
         let mut pixels = BTreeMap::new();
         // One per file material (and per UV set of its occlusion map), whatever parts use it.
@@ -157,6 +176,16 @@ impl World3D {
                 };
                 let mesh = Mesh3D::from_indexed(p.positions, p.normals, p.uvs, p.indices)?;
                 let mut geo = mesh.into_world();
+                for (v, (joints, weights)) in geo.vertices.iter_mut().zip(p.joints.iter().zip(&p.weights)) {
+                    let sum: f32 = weights.iter().sum();
+                    if !sum.is_finite() || weights.iter().any(|w| *w < 0.) {
+                        return Err(format!("Node {i}: invalid joint weights"));
+                    }
+                    // A vertex without weights follows the first joint.
+                    let w = if sum > 0. { weights.map(|w| w / sum) } else { [1., 0., 0., 0.] };
+                    v.attributes[2] = std::array::from_fn(|k| if weights[k] > 0. { joints[k] } else { 0. });
+                    v.attributes[3] = w;
+                }
                 for (v, c) in geo.vertices.iter_mut().zip(&p.colors) {
                     v.color = *c
                 }
@@ -182,6 +211,9 @@ impl World3D {
                         }
                     }
                     geo.vertices = vertices;
+                }
+                if !p.joints.is_empty() {
+                    geo.spheres = Some(skin::joint_spheres(&geo.vertices));
                 }
                 let look = (p.material, occlusion_uv2);
                 prims.push((geo, look));
@@ -268,9 +300,23 @@ impl World3D {
         let mut placed = vec![Mat4::IDENTITY; seen.len()];
         for &(i, parent, local) in &order {
             placed[i] = parent.map_or(Mat4::IDENTITY, |j: usize| placed[j]) * local;
+        }
+        for &(i, ..) in &order {
+            let joints = s.nodes[i].skin.map(|k| {
+                let skin = &s.skins[k];
+                skin.joints.iter().zip(&skin.inverse_bind).map(|(&j, bind)| placed[j] * *bind).collect::<Vec<_>>()
+            });
             for (geo, _) in s.nodes[i].mesh.iter().flat_map(|mi| &pending[mi]) {
+                let joints = joints.as_ref().filter(|_| geo.spheres.is_some());
+                if joints.is_some_and(|j| geo.spheres.as_ref().unwrap().len() > j.len()) {
+                    return Err(format!("Node {i}: vertices use joints its skin does not have"));
+                }
                 for v in &geo.vertices {
-                    let at = placed[i].transform_point3(v.position.into());
+                    let at: Vec3 = v.position.into();
+                    let at = joints.map_or_else(
+                        || placed[i].transform_point3(at),
+                        |m| (0..4).map(|k| m[v.attributes[2][k] as usize].transform_point3(at) * v.attributes[3][k]).sum(),
+                    );
                     bounds = (bounds.0.min(at), bounds.1.max(at));
                 }
             }
@@ -297,10 +343,16 @@ impl World3D {
             }
             resources.insert(mi, ids);
         }
+        let binds: Vec<std::rc::Rc<[Mat4]>> = s.skins.iter().map(|k| k.inverse_bind.as_slice().into()).collect();
+        let clips: Vec<_> = s.animations.iter().map(|a| Clip3D { name: a.name.clone(), seconds: a.duration }).collect();
+        // The copies' clip players share the nodes and keys.
+        (s.meshes, s.materials, s.images) = Default::default();
+        let s = std::rc::Rc::new(s);
         let mut result = Vec::with_capacity(copies);
         let mut groups = vec![None; seen.len()];
         for _ in 0..copies {
             let root = self.group(None, Mat4::IDENTITY);
+            let first_skin = self.skins.len();
             let mut parts = Vec::with_capacity(size - 1);
             for &(i, parent, local) in &order {
                 let node = self.group(Some(parent.and_then(|j| groups[j]).unwrap_or(root)), local);
@@ -317,6 +369,7 @@ impl World3D {
                     for (mesh, (solid, mat, material)) in &resources[&mi] {
                         let part = self.add(Some(node), *mesh, *mat, Mat4::IDENTITY);
                         self.node(part).casts_shadow = *solid;
+                        self.node(part).skin = s.nodes[i].skin.map(|k| first_skin + k);
                         parts.push(ImportedPart3D {
                             node: part,
                             name: name.clone(),
@@ -327,10 +380,20 @@ impl World3D {
                     }
                 }
             }
+            for (skin, bind) in s.skins.iter().zip(&binds) {
+                let joints = skin.joints.iter().map(|&j| groups[j].expect("joints checked above")).collect();
+                self.skins.push(skin::Skin { joints, inverse_bind: bind.clone() });
+            }
+            let animator = (!clips.is_empty()).then(|| {
+                self.animators.push(Animator3D::new(s.clone(), |i| groups[i]));
+                AnimatorId(self.animators.len() - 1)
+            });
             result.push(ImportedModel3D {
                 root,
                 bounds,
                 parts,
+                clips: clips.clone(),
+                animator,
                 warnings: warnings.clone(),
             });
         }

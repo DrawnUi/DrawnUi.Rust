@@ -328,6 +328,8 @@ struct Resources {
     mirror: Option<Target>,
     planar: Option<Target>,
     shadow: Option<Shadow>,
+    /// `World3D::palette` on the GPU, and its revision.
+    joints: Option<(gl::Buffer, u64)>,
     /// What `shadow` shows (`sun_shadow_key`); `None` = draw it.
     shadow_key: Option<u64>,
     /// Meshes whose vertices this frame's upload changed.
@@ -502,6 +504,7 @@ impl Resources {
                 g.delete_program(p);
             }
             if let Some(t) = self.planar { t.free(g) }
+            if let Some((b, _)) = self.joints { g.delete_buffer(b) }
             if let Some(t) = self.blank_cube { g.delete_texture(t) }
             if let Some(t) = self.mirror {
                 t.free(g)
@@ -531,6 +534,14 @@ impl Resources {
                 g.delete_program(p)
             }
         }
+    }
+}
+/// The joints a skinned draw reads (`Draw::skin`).
+#[cfg(not(world_metal))]
+unsafe fn bind_joints(g: &Context, joints: Option<(gl::Buffer, u64)>, skin: u32) {
+    if let (Some((buffer, _)), Some(window)) = (joints, skin.checked_sub(1)) {
+        const BYTES: i32 = (skin::WINDOW * 16) as i32;
+        unsafe { g.bind_buffer_range(gl::UNIFORM_BUFFER, 0, Some(buffer), window as i32 * BYTES, BYTES) }
     }
 }
 #[cfg(not(world_metal))]
@@ -592,10 +603,14 @@ unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,St
 /// The vertex and fragment texts of `key` as this context compiles them.
 #[cfg(not(world_metal))]
 unsafe fn program_sources(g:&Context,key:Key,receive:bool)->[(u32,String);2]{
+    let block = |src: &str| if let Some((before, after)) = src.split_once("uniform vec4 u_joints[1024];") {
+        // One buffer of joints per frame, a window of it per draw (`bind_joints`): block 0.
+        format!("{before}layout(std140) uniform DuiJoints{{vec4 u_joints[1024];}};{after}")
+    } else { src.to_string() };
     let web = |src: &str| if g.version().is_embedded {
         src.replacen("#version 330 core", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;", 1)
     } else { src.to_string() };
-    [(gl::VERTEX_SHADER, web(&world_fragment(key.0))), (gl::FRAGMENT_SHADER, web(&fragment_variant(key.1,receive)))]
+    [(gl::VERTEX_SHADER, web(&block(&world_fragment(key.0)))), (gl::FRAGMENT_SHADER, web(&fragment_variant(key.1,receive)))]
 }
 /// Why `key` does not link: each stage's compile log, compiled again (a failure path only, so
 /// programs keep compiling in parallel).
@@ -978,6 +993,14 @@ pub(crate) struct Draw {
     pub(crate) opacity: u8,
     /// Point lights that reach it (`Lighting::reaching`).
     lights: u16,
+    /// The window of its joints in `World3D::palette`, from 1; 0 = not skinned.
+    pub(crate) skin: u32,
+}
+impl Draw {
+    /// Whether both can go in one call (material state aside).
+    pub(crate) fn joins(&self, other: &Draw) -> bool {
+        self.mesh == other.mesh && self.mat == other.mat && self.skin == other.skin
+    }
 }
 // Reflect world about Y=h, then make water plane near clip plane.
 // X/Y stay unchanged for projective lookup in main pass.
@@ -1033,6 +1056,7 @@ pub(crate) fn collect_scene(
     w: &World3D, vp: Mat4, light: Option<Mat4>, stats: &mut Stats,
     probe: Option<(&mut Selection, &ReflectionProbe)>,
 ) -> (Vec<Draw>, Vec<Draw>, Vec<Draw>) {
+    w.pose_skins(true);
     let mut reflected = Vec::new();
     let extra = w.active_mirror()
         .map(|h| ExtraView::Mirror(mirror_projection(vp, h), &mut reflected));
@@ -1057,6 +1081,7 @@ pub(crate) fn sun_shadow_key(w: &World3D, light: Mat4, casters: &[Draw], changed
         let m = &w.materials[d.mat.0];
         if m.vertex.is_some() || m.billboard || changed(d.mesh.0) { return None; }
         (d.mesh.0, d.mat.0, d.opacity).hash(&mut h);
+        if d.skin > 0 { w.pose_version(d.node).hash(&mut h); }
         for v in d.instance { v.to_bits().hash(&mut h) }
     }
     Some(h.finish())
@@ -1077,6 +1102,7 @@ fn collect_with(
 ) -> (Vec<Draw>, Vec<Draw>) {
     let eye = world.camera.eye;
     let lighting = world.active_lights();
+    let palette = world.palette.borrow();
     let main_planes = planes(view);
     let mut extra = extra_view.map(|view| match view {
         ExtraView::Mirror(vp, draws) => (planes(vp), draws, true),
@@ -1113,15 +1139,9 @@ fn collect_with(
         if !visible || !n.visible || m.range.is_empty() {
             continue;
         }
-        let center = matrix.transform_point3(m.center);
-        // Frobenius bound is conservative under non-uniformly scaled parents and shear.
-        let radius = m.radius
-            * (matrix.x_axis.length_squared()
-                + matrix.y_axis.length_squared()
-                + matrix.z_axis.length_squared())
-            .sqrt();
+        let skin::Placed { matrix, center, radius, half, skin, model } = world.placed(&palette, n, (mesh, mat), matrix);
         let mut data = [0.; 24];
-        data[..16].copy_from_slice(&matrix.to_cols_array());
+        data[..16].copy_from_slice(&model);
         data[16..20].copy_from_slice(&n.tint.to_array());
         data[20..].copy_from_slice(&n.data.to_array());
         let distance = center.distance_squared(eye);
@@ -1146,11 +1166,12 @@ fn collect_with(
             distance,
             opacity,
             lights,
+            skin,
         };
         // Asked once per listed node, however many views list it.
         let mut reaching = None;
         let mut lights = || *reaching.get_or_insert_with(||
-            lighting.reaching(n, &world.materials[mat.0], matrix, center, radius, m.half_extents));
+            lighting.reaching(n, &world.materials[mat.0], matrix, center, radius, half));
         // Preserve existing range and fade distances. Vertex displacement and billboards
         // can move outside model-space bounds, so retain their original sphere test.
         // A prepare_state copy lists every visible node, in view and range or not.
@@ -1160,7 +1181,7 @@ fn collect_with(
             if !inside(planes, center, radius) { return false; }
             let material = &world.materials[mat.0];
             if material.vertex.is_some() || material.billboard { return true; }
-            box_visible(planes, center, matrix, m.half_extents)
+            box_visible(planes, center, matrix, half)
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
         let in_range = !cull || (opacity > 0 && distance <= (radius + n.max_distance).powi(2));
@@ -1185,7 +1206,7 @@ fn collect_with(
         }
     }
     sort_view(world, &mut main);
-    shadow.sort_unstable_by_key(|d| (d.mat, d.mesh));
+    shadow.sort_unstable_by_key(|d| (d.mat, d.mesh, d.skin));
     (main, shadow)
 }
 
@@ -1220,6 +1241,8 @@ pub(crate) struct Batch<'a> {
     pub key: Key,
     /// Point lights in `values` (a bit each): draws of one material can differ in nothing else.
     pub lights: u16,
+    /// `Draw::skin` of all of them.
+    pub skin: u32,
     pub instances: &'a [Instance],
     pub values: &'a [(&'a str, Uniform)],
 }
@@ -1239,40 +1262,84 @@ pub(crate) fn batches(
 /// Materials of the distant LODs of visible nodes (a prepared state lists them all); `casters`:
 /// only nodes that cast a shadow (the sun's shadow pass).
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn distant_materials(w: &World3D, casters: bool) -> Vec<MaterialId> {
+pub(crate) fn distant_materials(w: &World3D, casters: bool) -> Vec<(MaterialId, bool)> {
     let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible && (!casters || n.casts_shadow))
-        .filter_map(|n| n.distant.as_ref().map(|l| l.geometry.1)).collect();
-    ids.sort_unstable_by_key(|m| m.0);
+        .filter_map(|n| n.distant.as_ref().map(|l| (l.geometry.1, w.is_skinned(n, l.geometry)))).collect();
+    ids.sort_unstable();
     ids.dedup();
     ids
 }
 /// Opaque distance fades use constant-alpha blending and disable depth writes.
 /// Include distant LOD even if current camera cannot see it yet.
 #[cfg(any(target_os = "android", world_metal, test))]
-pub(crate) fn fade_materials(w: &World3D) -> Vec<MaterialId> {
-    let mut seen = vec![false; w.materials.len()];
+pub(crate) fn fade_materials(w: &World3D) -> Vec<(MaterialId, bool)> {
+    let mut seen = vec![[false; 2]; w.materials.len()];
     let mut ids = Vec::new();
     for n in &w.nodes {
         if !n.cull || !n.max_distance.is_finite() || !(n.fade_start < n.max_distance) {
             continue;
         }
-        for (_, id) in n.geometry.into_iter().chain(n.distant.as_ref().map(|lod| lod.geometry)) {
-            if !seen[id.0] && w.materials[id.0].blend == Blend::Opaque {
-                seen[id.0] = true;
-                ids.push(id);
+        for g in n.geometry.into_iter().chain(n.distant.as_ref().map(|lod| lod.geometry)) {
+            let (id, skinned) = (g.1, w.is_skinned(n, g));
+            let seen = &mut seen[id.0][skinned as usize];
+            if !*seen && w.materials[id.0].blend == Blend::Opaque {
+                *seen = true;
+                ids.push((id, skinned));
             }
         }
     }
     ids
 }
 /// Include distant LODs but never pair a non-caster's custom vertex shader
-/// with the shadow fragment shader during pipeline preparation.
-pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, bool)> {
+/// with the shadow fragment shader during pipeline preparation. Each with whether it casts a
+/// shadow and whether joints move it (`skinned`).
+pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, bool, bool)> {
     w.nodes.iter().filter(move |n| w.feature_enabled(n.effect)).flat_map(move |node| {
         node.geometry.into_iter()
             .chain(node.distant.as_ref().map(|lod| lod.geometry))
-            .map(move |(_, id)| (&w.materials[id.0], w.shadow.is_some() && node.casts_shadow))
+            .map(move |g| (&w.materials[g.1.0], w.shadow.is_some() && node.casts_shadow, w.is_skinned(node, g)))
     })
+}
+
+/// `VS` for a skinned draw, and the same with `P` where the point was in the last frame (object
+/// motion blur). The position comes from up to four joints of the window in `u_joints`, three rows
+/// each; the instance's matrix holds where this frame's and the last frame's joints start.
+fn skinned_vs(motion: bool) -> &'static str {
+    static TEXT: std::sync::OnceLock<[String; 2]> = std::sync::OnceLock::new();
+    &TEXT.get_or_init(|| [false, true].map(|motion| {
+        let mut t = VS.replace("\r\n", "\n");
+        let mut put = |from: &str, to: &str| {
+            assert!(t.contains(from), "standard.vert changed: {from}");
+            t = t.replacen(from, to, 1);
+        };
+        // Passes that draw a surface again (reflections, blur) test for equal depth.
+        put("#version 330 core\n", "#version 330 core\ninvariant gl_Position;\n");
+        put("uniform mat4 vp;\n", "layout(location=6) in vec4 attribute2;\nlayout(location=7) in vec4 attribute3;\nuniform mat4 vp;\nuniform vec4 u_joints[1024];\n");
+        put("void main(){\n", concat!(
+            "vec4 jointRow(int first,int row){\n",
+            "    ivec4 j=ivec4(attribute2)*3+first+row;\n",
+            "    return u_joints[j.x]*attribute3.x+u_joints[j.y]*attribute3.y+u_joints[j.z]*attribute3.z+u_joints[j.w]*attribute3.w;\n",
+            "}\n",
+            "vec3 jointPoint(int first){\n",
+            "    vec4 p=vec4(position,1.);\n",
+            "    return vec3(dot(jointRow(first,0),p),dot(jointRow(first,1),p),dot(jointRow(first,2),p));\n",
+            "}\n",
+            "void main(){\n"));
+        put("    vec4 point=model*vec4(position,1.);\n", "    int joints=int(model[0].w);\n    vec4 point=vec4(jointPoint(joints),1.);\n");
+        put("        N=transpose(inverse(mat3(model)))*normal;\n", concat!(
+            "        vec3 a=jointRow(joints,0).xyz,b=jointRow(joints,1).xyz,c=jointRow(joints,2).xyz;\n",
+            "        vec3 bc=cross(b,c);\n",
+            "        N=vec3(dot(bc,normal),dot(cross(c,a),normal),dot(cross(a,b),normal))*(dot(a,bc)<0.?-1.:1.);\n"));
+        if motion {
+            put("    P=point.xyz;", "    P=jointPoint(int(model[1].w));");
+        }
+        t
+    }))[motion as usize]
+}
+
+/// `key` for skinned draws when `on`; keys with a vertex stage of their own stay.
+pub(crate) fn skinned(key: Key, on: bool) -> Key {
+    if on && key.0 == VS { (skinned_vs(key.1 == object_motion::KEY.1), key.1) } else { key }
 }
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
@@ -1479,7 +1546,7 @@ pub(crate) fn batches_at(
     let mut i = 0;
     while i < draws.len() {
         let Draw {
-            mesh, mat, opacity, ..
+            mesh, mat, opacity, skin, ..
         } = draws[i];
         data.clear();
         let mut lights = 0;
@@ -1487,6 +1554,7 @@ pub(crate) fn batches_at(
             && draws[i].mesh == mesh
             && draws[i].mat == mat
             && draws[i].opacity == opacity
+            && draws[i].skin == skin
         {
             data.push(draws[i].instance);
             lights |= draws[i].lights;
@@ -1503,7 +1571,7 @@ pub(crate) fn batches_at(
         } else {
             None
         };
-        let key = material_key(w,m,depth);
+        let key = skinned(material_key(w,m,depth), skin > 0);
         values.clear();
         let mut set = |name, v| values.push((name, v));
         macro_rules! int {
@@ -1631,6 +1699,7 @@ pub(crate) fn batches_at(
                 opacity,
                 key,
                 lights: if depth { 0 } else { lights },
+                skin,
                 instances: &data,
                 values: &values,
             },
@@ -1729,6 +1798,7 @@ impl Resources {
         let mut probe_bound = false;
         let mut textures = [None; 6];
         let mut raster = None;
+        let mut window = 0;
         // Specialised programs (`World3D::specialized_shaders`) in the main pass, per material.
         let spec_on = !depth && plane.is_none() && self.ahead.spec_on(w);
         let mut spec_text: HashMap<usize, Option<&'static str>> = HashMap::new();
@@ -1741,11 +1811,16 @@ impl Resources {
                     opacity,
                     key,
                     lights,
+                    skin,
                     instances: data,
                     values,
                 } = batch;
                 let m = &w.materials[mat.0];
-                if bound_material != Some((mat, lights)) {
+                if skin > 0 && window != skin {
+                    bind_joints(g, self.joints, skin);
+                    window = skin;
+                }
+                if bound_material != Some((mat, lights, skin > 0)) {
                     // Capture is temporarily removed during face passes, avoiding feedback.
                     let receiver = w.active_probe().filter(|_| self.capture.as_ref().is_some_and(|c| c.ready)
                         && !depth && !mirror && m.probe_strength > 0.
@@ -1809,7 +1884,7 @@ impl Resources {
                         uniform(g, p, "probeBounds", &Uniform::Vec4(probe.center.extend(probe.radius)));
                         uniform(g, p, "probeParams", &Uniform::Vec2([m.probe_strength, (probe.size as f32).log2()]));
                     }
-                    bound_material = Some((mat, lights));
+                    bound_material = Some((mat, lights, skin > 0));
                 }
                 let state = (m.double_sided, m.depth_test, m.depth_write, m.polygon_offset, m.blend, opacity);
                 if raster != Some(state) {
@@ -1869,6 +1944,7 @@ unsafe fn reset_after_frame(g: &Context) {
     unsafe {
         g.bind_vertex_array(None);
         g.bind_buffer(gl::ARRAY_BUFFER, None);
+        g.bind_buffer_base(gl::UNIFORM_BUFFER, 0, None);
         g.use_program(None);
         g.bind_framebuffer(gl::FRAMEBUFFER, None);
         g.bind_renderbuffer(gl::RENDERBUFFER, None);
@@ -1946,6 +2022,19 @@ impl Renderer {
                 }
             };
             let (draws, casters, objects) = collect_scene(w, vp, light, s, probe);
+            {
+                let palette = w.palette.borrow();
+                if !palette.rows.is_empty() && r.joints.is_none_or(|(_, held)| held != palette.revision) {
+                    let buffer = match r.joints {
+                        Some((b, _)) => b,
+                        None => g.create_buffer()?,
+                    };
+                    g.bind_buffer(gl::UNIFORM_BUFFER, Some(buffer));
+                    g.buffer_data_u8_slice(gl::UNIFORM_BUFFER, bytes(&palette.rows), gl::STREAM_DRAW);
+                    r.joints = Some((buffer, palette.revision));
+                    s.uploads += palette.rows.len() * 16;
+                }
+            }
             let (x, y) = (size.width, size.height);
             let samples = match w.requested_samples() {
                 4 => self.samples,
@@ -2930,15 +3019,15 @@ mod tests {
             node.fade_start = 20.;
             node.set_distant_lod(9., 11., mesh, lod);
         }
-        assert_eq!(fade_materials(&world), vec![mat, lod]);
-        assert_eq!(distant_materials(&world, false), vec![lod]);
+        assert_eq!(fade_materials(&world), vec![(mat, false), (lod, false)]);
+        assert_eq!(distant_materials(&world, false), vec![(lod, false)]);
         let first = world.nodes.iter().position(|n| n.distant.is_some()).unwrap();
         world.nodes.iter_mut().filter(|n| n.distant.is_some()).for_each(|n| n.casts_shadow = false);
         assert!(distant_materials(&world, true).is_empty());
         world.nodes[first].casts_shadow = true;
-        assert_eq!(distant_materials(&world, true), vec![lod]);
+        assert_eq!(distant_materials(&world, true), vec![(lod, false)]);
         world.material_mut(lod).blend = Blend::Additive;
-        assert_eq!(fade_materials(&world), vec![mat]);
+        assert_eq!(fade_materials(&world), vec![(mat, false)]);
     }
     #[test]
     fn distance_fade_bounds() {

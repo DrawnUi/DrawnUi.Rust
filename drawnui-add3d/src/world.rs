@@ -308,6 +308,8 @@ pub struct Node {
     /// Non-opaque shaders must honor tint alpha.
     /// Keep shadow range inside fade_start. Disabled by default.
     pub fade_start: f32,
+    /// Its joints (`World3D::skins`).
+    skin: Option<usize>,
 }
 #[derive(Clone, Debug)]
 struct DistanceLod {
@@ -367,6 +369,8 @@ pub struct Geometry {
     center: Vec3,
     half_extents: Vec3,
     radius: f32,
+    /// What each joint moves (`skin::joint_spheres`); `None` = not skinned.
+    spheres: Option<std::rc::Rc<[(Vec3, f32)]>>,
 }
 impl Geometry {
     /// Ranges and bounds without vertex or index data (`World3D::prepare_state`'s copy).
@@ -379,6 +383,7 @@ impl Geometry {
             center: self.center,
             half_extents: self.half_extents,
             radius: self.radius,
+            spheres: self.spheres.clone(),
         }
     }
     pub(crate) fn from_parts(
@@ -412,6 +417,7 @@ impl Geometry {
             center: Vec3::ZERO,
             half_extents: Vec3::ZERO,
             radius: 0.,
+            spheres: None,
         };
         mesh.rebound();
         mesh
@@ -979,6 +985,7 @@ impl World3D {
         copy.mirror_y = self.mirror_y;
         copy.time = self.time;
         copy.nodes = self.nodes.clone();
+        copy.skins = self.skins.clone();
         copy.meshes = self.meshes.iter().map(Geometry::shape_copy).collect();
         copy.materials = self.materials.clone();
         copy.textures = self.textures.iter().map(Texture::size_copy).collect();
@@ -1137,6 +1144,9 @@ pub struct World3D {
     pub time: f32,
     pub stats: Cell<Stats>,
     nodes: Vec<Node>,
+    pub(crate) skins: Vec<skin::Skin>,
+    pub(crate) palette: RefCell<skin::Palette>,
+    animators: Vec<Animator3D>,
     pub(crate) meshes: Vec<Geometry>,
     pub(crate) materials: Vec<Material3D>,
     pub(crate) textures: Vec<Texture>,
@@ -1244,6 +1254,9 @@ impl World3D {
             time: 0.,
             stats: Cell::default(),
             nodes: vec![],
+            skins: vec![],
+            palette: RefCell::default(),
+            animators: vec![],
             meshes: vec![],
             materials: vec![],
             textures: vec![],
@@ -1341,6 +1354,7 @@ impl World3D {
             cull: true,
             max_distance: f32::INFINITY,
             fade_start: f32::INFINITY,
+            skin: None,
         });
         id
     }
@@ -1392,6 +1406,9 @@ impl World3D {
         self.local_environment = None;
         self.lighting = lights::Lighting::default();
         self.nodes.clear();
+        self.skins.clear();
+        self.palette.get_mut().clear();
+        self.animators.clear();
         self.meshes.clear();
         self.textures.clear();
         self.materials.clear();
@@ -1580,7 +1597,11 @@ impl World3D {
 pub use gpu::picking::WorldHit3D;
 
 mod import;
+pub(crate) mod skin;
+pub use skin::{Animator3D, AnimatorId, Clip3D};
 pub use import::{ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;
+#[cfg(test)]
+mod skin_tests;

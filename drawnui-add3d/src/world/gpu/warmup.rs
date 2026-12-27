@@ -17,8 +17,8 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
             all.push((k, probe))
         }
     };
-    for (m, casts_shadow) in material_uses(w) {
-        let key = material_key(w, m, false);
+    for (m, casts_shadow, skin) in material_uses(w) {
+        let key = skinned(material_key(w, m, false), skin);
         // The view's own shadow filter, then the 4 and 9 taps ahead.
         let keys = std::iter::once(key).chain(super::shadow_grids_ahead(w, key.1).map(|fs| (key.0, fs)));
         for key in keys {
@@ -31,23 +31,32 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
             }
         }
         if casts_shadow {
-            add(material_key(w, m, true), false)
+            add(skinned(material_key(w, m, true), skin), false)
         }
     }
     // As `ssr::active`: only with a surface that receives reflections.
     if w.feature_enabled(WorldFeatures3D::SSR)
         && w.screen_reflections.is_some()
         && w.camera.ortho_height.is_none()
-        && material_uses(w).any(|(m, _)| ssr::receiver(m))
+        && material_uses(w).any(|(m, ..)| ssr::receiver(m))
     {
         add(ssr::MASK, false);
-        add(ssr::KEY, false)
+        add(ssr::KEY, false);
+        if material_uses(w).any(|(.., skin)| skin) {
+            add(skinned(ssr::MASK, true), false);
+        }
+        if material_uses(w).any(|(m, _, skin)| skin && ssr::receiver(m)) {
+            add(skinned(ssr::KEY, true), false);
+        }
     }
     if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
         add(MOTION, false)
     }
     if w.shutter > 0. && w.has_object_motion() {
-        add(object_motion::KEY, false)
+        add(object_motion::KEY, false);
+        if material_uses(w).any(|(.., skin)| skin) {
+            add(skinned(object_motion::KEY, true), false);
+        }
     }
     if w.volume_settings().is_some() {
         add(super::ray_key(w), false)

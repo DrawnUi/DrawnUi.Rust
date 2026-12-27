@@ -6,7 +6,8 @@ pub(crate) struct History {
     epoch: u64,
     roots: HashMap<NodeId, Mat4>,
     reprojection: HashMap<NodeId, Mat4>,
-    active: Vec<(NodeId, Draw)>,
+    /// Each with what takes its `P` to the last frame's view.
+    active: Vec<(Mat4, Draw)>,
     exposure: f32,
 }
 
@@ -43,6 +44,18 @@ fn moving(w: &World3D, d: &Draw, vp: Mat4, old: Mat4, size: Vec3, scale: f32) ->
             && b.w > 0.01
             && (((a.truncate() / a.w - b.truncate() / b.w) * size) * scale).length_squared() > 0.7
     })
+}
+
+/// `moving` for a skinned draw: any of its joints.
+fn joints_moving(w: &World3D, d: &Draw, vp: Mat4, last: Mat4, size: Vec3, scale: f32) -> bool {
+    let mut found = false;
+    w.joint_steps(d.node, d.mesh, |now, before| {
+        let (a, b) = (vp * now.extend(1.), last * before.extend(1.));
+        found |= a.w > 0.01
+            && b.w > 0.01
+            && (((a.truncate() / a.w - b.truncate() / b.w) * size) * scale).length_squared() > 0.7;
+    });
+    found
 }
 
 impl History {
@@ -112,8 +125,17 @@ impl History {
             while let Some(id) = next {
                 if w.motion_roots.contains(&id) {
                     if let Some(&mat) = self.reprojection.get(&id) {
-                        if moving(w, d, vp, mat, pixels, self.exposure) {
-                            self.active.push((id, *d));
+                        // A skin that keeps its last pose brings its own path; one without
+                        // moves with its root.
+                        let own = d.skin > 0 && w.keeps_pose(d.node);
+                        let mat = if own { last } else { mat };
+                        let moves = if own {
+                            joints_moving(w, d, vp, last, pixels, self.exposure)
+                        } else {
+                            moving(w, d, vp, mat, pixels, self.exposure)
+                        };
+                        if moves {
+                            self.active.push((mat, *d));
                         }
                     }
                     break;
@@ -128,7 +150,7 @@ impl History {
     }
     #[cfg(any(target_os = "android",world_metal))]
     pub(crate) fn projected(&self) -> impl Iterator<Item = (&Draw, Mat4, f32)> {
-        self.active.iter().map(|(id, draw)| (draw, self.reprojection[id], self.exposure))
+        self.active.iter().map(|(prior, draw)| (draw, *prior, self.exposure))
     }
     pub(crate) fn enabled(&self) -> bool {
         !self.active.is_empty()
@@ -174,46 +196,46 @@ impl Resources {
                 );
             }
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(main));
-            let p = match self.programs.entry(KEY.into()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, KEY)?),
-            };
-            g.use_program(Some(p.0));
-            for (unit, name, tex) in [
-                (0, "sourceImage", copy.color),
-                (1, "opaqueDepth", copy.depth),
-            ] {
-                g.active_texture(gl::TEXTURE0 + unit);
-                g.bind_texture(gl::TEXTURE_2D, Some(tex));
-                uniform(g, p, name, &Uniform::Int(unit as i32));
-            }
-            uniform(g, p, "vp", &Uniform::Matrix(vp));
-            uniform(
-                g,
-                p,
-                "pixel",
-                &Uniform::Vec2([1. / x as f32, 1. / y as f32]),
-            );
-            uniform(g, p, "exposure", &Uniform::Float(self.objects.exposure));
             g.enable(gl::DEPTH_TEST);
             g.depth_func(gl::EQUAL);
             g.depth_mask(false);
             g.disable(gl::POLYGON_OFFSET_FILL);
             g.disable(gl::BLEND);
-            let result = (|| -> Result<(), String> {
-                for (root, d) in &self.objects.active {
+            let result = [false, true].into_iter().try_for_each(|skins| -> Result<(), String> {
+                if !self.objects.active.iter().any(|(_, d)| (d.skin > 0) == skins) {
+                    return Ok(());
+                }
+                let key = skinned(KEY, skins);
+                let p = match self.programs.entry(key.into()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
+                };
+                g.use_program(Some(p.0));
+                for (unit, name, tex) in [
+                    (0, "sourceImage", copy.color),
+                    (1, "opaqueDepth", copy.depth),
+                ] {
+                    g.active_texture(gl::TEXTURE0 + unit);
+                    g.bind_texture(gl::TEXTURE_2D, Some(tex));
+                    uniform(g, p, name, &Uniform::Int(unit as i32));
+                }
+                uniform(g, p, "vp", &Uniform::Matrix(vp));
+                uniform(
+                    g,
+                    p,
+                    "pixel",
+                    &Uniform::Vec2([1. / x as f32, 1. / y as f32]),
+                );
+                uniform(g, p, "exposure", &Uniform::Float(self.objects.exposure));
+                for (prior, d) in self.objects.active.iter().filter(|(_, d)| (d.skin > 0) == skins) {
+                    bind_joints(g, self.joints, d.skin);
                     let m = &w.materials[d.mat.0];
                     if m.double_sided {
                         g.disable(gl::CULL_FACE)
                     } else {
                         g.enable(gl::CULL_FACE)
                     }
-                    uniform(
-                        g,
-                        p,
-                        "prior",
-                        &Uniform::Matrix(self.objects.reprojection[root]),
-                    );
+                    uniform(g, p, "prior", &Uniform::Matrix(*prior));
                     let b = &mut self.meshes[d.mesh.0];
                     b.draw_instances(
                         g,
@@ -227,7 +249,7 @@ impl Resources {
                     s.batches += 1;
                 }
                 Ok(())
-            })();
+            });
             g.depth_mask(true);
             g.depth_func(gl::LEQUAL);
             g.active_texture(gl::TEXTURE0);

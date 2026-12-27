@@ -5260,6 +5260,19 @@ mod vk_tests {
             translate(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D, grid {g}: {e}"));
             translate_msl(include_str!("world/standard.vert"), &crate::world::gpu::fragment_variant(fs, false)).unwrap_or_else(|e| panic!("World3D on Metal, grid {g}: {e}"));
         }
+        // Skinned draws: the joints are a block of their own, 16 KB on every backend.
+        use crate::world::gpu;
+        let w = crate::world::World3D::new(crate::world::Camera3D::perspective(45., 0.1, 10.));
+        let m = crate::world::Material3D { shading: crate::world::Shading::MetallicRoughness, ..Default::default() };
+        for key in [gpu::material_key(&w, &m, false), gpu::material_key(&w, &m, true), gpu::ssr::KEY, gpu::ssr::DEPTH_MASK, gpu::object_motion::KEY] {
+            let (vs, fs) = gpu::skinned(key, true);
+            let (vs, fs) = (gpu::world_fragment(vs), gpu::fragment_variant(fs, false));
+            let code = translate(&vs, &fs).unwrap_or_else(|e| panic!("skinned: {e}\n{vs}"));
+            assert_eq!(code.blocks[super::vk_glsl::JOINTS].size, 16384);
+            let msl = translate_msl(&vs, &fs).unwrap_or_else(|e| panic!("skinned on Metal: {e}"));
+            assert_eq!(msl.blocks[super::vk_glsl::JOINTS].size, 16384);
+            assert!(msl.vs.contains("[[buffer(10)]]"), "{}", msl.vs);
+        }
     }
 
     fn slots(list: &[(Slot, &str)], lights: bool) -> Slots {

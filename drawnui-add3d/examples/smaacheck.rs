@@ -3,7 +3,9 @@
 //! post, fog, ssr, motion, planar to leave that effect out. SMAACHECK_ADD = any of lamps (12 point
 //! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
 //! with soft depth edges). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
-//! the front and above (every effect of the scene off).
+//! the front and above (every effect of the scene off): SMAACHECK_COPIES of them in a row, each
+//! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=effects puts
+//! them on a wet floor with motion blur, bloom and fog.
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
@@ -116,6 +118,7 @@ fn main() {
                     let mesh = w.mesh(Mesh3D::cuboid(1.2, 0.9, 0.002));
                     w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.2, 0.2)));
                 }
+                let mut animators = vec![];
                 if let Ok(file) = std::env::var("SMAACHECK_GLB") {
                     let clear = w.clear;
                     w = World3D::new(w.camera);
@@ -124,8 +127,22 @@ fn main() {
                     w.resolution.target_ms = None;
                     w.resolution.scale = 1.;
                     w.msaa = true;
-                    let model = w.import_glb(&std::fs::read(file).unwrap()).unwrap_or_else(|e| panic!("{e}"));
-                    let (lo, hi) = model.bounds;
+                    let copies = std::env::var("SMAACHECK_COPIES").map_or(1, |n| n.parse().unwrap());
+                    let models = w.import_glb_copies(&std::fs::read(file).unwrap(), copies).unwrap_or_else(|e| panic!("{e}"));
+                    let model = &models[0];
+                    let (lo, mut hi) = model.bounds;
+                    let step = (hi.x - lo.x) * 1.1;
+                    for (k, m) in models.iter().enumerate() {
+                        w.node(m.root).local = Mat4::from_translation(Vec3::X * step * k as f32);
+                        if let (Ok(clip), Some(id)) = (std::env::var("SMAACHECK_CLIP"), m.animator) {
+                            let a = w.animator(id);
+                            let clip = a.clip(&clip).unwrap_or_else(|| panic!("clips: {:?}", m.clips));
+                            a.play(clip);
+                            a.set_time(k as f32 * 0.23);
+                            animators.push(id);
+                        }
+                    }
+                    hi.x += step * (copies - 1) as f32;
                     let (mid, size) = ((lo + hi) * 0.5, (hi - lo).length());
                     println!("bounds {lo} {hi}, {} parts, {:?}", model.parts.len(), model.warnings);
                     w.camera.target = mid;
@@ -133,8 +150,31 @@ fn main() {
                     w.camera.far = size * 10.;
                     w.shadow = Some(ShadowMap3D { resolution: 2048, span: size * 1.2, center: mid, bias: 0.002, normal_bias: size * 0.002 });
                     hand = w.group(None, Mat4::IDENTITY);
+                    if std::env::var("SMAACHECK_ADD").is_ok_and(|v| v.contains("effects")) {
+                        let mat = w.material(Material3D {
+                            shading: Shading::MetallicRoughness,
+                            color: Vec3::splat(0.2).extend(1.),
+                            roughness: 0.05,
+                            reflectivity: 1.,
+                            screen_reflection: 1.,
+                            planar_receiver: true,
+                            ..Default::default()
+                        });
+                        let mesh = w.mesh(Mesh3D::cuboid(size * 3., size * 0.02, size * 3.));
+                        w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(mid.x, lo.y - size * 0.01, mid.z)));
+                        let mut plane = PlanarReflection::new(lo.y, 1).unwrap();
+                        plane.include(models[0].root);
+                        w.set_planar_reflection(Some(plane));
+                        w.screen_reflections = Some(ScreenReflections { distance: size, thickness: size * 0.1, ..Default::default() });
+                        for m in &models {
+                            w.set_object_motion(m.root, true);
+                        }
+                        w.shutter = 0.03;
+                        w.post_processing = Some(PostProcessing3D { bloom: 0.2, threshold: 0.8, ..Default::default() });
+                    }
                 }
                 w.warm_up_shaders();
+                let mut held = std::collections::HashMap::new();
                 let mut i = 0;
                 let count = count.clone();
                 let dial = SkiaWorld3D::animated(w, move |w, _| {
@@ -143,8 +183,23 @@ fn main() {
                     }
                     // Holds at frame 120 so the saved frame is the same in every run.
                     let f = i.min(120);
-                    w.time = f as f32 / 60.;
+                    // Motion blur needs time to go on.
+                    w.time = if w.shutter > 0. && !animators.is_empty() { i } else { f } as f32 / 60.;
                     w.node(hand).local = pose(f);
+                    // From frame 120 the clips swing by one frame, so that a blurred picture is the same in every run.
+                    let swing = w.shutter > 0. && i % 2 == 1;
+                    if i < 120 {
+                        w.advance_animations(1. / 60.);
+                    } else {
+                        for &id in &animators {
+                            let a = w.animator(id);
+                            if let Some((_, time)) = a.playing() {
+                                let start = *held.entry(id).or_insert(time);
+                                a.set_time(start + swing as u32 as f32 / 30.);
+                            }
+                        }
+                        w.advance_animations(0.);
+                    }
                     i += 1;
                     count.set(i);
                 })

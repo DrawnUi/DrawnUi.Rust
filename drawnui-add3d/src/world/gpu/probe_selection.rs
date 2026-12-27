@@ -69,7 +69,7 @@ impl Selection {
             true
         });
         self.objects
-            .sort_unstable_by_key(|(d, _, _)| (d.mat, d.mesh));
+            .sort_unstable_by_key(|(d, _, _)| (d.mat, d.mesh, d.skin));
         main
     }
 
@@ -82,18 +82,14 @@ impl Selection {
         if geo.range.is_empty() || m.blend != Blend::Opaque || !m.depth_test {
             return;
         }
-        let center = matrix.transform_point3(geo.center);
-        let radius = geo.radius
-            * (matrix.x_axis.length_squared()
-                + matrix.y_axis.length_squared()
-                + matrix.z_axis.length_squared())
-            .sqrt();
+        let skin::Placed { matrix, center, radius, half, skin, model } =
+            w.placed(&w.palette.borrow(), n, (mesh, mat), matrix);
         let distance = center.distance_squared(p.center);
         if distance > (radius + p.radius.min(n.max_distance)).powi(2) {
             return;
         }
         let mut instance = [0.; 24];
-        instance[..16].copy_from_slice(&matrix.to_cols_array());
+        instance[..16].copy_from_slice(&model);
         instance[16..20].copy_from_slice(&n.tint.to_array());
         instance[20..].copy_from_slice(&n.data.to_array());
         self.objects.push((
@@ -104,7 +100,8 @@ impl Selection {
                 instance,
                 distance,
                 opacity: 255,
-                lights: w.active_lights().reaching(n, m, matrix, center, radius, geo.half_extents),
+                lights: w.active_lights().reaching(n, m, matrix, center, radius, half),
+                skin,
             },
             center,
             radius,

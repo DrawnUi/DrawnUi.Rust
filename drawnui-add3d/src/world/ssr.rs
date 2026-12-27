@@ -174,7 +174,7 @@ pub(crate) fn subjects(
     };
     objects.retain(eligible);
     mask.retain(eligible);
-    mask.sort_unstable_by_key(|d| (d.mat, d.mesh));
+    mask.sort_unstable_by_key(|d| (d.mat, d.mesh, d.skin));
     (objects, mask)
 }
 
@@ -267,15 +267,14 @@ impl Resources {
         s: &mut Stats,
     ) -> Result<(), String> {
         unsafe {
-            if subjects.is_some() {
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    self.programs.entry(MASK.into())
-                {
-                    e.insert(program(g, MASK)?);
+            let masked = |on| subjects.is_some_and(|list| list.iter().any(|d| (d.skin > 0) == on));
+            let received = |on| draws.iter().any(|d| (d.skin > 0) == on && receiver(&w.materials[d.mat.0]));
+            for (key, used) in [(MASK, masked(false)), (skinned(MASK, true), masked(true)),
+                (KEY, true), (skinned(KEY, true), received(true))]
+            {
+                if used && let std::collections::hash_map::Entry::Vacant(e) = self.programs.entry(key.into()) {
+                    e.insert(program(g, key)?);
                 }
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = self.programs.entry(KEY.into()) {
-                e.insert(program(g, KEY)?);
             }
 
             let target = self.target.as_mut().unwrap();
@@ -301,9 +300,6 @@ impl Resources {
                 gl::NEAREST,
             );
             if let Some(subjects) = subjects {
-                let mask = self.programs.get_mut(&MASK.into()).unwrap();
-                g.use_program(Some(mask.0));
-                uniform(g, mask, "vp", &Uniform::Matrix(vp));
                 g.disable(gl::BLEND);
                 g.disable(gl::POLYGON_OFFSET_FILL);
                 g.enable(gl::DEPTH_TEST);
@@ -314,8 +310,15 @@ impl Resources {
                 g.clear(gl::COLOR_BUFFER_BIT);
                 let mut data = Vec::new();
                 let result = (|| -> Result<(), String> {
-                    for group in subjects.chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat) {
-                        let Draw { mesh, mat, .. } = group[0];
+                    let mut bound = None;
+                    for group in subjects.chunk_by(Draw::joins) {
+                        let Draw { mesh, mat, skin, .. } = group[0];
+                        if bound.replace(skin > 0) != Some(skin > 0) {
+                            let mask = self.programs.get_mut(&skinned(MASK, skin > 0).into()).unwrap();
+                            g.use_program(Some(mask.0));
+                            uniform(g, mask, "vp", &Uniform::Matrix(vp));
+                        }
+                        bind_joints(g, self.joints, skin);
                         let m = &w.materials[mat.0];
                         if m.double_sided {
                             g.disable(gl::CULL_FACE)
@@ -335,126 +338,132 @@ impl Resources {
                 result?;
             }
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(main));
-            let p = self.programs.get_mut(&KEY.into()).unwrap();
-            g.use_program(Some(p.0));
-            for (unit, name, t) in [(0, "sceneColor", copy.color), (1, "sceneDepth", copy.depth)] {
-                g.active_texture(gl::TEXTURE0 + unit);
-                g.bind_texture(gl::TEXTURE_2D, Some(t));
-                uniform(g, p, name, &Uniform::Int(unit as i32));
-            }
-            if subjects.is_some() {
-                g.active_texture(gl::TEXTURE4);
-                g.bind_texture(gl::TEXTURE_2D, Some(self.planar.as_ref().unwrap().color));
-            }
-            uniform(
-                g,
-                p,
-                "selectedMirror",
-                &Uniform::Int(if subjects.is_none() { 0 } else { 4 }),
-            );
-            uniform(g, p, "vp", &Uniform::Matrix(vp));
-            uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
-            uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
-            uniform(
-                g,
-                p,
-                "trace",
-                &Uniform::Vec4(Vec4::new(
-                    w.camera.near,
-                    w.render_camera().far,
-                    opts.distance,
-                    opts.thickness,
-                )),
-            );
-            g.enable(gl::DEPTH_TEST);
-            g.depth_func(gl::EQUAL);
-            g.depth_mask(false);
-            g.disable(gl::POLYGON_OFFSET_FILL);
-            g.enable(gl::BLEND);
-            // Preserve motion depth stored in destination alpha.
-            g.blend_func_separate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::ZERO, gl::ONE);
-            let mut instances = Vec::new();
-            for group in draws.chunk_by(|a, b| a.mesh == b.mesh && a.mat == b.mat) {
-                let Draw { mat, mesh, .. } = group[0];
-                let m = &w.materials[mat.0];
-                if !receiver(m) {
-                    continue;
+            for skins in [false, true] {
+                if skins && !received(true) {
+                    break;
+                }
+                let p = self.programs.get_mut(&skinned(KEY, skins).into()).unwrap();
+                g.use_program(Some(p.0));
+                for (unit, name, t) in [(0, "sceneColor", copy.color), (1, "sceneDepth", copy.depth)] {
+                    g.active_texture(gl::TEXTURE0 + unit);
+                    g.bind_texture(gl::TEXTURE_2D, Some(t));
+                    uniform(g, p, name, &Uniform::Int(unit as i32));
+                }
+                if subjects.is_some() {
+                    g.active_texture(gl::TEXTURE4);
+                    g.bind_texture(gl::TEXTURE_2D, Some(self.planar.as_ref().unwrap().color));
                 }
                 uniform(
                     g,
                     p,
-                    "useSelected",
-                    &Uniform::Int((subjects.is_some() && m.planar_receiver) as i32),
+                    "selectedMirror",
+                    &Uniform::Int(if subjects.is_none() { 0 } else { 4 }),
                 );
-                if m.double_sided {
-                    g.disable(gl::CULL_FACE)
-                } else {
-                    g.enable(gl::CULL_FACE)
-                }
+                uniform(g, p, "vp", &Uniform::Matrix(vp));
+                uniform(g, p, "eye", &Uniform::Vec3(w.camera.eye));
+                uniform(g, p, "steps", &Uniform::Int(opts.steps as i32));
                 uniform(
                     g,
                     p,
-                    "strength",
-                    &Uniform::Float(m.screen_reflection.min(1.)),
+                    "trace",
+                    &Uniform::Vec4(Vec4::new(
+                        w.camera.near,
+                        w.render_camera().far,
+                        opts.distance,
+                        opts.thickness,
+                    )),
                 );
-                uniform(
-                    g,
-                    p,
-                    "roughness",
-                    &Uniform::Float(m.roughness.clamp(0., 1.)),
-                );
-                let mask = m.textures.get("wearMap").filter(|_| w.active_wetness(m).x > 0.);
-                uniform(
-                    g,
-                    p,
-                    "wetParams",
-                    &Uniform::Vec4(if mask.is_some() {
-                        w.active_wetness(m)
-                    } else {
-                        Vec4::ZERO
-                    }),
-                );
-                uniform(
-                    g,
-                    p,
-                    "wearMap",
-                    &Uniform::Int(if mask.is_some() { 2 } else { 0 }),
-                );
-                uniform(g, p, "instanceUV", &Uniform::Int(m.instance_uv as i32));
-                if let Some(id) = mask {
-                    g.active_texture(gl::TEXTURE2);
-                    g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
+                g.enable(gl::DEPTH_TEST);
+                g.depth_func(gl::EQUAL);
+                g.depth_mask(false);
+                g.disable(gl::POLYGON_OFFSET_FILL);
+                g.enable(gl::BLEND);
+                // Preserve motion depth stored in destination alpha.
+                g.blend_func_separate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::ZERO, gl::ONE);
+                let mut instances = Vec::new();
+                for group in draws.chunk_by(Draw::joins) {
+                    let Draw { mat, mesh, skin, .. } = group[0];
+                    let m = &w.materials[mat.0];
+                    if !receiver(m) || (skin > 0) != skins {
+                        continue;
+                    }
                     uniform(
                         g,
                         p,
-                        "wearRepeat",
-                        m.uniforms
-                            .get("wearRepeat")
-                            .unwrap_or(&Uniform::Vec2([0.; 2])),
+                        "useSelected",
+                        &Uniform::Int((subjects.is_some() && m.planar_receiver) as i32),
                     );
+                    if m.double_sided {
+                        g.disable(gl::CULL_FACE)
+                    } else {
+                        g.enable(gl::CULL_FACE)
+                    }
+                    uniform(
+                        g,
+                        p,
+                        "strength",
+                        &Uniform::Float(m.screen_reflection.min(1.)),
+                    );
+                    uniform(
+                        g,
+                        p,
+                        "roughness",
+                        &Uniform::Float(m.roughness.clamp(0., 1.)),
+                    );
+                    let mask = m.textures.get("wearMap").filter(|_| w.active_wetness(m).x > 0.);
+                    uniform(
+                        g,
+                        p,
+                        "wetParams",
+                        &Uniform::Vec4(if mask.is_some() {
+                            w.active_wetness(m)
+                        } else {
+                            Vec4::ZERO
+                        }),
+                    );
+                    uniform(
+                        g,
+                        p,
+                        "wearMap",
+                        &Uniform::Int(if mask.is_some() { 2 } else { 0 }),
+                    );
+                    uniform(g, p, "instanceUV", &Uniform::Int(m.instance_uv as i32));
+                    if let Some(id) = mask {
+                        g.active_texture(gl::TEXTURE2);
+                        g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
+                        uniform(
+                            g,
+                            p,
+                            "wearRepeat",
+                            m.uniforms
+                                .get("wearRepeat")
+                                .unwrap_or(&Uniform::Vec2([0.; 2])),
+                        );
+                    }
+                    let bump = surface_normal(m);
+                    if let Some((id, _)) = bump {
+                        g.active_texture(gl::TEXTURE3);
+                        g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
+                    }
+                    uniform(
+                        g,
+                        p,
+                        "normalMap",
+                        &Uniform::Int(if bump.is_some() { 3 } else { 0 }),
+                    );
+                    uniform(
+                        g,
+                        p,
+                        "bumpParams",
+                        &Uniform::Vec3(bump.map_or(Vec3::ZERO, |(_, v)| v)),
+                    );
+                    bind_joints(g, self.joints, skin);
+                    let buffers = &mut self.meshes[mesh.0];
+                    instances.clear();
+                    instances.extend(group.iter().map(|d| d.instance));
+                    buffers.draw_instances(g, w, mesh, mat, false, &instances, s)?;
+                    s.ssr_batches += 1;
                 }
-                let bump = surface_normal(m);
-                if let Some((id, _)) = bump {
-                    g.active_texture(gl::TEXTURE3);
-                    g.bind_texture(gl::TEXTURE_2D, Some(self.maps[id.0]));
-                }
-                uniform(
-                    g,
-                    p,
-                    "normalMap",
-                    &Uniform::Int(if bump.is_some() { 3 } else { 0 }),
-                );
-                uniform(
-                    g,
-                    p,
-                    "bumpParams",
-                    &Uniform::Vec3(bump.map_or(Vec3::ZERO, |(_, v)| v)),
-                );
-                let buffers = &mut self.meshes[mesh.0];
-                instances.clear();
-                instances.extend(group.iter().map(|d| d.instance));
-                buffers.draw_instances(g, w, mesh, mat, false, &instances, s)?;
-                s.ssr_batches += 1;
             }
             g.disable(gl::BLEND);
             g.depth_func(gl::LEQUAL);
