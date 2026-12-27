@@ -18,6 +18,14 @@ opt-level = 3
 lto = "thin"
 panic = "abort"
 
+# Proc macros and build scripts keep their symbols: a stripped dylib linked with -fixup_chains
+# (.cargo/config.toml, macOS) does not load in rustc on macOS 27 ("mis-aligned LINKEDIT string pool").
+[profile.dev.build-override]
+strip = false
+
+[profile.release.build-override]
+strip = false
+
 # A debug build that runs at release speed: debug_assertions on (the apps show their debug FPS
 # label), optimized. `dev\android.ps1 -Debug` (an unoptimized build stutters on its own).
 [profile.devrel]
