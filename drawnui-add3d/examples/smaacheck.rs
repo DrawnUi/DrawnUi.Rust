@@ -1,6 +1,8 @@
 //! The WorldCheck combined scene on the desktop (the MAUI World3DSmoke combined mode), frame 120
 //! saved as PNG. SMAACHECK = none | smaa | msaa, SMAACHECK_OUT = png path, SMAACHECK_OFF = any of
-//! post, fog, ssr, motion, planar to leave that effect out.
+//! post, fog, ssr, motion, planar to leave that effect out. SMAACHECK_ADD = any of lamps (12 point
+//! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
+//! with soft depth edges).
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
 use glam::{Mat4, Vec3};
@@ -78,6 +80,41 @@ fn main() {
                 if off.contains("ssr") { w.screen_reflections = None; }
                 if off.contains("motion") { w.set_object_motion(hand, false); w.shutter = 0.; }
                 if off.contains("planar") { w.set_planar_reflection(None); }
+                let add = std::env::var("SMAACHECK_ADD").unwrap_or_default();
+                if add.contains("lamps") {
+                    let lamp = |i: usize| PointLight3D {
+                        position: Vec3::new(i as f32 * 0.7 - 1.4, 0.35, 0.3),
+                        color: if i % 2 == 0 { Vec3::new(1., 0.6, 0.2) } else { Vec3::new(0.2, 0.5, 1.) },
+                        intensity: 4.,
+                        radius: 0.6,
+                    };
+                    w.set_point_lights(&std::array::from_fn::<_, 12, _>(lamp));
+                }
+                if add.contains("spots") {
+                    w.set_spot_lights(&[SpotLight3D {
+                        position: Vec3::new(-0.8, 1.2, 0.6),
+                        direction: Vec3::new(0.7, -1.1, -0.4),
+                        color: Vec3::new(0.3, 1., 0.4),
+                        intensity: 12.,
+                        range: 4.,
+                        inner_angle: 10.,
+                        outer_angle: 16.,
+                        fog_scatter: 16.,
+                    }]);
+                }
+                if add.contains("fade") {
+                    let mat = w.material(Material3D {
+                        shading: Shading::Unlit,
+                        color: Vec3::new(1., 1., 0.2).extend(0.6),
+                        blend: Blend::Alpha,
+                        depth_write: false,
+                        double_sided: true,
+                        depth_fade: 0.25,
+                        ..Default::default()
+                    });
+                    let mesh = w.mesh(Mesh3D::cuboid(1.2, 0.9, 0.002));
+                    w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.2, 0.2)));
+                }
                 w.warm_up_shaders();
                 let mut i = 0;
                 let count = count.clone();
