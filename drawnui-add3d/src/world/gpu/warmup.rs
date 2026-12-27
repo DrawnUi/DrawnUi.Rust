@@ -50,7 +50,7 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
         add(object_motion::KEY, false)
     }
     if w.volume_settings().is_some() {
-        add(volume_pass::RAY, false)
+        add(super::ray_key(w), false)
     }
     // With smaa_auto the device decides at the first frame whether SMAA runs: make it ready.
     if (w.smaa || w.smaa_auto) && w.feature_enabled(WorldFeatures3D::SMAA) {

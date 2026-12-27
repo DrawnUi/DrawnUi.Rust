@@ -167,7 +167,8 @@ impl Resources {
             }
             g.active_texture(gl::TEXTURE9);
             g.bind_sampler(9, None);
-            g.bind_texture(gl::TEXTURE_CUBE_MAP, None);
+            let blank = self.blank_cube(g)?;
+            g.bind_texture(gl::TEXTURE_CUBE_MAP, Some(blank));
             if self.capture.as_ref().is_some_and(|c| c.size != p.size) {
                 self.capture.take().unwrap().free(g);
             }

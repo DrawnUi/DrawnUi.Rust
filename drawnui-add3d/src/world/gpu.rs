@@ -67,6 +67,13 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body=include_str!("object_motion.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/object_motion.sksl",&body).into();
     }
+    // volume.sksl stays SkSL (no preprocessor): the spot variant swaps its lamp call here.
+    if out.contains("#define WORLD_SPOTS") && out.contains("//!include world/volume.sksl") {
+        let body=include_str!("volume.sksl").replace("float4","vec4").replace("float3","vec3").replace("float2","vec2")
+            .replacen(VOLUME_LAMP, "fogLamp(origin,dir,span,optical,i)", 1)
+            .replacen("vec4 fogIntegral(", concat!(include_str!("volume_spot.glsl"), "vec4 fogIntegral("), 1);
+        out=out.replace("//!include world/volume.sksl",&body).into();
+    }
     for (marker,source) in [
         ("//!include world/volume.sksl",include_str!("volume.sksl")),
         ("//!include world/volume_composite.sksl",include_str!("volume_composite.sksl"))
@@ -96,6 +103,8 @@ static ENV_FS: &str = concat!(
     include_str!("standard.frag")
 );
 static DEPTH: &str = include_str!("shadow.frag");
+/// fogIntegral's lamp call in volume.sksl, pointed at volume.frag's fogLamp in the spot variant.
+pub(crate) const VOLUME_LAMP: &str = "fogPoint(origin,dir,span,optical,lampPosition(i),lampColor(i))";
 pub(crate) type Key = (&'static str, &'static str);
 // Equal shader text can occupy different addresses across codegen units.
 // Keep hash cost independent of source length and compare bytes only on a pointer miss.
@@ -313,6 +322,8 @@ struct Resources {
     capture_camera: Option<Camera3D>,
     /// 1x1 black cube on unit 6 while the world has no environment cube (see `blank_cube`).
     blank_cube: Option<gl::Texture>,
+    /// Near, far and ortho flag of the camera while blended draws fade against the opaque depth.
+    fade_depth: Option<Vec3>,
     probe_programs: HashMap<ProgramId, Program>,
     mirror: Option<Target>,
     planar: Option<Target>,
@@ -1266,7 +1277,7 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { with_shadow_grid(m.fragment.unwrap_or(fs), world_shadow_grid(w)) })
+    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m)) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1319,53 +1330,62 @@ pub(crate) fn specialised(fs: &'static str, values: &[(&str, Uniform)]) -> Optio
     }))
 }
 
+/// Shader options a world draws with (`SPOTS`): code for an option that is off is not in the
+/// shader at all, so a world without it runs the same program as before the option existed.
+pub(crate) fn world_options(w: &World3D) -> u8 {
+    if w.active_lights().has_spots() { SPOTS } else { 0 }
+}
+
+/// `FADE` for a blended material with depth_fade.
+pub(crate) fn fades(m: &Material3D) -> u8 {
+    if m.depth_fade > 0. && m.blend != Blend::Opaque { FADE } else { 0 }
+}
+
+/// The fog program of a world (`RAY`, with spot shafts when the world has spots).
+pub(crate) fn ray_key(w: &World3D) -> Key {
+    (volume_pass::RAY.0, variant(volume_pass::RAY.1, 2, world_options(w)))
+}
+
+/// Spot lights: `WORLD_SPOTS` in standard.frag and volume.frag.
+pub(crate) const SPOTS: u8 = 1;
+/// Soft depth fade: `WORLD_DEPTH_FADE` in standard.frag and particles.frag.
+pub(crate) const FADE: u8 = 2;
+
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
     (w.shadow_samples.map(crate::shadow_samples_of).or_else(|| crate::shadow_samples().map(|n| n as u8)).unwrap_or(4) as f32).sqrt() as u8
 }
 
-/// `fs` with `grid` taps per side of the shadow filter built in (`standard.frag`'s
-/// `WORLD_SHADOW_GRID`): its own text, so each value is its own program in every backend's cache
-/// and its loop unrolls. The default (2 x 2) and texts without the filter are `fs` itself.
-pub(crate) fn with_shadow_grid(fs: &'static str, grid: u8) -> &'static str {
-    const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
-    if DYNAMIC_GRID.get() {
-        return with_dynamic_shadow_grid(fs);
-    }
-    if grid == 2 {
-        return fs;
-    }
-    MADE.with_borrow_mut(|made| {
-        *made.entry((fs.as_ptr() as usize, fs.len(), grid)).or_insert_with(|| {
-            if !fs.contains(MARK) {
-                return fs;
-            }
-            let t: &'static str = Box::leak(fs.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1).into_boxed_str());
-            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, fs));
-            t
-        })
-    })
-}
-
-/// Desktop GL without parallel shader compile (`ahead`): one program for every shadow filter, its
-/// taps per side a uniform (`worldShadowGrid`), so a change of `shadow_samples` builds nothing.
-/// Elsewhere each filter is its own text, its loop unrolled.
-pub(super) fn set_dynamic_shadow_grid(on: bool) {
-    DYNAMIC_GRID.set(on)
-}
-
-/// `fs` with the shadow filter's taps per side read from `worldShadowGrid`; the same picture as
-/// the unrolled texts (2 x 2 keeps its four filtered comparisons). Texts without the filter give
-/// themselves.
-fn with_dynamic_shadow_grid(fs: &'static str) -> &'static str {
+/// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
+/// the shader `options` (`SPOTS`, `FADE`) built in: its own text, so each is its own program in
+/// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
+/// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
+/// texts (2 x 2 keeps its four filtered comparisons).
+pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
     const MARK: &str = "#ifndef WORLD_SHADOW_GRID";
     const LOOP: &str = "    const int g=WORLD_SHADOW_GRID;\n";
-    MADE.with_borrow_mut(|made| {
-        *made.entry((fs.as_ptr() as usize, fs.len(), 0)).or_insert_with(|| {
-            if !fs.contains(MARK) || !fs.contains(LOOP) {
-                return fs;
-            }
-            let t = fs
+    // 0: taps per side from `worldShadowGrid`.
+    let grid = if DYNAMIC_GRID.get() { 0 } else { grid };
+    if grid == 2 && options == 0 {
+        return fs;
+    }
+    let id = (fs.as_ptr() as usize, fs.len(), grid, options);
+    if let Some(t) = MADE.with_borrow(|made| made.get(&id).copied()) {
+        return t;
+    }
+    let grid = if fs.contains(MARK) && (grid != 0 || fs.contains(LOOP)) { grid } else { 2 };
+    let options = options
+        & (if fs.contains("WORLD_SPOTS") { SPOTS } else { 0 } | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 });
+    let own = (id.0, id.1, grid, options);
+    let made = MADE.with_borrow(|made| made.get(&own).copied());
+    let t = if grid == 2 && options == 0 {
+        fs
+    } else if let Some(t) = made {
+        t
+    } else {
+        let mut t = fs.to_string();
+        if grid == 0 {
+            t = t
                 .replacen(MARK, &format!("#define WORLD_SHADOW_GRID 0\n#define WORLD_SHADOW_GRID_0\nuniform int worldShadowGrid;\n{MARK}"), 1)
                 .replacen(LOOP, "    int g=worldShadowGrid;
     if(g==2){
@@ -1375,19 +1395,38 @@ fn with_dynamic_shadow_grid(fs: &'static str) -> &'static str {
         return mix(1.,v*.25,worldShadowCoverage(q.x,q.y,q.z));
     }
 ", 1);
-            let t: &'static str = Box::leak(t.into_boxed_str());
-            BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, fs));
-            t
-        })
-    })
+        } else if grid != 2 {
+            t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
+        }
+        let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n")]
+            .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
+        // Right after the #version line, which must stay first.
+        let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
+        t.insert_str(at, &defines);
+        let t: &'static str = Box::leak(t.into_boxed_str());
+        BASE.with_borrow_mut(|b| b.insert(t.as_ptr() as usize, (fs, options)));
+        t
+    };
+    MADE.with_borrow_mut(|made| {
+        made.insert(own, t);
+        made.insert(id, t);
+    });
+    t
+}
+
+/// Desktop GL without parallel shader compile (`ahead`): one program for every shadow filter, its
+/// taps per side a uniform (`worldShadowGrid`), so a change of `shadow_samples` builds nothing.
+/// Elsewhere each filter is its own text, its loop unrolled.
+pub(super) fn set_dynamic_shadow_grid(on: bool) {
+    DYNAMIC_GRID.set(on)
 }
 
 thread_local! {
     static DYNAMIC_GRID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// `with_shadow_grid`'s texts, by their source text and grid.
-    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8), &'static str>> = Default::default();
-    /// The source text of each text `with_shadow_grid` made.
-    static BASE: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default();
+    /// `variant`'s texts, by their source text, grid and options.
+    static MADE: std::cell::RefCell<HashMap<(usize, usize, u8, u8), &'static str>> = Default::default();
+    /// The source text and options of each text `variant` made.
+    static BASE: std::cell::RefCell<HashMap<usize, (&'static str, u8)>> = Default::default();
 }
 
 /// The texts of `fs` (a material's fragment key) with the filters built ahead, 4 and 9 taps
@@ -1396,8 +1435,8 @@ thread_local! {
 /// the filter give themselves.
 pub(crate) fn shadow_grids_ahead(w: &World3D, fs: &'static str) -> impl Iterator<Item = &'static str> {
     // One program serves every filter (`set_dynamic_shadow_grid`): nothing to build ahead.
-    let base = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or(fs);
-    (w.shadow.is_some() && !DYNAMIC_GRID.get()).then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| with_shadow_grid(base, g))).into_iter().flatten()
+    let (base, options) = BASE.with_borrow(|b| b.get(&(fs.as_ptr() as usize)).copied()).unwrap_or((fs, 0));
+    (w.shadow.is_some() && !DYNAMIC_GRID.get()).then(|| crate::render::SHADOW_GRIDS_AHEAD.map(|g| variant(base, g, options))).into_iter().flatten()
 }
 pub(crate) fn batches_at(
     w: &World3D,
@@ -1735,6 +1774,16 @@ impl Resources {
                             uniform(g, p, "airControl", &Uniform::Vec4(air.uniforms(false)[0]));
                         }
                     }
+                    // Only fading materials have the fade program; every pass sets it there (a
+                    // program keeps its last value across passes).
+                    if fades(m) != 0 {
+                        let fade = self.fade_depth.filter(|_| !depth && !mirror);
+                        uniform(g, p, "depthFade", &Uniform::Float(fade.map_or(0., |_| m.depth_fade)));
+                        if let Some(camera) = fade {
+                            uniform(g, p, "opaqueDepthMap", &Uniform::Int(10));
+                            uniform(g, p, "depthCamera", &Uniform::Vec3(camera));
+                        }
+                    }
                     if let Some(probe) = receiver {
                         if !probe_bound {
                             self.capture.as_ref().unwrap().bind(g);
@@ -1934,7 +1983,8 @@ impl Renderer {
             if fx.is_some() || volume.is_some() {
                 target.finish.prepare(g, x, y, fx.is_some_and(|f| f.bloom > 0.))?;
             }
-            if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled()
+            let fade = draws.iter().any(|d| { let m = &w.materials[d.mat.0]; m.depth_fade > 0. && m.blend != Blend::Opaque });
+            if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled() || fade
                 || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
                 target.scene_copy = Some(ssr::SceneCopy::new(g, x, y)?);
             }
@@ -2023,11 +2073,26 @@ impl Renderer {
             g.depth_mask(true);
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             // Resolve opaque geometry before drawing translucent overlays.
-            let split = if ssr_settings.is_some() || r.objects.enabled() {
+            let split = if ssr_settings.is_some() || r.objects.enabled() || fade {
                 let end = draws.partition_point(|d| d.opacity == 255 && w.materials[d.mat.0].blend == Blend::Opaque);
                 r.pass(g, w, &draws[..end], vp, light.unwrap_or_default(), false, None, s)?;
                 if let Some(settings)=ssr_settings {r.screen_reflections(g, w, &draws[..end], subjects.as_deref(), vp, settings, s)?;}
                 r.blur_objects(g,w,vp,ssr_settings.is_some(),s)?;
+                if fade {
+                    let t = r.target.as_ref().unwrap();
+                    let copy = t.scene_copy.as_ref().unwrap();
+                    // The copy holds the opaque depth once SSR or object blur ran; else copy it now.
+                    if ssr_settings.is_none() && !r.objects.enabled() {
+                        g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(t.ms.map_or(t.fbo, |ms| ms.0)));
+                        g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(copy.fb));
+                        g.blit_framebuffer(0, 0, x, y, 0, 0, x, y, gl::DEPTH_BUFFER_BIT, gl::NEAREST);
+                        g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.ms.map_or(t.fbo, |ms| ms.0)));
+                    }
+                    g.active_texture(gl::TEXTURE10);
+                    g.bind_texture(gl::TEXTURE_2D, Some(copy.depth));
+                    let c = w.render_camera();
+                    r.fade_depth = Some(Vec3::new(c.near, c.far, c.ortho_height.is_some() as u8 as f32));
+                }
                 end
             } else {
                 if !w.enabled_post().and_then(PostProcessing3D::active).is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
@@ -2038,6 +2103,7 @@ impl Renderer {
             if split < draws.len() {
                 r.pass(g, w, &draws[split..], vp, light.unwrap_or_default(), false, None, s)?;
             }
+            r.fade_depth = None;
             let target = r.target.as_ref().unwrap();
             if target.ms.is_some() {
                 g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(target.fbo));
@@ -3127,3 +3193,22 @@ mod tests {
 }
 
 pub(crate) mod picking;
+#[test]
+fn options_off_leave_the_shaders_as_they_were() {
+    // No option: the very same text (and program) as before the options existed.
+    assert!(std::ptr::eq(variant(FS, 2, 0), FS));
+    assert!(std::ptr::eq(variant(volume_pass::RAY.1, 2, 0), volume_pass::RAY.1));
+    let particles = include_str!("particles.frag");
+    assert!(std::ptr::eq(variant(particles, 2, SPOTS), particles), "particles have no spot code");
+    // Each option adds only its define; the spot fog calls fogLamp instead of fogPoint.
+    let spots = variant(FS, 2, SPOTS);
+    assert!(spots.contains("#define WORLD_SPOTS") && !spots.contains("#define WORLD_DEPTH_FADE"));
+    assert!(std::ptr::eq(variant(FS, 2, SPOTS), spots), "made once");
+    assert!(spots.starts_with("#version 330 core\n#define WORLD_SPOTS\n"));
+    let ray = world_fragment(variant(volume_pass::RAY.1, 2, SPOTS)).into_owned();
+    assert!(ray.contains("scatterGain*fogLamp(origin,dir,span,optical,i)") && !ray.contains("scatterGain*fogPoint("));
+    assert!(world_fragment(volume_pass::RAY.1).contains(&format!("scatterGain*{VOLUME_LAMP}")));
+    // The filters built ahead keep the options.
+    let faded = variant(FS, 3, SPOTS | FADE);
+    assert!(faded.contains("WORLD_SHADOW_GRID 3") && faded.contains("#define WORLD_DEPTH_FADE"));
+}

@@ -728,7 +728,12 @@ impl Renderer {
         self.objects
             .update(w, &draws, vp, &mut self.previous, (size.width, size.height));
         let overlay = ssr.is_some() || self.objects.enabled();
-        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0.;
+        // Blended materials with depth_fade read the opaque camera depth, drawn before Main then.
+        let fade = draws.iter().any(|d| {
+            let m = &w.materials[d.mat.0];
+            m.depth_fade > 0. && m.blend != Blend::Opaque
+        });
+        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0. || fade;
         // SMAA's depth predication reads the main pass's depth where it is kept at one sample.
         let smaa_depth = w.smaa_on(world_samples(c, w) as u32) && world_samples(c, w) == 1;
         let d = c.device();
@@ -825,11 +830,14 @@ impl Renderer {
         if selected.is_some() {
             passes.push(Selected);
         }
+        if fade {
+            passes.push(CameraDepth);
+        }
         passes.push(Main);
         // Without MSAA the main pass keeps its depth for the post passes (as Vulkan): one draw of
         // the scene instead of two. With MSAA its depth is multisampled, so it is drawn again.
-        let keep_depth = (need_depth || smaa_depth) && world_samples(c, w) == 1;
-        if need_depth && !keep_depth {
+        let keep_depth = (need_depth || smaa_depth) && world_samples(c, w) == 1 && !fade;
+        if need_depth && !keep_depth && !fade {
             passes.push(CameraDepth);
         }
         if keep_depth && self.depth_copy.is_none() {
@@ -1039,7 +1047,27 @@ impl Renderer {
                 if fullscreen || last_binding != Some(binding) {
                     last_binding = Some(binding);
                     let mut extra;
-                    let values = if receive {
+                    let fading = fade
+                        && pass == Main
+                        && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
+                    let values = if fading {
+                        let rc = w.render_camera();
+                        extra = values.to_vec();
+                        extra.push(("depthFade", Uniform::Float(m.unwrap().depth_fade)));
+                        extra.push((
+                            "depthCamera",
+                            Uniform::Vec3(glam::Vec3::new(rc.near, rc.far, rc.ortho_height.is_some() as u8 as f32)),
+                        ));
+                        if receive {
+                            let p = capture.unwrap();
+                            extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
+                            extra.push((
+                                "probeParams",
+                                Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
+                            ));
+                        }
+                        &extra[..]
+                    } else if receive {
                         let p = capture.unwrap();
                         extra = values.to_vec();
                         extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
@@ -1071,6 +1099,10 @@ impl Renderer {
                                 (mirror.map_or(&c.blank, |v| &v.color), &self.clamp)
                             }
                             "dynamicCube" => (&self.probe.as_ref().unwrap().cube, &self.clamp),
+                            "opaqueDepthMap" if fading => (
+                                self.post.get(&CameraDepth).unwrap_or(&c.blank),
+                                &self.nearest,
+                            ),
                             "sourceImage" if pass == Motion => (input, &self.clamp),
                             "sourceImage" if fullscreen => (&scene.color, &self.clamp),
                             "sceneColor" if pass == Overlay => (
@@ -1332,12 +1364,12 @@ impl Renderer {
                 } else if pass == Fog {
                     let mut args = vec![];
                     gpu::volume_pass::uniforms(w, vp, fog.unwrap(), |k, v| args.push((k, v)));
-                    emit(gpu::volume_pass::RAY, &args, None, 0, 255, &[])?;
+                    emit(gpu::ray_key(w), &args, None, 0, 255, &[])?;
                     s.batches += 1;
                 } else if matches!(pass, SmaaEdge | SmaaWeight | SmaaBlend) {
                     let stage = match pass { SmaaEdge => 0, SmaaWeight => 1, _ => 2 };
                     let metrics = Uniform::Vec4(Vec4::new(1. / size.width as f32, 1. / size.height as f32, size.width as f32, size.height as f32));
-                    let key = if stage == 0 { smaa_edge(keep_depth) } else { gpu::smaa::STAGES[stage] };
+                    let key = if stage == 0 { smaa_edge(smaa_depth) } else { gpu::smaa::STAGES[stage] };
                     if ProgramId::from(key) == gpu::smaa::EDGE_DEPTH.into() {
                         let range = gpu::smaa::depth_range(&w.camera);
                         emit(key, &[("metrics", metrics), ("depthRange", range)], None, 0, 255, &[])?;
@@ -1409,8 +1441,11 @@ impl Renderer {
                         },
                         if special { &mut extra } else { s },
                         |b, _| {
+                            let m = &w.materials[b.mat.0];
+                            // A fading material never writes the depth it fades against.
                             if camera_depth
-                                && (!w.materials[b.mat.0].depth_write || b.opacity < 255)
+                                && (!m.depth_write || b.opacity < 255
+                                    || (m.depth_fade > 0. && m.blend != Blend::Opaque))
                             {
                                 return Ok(());
                             }
@@ -2064,6 +2099,8 @@ mod tests {
             (gpu::ssr::DEPTH_MASK, Mode::Mask, false),
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
+            ((gpu::volume_pass::RAY.0, gpu::variant(gpu::volume_pass::RAY.1, 2, gpu::SPOTS)), Mode::Post, false),
+            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE)), Mode::Alpha, false),
             (gpu::finish::FINISH, Mode::Post, false),
             (depth_key((vertex, depth)), Mode::CameraDepth, false),
             ((vertex, fragment), Mode::Opaque, true),
@@ -2172,7 +2209,8 @@ impl Renderer {
         let fx = w
             .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
-        let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.);
+        let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.)
+            || w.materials.iter().any(|m| gpu::fades(m) != 0);
         let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
         let receives = |m: &crate::world::Material3D| {
             w.active_probe().is_some()
@@ -2223,7 +2261,7 @@ impl Renderer {
             build(gpu::object_motion::KEY, Mode::Object, 1, false);
         }
         if fog {
-            build(gpu::volume_pass::RAY, Mode::Post, 1, false);
+            build(gpu::ray_key(w), Mode::Post, 1, false);
         }
         if fx.is_some() || fog {
             build(gpu::finish::FINISH, Mode::Post, 1, false);

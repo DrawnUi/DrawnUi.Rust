@@ -22,6 +22,20 @@ vec4 lampPosition(int i){
     if(i==10)return worldPos2[2];
     return worldPos2[3];
 }
+#ifdef WORLD_SPOTS
+// Spot lights: world_fragment adds volume_spot.glsl and points fogIntegral's lamp call at fogLamp.
+uniform mat4 worldAxis0,worldAxis1,worldAxis2;
+vec4 lampAxis(int i){
+    if(i<4)return worldAxis0[i];
+    if(i<8)return worldAxis1[i-4];
+    return worldAxis2[i-8];
+}
+float lampCone(int i){
+    if(i<4)return worldRgb0[i].w;
+    if(i<8)return worldRgb1[i-4].w;
+    return worldRgb2[i-8].w;
+}
+#endif
 vec3 lampColor(int i){
     if(i==0)return worldRgb0[0].xyz;
     if(i==1)return worldRgb0[1].xyz;

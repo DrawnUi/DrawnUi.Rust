@@ -3198,11 +3198,11 @@ mod shadow_samples_tests {
         // World3D: the default 2 x 2 is the standard text itself; the others their own texts.
         {
             let fs: &'static str = include_str!("world/standard.frag");
-            assert!(std::ptr::eq(super::world::gpu::with_shadow_grid(fs, 2), fs));
+            assert!(std::ptr::eq(super::world::gpu::variant(fs, 2, 0), fs));
             for g in [1u8, 3, 4] {
-                let t = super::world::gpu::with_shadow_grid(fs, g);
+                let t = super::world::gpu::variant(fs, g, 0);
                 assert!(t.contains(&format!("#define WORLD_SHADOW_GRID_{g}\n")), "grid {g}");
-                assert!(std::ptr::eq(t, super::world::gpu::with_shadow_grid(fs, g)), "made once");
+                assert!(std::ptr::eq(t, super::world::gpu::variant(fs, g, 0)), "made once");
             }
         }
     }

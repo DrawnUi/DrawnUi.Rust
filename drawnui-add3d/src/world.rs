@@ -25,7 +25,7 @@ pub use post_processing::PostProcessing3D;
 mod features;
 pub use features::WorldFeatures3D;
 mod lights;
-pub use lights::{PointLight3D,Glow3D};
+pub use lights::{PointLight3D,SpotLight3D,Glow3D};
 mod coverage;
 mod scatter;
 pub use scatter::{Scatter2D, ScatterPoint};
@@ -174,6 +174,10 @@ pub struct Material3D {
     pub double_sided: bool,
     pub polygon_offset: Option<(f32, f32)>,
     pub order: i32,
+    /// Soft edges where a blended surface (Alpha or Additive) meets the scene behind it: it fades
+    /// out over this many world units in front of the opaque surface, so smoke, beams and water
+    /// show no hard line where they cut into walls and ground. 0 = off.
+    pub depth_fade: f32,
     /// Fraction of hemisphere fill retained in directional shadow.
     pub shadow_ambient: f32,
     pub receives_shadow: bool,
@@ -253,6 +257,7 @@ impl Default for Material3D {
             double_sided: false,
             polygon_offset: None,
             order: 0,
+            depth_fade: 0.,
             shadow_ambient: 1.,
             receives_shadow: true,
             instance_uv: false,

@@ -1213,6 +1213,71 @@ pub unsafe extern "C" fn dui_world_points_v1(id: u64, input: *const [f32; 8], co
     })
 }
 
+// SAFETY: C# pins count contiguous groups of 14 floats: position, direction, color, intensity,
+// range, inner and outer half-angles in degrees, fog scatter. Null allowed only for an empty list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_spots_v1(id: u64, input: *const [f32; 14], count: u32) -> u32 {
+    access(id, |h| {
+        if count == 0 {
+            h.w.set_spot_lights(&[]);
+            return 1;
+        }
+        if input.is_null() || count as usize > isize::MAX as usize / 56 {
+            return 0;
+        }
+        let rows = unsafe { std::slice::from_raw_parts(input, count as usize) };
+        if !rows.iter().flatten().all(|v| v.is_finite()) || rows.iter().any(|a| a[13] < 0.) {
+            return 0;
+        }
+        let spots: Vec<SpotLight3D> = rows.iter().map(|a| SpotLight3D {
+            position: Vec3::from_slice(&a[..3]),
+            direction: Vec3::from_slice(&a[3..6]),
+            color: Vec3::from_slice(&a[6..9]),
+            intensity: a[9],
+            range: a[10],
+            inner_angle: a[11],
+            outer_angle: a[12],
+            fog_scatter: a[13],
+        }).collect();
+        h.w.set_spot_lights(&spots);
+        1
+    })
+}
+
+/// Material3D::depth_fade (world units, 0 = off) of a mesh node's material.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_depth_fade_v1(id: u64, index: u32, units: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        fade(h, node, units)
+    })
+}
+
+/// ParticleSystem3D::depth_fade (world units, 0 = off), same index as dui_world_particle_state_v1.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_particle_fade_v1(id: u64, index: u32, units: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.particles.get(index as usize) else {
+            return 0;
+        };
+        fade(h, node, units)
+    })
+}
+
+fn fade(h: &mut Host, node: NodeId, units: f32) -> u32 {
+    if !(units >= 0. && units.is_finite()) {
+        return 0;
+    }
+    let Some((_, mat)) = h.w.node(node).geometry else {
+        return 0;
+    };
+    h.w.material_mut(mat).depth_fade = units;
+    1
+}
+
+
 // SAFETY: one pinned block of 15 floats. Glow handles do not consume mesh transform slots.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_glow_v1(id: u64, parent: i32, params: *const [f32; 15]) -> u32 {
@@ -1363,6 +1428,7 @@ pub unsafe extern "C" fn dui_world_particles_v1(
             aspect: a[18],
             color: Vec4::from_slice(&a[19..]),
             additive: a[23] > 0.,
+            ..Default::default()
         };
         let Ok(n) = h.w.add_particles(root, v(0), opts) else {
             return 0;
