@@ -827,7 +827,7 @@ source = "git+https://github.com/DrawnUi/winit?branch=drawnui-android#9e6a405466
 
 [[package]]
 name = "drawnui"
-version = "1.8.15"
+version = "1.8.16"
 dependencies = [
  "accesskit",
  "accesskit_winit",
