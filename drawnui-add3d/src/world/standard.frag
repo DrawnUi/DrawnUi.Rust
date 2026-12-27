@@ -191,6 +191,11 @@ void main(){
     // Opaque materials cover the frame whatever their tint alpha (accepted cutout texels
     // included, with their atmospheric radiance): alpha only blends with Blend::Alpha.
     if(opaqueMask)diffuse.a=1.;
+#ifdef WORLD_GLASS
+    // Thin glass: `pane` (tint alpha, distance fade) fades the whole pane, `body` dims the tint,
+    // `through` is the share of the background that passes. Highlights are never dimmed by body.
+    float pane=C.a,body=diffuse.a/max(pane,.0001),through=1.-body;
+#endif
     vec3 n=normalize(N)*(gl_FrontFacing?1.:-1.);
     vec3 coatNormal=n;
     if(hasNormal){
@@ -244,6 +249,9 @@ void main(){
             float k=(rough+1.)*(rough+1.)*.125;
             float vis=.25/(mix(nv,1.,k)*mix(lambert,1.,k));
             vec3 diffusePart=rgb*(1.-metal);
+#ifdef WORLD_GLASS
+            diffusePart*=body;
+#endif
             rgb=diffusePart*hemi*(hasAO?texture(aoMap,AO_UV).r:1.)+
                 sunColor*lambert*direct*((1.-F)*diffusePart+d*vis*F);
             if(worldLightCount>0){
@@ -285,6 +293,9 @@ void main(){
                 env=probeLighting(P,reflect(-view,n),rough,env);
 #endif
                 rgb+=mix(reflection,1.,wet)*fresnel*env;
+#ifdef WORLD_GLASS
+                through*=1.-clamp(mix(reflection,1.,wet)*max(fresnel.r,max(fresnel.g,fresnel.b)),0.,1.);
+#endif
             }
             // Independent smooth dielectric interface over potentially bumped base.
             if(clearcoatParams.x>0.){
@@ -310,6 +321,9 @@ void main(){
                     radiance=probeLighting(P,ray,cr,radiance);
 #endif
                     layer+=reflection*cf*radiance;
+#ifdef WORLD_GLASS
+                    through*=1.-clamp(reflection*strength*cf,0.,1.);
+#endif
                 }
                 rgb+=strength*layer;
             }
@@ -332,6 +346,9 @@ void main(){
         // already receives specular light from its environment.
         light*=beamDiffuse;
 #endif
+#ifdef WORLD_GLASS
+        light*=body;
+#endif
         vec3 roadLift=vec3(.075,.095,.115)*smoothstep(.78,.97,n.y);
         rgb+=vec3(.83,.93,1.)*light*(diffuse.rgb*.84+vec3(.022)+roadLift);
     }
@@ -346,9 +363,18 @@ void main(){
         rgb*=surfaceParams.z;
         rgb=clamp((rgb*(2.51*rgb+.03))/(rgb*(2.43*rgb+.59)+.14),0.,1.);
     }
+#ifdef WORLD_GLASS
+    // Haze in front of the pane counts for the share the pane covers; the rest is on the background.
+    float cover=max(1.-through,.001);
+    rgb/=cover;
+#endif
     if(airControl.x>0.)rgb=worldAtmosphere(rgb,eye,P,sun);
     else if(fogRange.y>fogRange.x)rgb=mix(rgb,fogColor,smoothstep(fogRange.x,fogRange.y,distance(eye,P)));
+#ifdef WORLD_GLASS
+    outputColor=vec4(pow(max(rgb*cover,vec3(0.)),vec3(1./2.2)),cover)*pane;
+#else
     outputColor=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2))*diffuse.a,diffuse.a);
+#endif
 #ifdef WORLD_DEPTH_FADE
     if(depthFade>0.)outputColor*=worldDepthFade(gl_FragCoord);
 #endif

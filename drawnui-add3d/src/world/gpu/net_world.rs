@@ -1257,6 +1257,27 @@ pub extern "C" fn dui_world_depth_fade_v1(id: u64, index: u32, units: f32) -> u3
     })
 }
 
+/// Material3D::thin_glass of a mesh node's material. On also blends it (Blend::Alpha, no depth
+/// write), which thin glass needs; off keeps the blend.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_glass_v1(id: u64, index: u32, on: u32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else {
+            return 0;
+        };
+        let Some((_, mat)) = h.w.node(node).geometry else {
+            return 0;
+        };
+        let m = h.w.material_mut(mat);
+        m.thin_glass = on != 0;
+        if on != 0 {
+            m.blend = Blend::Alpha;
+            m.depth_write = false;
+        }
+        1
+    })
+}
+
 /// ParticleSystem3D::depth_fade (world units, 0 = off), same index as dui_world_particle_state_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_particle_fade_v1(id: u64, index: u32, units: f32) -> u32 {

@@ -232,9 +232,12 @@ impl World3D {
                     let maps = &src.maps;
                     name = src.name.clone();
                     m.color = Vec4::from(src.color);
-                    // ponytail: transmission shows as plain alpha; thin glass with full highlights
-                    // replaces it (ADD3D-SPEC A2).
+                    // Transmission is thin glass here: no refraction, sky and lamps at full strength.
                     m.color.w *= 1. - 0.85 * maps.transmission[0];
+                    if maps.transmission[0] > 0. && src.blend {
+                        m.thin_glass = true;
+                        m.reflectivity = 1.;
+                    }
                     if src.blend {
                         m.blend = Blend::Alpha;
                         m.depth_write = false;

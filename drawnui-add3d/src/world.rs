@@ -189,6 +189,11 @@ pub struct Material3D {
     /// baseMap and emissiveMap hold sRGB colors, as image files and glTF do: they are decoded to
     /// linear before lighting. Imported materials set it. False uses the texels as they are.
     pub srgb_maps: bool,
+    /// Thin glass on a MetallicRoughness material with Blend::Alpha: the alpha of `color` and baseMap
+    /// dims only the tint and what is seen through. Sun and lamp highlights, sky reflection
+    /// (`reflectivity`) and clear coat keep full strength, stronger at grazing angles. A node's
+    /// tint alpha still fades the whole pane. One blended draw: no refraction, no blur behind.
+    pub thin_glass: bool,
     /// Texture travel during exposure in UV units. Zero keeps single-sample filtering.
     pub uv_motion: [f32; 2],
     /// Tag opaque scenery for camera motion blur.
@@ -269,6 +274,7 @@ impl Default for Material3D {
             instance_uv: false,
             occlusion_uv2: false,
             srgb_maps: false,
+            thin_glass: false,
             uv_motion: [0.; 2],
             scenery: false,
             reflected: false,

@@ -4,7 +4,8 @@
 //! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
 //! with soft depth edges). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
 //! the front and above (every effect of the scene off): SMAACHECK_COPIES of them in a row, each
-//! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=effects puts
+//! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=studio adds a sky
+//! and a lamp strip to reflect; SMAACHECK_ADD=effects puts
 //! them on a wet floor with motion blur, bloom and fog.
 use drawnui::prelude::*;
 use drawnui_add3d::{Mesh3D, world::*};
@@ -150,6 +151,12 @@ fn main() {
                     w.camera.far = size * 10.;
                     w.shadow = Some(ShadowMap3D { resolution: 2048, span: size * 1.2, center: mid, bias: 0.002, normal_bias: size * 0.002 });
                     hand = w.group(None, Mat4::IDENTITY);
+                    if std::env::var("SMAACHECK_ADD").is_ok_and(|v| v.contains("studio")) {
+                        let mut room = LocalEnvironment::new(mid, Vec3::splat(size * 4.), size, Vec3::splat(0.05), Vec3::new(0.35, 0.5, 0.8)).unwrap();
+                        let strip = ReflectedStrip::new(mid + Vec3::Y * size * 2., Vec3::X * size * 1.5, Vec3::Z * size * 0.15, Vec3::splat(4.)).unwrap();
+                        room.set_strip(0, Some(strip)).unwrap();
+                        w.set_local_environment(Some(room));
+                    }
                     if std::env::var("SMAACHECK_ADD").is_ok_and(|v| v.contains("effects")) {
                         let mat = w.material(Material3D {
                             shading: Shading::MetallicRoughness,

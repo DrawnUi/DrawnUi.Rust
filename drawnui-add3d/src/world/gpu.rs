@@ -1409,11 +1409,12 @@ pub(crate) fn fades(m: &Material3D) -> u8 {
 }
 
 /// How a material reads its maps: `UV2` for occlusion on the second UV set, `SRGB` for color maps
-/// to decode.
+/// to decode; `GLASS` for thin glass.
 fn maps(m: &Material3D) -> u8 {
     let has = |name| m.textures.contains_key(name);
     (if m.occlusion_uv2 && has("aoMap") { UV2 } else { 0 })
         | if m.srgb_maps && (has("baseMap") || has("emissiveMap")) { SRGB } else { 0 }
+        | if m.thin_glass && m.blend == Blend::Alpha && m.shading == Shading::MetallicRoughness { GLASS } else { 0 }
 }
 
 /// The fog program of a world (`RAY`, with spot shafts when the world has spots).
@@ -1429,6 +1430,8 @@ pub(crate) const FADE: u8 = 2;
 pub(crate) const UV2: u8 = 4;
 /// Color maps in sRGB: `SRGB_BASE_MAP` and `SRGB_EMISSIVE_MAP` in standard.frag.
 pub(crate) const SRGB: u8 = 8;
+/// Thin glass (`Material3D::thin_glass`): `WORLD_GLASS` in standard.frag.
+pub(crate) const GLASS: u8 = 16;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1436,7 +1439,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1457,7 +1460,8 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
         & (if fs.contains("WORLD_SPOTS") { SPOTS } else { 0 }
             | if fs.contains("WORLD_DEPTH_FADE") { FADE } else { 0 }
             | if fs.contains("WORLD_UV2") { UV2 } else { 0 }
-            | if fs.contains("SRGB_EMISSIVE_MAP") { SRGB } else { 0 });
+            | if fs.contains("SRGB_EMISSIVE_MAP") { SRGB } else { 0 }
+            | if fs.contains("WORLD_GLASS") { GLASS } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
     let t = if grid == 2 && options == 0 {
@@ -1481,7 +1485,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u8) -> &'static str {
             t = t.replacen(MARK, &format!("#define WORLD_SHADOW_GRID {grid}\n#define WORLD_SHADOW_GRID_{grid}\n{MARK}"), 1);
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
-            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n")]
+            (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };

@@ -155,6 +155,7 @@ fn see_through_cutout_and_second_uv_set() {
     assert!(look(0).blend == Blend::Alpha && look(0).color.w == 0.25 && !look(0).depth_write);
     assert!(look(1).alpha_cutoff == 0.4 && look(1).blend == Blend::Opaque && look(1).depth_write);
     assert!(look(2).blend == Blend::Alpha && look(2).color.w < 0.5);
+    assert!(look(2).thin_glass && look(2).reflectivity == 1. && !look(0).thin_glass);
     assert!(look(3).occlusion_uv2 && look(3).blend == Blend::Opaque);
     assert!((0..4).all(|i| look(i).srgb_maps));
     let ground = w.meshes[3].vertices[1];
