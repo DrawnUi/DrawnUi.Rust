@@ -475,6 +475,28 @@ if (airControl.x > 0.0) rgb = worldAtmosphere(rgb, eye, P, sun);
 
 Built-in standard.frag already applies helper. Keep atmospheric calculations in world/atmosphere.sksl. WebGL2 tested. Offline shader translation alone does not establish device support.
 
+## Far view: big surfaces in stretches (Rust World3D, development branch)
+
+Terrain, a road or long walls in one mesh are drawn whole even when a corner of them is in view, with every triangle however far away. `add_stretches` cuts such a surface into stretches of ground. Stretches out of sight are skipped, and the far ones show a simple version that keeps the outline. Points two stretches share stay in place, so a simple stretch meets a full one without a gap.
+
+```rust
+let hills = world.add_stretches(None, terrain_mesh, grass, Mat4::IDENTITY, Stretches3D {
+    size: 128.,                     // side of one stretch on the ground
+    far: 180.,                      // from the camera to its nearest point
+    error: 1.1,                     // how far the simple one may leave the true surface
+    far_material: Some(far_grass),  // optional: one that reads fewer pictures
+});
+
+// A quality setting moves the distance later. Infinity keeps every stretch full.
+for &id in &hills {
+    world.node(id).set_distant_range(far * 0.95, far);
+}
+```
+
+Call it while loading: the simple versions are made in the call. The surface must not bend later (no skeleton, no changes to its mesh), its nodes can move. Choose `error` so that it stays near one pixel at `far`: about `far * 2 * tan(field_of_view / 2) / picture_height`. More is fine for rough rock, less for straight edges next to the road. `size: f32::INFINITY` keeps a small thing, an island or a stand, in one stretch. For brightness or color per vertex pass a `Geometry` made with `Geometry::from(mesh)` and `edit`.
+
+For a single object with a far version of your own, use `Node::set_distant_lod`.
+
 ## Seeded scatter and cutout mipmaps
 
 Rust World3D (development branch). Place scenery once during scene setup. Coordinates and spacing use world units on XZ plane. Example excludes central road strip.

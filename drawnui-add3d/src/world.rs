@@ -51,6 +51,8 @@ mod ribbon;
 pub use ribbon::Ribbon;
 mod marks;
 pub use marks::{Mark3D, Marks};
+mod stretches;
+pub use stretches::Stretches3D;
 use crate::Mesh3D;
 use drawnui::{Build, Control, ControlId, Cx, Dirty, FrameTick, PaintCx};
 pub use glam::{Mat4, Quat, Vec3, Vec4};
@@ -334,6 +336,8 @@ struct DistanceLod {
     geometry: (MeshId, MaterialId),
     near2: f32,
     far2: f32,
+    /// From the node's origin to its farthest point where distances count from the surface (stretches).
+    margin: f32,
     active: Cell<bool>,
 }
 
@@ -348,8 +352,18 @@ impl Node {
             geometry: (mesh, material),
             near2: near * near,
             far2: far * far,
+            margin: 0.,
             active: Cell::new(false),
         }));
+    }
+
+    /// Moves the distances of the far version it has (`set_distant_lod`, `World3D::add_stretches`),
+    /// for a quality setting. Infinity: always the near one. Nothing on a node without one.
+    pub fn set_distant_range(&mut self, near: f32, far: f32) {
+        assert!(near > 0. && near <= far);
+        if let Some(lod) = &mut self.distant {
+            (lod.near2, lod.far2) = ((near + lod.margin).powi(2), (far + lod.margin).powi(2));
+        }
     }
 
     pub fn clear_distant_lod(&mut self) {
@@ -390,6 +404,11 @@ pub struct Geometry {
     /// What each joint moves (`skin::joint_spheres`); `None` = not skinned.
     spheres: Option<std::rc::Rc<[(Vec3, f32)]>>,
 }
+impl From<Mesh3D> for Geometry {
+    fn from(m: Mesh3D) -> Self {
+        m.into_world()
+    }
+}
 impl Geometry {
     /// Ranges and bounds without vertex or index data (`World3D::prepare_state`'s copy).
     pub(crate) fn shape_copy(&self) -> Self {
@@ -416,7 +435,7 @@ impl Geometry {
                 && idx.len() <= i32::MAX as usize
                 && idx.iter().all(|i| (*i as usize) < pos.len())
         );
-        let vertices = pos
+        let vertices: Vec<_> = pos
             .into_iter()
             .enumerate()
             .map(|(i, p)| Vertex {
@@ -427,10 +446,13 @@ impl Geometry {
                 attributes: [[0.; 4]; 4],
             })
             .collect();
+        Self::from_vertices(vertices, idx)
+    }
+    fn from_vertices(vertices: Vec<Vertex>, indices: Vec<u32>) -> Self {
         let mut mesh = Self {
             vertices,
-            range: 0..idx.len(),
-            indices: idx,
+            range: 0..indices.len(),
+            indices,
             dirty: Cell::new(None),
             center: Vec3::ZERO,
             half_extents: Vec3::ZERO,
@@ -1346,8 +1368,11 @@ impl World3D {
         }
     }
     pub fn mesh(&mut self, m: Mesh3D) -> MeshId {
+        self.geometry_mesh(m.into_world())
+    }
+    fn geometry_mesh(&mut self, g: Geometry) -> MeshId {
         let id = MeshId(self.meshes.len());
-        self.meshes.push(m.into_world());
+        self.meshes.push(g);
         id
     }
     pub fn geometry(&mut self, id: MeshId) -> &mut Geometry {
