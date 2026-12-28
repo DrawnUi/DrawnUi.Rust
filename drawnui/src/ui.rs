@@ -3478,9 +3478,10 @@ const GROUP_ROLES: [&str; 8] = [Aria::LIST, Aria::LIST_BOX, Aria::GRID, Aria::TO
 /// of a scroll take the scroll's place among the nodes around it, and are ordered among themselves
 /// inside it, so the order is the same at any scroll position (the content scrolled up under a
 /// fixed header still reads after it, the content below the view before the footer). On each
-/// level: top to bottom; nodes whose tops are within half the smaller height of the row's first one
-/// form a row, read left to right, so a row of vertically centered controls of different heights
-/// keeps its visual order.
+/// level: by top, then left, then depth (a container before what it holds); a node joins a row
+/// when its top or middle is within half the smaller height of every node already in the row
+/// (its own containers excepted); a row is read left to right, so vertically centered controls
+/// of different heights keep their visual order.
 fn reading_order(tree: &Tree, scale: f32, list: &mut [AccessibilityNode]) {
     // The scrolls each node is in, outermost first.
     let chains: Vec<Vec<ControlId>> = list
@@ -3507,11 +3508,13 @@ fn order_level(tree: &Tree, scale: f32, list: &[AccessibilityNode], chains: &[Ve
         Node(usize),
         Scroll(Vec<usize>),
     }
-    let mut items: Vec<(Rect, Item)> = Vec::with_capacity(nodes.len());
+    // (rect, item, control, depth): control and depth put a container before what it holds.
+    let mut items: Vec<(Rect, Item, ControlId, usize)> = Vec::with_capacity(nodes.len());
     let mut scrolls: Vec<(ControlId, usize)> = Vec::new();
+    let depth_of = |id: ControlId| std::iter::successors(tree.parent(id), |c| tree.parent(*c)).count();
     for i in nodes {
         let Some(&scroll) = chains[i].get(depth) else {
-            items.push((list[i].rect, Item::Node(i)));
+            items.push((list[i].rect, Item::Node(i), list[i].control, depth_of(list[i].control)));
             continue;
         };
         match scrolls.iter().find(|(s, _)| *s == scroll) {
@@ -3525,23 +3528,31 @@ fn order_level(tree: &Tree, scale: f32, list: &[AccessibilityNode], chains: &[Ve
                 let s = scale.max(0.1);
                 let rect = drawn_rect(tree, scroll).map_or(list[i].rect, |r| Rect::new(r.left / s, r.top / s, r.right / s, r.bottom / s));
                 scrolls.push((scroll, items.len()));
-                items.push((rect, Item::Scroll(vec![i])));
+                items.push((rect, Item::Scroll(vec![i]), scroll, depth_of(scroll)));
             }
         }
     }
-    items.sort_by(|a, b| a.0.top.total_cmp(&b.0.top).then(a.0.left.total_cmp(&b.0.left)));
+    items.sort_by(|a, b| a.0.top.total_cmp(&b.0.top).then(a.0.left.total_cmp(&b.0.left)).then(a.3.cmp(&b.3)));
+    // A node joins a row only when it matches every node already in it (its own containers
+    // excepted): tops or middles within half the smaller height. Beside the middle of a tall
+    // picture, a text is not in its title's row.
+    let inside = |id: ControlId, of: ControlId| std::iter::successors(Some(id), |c| tree.parent(*c)).any(|c| c == of);
+    let joins = |items: &[(Rect, Item, ControlId, usize)], row: usize, i: usize| {
+        let (next, id) = (items[i].0, items[i].2);
+        items[row..i].iter().all(|m| {
+            let half = m.0.height().min(next.height()) / 2.0;
+            inside(id, m.2) || next.top - m.0.top < half || ((next.top + next.bottom) / 2.0 - (m.0.top + m.0.bottom) / 2.0).abs() < half
+        })
+    };
     let mut row = 0;
     for i in 1..=items.len() {
-        if let Some(next) = items.get(i).map(|n| n.0) {
-            let first = items[row].0;
-            if next.top - first.top < first.height().min(next.height()) / 2.0 {
-                continue;
-            }
+        if i < items.len() && joins(&items, row, i) {
+            continue;
         }
-        items[row..i].sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
+        items[row..i].sort_by(|a, b| a.0.left.total_cmp(&b.0.left).then(a.0.top.total_cmp(&b.0.top)).then(a.3.cmp(&b.3)));
         row = i;
     }
-    for (_, item) in items {
+    for (_, item, _, _) in items {
         match item {
             Item::Node(i) => out.push(i),
             Item::Scroll(members) => order_level(tree, scale, list, chains, depth + 1, members, out),
