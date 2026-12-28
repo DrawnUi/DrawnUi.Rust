@@ -8,7 +8,7 @@
 //! and a lamp strip to reflect; SMAACHECK_ADD=effects puts
 //! them on a wet floor with motion blur, bloom and fog. SMAACHECK_SKY = a .hdr lighting that scene,
 //! with five balls (matte, then metal from polished to rough); "a.hdr;b.hdr" fades into the second
-//! over SMAACHECK_FADE seconds.
+//! over SMAACHECK_FADE seconds. SMAACHECK_SHARPEN = 0 to 1 (`World3D::sharpen`).
 use drawnui::prelude::*;
 use drawnui_add3d::{EnvironmentImage, Mesh3D, world::*};
 use glam::{Mat4, Vec3};
@@ -31,6 +31,7 @@ fn main() {
                 w.resolution.scale = 1.;
                 w.msaa = mode == "msaa";
                 w.smaa = mode == "smaa";
+                w.sharpen = std::env::var("SMAACHECK_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.);
                 let mut dial = Material3D {
                     shading: Shading::MetallicRoughness,
                     color: Vec3::new(0.46, 0.49, 0.52).extend(1.),

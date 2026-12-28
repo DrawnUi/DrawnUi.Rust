@@ -4,6 +4,14 @@ pub(crate) static FINISH: Key = (include_str!("motion.vert"), include_str!("fini
 pub(crate) fn key(w: &World3D) -> Key {
     (FINISH.0, variant(FINISH.1, 2, looks(w) | if w.active_hdr() { HDR } else { 0 }))
 }
+/// The last pass, only with `World3D::sharpen`.
+pub(crate) static SHARPEN: Key = (include_str!("motion.vert"), include_str!("sharpen.frag"));
+/// What `SHARPEN` reads besides its two images.
+pub(crate) fn sharpen_uniforms(w: &World3D, x: i32, y: i32, mut set: impl FnMut(&'static str, Uniform)) {
+    uniforms(w, x, y, w.finishing().unwrap_or_default(), &mut set);
+    set("sharpen", Uniform::Float(w.sharpening().unwrap_or(0.)));
+}
+
 #[cfg(not(world_metal))]
 #[derive(Default)]
 pub(super) struct Finish {
@@ -79,7 +87,46 @@ pub(super) unsafe fn surface_of(g: &Context, x: i32, y: i32, format: u32) -> Res
     }
 }
 #[cfg(not(world_metal))]
+pub(super) unsafe fn free_surface(g: &Context, p: Post) {
+    unsafe {
+        g.delete_texture(p.texture);
+        g.delete_framebuffer(p.fbo);
+        g.delete_vertex_array(p.vao);
+    }
+}
+
+#[cfg(not(world_metal))]
 impl Resources {
+    pub(super) unsafe fn sharpen_scene(&mut self, g: &Context, w: &World3D, input: (gl::Texture, gl::Framebuffer), s: &mut Stats) -> Result<(gl::Texture, gl::Framebuffer), String> {
+        let target = self.target.as_ref().unwrap();
+        let Some(into) = &target.sharpen else { return Ok(input) };
+        let (x, y, _) = target.size;
+        // The lens blur made the copy of the depth; without it nothing is read.
+        let depth = target.scene_copy.as_ref().map_or(input.0, |c| c.depth);
+        unsafe {
+            let p = match self.programs.entry(SHARPEN.into()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, SHARPEN)?),
+            };
+            g.disable(gl::DEPTH_TEST);
+            g.disable(gl::CULL_FACE);
+            g.disable(gl::BLEND);
+            g.use_program(Some(p.0));
+            sharpen_uniforms(w, x, y, |k, v| uniform(g, p, k, &v));
+            for (unit, key, tex) in [(1, "imageDepth", depth), (0, "sourceTex", input.0)] {
+                g.active_texture(gl::TEXTURE0 + unit);
+                g.bind_texture(gl::TEXTURE_2D, Some(tex));
+                uniform(g, p, key, &Uniform::Int(unit as i32));
+            }
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(into.fbo));
+            g.viewport(0, 0, x, y);
+            g.bind_vertex_array(Some(into.vao));
+            g.draw_arrays(gl::TRIANGLES, 0, 3);
+        }
+        s.batches += 1;
+        Ok((into.texture, into.fbo))
+    }
+
     pub(super) unsafe fn finish_scene(
         &mut self,
         g: &Context,

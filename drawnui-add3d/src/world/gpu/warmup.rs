@@ -73,6 +73,9 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
     if w.volume_settings().is_some() || w.enabled_post().is_some() || w.active_hdr() {
         add(finish::key(w), false)
     }
+    if w.sharpening().is_some() {
+        add(finish::SHARPEN, false)
+    }
     all
 }
 

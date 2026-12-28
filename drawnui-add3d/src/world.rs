@@ -1010,6 +1010,7 @@ impl World3D {
         copy.near_shadows = self.near_shadows;
         copy.smaa = self.smaa;
         copy.smaa_auto = self.smaa_auto;
+        copy.sharpen = self.sharpen;
         copy.specialized_shaders = self.specialized_shaders;
         copy.shadow_samples = self.shadow_samples;
         copy.mirror_y = self.mirror_y;
@@ -1174,6 +1175,12 @@ pub struct World3D {
     /// this device), so edges are smoothed once, by MSAA where it runs and by SMAA where it does
     /// not. `smaa = true` turns SMAA on always. Off by default.
     pub smaa_auto: bool,
+    /// Sharpens the finished picture, 0 (default, no such pass) to 1. For a world drawn below the
+    /// screen's resolution, which looks soft once scaled up. Contrast adaptive: soft detail gains
+    /// most, an edge that is strong already gains little and gets no halo. One pass over the
+    /// picture after post-processing and SMAA; what `blur_pixels` blurs stays blurred. OpenGL,
+    /// WebGL2, Vulkan, Metal. Set it before the shaders warm up; changing the amount is free.
+    pub sharpen: f32,
     /// Specialised shader programs (Vulkan, Metal, OpenGL with parallel shader compile; elsewhere
     /// ignored): during play, programs of
     /// the standard material shader with each material's switches (textures, shading, shadow,
@@ -1300,6 +1307,7 @@ impl World3D {
             near_shadows: [0.; 2],
             smaa: false,
             smaa_auto: false,
+            sharpen: 0.,
             specialized_shaders: false,
             shadow_samples: None,
             mirror_y: None,

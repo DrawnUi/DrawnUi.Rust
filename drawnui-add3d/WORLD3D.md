@@ -116,7 +116,7 @@ Default ceiling is 4. C# accepts 2 or 4. Turning MSAA off forces single sampling
 
 ### World3D SMAA
 
-SMAA smooths edges on the finished image, after post-processing, as the last pass: it catches what MSAA does not (shader aliasing, alpha-tested foliage, thin lines) and also works with MSAA off. Off by default. Runs on OpenGL and WebGL2 (Windows, Linux, browser); Vulkan and Metal draw without it.
+SMAA smooths edges on the finished image, after post-processing: it catches what MSAA does not (shader aliasing, alpha-tested foliage, thin lines) and also works with MSAA off. Off by default. Runs on OpenGL and WebGL2 (Windows, Linux, browser); Vulkan and Metal draw without it.
 
 ```csharp
 scene.Smaa = true; // SkiaWorld3D
@@ -128,6 +128,20 @@ world.smaa = true;
 ```
 
 `DisabledFeatures = WorldFeatures3D.Smaa` turns it off as the other features do. Uses the SMAA reference shaders (MIT, `src/world/smaa/LICENSE.txt`).
+
+### World3D sharpening
+
+A world drawn below the screen's resolution (a phone at a third or half of its pixels) looks soft once it is scaled up. `sharpen` makes it crisper.
+
+```rust
+world.sharpen = 0.5;
+```
+
+- 0 is off (default): the same pixels and the same passes as without it. 1 is the most. Values that are not a number, infinite or negative count as 0.
+- Contrast adaptive: soft detail gains most, an edge that is strong already gains little. Each pixel stays between its neighbours' values, so there are no halos.
+- One full-screen pass, the last one: scene, post-processing, SMAA, sharpening. So the steps SMAA smoothed stay smooth. What depth of field blurs stays blurred.
+- Works with and without HDR and a color look, on OpenGL, WebGL2, Vulkan and Metal.
+- Set it before the shaders warm up. Changing the amount later costs nothing; the first change from 0 makes one small shader.
 
 ### World3D material emission
 

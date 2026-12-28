@@ -5231,6 +5231,7 @@ mod vk_tests {
         for ((vs, fs), names) in [
             (finish::FINISH, &["imageColor", "imageDepth", "imageBloom", "volumeMap"][..]),
             ((finish::FINISH.0, crate::world::gpu::variant(finish::FINISH.1, 2, crate::world::gpu::HDR | crate::world::gpu::LOOK)), &["imageColor", "imageBloom"][..]),
+            (finish::SHARPEN, &["sourceTex", "imageDepth"][..]),
             (volume_pass::RAY, &["sceneDepth", "noiseField"][..]),
             (crate::world::gpu::ambient::shade(), &["u_depth"][..]),
             (crate::world::gpu::ambient::BLUR, &["u_ao"][..]),
@@ -5269,7 +5270,7 @@ mod vk_tests {
         // Skinned draws: the joints are a block of their own, 16 KB on every backend.
         use crate::world::gpu;
         // The passes of ambient occlusion and of an HDR frame (Metal on a Mac).
-        for (vs, fs) in [gpu::ambient::shade(), gpu::ambient::BLUR, (gpu::finish::FINISH.0, gpu::variant(gpu::finish::FINISH.1, 2, gpu::HDR))] {
+        for (vs, fs) in [gpu::ambient::shade(), gpu::ambient::BLUR, gpu::finish::SHARPEN, (gpu::finish::FINISH.0, gpu::variant(gpu::finish::FINISH.1, 2, gpu::HDR))] {
             translate_msl(&gpu::world_fragment(vs), &gpu::world_fragment(fs)).unwrap_or_else(|e| panic!("desktop pass on Metal: {e}"));
         }
         // The color look follows every text that writes a color.

@@ -463,6 +463,8 @@ enum Pass {
     SmaaEdge,
     SmaaWeight,
     SmaaBlend,
+    /// The last pass, on the finished and smoothed image (`World3D::sharpen`).
+    Sharpen,
 }
 impl Pass {
     /// The pass whose image this one draws into: a blur's second half goes back to where it began.
@@ -1057,12 +1059,17 @@ impl Renderer {
         if finish {
             add(Finish, size)?;
         }
-        // SMAA on the finished image, the last pass (as GL).
+        // SMAA on the finished image (as GL).
         let smaa = w.smaa_on(world_samples(c, w) as u32);
         if smaa {
             for pass in [SmaaEdge, SmaaWeight, SmaaBlend] {
                 add(pass, size)?;
             }
+        }
+        // Sharpening is the last pass, on what SMAA made (as GL).
+        let sharpen = w.sharpening().is_some();
+        if sharpen {
+            add(Sharpen, size)?;
         }
         if spread {
             // Back into the image it started from.
@@ -1079,6 +1086,7 @@ impl Renderer {
         };
         let output = if post { &self.post[&Motion] } else { input };
         let finished = if finish { &self.post[&Finish] } else { output };
+        let smoothed = if smaa { &self.post[&SmaaBlend] } else { finished };
         for pass in passes {
             let camera = if let Face(i) = pass {
                 Some(capture.unwrap().camera(i))
@@ -1089,7 +1097,7 @@ impl Renderer {
             let sun_depth = matches!(pass, Shadow | Near(_));
             let is_shadow = sun_depth || camera_depth;
             let reflected = matches!(pass, Mirror | Selected);
-            let fullscreen = matches!(pass, Motion | Fog | Bloom | BloomRows | BloomColumns | Finish | Overlay | Mask | Ambient | AmbientRows | AmbientColumns | SmaaEdge | SmaaWeight | SmaaBlend);
+            let fullscreen = matches!(pass, Motion | Fog | Bloom | BloomRows | BloomColumns | Finish | Overlay | Mask | Ambient | AmbientRows | AmbientColumns | SmaaEdge | SmaaWeight | SmaaBlend | Sharpen);
             if pass == Shadow && light.is_none() {
                 continue;
             }
@@ -1348,6 +1356,7 @@ impl Renderer {
                             }
                             // SMAA: the finished image, then the edges, then the weights.
                             "sourceTex" if matches!(pass, SmaaEdge | SmaaBlend) => (finished, &self.clamp),
+                            "sourceTex" if pass == Sharpen => (smoothed, &self.clamp),
                             "sourceTex" if pass == SmaaWeight => (&self.post[&SmaaEdge], &self.clamp),
                             // Predicated edges: the main pass's kept depth (R32Float copy).
                             "tableA" if pass == SmaaEdge => (self.post.get(&CameraDepth).unwrap_or(&c.blank), &self.nearest),
@@ -1602,6 +1611,11 @@ impl Renderer {
                         emit(key, &[("metrics", metrics)], None, 0, 255, &[])?;
                     }
                     s.batches += 1;
+                } else if pass == Sharpen {
+                    let mut args = vec![];
+                    gpu::finish::sharpen_uniforms(w, size.width, size.height, |k, v| args.push((k, v)));
+                    emit(gpu::finish::SHARPEN, &args, None, 0, 255, &[])?;
+                    s.batches += 1;
                 } else if let (Ambient | AmbientRows | AmbientColumns, Some(a)) = (pass, occlusion) {
                     let args = [
                         ("u_inverse", Uniform::Matrix(vp.inverse())),
@@ -1753,7 +1767,7 @@ impl Renderer {
             cap.next = (cap.next + p.budget) % 6;
             cap.center = p.center;
         }
-        let output = if smaa { &self.post[&SmaaBlend] } else { finished };
+        let output = if sharpen { &self.post[&Sharpen] } else { smoothed };
         #[cfg(feature = "metal-bench")]
         bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
         if let Some(path) = w.capture.take() {
@@ -2432,6 +2446,7 @@ mod tests {
             ((gpu::volume_pass::RAY.0, gpu::variant(gpu::volume_pass::RAY.1, 2, gpu::SPOTS)), Mode::Post, false),
             ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE | gpu::UV2 | gpu::SRGB | gpu::GLASS | gpu::SKY)), Mode::Alpha, false),
             (gpu::finish::FINISH, Mode::Post, false),
+            (gpu::finish::SHARPEN, Mode::Post, false),
             (depth_key((vertex, depth)), Mode::CameraDepth, false),
             ((vertex, fragment), Mode::Opaque, true),
         ] {
@@ -2619,6 +2634,9 @@ impl Renderer {
             for key in [smaa_edge(samples == 1), gpu::smaa::STAGES[1], gpu::smaa::STAGES[2]] {
                 build(key, Mode::Post, 1, false);
             }
+        }
+        if w.sharpening().is_some() {
+            build(gpu::finish::SHARPEN, Mode::Post, 1, false);
         }
         (list, samples == 1 && (smaa || depth))
     }

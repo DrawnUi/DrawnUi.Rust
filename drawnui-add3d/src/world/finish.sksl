@@ -1,9 +1,6 @@
 // Input from World3D is display encoded; the adapter's finishReal, finishShow, finishGain, finishGlow,
 // finishWeight and finishInside turn an HDR frame into light and back, and change nothing without HDR. Depth stays in hardware space until sampled.
-float eyeDistance(float z, float2 clipRange, float ortho) {
-    float n=clipRange.x, f=clipRange.y;
-    return mix(n*f/(f-z*(f-n)),mix(n,f,z),ortho);
-}
+//!include world/eye_distance.sksl
 float3 bright(float3 c,float threshold){
     float3 shown=finishShow(c);
     float peak=max(shown.x,max(shown.y,shown.z));

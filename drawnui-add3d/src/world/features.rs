@@ -115,6 +115,11 @@ impl World3D {
         self.enabled_post().and_then(PostProcessing3D::active).or_else(|| self.active_hdr().then(Default::default))
     }
 
+    /// How much the last pass sharpens, `None` when there is no such pass.
+    pub(crate) fn sharpening(&self) -> Option<f32> {
+        (self.sharpen.is_finite() && self.sharpen > 0.).then(|| self.sharpen.min(1.))
+    }
+
     pub(crate) fn active_wetness(&self, m: &Material3D) -> Vec4 {
         if self.feature_enabled(WorldFeatures3D::WETNESS) {
             m.wetness
@@ -263,5 +268,15 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn sharpening_takes_zero_to_one() {
+    let mut w = World3D::new(crate::world::Camera3D::perspective(45., 0.1, 10.));
+    for (set, want) in [(0., None), (0.4, Some(0.4)), (3., Some(1.)), (-1., None), (f32::NAN, None), (f32::INFINITY, None), (f32::NEG_INFINITY, None)] {
+        w.sharpen = set;
+        assert_eq!(w.sharpening(), want, "{set}");
+        assert_eq!(w.state_copy().sharpening(), want, "{set}");
     }
 }

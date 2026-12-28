@@ -539,7 +539,7 @@ pub(super) struct Resources {
     samplers: Vec<vk::Sampler>,
     queries: HashMap<usize, (vk::QueryPool, usize)>,
     pools: HashMap<usize, (usize, vk::DescriptorPool)>,
-    targets: [Option<Target>; 13],
+    targets: [Option<Target>; 14],
     probe: Option<probe::Probe>,
     selection: gpu::probe_selection::Selection,
     objects: gpu::object_motion::History,
@@ -937,6 +937,7 @@ impl Resources {
             smaa,
             smaa,
             smaa,
+            w.sharpening().is_some(),
         ]
         .into_iter()
         .enumerate()
@@ -1164,7 +1165,7 @@ struct Draw {
 }
 // Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
 fn color_only(c: &Context, id: usize) -> bool {
-    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND)
+    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND | SHARPEN)
         && c.prep.dev.post_passes[1] != vk::RenderPass::null()
 }
 
@@ -1182,8 +1183,10 @@ const PROBE_FACE: usize = 9;
 const SMAA_EDGE: usize = 10;
 const SMAA_WEIGHT: usize = 11;
 const SMAA_BLEND: usize = 12;
-const CAMERA_DEPTH: usize = 13;
-const SUN_DEPTH: usize = 14;
+/// The last pass, on the finished and smoothed image (`World3D::sharpen`).
+const SHARPEN: usize = 13;
+const CAMERA_DEPTH: usize = 14;
+const SUN_DEPTH: usize = 15;
 const FIRST_FACE: usize = SUN_DEPTH + 1;
 
 struct Pass {
@@ -1301,7 +1304,7 @@ impl Resources {
             .enabled_post()
             .and_then(crate::world::PostProcessing3D::active);
         let finish = fx.is_some() || fog.is_some();
-        // SMAA on the finished image, the last pass (as GL).
+        // SMAA on the finished image (as GL).
         let smaa = w.smaa_on(sample_count(c.prep.samples, w.requested_samples(), true).as_raw());
         let fx = fx.unwrap_or_default();
         let ssr = gpu::ssr::active(w, &draws);
@@ -1344,6 +1347,9 @@ impl Resources {
             && w.heat_haze.iter().all(Option::is_none);
         let output = if post && !skip_reprojection { MOTION_PASS } else { input };
         let finished = if finish { FINISH } else { output };
+        // Sharpening is the last pass, on what SMAA made (as GL).
+        let smoothed = if smaa { SMAA_BLEND } else { finished };
+        let sharpen = w.sharpening().is_some();
         self.prepare(
             c,
             w,
@@ -1422,6 +1428,7 @@ impl Resources {
                 SMAA_EDGE,
                 SMAA_WEIGHT,
                 SMAA_BLEND,
+                SHARPEN,
             ])
         {
             let face = (id >= FIRST_FACE).then(|| (first + (id - FIRST_FACE) as u8) % 6);
@@ -1432,13 +1439,14 @@ impl Resources {
                 || (id == OVERLAY && !overlay)
                 || (id == MOTION_PASS && skip_reprojection)
                 || (matches!(id, SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND) && !smaa)
+                || (id == SHARPEN && !sharpen)
             {
                 continue;
             }
             let camera_depth = id == CAMERA_DEPTH;
             let depth = id == CAMERA_DEPTH || id == SUN_DEPTH;
             let reflected = id == MIRROR || id == SELECTED;
-            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND);
+            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND | SHARPEN);
             let (fb, dim, ms, pass) = if depth {
                 let target = if camera_depth {
                     let Some(target) = self.scene_depth.as_ref() else {
@@ -1680,6 +1688,7 @@ impl Resources {
                             "imageBloom" if id == FINISH => (view(BLOOM), 0),
                             // SMAA: the finished image, then the edges, then the weights.
                             "sourceTex" if id == SMAA_EDGE || id == SMAA_BLEND => (view(finished), 0),
+                            "sourceTex" if id == SHARPEN => (view(smoothed), 0),
                             "sourceTex" if id == SMAA_WEIGHT => (view(SMAA_EDGE), 0),
                             // Predicated edges: the main pass's own one-sample depth, or the camera depth
                             // drawn before it for `depth_fade`.
@@ -1880,6 +1889,11 @@ impl Resources {
                 } else {
                     emit(gpu::smaa::STAGES[id - SMAA_EDGE], &[("metrics", metrics)], None, 0, 255, &[])?;
                 }
+                s.batches += 1;
+            } else if id == SHARPEN {
+                let mut args = vec![];
+                gpu::finish::sharpen_uniforms(w, size.width, size.height, |k, v| args.push((k, v)));
+                emit(gpu::finish::SHARPEN, &args, None, 0, 255, &[])?;
                 s.batches += 1;
             } else if id == BLOOM || id == FINISH {
                 let mut args = vec![];
@@ -2233,7 +2247,7 @@ impl Resources {
         }
         self.previous = Some((vp, w.camera.eye, w.time));
         Ok(Some(
-            self.targets[if smaa { SMAA_BLEND } else { finished }]
+            self.targets[if sharpen { SHARPEN } else { smoothed }]
                 .as_ref()
                 .unwrap()
                 .color,

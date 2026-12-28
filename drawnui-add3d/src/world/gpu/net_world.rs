@@ -1176,6 +1176,15 @@ pub extern "C" fn dui_world_smaa_v1(id: u64, on: u32) -> u32 {
     })
 }
 
+/// World3D::sharpen: 0 = off, up to 1. Values the picture cannot use count as 0 or 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_sharpen_v1(id: u64, amount: f32) -> u32 {
+    access(id, |h| {
+        h.w.sharpen = amount;
+        1
+    })
+}
+
 /// Specialised shader programs during play (`World3D::specialized_shaders`, Vulkan and Metal): 1 on, 0 off.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_specialized_shaders_v1(id: u64, on: u32) -> u32 {

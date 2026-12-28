@@ -1,0 +1,22 @@
+// The finished picture, crisper (World3D::sharpen). Contrast adaptive: where the five pixels already differ
+// a lot, or come near black or white, little is added. The result stays within their range: no halos.
+float3 sharpenWorld(float2 coord,float amount){
+    float3 c=sourceColor(coord);
+    // What the lens blur softens stays soft: its radius here, as finish.sksl has it.
+    if(lens.z>0.0){
+        float z=eyeDistance(sourceDepth(coord),clip.xy,clip.z);
+        float radius=lens.z*smoothstep(focus.y,focus.y*3.0,abs(z-focus.x));
+        amount*=1.0-smoothstep(0.0,0.35,radius);
+    }
+    float3 n=sourceColor(coord-float2(0.0,pixel.y));
+    float3 s=sourceColor(coord+float2(0.0,pixel.y));
+    float3 e=sourceColor(coord+float2(pixel.x,0.0));
+    float3 w=sourceColor(coord-float2(pixel.x,0.0));
+    float3 low=min(c,min(min(n,s),min(e,w)));
+    float3 high=max(c,max(max(n,s),max(e,w)));
+    float3 luma=float3(0.2126,0.7152,0.0722);
+    float top=dot(high,luma);
+    float room=clamp(min(dot(low,luma),1.0-top)/max(top,0.0001),0.0,1.0);
+    float k=0.2*amount*sqrt(room);
+    return clamp((c-(n+s+e+w)*k)/(1.0-4.0*k),low,high);
+}

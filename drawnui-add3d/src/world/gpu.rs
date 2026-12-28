@@ -91,6 +91,14 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body=include_str!("finish.sksl").replace("float3","vec3").replace("float2","vec2");
         out=out.replace("//!include world/finish.sksl",&body).into();
     }
+    for (marker, source) in [
+        ("//!include world/sharpen.sksl", include_str!("sharpen.sksl")),
+        ("//!include world/eye_distance.sksl", include_str!("eye_distance.sksl")),
+    ] {
+        if out.contains(marker) {
+            out = out.replace(marker, &source.replace("float3", "vec3").replace("float2", "vec2")).into();
+        }
+    }
     if out.contains("//!include world/look.sksl") {
         let body = include_str!("look.sksl").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/look.sksl", &body).into();
@@ -311,6 +319,7 @@ struct Target {
     smaa: Option<smaa::Buffers>,
     ambient: Option<ambient::Buffers>,
     finish: finish::Finish,
+    sharpen: Option<Post>,
     post: Option<Post>,
     fbo: gl::Framebuffer,
     color: gl::Texture,
@@ -931,6 +940,7 @@ impl Target {
                 smaa: None,
                 ambient: None,
                 finish: Default::default(),
+                sharpen: None,
                 post: None,
                 fbo,
                 color,
@@ -947,7 +957,7 @@ impl Target {
             if let Some(aa) = self.smaa { aa.free(g); }
             if let Some(ao) = self.ambient { ao.free(g); }
             self.finish.free(g);
-            if let Some(post) = self.post {
+            for post in [self.post, self.sharpen].into_iter().flatten() {
                 g.delete_texture(post.texture);
                 g.delete_framebuffer(post.fbo);
                 g.delete_vertex_array(post.vao);
@@ -2269,6 +2279,9 @@ impl Renderer {
             if w.smaa_on(samples as u32) {
                 if target.smaa.is_none() { target.smaa = Some(smaa::Buffers::new(g, x, y)?); }
             } else if let Some(aa) = target.smaa.take() { aa.free(g); }
+            if w.sharpening().is_some() {
+                if target.sharpen.is_none() { target.sharpen = Some(finish::surface(g, x, y)?); }
+            } else if let Some(p) = target.sharpen.take() { finish::free_surface(g, p); }
             let occlusion = w.active_ambient();
             if occlusion.is_some() {
                 if target.ambient.is_none() { target.ambient = Some(ambient::Buffers::new(g, x, y)?); }
@@ -2442,11 +2455,13 @@ impl Renderer {
                 original
             };
             let (output,read)=r.finish_scene(g,w,vp,ssr_settings.is_some()||r.objects.enabled(),(output,read),s)?;
-            // SMAA runs on the finished image, after post-processing, as the last pass.
+            // SMAA runs on the finished image, after post-processing.
             let (output,read)=if let Some(aa)=r.target.as_ref().unwrap().smaa.as_ref(){
                 let depth=r.target.as_ref().unwrap().depth.ok().filter(|_|!crate::render::debug_flag("smaaluma"));
                 aa.draw(g,&mut r.programs,output,depth,&w.camera,x,y,s)?
             }else{(output,read)};
+            // Sharpening is the last pass, so it never brings back the steps SMAA smoothed.
+            let (output, read) = r.sharpen_scene(g, w, (output, read), s)?;
             r.previous = Some((vp, w.camera.eye, w.time));
             #[cfg(not(all(feature="net-world",target_os="emscripten")))]
             if let Some(path) = w.capture.take() {
