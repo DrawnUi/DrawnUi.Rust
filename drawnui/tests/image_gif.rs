@@ -311,3 +311,17 @@ fn a_failed_gif_reports_an_error_and_a_gif_measures_like_an_image() {
     host.settle();
     assert_eq!(host.rect(host.ui.state.gif).size(), Size::new(365.0, 360.0));
 }
+
+/// A play that ends by itself shows `default_frame`; a stop keeps the frame it stopped at
+/// (DrawnUi.Net 2d3864b40).
+#[test]
+fn a_finished_play_ends_on_the_default_frame() {
+    // The default frame is a position in the range, milliseconds for a GIF: 450 is frame 4.
+    let mut host = host(|gif| gif.default_frame(450).repeat(0));
+    host.deliver_images(banana);
+    host.settle();
+    host.frame_after(5000.0);
+    host.settle();
+    assert!(!gif(&host).player().is_playing());
+    assert_eq!(gif(&host).player().current(), 4);
+}

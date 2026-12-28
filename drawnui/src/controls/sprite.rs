@@ -257,9 +257,11 @@ impl SkiaSprite {
         let (position, duration) = (self.position_at(time_ms), self.duration_ms() as f64);
         let run = (position / duration + 1e-9).floor();
         if self.p.repeat >= 0 && run > self.p.repeat as f64 {
-            // As upstream the position stops at the end of the range, which is the first frame.
+            // Played to its end: the default frame shows (C# OnFinished; a stop keeps its frame).
             (self.play.playing, self.play.offset, self.play.finished_due) = (false, 0.0, true);
-            return (self.show(self.frame_at(duration)), None);
+            let last = self.play.total.saturating_sub(1);
+            let default = if self.p.default_frame < 0 { last } else { (self.p.default_frame as u32).min(last) };
+            return (self.show(default), None);
         }
         (self.show(self.frame_at(position)), Some(self.next_frame(position)))
     }
