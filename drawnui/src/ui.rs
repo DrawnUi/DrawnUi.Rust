@@ -4890,10 +4890,21 @@ impl<S: 'static> Ui<S> {
         let shows = |id: ControlId| {
             let mut at = Some(id);
             let mut top = id;
+            // Where the modal is drawn, pixels: its laid-out rect moved by the drawers around it.
+            let mut drawn = tree.base(id).map_or(Rect::default(), |b| b.rect);
             while let Some(c) = at {
                 let Some(base) = tree.base(c) else { return false };
                 if !base.p.is_visible || base.p.opacity <= 0.0 || base.offscreen {
                     return false;
+                }
+                // A sheet always flagged modal counts once its drawer slides it in (C# InClosedDrawer).
+                if tree.find::<crate::controls::drawer::SkiaDrawer>(c).is_some() && (base.p.translation_x != 0.0 || base.p.translation_y != 0.0) {
+                    let s = base.scale.max(0.1);
+                    drawn = Rect::new(drawn.left + base.p.translation_x * s, drawn.top + base.p.translation_y * s, drawn.right + base.p.translation_x * s, drawn.bottom + base.p.translation_y * s);
+                    let open = base.rect;
+                    if drawn.right.min(open.right) - drawn.left.max(open.left) <= 1.0 || drawn.bottom.min(open.bottom) - drawn.top.max(open.top) <= 1.0 {
+                        return false;
+                    }
                 }
                 top = c;
                 at = tree.parent(c);

@@ -208,3 +208,40 @@ fn a_text_field_is_named_by_its_label_or_placeholder_and_its_text_is_its_value()
     let expected: Vec<(String, String)> = [("Search", "cats"), ("Email", "a@b.c"), ("Password", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     assert_eq!(fields, expected);
 }
+
+#[test]
+fn a_sheet_always_flagged_modal_leaves_the_page_alone_while_its_drawer_is_closed() {
+    let mut host = host_with(|app| {
+        SkiaLayout::new().fill().children((
+            button("Page", 0.0),
+            SkiaDrawer::new()
+                .direction(DrawerDirection::FromBottom)
+                .height_request(250)
+                .vertical_options(LayoutOptions::End)
+                .assign(&mut app.drawer)
+                .children((SkiaLayout::new()
+                    .fill()
+                    .background_color(Color::WHITE)
+                    .accessibility_modal(true)
+                    .accessibility_role(Aria::DIALOG)
+                    .accessibility_label("Sheet")
+                    .children((rect("Close", Aria::BUTTON, 0.0, 5.0, 100.0, 40.0).accessibility_can_interact(Some(true)),)),)),
+        ))
+    });
+    let settle = |host: &mut Headless<App>| {
+        for _ in 0..120 {
+            host.frame_after(16.0);
+        }
+        host.frame_after(1100.0);
+        host.frame_after(16.0);
+    };
+    settle(&mut host);
+    assert_eq!(labels_of(&host), ["Page"], "closed");
+    let drawer = host.ui.state.drawer;
+    host.ui.tree.get_mut(drawer).unwrap().set_is_open(true);
+    settle(&mut host);
+    assert_eq!(labels_of(&host), ["Sheet", "Close"], "open");
+    host.ui.tree.get_mut(drawer).unwrap().set_is_open(false);
+    settle(&mut host);
+    assert_eq!(labels_of(&host), ["Page"], "closed again");
+}
