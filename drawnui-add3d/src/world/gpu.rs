@@ -886,10 +886,10 @@ unsafe fn complete(g: &Context, kind: FrameKind, size: (i32, i32)) -> Result<(),
 
 /// Color format (0 = none), depth attached, samples.
 #[cfg(not(world_metal))]
-type FrameKind = (u32, bool, i32);
+pub(crate) type FrameKind = (u32, bool, i32);
 
 #[cfg(not(world_metal))]
-fn answered(answers: &[(FrameKind, (i32, i32))], kind: FrameKind, (w, h): (i32, i32)) -> bool {
+pub(crate) fn answered(answers: &[(FrameKind, (i32, i32))], kind: FrameKind, (w, h): (i32, i32)) -> bool {
     w > 0 && h > 0 && answers.iter().any(|(k, (x, y))| *k == kind && w <= *x && h <= *y)
 }
 

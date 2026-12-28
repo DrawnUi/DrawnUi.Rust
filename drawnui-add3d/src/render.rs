@@ -1533,6 +1533,24 @@ mod gl {
         float_level(size, RGBA16F, RGBA)
     }
 
+    /// Whether the bound half-float frame can be drawn into. Browsers finish all earlier GPU work
+    /// before they answer, so there an answer also holds for later frames of its kind up to that size.
+    fn drawable(depth: bool, size: ISize) -> bool {
+        use crate::world::gpu::{FrameKind, answered};
+        thread_local!(static ANSWERS: RefCell<Vec<(FrameKind, (i32, i32))>> = const { RefCell::new(vec![]) });
+        let (kind, size) = ((RGBA16F, depth, 1), (size.width, size.height));
+        let browser = cfg!(target_os = "emscripten");
+        if browser && ANSWERS.with_borrow(|a| answered(a, kind, size)) {
+            return true;
+        }
+        // SAFETY: asks about the bound frame of the current context.
+        let yes = unsafe { glCheckFramebufferStatus(FRAMEBUFFER) } == 0x8CD5;
+        if browser && yes {
+            ANSWERS.with_borrow_mut(|a| a.push((kind, size)));
+        }
+        yes
+    }
+
     /// The same with only two channels (motion blur's velocity): half the bytes.
     fn float_level(size: ISize, internal: u32, format: u32) -> Level {
         let (mut frame, mut texture) = (0, 0);
@@ -1587,7 +1605,7 @@ mod gl {
             }
             for d in scales {
                 p.extra.push(half_float_level(size(*d)));
-                if glCheckFramebufferStatus(FRAMEBUFFER) != 0x8CD5 {
+                if !drawable(false, size(*d)) {
                     fail!("Add3D: incomplete post target, skipping custom passes");
                     for l in p.extra.drain(..) {
                         glDeleteFramebuffers(1,&l.frame);
@@ -1652,7 +1670,7 @@ mod gl {
                 glBindRenderbuffer(RENDERBUFFER, depth);
                 glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, size.width, size.height);
                 glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, depth);
-                glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5
+                drawable(true, size)
             };
             let mut down = Vec::new();
             // The chain starts at a quarter of the size: the bright pass's 4 reads cover 4 x 4.

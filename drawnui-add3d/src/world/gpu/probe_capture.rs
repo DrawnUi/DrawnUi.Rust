@@ -92,9 +92,10 @@ impl Capture {
                 Some(depth),
             );
             cap.attach(g, 0);
-            if g.check_framebuffer_status(gl::FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE {
+            // A cube face is a kind of its own.
+            if let Err(e) = complete(g, (gl::TEXTURE_CUBE_MAP, true, 1), (size, size)) {
                 cap.free(g);
-                return Err("incomplete reflection probe framebuffer".into());
+                return Err(format!("reflection probe: {e}"));
             }
             Ok(cap)
         }
