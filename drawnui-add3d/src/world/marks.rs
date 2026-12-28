@@ -63,6 +63,7 @@ impl Mark3D {
 pub struct Marks {
     node: NodeId,
     mesh: MeshId,
+    material: MaterialId,
     capacity: usize,
     /// Number, first vertex and vertices of each, oldest first: later ones lie on top.
     list: Vec<(u32, usize, usize)>,
@@ -113,7 +114,7 @@ impl World3D {
         let node = self.add(parent, mesh, material, Mat4::IDENTITY);
         self.node(node).casts_shadow = false;
         self.node(node).mark = true;
-        Marks { node, mesh, capacity: n, list: vec![], last: 0 }
+        Marks { node, mesh, material, capacity: n, list: vec![], last: 0 }
     }
 }
 
@@ -121,6 +122,11 @@ impl Marks {
     /// Fade or hide all of them through it.
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// Their material, to change with the surface under them: a road that gets wet, a new sky.
+    pub fn material(&self) -> MaterialId {
+        self.material
     }
 
     /// Marks there now.
