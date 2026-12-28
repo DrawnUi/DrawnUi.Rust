@@ -788,3 +788,31 @@ fn a_retrying_control_takes_the_picture_another_control_loaded() {
     }
     assert_eq!(host.ui.tree.images.failed_and_retrying(), (0, 0));
 }
+
+/// A Retry button: after a failed load, setting the same source again asks again, with or without
+/// "" in between in the same handler. A source that is loading or loaded is not asked twice.
+#[test]
+fn a_failed_source_set_again_is_asked_again() {
+    // No timed retries: only the app asks again.
+    let mut host = gallery(&["missing.png"], |image| image.retry_loading(0));
+    assert_eq!(deliver(&mut host, |_| None), ["missing.png"]);
+    host.settle();
+    assert!(image(&host, 0).has_error());
+    // "" then the same address, in one go.
+    set_source(&mut host, 0, "");
+    set_source(&mut host, 0, "missing.png");
+    host.settle();
+    assert_eq!(deliver(&mut host, |_| None), ["missing.png"], "asked again after empty + same");
+    host.settle();
+    assert!(image(&host, 0).has_error());
+    // The same address alone.
+    set_source(&mut host, 0, "missing.png");
+    host.settle();
+    assert_eq!(deliver(&mut host, |_| Some(solid(Color::RED))), ["missing.png"], "asked again, same address");
+    host.settle();
+    assert!(!image(&host, 0).has_error());
+    // Loaded: set again, nothing is asked.
+    set_source(&mut host, 0, "missing.png");
+    host.settle();
+    assert!(host.ui.tree.images.take_requests().is_empty());
+}
