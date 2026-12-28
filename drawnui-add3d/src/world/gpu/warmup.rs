@@ -79,6 +79,35 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
     all
 }
 
+/// The specialised programs (`World3D::specialized_shaders`) of every material as the world is now,
+/// in view or not: made behind the loading screen where a program made later would hold a frame.
+fn specialised_variants(w: &World3D) -> Vec<Variant> {
+    let mut seen = std::collections::HashSet::new();
+    let mut draws = Vec::new();
+    for (index, node) in w.nodes.iter().enumerate().filter(|(_, n)| w.feature_enabled(n.effect)) {
+        for (mesh, mat) in node.geometry.into_iter().chain(node.distant.as_ref().map(|l| l.geometry)) {
+            let skin = w.is_skinned(node, (mesh, mat)) as u32;
+            if seen.insert((mat, skin)) {
+                draws.push(Draw { node: NodeId(index), mesh, mat, instance: [0.; 24], distance: 0., opacity: 255, lights: 0, skin, near: 0 });
+            }
+        }
+    }
+    let mut all = Vec::new();
+    let listed = batches_at(w, &draws, w.camera.view_projection(1.), Mat4::IDENTITY, false, None, &mut Stats::default(), |b, _| {
+        if let Some(fs) = specialised(b.key.1, b.values) {
+            let m = &w.materials[b.mat.0];
+            let probe = w.active_probe().is_some() && m.probe_strength > 0. && m.shading == Shading::MetallicRoughness;
+            let v = ((b.key.0, fs), probe);
+            if !all.iter().any(|(k, p): &Variant| *p == probe && ProgramId::from(*k) == ProgramId::from(v.0)) {
+                all.push(v);
+            }
+        }
+        Ok(())
+    });
+    // The frame reports what is wrong with a material; here it only stays general.
+    if listed.is_err() { Vec::new() } else { all }
+}
+
 impl Queue {
     pub(super) unsafe fn discard(self, g: &Context) {
         for (_, p) in self.pending {
@@ -94,11 +123,14 @@ impl Renderer {
     }
     pub(super) fn poll_queue(&mut self, w: &World3D) -> Result<ShaderWarmup, String> {
         // The texts the warm-up builds depend on it (the shadow filter): chosen before listing.
-        self.ahead_mode();
+        let mode = self.ahead_mode();
         let g = &self.ctx;
         let r = &mut self.res;
         let mut q = r.warm.take().unwrap_or_else(|| {
             let mut todo = variants(w);
+            if w.specialized_shaders && mode == ahead::Mode::Sync {
+                todo.extend(specialised_variants(w));
+            }
             let total = todo.len();
             todo.retain(|(k, probe)| {
                 let cache = if *probe {
@@ -205,6 +237,21 @@ mod tests {
         let keys=std::collections::HashSet::from([ProgramId::from((VS,FS))]);
         assert!(keys.contains(&ProgramId::from((VS,copy))));
         assert!(!keys.contains(&ProgramId::from((VS,DEPTH))));
+    }
+    #[test]
+    fn specialised_programs_of_every_material_are_listed_once() {
+        let mut w = World3D::new(Camera3D::perspective(55., 0.1, 120.));
+        let mesh = w.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let plain = w.material(Material3D { shading: Shading::MetallicRoughness, ..Default::default() });
+        let same = w.material(Material3D { shading: Shading::MetallicRoughness, ..Default::default() });
+        // Behind the camera, and one only as a far version.
+        w.add(None, mesh, plain, Mat4::from_translation(Vec3::Z * 500.));
+        let node = w.add(None, mesh, same, Mat4::IDENTITY);
+        assert_eq!(specialised_variants(&w).len(), 1);
+        let coated = w.material(Material3D { shading: Shading::MetallicRoughness, ..Default::default() });
+        w.material_mut(coated).set_clearcoat(Some((0.8, 0.15)));
+        w.node(node).set_distant_lod(5., 6., mesh, coated);
+        assert_eq!(specialised_variants(&w).len(), 2);
     }
     #[test]
     fn deduplicates_and_includes_optional_passes() {

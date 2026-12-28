@@ -1203,12 +1203,13 @@ pub struct World3D {
     /// picture after post-processing and SMAA; what `blur_pixels` blurs stays blurred. OpenGL,
     /// WebGL2, Vulkan, Metal. Set it before the shaders warm up; changing the amount is free.
     pub sharpen: f32,
-    /// Specialised shader programs (Vulkan, Metal, OpenGL with parallel shader compile; elsewhere
-    /// ignored): during play, programs of
+    /// Specialised shader programs (Vulkan, Metal, OpenGL): during play, programs of
     /// the standard material shader with each material's switches (textures, shading, shadow,
     /// clearcoat, lights, wetness) built in as constants, made one at a time on a worker thread
     /// and used only once ready, for the exact state they were made for. Start and warm-up use
-    /// the general programs. Off by default.
+    /// the general programs. OpenGL without parallel shader compile, such as some phone browsers,
+    /// makes them in `warm_up_shaders` instead (longer loading) and never while drawing: a state
+    /// not warmed up draws with the general ones there. Off by default.
     pub specialized_shaders: bool,
     /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other
     /// numbers take the nearest. `None` (the default) follows the app-wide `set_shadow_samples`.

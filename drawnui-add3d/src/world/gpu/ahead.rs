@@ -2,10 +2,11 @@
 //! `World3D::prepare_state` and the specialised programs of `World3D::specialized_shaders`.
 //! - With KHR_parallel_shader_compile (the driver's own threads) programs compile off the frame:
 //!   the render thread submits, polls the completion status and takes a program once linked.
-//!   Specialised programs are made only there.
+//!   Specialised programs are made while drawing only there.
 //! - Without it a prepared state's programs compile on the render thread, one per frame, while
 //!   the current state keeps drawing: the cost of a change is spread over frames, and a state
-//!   prepared behind a loading screen costs nothing later.
+//!   prepared behind a loading screen costs nothing later. Specialised programs come only from
+//!   the warm-up (`World3D::warm_up_shaders`), so none is ever made while the user watches.
 //!
 //! A GL worker (a shared context on its own thread) was measured on Intel Arc (Windows driver
 //! 32.0.101.9033): the driver serializes compiles across contexts, so the frame waited longer.
@@ -60,7 +61,7 @@ impl Spec {
 
 impl Ahead {
     pub(super) fn spec_on(&self, w: &World3D) -> bool {
-        w.specialized_shaders && self.mode == Some(Mode::Parallel) && self.spec.frames > Spec::AFTER
+        w.specialized_shaders && (self.mode == Some(Mode::Sync) || self.spec.frames > Spec::AFTER)
     }
 
     pub(super) fn want(&mut self, sid: SpecId, key: Key) {
@@ -262,7 +263,7 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch
 
 unsafe fn specialise(g: &Context, r: &mut Resources, w: &World3D) {
     unsafe {
-        if !r.ahead.spec_on(w) {
+        if r.ahead.mode != Some(Mode::Parallel) || !r.ahead.spec_on(w) {
             return;
         }
         if let Some((sid, mut job, started)) = r.ahead.spec.pending.take() {
