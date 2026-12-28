@@ -226,6 +226,11 @@ pub trait Control: Any {
         self.inner().and_then(|inner| inner.accessibility_value())
     }
 
+    /// A text field's typed text, read as its value (never a password's).
+    fn accessibility_text_value(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.inner().and_then(|inner| inner.accessibility_text_value())
+    }
+
     /// The browser went back or forward in its history (a SkiaShell with UseBrowserHistory), for
     /// a control that listens (`Cx::listen_history`): `depth` is what the entry was pushed with
     /// (`HistoryOp::Push`), 0 for an entry the app did not push; `hash` the URL hash now.

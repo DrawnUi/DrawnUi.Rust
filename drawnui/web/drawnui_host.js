@@ -1069,7 +1069,7 @@ ${drawnUiDecodeImage}
           a11yNodes.delete(id);
         }
       }
-      nodes.forEach(([id, role, label, hint, left, top, width, height, interactive, pressed, live, group, value, expanded, lines], i) => {
+      nodes.forEach(([id, role, label, hint, left, top, width, height, interactive, pressed, live, group, value, expanded, typed, lines], i) => {
         const canInteract = interactive === "1";
         const kind = canInteract ? "i" : lines ? "t" : "p";
         let el = a11yNodes.get(id);
@@ -1077,6 +1077,7 @@ ${drawnUiDecodeImage}
           el.remove();
           el = undefined;
         }
+        const fresh = !el;
         if (!el) a11yNodes.set(id, (el = makeA11yNode(id, kind)));
         if (group) el.dataset.group = group;
         else delete el.dataset.group;
@@ -1105,7 +1106,14 @@ ${drawnUiDecodeImage}
             renderTextLines(el, lines);
             stretch.push(el);
           }
-        } else if (el.textContent !== label) el.textContent = label;
+        } else {
+          // A text field's content is what was typed (its name is the label or placeholder).
+          const text = role === "textbox" || role === "searchbox" ? typed || "" : label;
+          // A live region that appears with its first text is read: browsers announce a change
+          // inside a live region, not one that arrives already filled.
+          if (fresh && live && text) requestAnimationFrame(() => (el.textContent = text));
+          else if (el.textContent !== text) el.textContent = text;
+        }
         Object.assign(el.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
         if (overlay.children[i] !== el) overlay.insertBefore(el, overlay.children[i] ?? null);
       });

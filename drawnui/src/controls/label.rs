@@ -1881,6 +1881,33 @@ fn place_runs(runs: &mut [Run], bidi: bool) {
     }
 }
 
+/// Enter, Space or a screen reader's activation on a label whose whole text is links or tapped
+/// spans (C# SkiaLabel.OnAccessibilityActivated): its first one is tapped. False for any other
+/// label, which is tapped as every control.
+pub(crate) fn activate_link_label(tree: &mut crate::Tree, id: ControlId) -> bool {
+    let Some(mut node) = tree.take(id) else { return false };
+    let mut hit = false;
+    if let Some(control) = node.kind.as_deref_mut() {
+        let links = part_mut::<SkiaRichLabel>(control).is_some_and(|r| r.link_tapped.is_some());
+        if let Some(label) = part_mut::<SkiaLabel>(control) {
+            let linked = |s: &TextSpan| s.tapped.is_some() || (links && !s.tag.is_empty());
+            let mut texts = label.spans.iter().enumerate().filter(|(_, s)| !s.text.trim().is_empty()).peekable();
+            let first = texts.peek().map(|(i, _)| *i);
+            if let Some(first) = first
+                && texts.all(|(_, s)| linked(s))
+            {
+                label.pending_tap = Some(first);
+                hit = true;
+            }
+        }
+    }
+    tree.put_back(node);
+    if hit {
+        animators::start_frame(tree, id, fire_span_tap);
+    }
+    hit
+}
+
 /// A frame animator that runs the handler of a tapped span with the app state, then ends.
 fn fire_span_tap(id: ControlId, _time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> FrameTick {
     let mut tick = FrameTick { keep: false, state_touched: false };

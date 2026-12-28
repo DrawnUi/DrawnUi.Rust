@@ -73,6 +73,9 @@ pub(crate) fn tree(title: &str, nodes: &[AccessibilityNode], scale: f64, focus: 
             (Role::Label, false) => node.set_value(n.label.as_str()),
             (_, false) => node.set_label(n.label.as_str()),
         }
+        if role == Role::TextInput && !n.text_value.is_empty() {
+            node.set_value(n.text_value.as_str());
+        }
         let inside = children(Some(n.id));
         if !inside.is_empty() {
             node.set_children(inside);
@@ -231,6 +234,7 @@ mod tests {
             modal: false,
             has_context_menu: false,
             is_password: false,
+            text_value: String::new(),
         }
     }
 

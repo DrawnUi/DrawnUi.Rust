@@ -227,6 +227,9 @@ pub struct AccessibilityNode {
     pub is_expanded: Option<bool>,
     /// A range control's value.
     pub value: Option<AccessibilityValue>,
+    /// A text field's typed text, read as its value (its name is its label or placeholder).
+    /// Empty for a password field.
+    pub text_value: String,
     /// A scroll's node: the axes its content can move along (horizontal, vertical).
     pub scrolls: (bool, bool),
     pub live: std::borrow::Cow<'static, str>,
@@ -255,6 +258,8 @@ pub(crate) fn children_presentational(role: &str) -> bool {
     matches!(
         role,
         Aria::BUTTON | Aria::CHECKBOX | Aria::RADIO | Aria::SWITCH | Aria::TAB | Aria::OPTION | Aria::SLIDER | Aria::PROGRESS_BAR | "meter" | "scrollbar" | Aria::SEPARATOR | Aria::IMG | Aria::MENU_ITEM_CHECKBOX | Aria::MENU_ITEM_RADIO
+            // What a text field draws (typed text, placeholder, password dots) is the field itself.
+            | Aria::TEXT_BOX | Aria::SEARCH_BOX
     )
 }
 
@@ -466,7 +471,7 @@ pub struct Ui<S: 'static> {
     /// The walk's stack and the next snapshot, kept for their allocations.
     /// The snapshot walk: control, matrix, nearest node above, inside a control whose children
     /// are presentational.
-    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool, bool)>,
+    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool, bool, Option<Rect>)>,
     /// The host has no keyboard navigation of its own (`Host::keyboard_navigation`).
     keyboard_navigation: bool,
     /// The focus ring shows: the keyboard moved the focus; a pointer press hides it.
@@ -1517,7 +1522,13 @@ impl<S: 'static> Ui<S> {
         let current = focused.and_then(|f| stops.iter().position(|s| *s == f || (group.is_some() && self.group_of(*s) == group)));
         // In an open popup or an active modal Tab goes round its stops, as in a native menu or dialog.
         let round = (self.active_modal.is_some() || self.tree.popups.iter().any(|p| !p.options.passive)) && !stops.is_empty();
+        // A focused control that is no stop any more (a button that disabled itself): Tab goes on
+        // from its place in the page (C# TabStart from).
+        let place = |c: ControlId| self.tree.accessibility.iter().position(|n| n.control == c);
+        let from = focused.filter(|_| current.is_none()).and_then(place);
         let next = match (current, back) {
+            (None, false) if let Some(at) = from => stops.iter().position(|s| place(*s).is_some_and(|p| p > at)).or_else(|| round.then_some(0)),
+            (None, true) if let Some(at) = from => stops.iter().rposition(|s| place(*s).is_some_and(|p| p < at)).or_else(|| if round { stops.len().checked_sub(1) } else { None }),
             (None, false) => (!stops.is_empty()).then_some(0),
             (None, true) => stops.len().checked_sub(1),
             (Some(i), false) if round => Some((i + 1) % stops.len()),
@@ -2085,6 +2096,11 @@ impl<S: 'static> Ui<S> {
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
         // A control no tap reaches is not activated (.NET SkiaAccessibilityManager.Activate).
         if !tap_reaches(&self.tree, control) {
+            return;
+        }
+        // A label whose whole text is a link follows it, wherever the text lies in its box.
+        if crate::controls::label::activate_link_label(&mut self.tree, control) {
+            self.accessibility_now();
             return;
         }
         let Some(rect) = self.tree.base(control).map(|b| b.rect) else { return };
@@ -3145,13 +3161,19 @@ impl<S: 'static> Ui<S> {
                     None => continue,
                 },
             };
-            stack.push((seed_root, seed_matrix, None, false, !tap_reaches_ancestors(&self.tree, seed_root)));
-        while let Some((id, matrix, parent, inside_look, cut_off)) = stack.pop() {
+            stack.push((seed_root, seed_matrix, None, false, !tap_reaches_ancestors(&self.tree, seed_root), None));
+        while let Some((id, matrix, parent, inside_look, cut_off, open)) = stack.pop() {
             let mut below_parent = parent;
             let Some(node) = self.tree.node(id) else { continue };
             if !node.base.p.is_visible || node.base.p.opacity <= 0.0 || node.base.offscreen {
                 continue;
             }
+            // A drawer slid away (C# InClosedDrawer): its open place is its rect without its
+            // translation; what lies outside that place is not read until it opens (its header stays).
+            let open = match self.tree.find::<crate::controls::drawer::SkiaDrawer>(id) {
+                Some(_) if node.base.p.translation_x != 0.0 || node.base.p.translation_y != 0.0 => Some(matrix.map_rect(node.base.rect).0),
+                _ => open,
+            };
             let matrix = match self.tree.render.get(id.index as usize).and_then(|r| r.matrix) {
                 Some(own) => Matrix::concat(&matrix, &own),
                 None => matrix,
@@ -3184,7 +3206,8 @@ impl<S: 'static> Ui<S> {
             if !role.is_empty() && role != Aria::PRESENTATION && !look {
                 let rect = matrix.map_rect(node.base.rect).0;
                 let outside = !popup && !crate::PRERENDER.get() && (rect.right < -width || rect.bottom < -height || rect.left > 2.0 * width || rect.top > 2.0 * height);
-                if rect.width() > 0.0 && rect.height() > 0.0 && !outside {
+                let slid_away = open.is_some_and(|o| rect.right.min(o.right) - rect.left.max(o.left) <= 1.0 || rect.bottom.min(o.bottom) - rect.top.max(o.top) <= 1.0);
+                if rect.width() > 0.0 && rect.height() > 0.0 && !outside && !slid_away {
                     let label = match p.accessibility_label.as_str() {
                         "" => kind.and_then(|k| k.accessibility_label()).map(|l| l.into_owned()).unwrap_or_default(),
                         label => label.to_owned(),
@@ -3207,6 +3230,7 @@ impl<S: 'static> Ui<S> {
                         is_pressed: p.accessibility_is_pressed.or_else(|| kind.and_then(|k| k.accessibility_is_pressed())),
                         is_expanded: p.accessibility_is_expanded,
                         value: kind.and_then(|k| k.accessibility_value()),
+                        text_value: kind.and_then(|k| k.accessibility_text_value()).map(|v| v.into_owned()).unwrap_or_default(),
                         scrolls: self.tree.find::<crate::controls::scroll::SkiaScroll>(id).map_or((false, false), |s| s.scroll_axes()),
                         live: p.accessibility_live.clone(),
                         text_lines: match (p.accessibility_text_selectable, kind) {
@@ -3225,7 +3249,7 @@ impl<S: 'static> Ui<S> {
             below.pre_translate(node.base.content_offset);
             // Reversed: children come off the stack in tree order, which equal positions keep.
             let children_cut_off = cut_off || locks_taps(p.lock_children_gestures);
-            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look, children_cut_off)));
+            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look, children_cut_off, open)));
         }
             if seed == 0 {
                 main_len = list.len();

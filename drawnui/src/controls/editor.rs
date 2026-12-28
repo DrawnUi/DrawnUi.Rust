@@ -1426,11 +1426,16 @@ impl Control for SkiaEditor {
         Some(Aria::TEXT_BOX)
     }
 
-    /// The text, or the placeholder; a password field says its placeholder only (DrawnUi.React
-    /// speaks the password).
+    /// The placeholder names the field when the app gives no label (C# c11c0f718); the typed
+    /// text is its value.
     fn accessibility_label(&self) -> Option<std::borrow::Cow<'_, str>> {
-        let text = if self.p.text.is_empty() || self.p.is_password { &self.p.placeholder_text } else { &self.p.text };
+        let text = &self.p.placeholder_text;
         (!text.is_empty()).then(|| text.as_str().into())
+    }
+
+    /// The typed text; a password field never gives it.
+    fn accessibility_text_value(&self) -> Option<std::borrow::Cow<'_, str>> {
+        (!self.p.is_password && !self.p.text.is_empty()).then(|| self.p.text.as_str().into())
     }
 
     /// A tab stop without a tapped handler (C# SkiaEditor).
