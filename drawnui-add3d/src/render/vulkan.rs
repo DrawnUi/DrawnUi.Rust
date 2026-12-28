@@ -1143,10 +1143,12 @@ impl Context {
         let (motion, ao, shafts, dof) = (bloom && motion, bloom && ao, bloom && shafts, bloom && dof);
         let custom = custom.filter(|_| bloom);
         let scales = custom.unwrap_or(&[]);
+        // A frame without post stays as it is too (`is_none_or`): made again per frame, its kept
+        // depth was freed each time, which waits for the GPU.
         let same_post = |p: &Option<Post>| {
             p.is_some() == bloom && p.as_ref().is_some_and(|p| p.motion.is_some()) == motion && p.as_ref().is_some_and(|p| p.ao.is_some()) == ao && p.as_ref().is_some_and(|p| p.shafts.is_some()) == shafts && p.as_ref().is_some_and(|p| p.dof.is_some()) == dof
-                && p.as_ref().is_some_and(|p| p.second.is_some() == (super::second_format(motion, ao || shafts || dof || custom.is_some(), VELOCITY_FORMAT, HDR_FORMAT) != vk::Format::UNDEFINED))
-                && p.as_ref().is_some_and(|p| p.extra.len() == scales.len() && p.extra.iter().zip(scales).all(|(l, d)| l.size == extra_size(size, *d)))
+                && p.as_ref().is_none_or(|p| p.second.is_some() == (super::second_format(motion, ao || shafts || dof || custom.is_some(), VELOCITY_FORMAT, HDR_FORMAT) != vk::Format::UNDEFINED))
+                && p.as_ref().is_none_or(|p| p.extra.len() == scales.len() && p.extra.iter().zip(scales).all(|(l, d)| l.size == extra_size(size, *d)))
         };
         if slot.as_ref().is_some_and(|t| t.epoch == self.epoch && t.size == size && t.samples == samples && same_post(&t.post) && t.glass == glass) {
             return Some(());
