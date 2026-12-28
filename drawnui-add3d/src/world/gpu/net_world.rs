@@ -54,6 +54,8 @@ struct Host {
     particles: Vec<(NodeId, ParticleSystem3D)>,
     rain: Vec<NodeId>,
     ribbons: Vec<(usize, Ribbon)>,
+    /// Surfaces of dui_world_stretches_v1 by node index, and their stretches.
+    stretches: Vec<(usize, Vec<NodeId>)>,
     marks: Marked,
     /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
     /// every frame builds its camera anew.
@@ -127,6 +129,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     particles: vec![],
                     rain: vec![],
                     ribbons: vec![],
+                    stretches: vec![],
                     marks: Default::default(),
                     ortho: None,
                 },
@@ -189,7 +192,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],marks:Default::default(),ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],stretches:vec![],marks:Default::default(),ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -284,6 +287,7 @@ fn create(_angle:bool) -> u64 {
                     particles: Vec::new(),
                     rain: Vec::new(),
                     ribbons: Vec::new(),
+                    stretches: Vec::new(),
                     marks: Default::default(),
                     ortho: None,
                 },
@@ -405,40 +409,113 @@ pub unsafe extern "C" fn dui_world_mesh_v1(
         {
             return 0;
         }
-        let n = n as usize;
-        let (geo, p) = unsafe {
-            use std::slice::from_raw_parts as read;
-            (
-                Mesh3D::from_indexed(
-                    read(pos, n).to_vec(),
-                    read(nor, n).to_vec(),
-                    if uv.is_null() {
-                        vec![[0.; 2]; n]
-                    } else {
-                        read(uv, n).to_vec()
-                    },
-                    read(idx, count as usize).to_vec(),
-                ),
-                *params,
-            )
-        };
-        let Ok(mesh) = geo else { return 0 };
-        if !p.iter().all(|x| x.is_finite()) {
+        // SAFETY: as the caller says.
+        let Some((mesh, m)) = (unsafe { mesh_and_material(n as usize, pos, nor, uv, idx, count as usize, *params) }) else {
             return 0;
-        }
-        let mut m = Material3D::default();
-        m.shading = Shading::MetallicRoughness;
-        m.color = Vec4::new(p[0], p[1], p[2], 1.);
-        m.metallic = p[3].clamp(0., 1.);
-        m.roughness = p[4].clamp(0., 1.);
-        m.set_clearcoat(Some((p[5], p[6])));
-        m.screen_reflection = p[7].clamp(0., 1.);
+        };
         let mat = h.w.material(m);
         let mesh = h.w.mesh(mesh);
         for _ in 0..copies {
             h.nodes.push(h.w.add(None, mesh, mat, Mat4::IDENTITY));
         }
         1
+    })
+}
+
+/// # Safety
+/// `pos`, `nor` and `uv` (or null) point at `n` items, `idx` at `count`.
+unsafe fn mesh_and_material(n: usize, pos: *const [f32; 3], nor: *const [f32; 3], uv: *const [f32; 2], idx: *const u32, count: usize, p: [f32; 8]) -> Option<(Mesh3D, Material3D)> {
+    use std::slice::from_raw_parts as read;
+    // SAFETY: as the caller says.
+    let mesh = unsafe {
+        let uv = if uv.is_null() { vec![[0.; 2]; n] } else { read(uv, n).to_vec() };
+        Mesh3D::from_indexed(read(pos, n).to_vec(), read(nor, n).to_vec(), uv, read(idx, count).to_vec())
+    };
+    if !p.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let mut m = Material3D {
+        shading: Shading::MetallicRoughness,
+        color: Vec4::new(p[0], p[1], p[2], 1.),
+        metallic: p[3].clamp(0., 1.),
+        roughness: p[4].clamp(0., 1.),
+        screen_reflection: p[7].clamp(0., 1.),
+        ..Default::default()
+    };
+    m.set_clearcoat(Some((p[5], p[6])));
+    Some((mesh.ok()?, m))
+}
+
+/// World3D::add_stretches as one node index: the node itself draws nothing and carries the
+/// material, its stretches are its children. `cut` = size, far, error (infinity as in Rust);
+/// `far_material` = the node index whose material the simple versions take, -1 = the same.
+///
+/// # Safety
+/// As dui_world_mesh_v1; `cut` points at 3 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_stretches_v1(
+    id: u64,
+    n: u32,
+    pos: *const [f32; 3],
+    nor: *const [f32; 3],
+    uv: *const [f32; 2],
+    idx: *const u32,
+    count: u32,
+    params: *const [f32; 8],
+    cut: *const [f32; 3],
+    far_material: i32,
+) -> u32 {
+    access(id, |h| {
+        if h.live.is_some()
+            || !(1..=10_000_000).contains(&n)
+            || !(1..=30_000_000).contains(&count)
+            || pos.is_null()
+            || nor.is_null()
+            || idx.is_null()
+            || params.is_null()
+            || cut.is_null()
+        {
+            return 0;
+        }
+        // SAFETY: as the caller says.
+        let ([size, far, error], read) = unsafe { (*cut, mesh_and_material(n as usize, pos, nor, uv, idx, count as usize, *params)) };
+        let Some((mesh, m)) = read else { return 0 };
+        if !(size > 0. && far > 0. && error >= 0. && error.is_finite()) {
+            return 0;
+        }
+        let far_material = if far_material == -1 { None } else {
+            let node = usize::try_from(far_material).ok().and_then(|i| h.nodes.get(i)).copied();
+            let Some((_, mat)) = node.and_then(|n| h.w.node(n).geometry) else { return 0 };
+            Some(mat)
+        };
+        let mat = h.w.material(m);
+        // One triangle that is never drawn, so every call that asks a node for its material finds it.
+        let empty = h.w.mesh(Mesh3D::from_indexed(vec![[0.; 3]; 3], vec![[0., 1., 0.]; 3], vec![[0.; 2]; 3], vec![0, 1, 2]).unwrap());
+        h.w.geometry(empty).set_draw_range(0..0);
+        let surface = h.w.add(None, empty, mat, Mat4::IDENTITY);
+        let parts = h.w.add_stretches(Some(surface), mesh, mat, Mat4::IDENTITY, crate::world::Stretches3D { size, far, error, far_material });
+        h.stretches.push((h.nodes.len(), parts));
+        h.nodes.push(surface);
+        1
+    })
+}
+
+/// Node::set_distant_range of a node with a far version, or of every stretch of a surface. Infinity: always the near one.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_distant_range_v1(id: u64, index: u32, near: f32, far: f32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        if !(near > 0. && near <= far) {
+            return 0;
+        }
+        let parts = h.stretches.iter().find(|s| s.0 == index as usize).map_or(std::slice::from_ref(&node), |s| &s.1);
+        let mut any = 0;
+        for &part in parts {
+            let part = h.w.node(part);
+            any |= part.has_distant() as u32;
+            part.set_distant_range(near, far);
+        }
+        any
     })
 }
 
@@ -467,6 +544,10 @@ pub unsafe extern "C" fn dui_world_frame_metal_v1(
 pub extern "C" fn dui_world_lod_v1(id: u64, index: u32, template: i32, near: f32, far: f32) -> u32 {
     access(id, |h| {
         let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        // A surface in stretches has far versions of its own.
+        if h.stretches.iter().any(|s| s.0 == index as usize || s.0 as i64 == template as i64) {
+            return 0;
+        }
         if template == -1 {
             h.w.node(node).clear_distant_lod();
             return 1;
@@ -1261,7 +1342,7 @@ pub extern "C" fn dui_world_surface_v1(
                 image.dirty.set(Some([0, 0, image.w, image.h]));
             }
         }
-        for &id in &h.nodes {
+        for &id in h.nodes.iter().chain(h.stretches.iter().flat_map(|s| &s.1)) {
             let item = h.w.node(id);
             if item.geometry.is_some_and(|(_, material)| material == mat) {
                 item.casts_shadow = flags & 8 != 0 && !marks;
@@ -1670,6 +1751,9 @@ pub unsafe extern "C" fn dui_world_tint_v1(id: u64, index: u32, rgba: *const [f3
             return 0;
         }
         h.w.node(n).tint = c;
+        for &part in h.stretches.iter().filter(|s| s.0 == index as usize).flat_map(|s| &s.1) {
+            h.w.node(part).tint = c;
+        }
         1
     })
 }

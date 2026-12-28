@@ -294,7 +294,8 @@ pub unsafe extern "C" fn dui_world_pick_v1(
         let Some(hit) = h.w.pick(x, y, aspect) else {
             return 1;
         };
-        let Some(slot) = h.nodes.iter().position(|&n| n == hit.node) else {
+        let surface = h.stretches.iter().find(|s| s.1.contains(&hit.node)).map(|s| s.0);
+        let Some(slot) = surface.or_else(|| h.nodes.iter().position(|&n| n == hit.node)) else {
             return 1;
         };
         unsafe {

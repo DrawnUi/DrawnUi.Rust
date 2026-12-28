@@ -366,6 +366,11 @@ impl Node {
         }
     }
 
+    #[cfg(feature = "net-world")]
+    pub(crate) fn has_distant(&self) -> bool {
+        self.distant.is_some()
+    }
+
     pub fn clear_distant_lod(&mut self) {
         self.distant = None;
     }

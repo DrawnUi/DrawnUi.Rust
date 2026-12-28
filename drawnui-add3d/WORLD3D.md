@@ -475,7 +475,7 @@ if (airControl.x > 0.0) rgb = worldAtmosphere(rgb, eye, P, sun);
 
 Built-in standard.frag already applies helper. Keep atmospheric calculations in world/atmosphere.sksl. WebGL2 tested. Offline shader translation alone does not establish device support.
 
-## Far view: big surfaces in stretches (Rust World3D, development branch)
+## Far view: big surfaces in stretches (development branch, also C# `AddStretches`)
 
 Terrain, a road or long walls in one mesh are drawn whole even when a corner of them is in view, with every triangle however far away. `add_stretches` cuts such a surface into stretches of ground. Stretches out of sight are skipped, and the far ones show a simple version that keeps the outline. Points two stretches share stay in place, so a simple stretch meets a full one without a gap.
 
