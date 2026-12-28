@@ -865,14 +865,45 @@ unsafe fn texture_with_mips(
     }
 }
 #[cfg(not(world_metal))]
-unsafe fn complete(g: &Context) -> Result<(), String> {
+unsafe fn complete(g: &Context, kind: FrameKind, size: (i32, i32)) -> Result<(), String> {
+    // Browsers finish all earlier GPU work before they answer, a pause of several frames on a busy
+    // phone, so an answer there also holds for later frames of its kind up to that size.
+    thread_local!(static ANSWERS: std::cell::RefCell<Vec<(FrameKind, (i32, i32))>> = const { std::cell::RefCell::new(vec![]) });
+    if cfg!(target_os = "emscripten") && ANSWERS.with_borrow(|a| answered(a, kind, size)) {
+        return Ok(());
+    }
     unsafe {
         let code = g.check_framebuffer_status(gl::FRAMEBUFFER);
         if code != gl::FRAMEBUFFER_COMPLETE {
             return Err(format!("incomplete framebuffer {code:x}"));
         }
-        Ok(())
     }
+    if cfg!(target_os = "emscripten") {
+        ANSWERS.with_borrow_mut(|a| a.push((kind, size)));
+    }
+    Ok(())
+}
+
+/// Color format (0 = none), depth attached, samples.
+#[cfg(not(world_metal))]
+type FrameKind = (u32, bool, i32);
+
+#[cfg(not(world_metal))]
+fn answered(answers: &[(FrameKind, (i32, i32))], kind: FrameKind, (w, h): (i32, i32)) -> bool {
+    w > 0 && h > 0 && answers.iter().any(|(k, (x, y))| *k == kind && w <= *x && h <= *y)
+}
+
+#[cfg(not(world_metal))]
+#[test]
+fn smaller_frames_of_a_known_kind_need_no_second_answer() {
+    let color = (gl::RGBA8, false, 1);
+    let known = [(color, (800, 400))];
+    assert!(answered(&known, color, (800, 400)) && answered(&known, color, (400, 200)));
+    assert!(!answered(&known, color, (801, 400)) && !answered(&known, color, (400, 401)));
+    assert!(!answered(&known, color, (0, 200)));
+    assert!(!answered(&known, (gl::RGBA16F, false, 1), (400, 200)));
+    assert!(!answered(&known, (gl::RGBA8, true, 1), (400, 200)));
+    assert!(!answered(&known, (gl::RGBA8, false, 4), (400, 200)));
 }
 #[cfg(not(world_metal))]
 impl Target {
@@ -892,7 +923,7 @@ impl Target {
             let ms = if s > 1 {
                 // Separate resolve FBO only for multisampling. Single-sample
                 // targets are checked once below with depth attached.
-                complete(g)?;
+                complete(g, (format, false, 1), (w, h))?;
                 let fb = g.create_framebuffer()?;
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
                 let rb = g.create_renderbuffer()?;
@@ -934,7 +965,7 @@ impl Target {
                 );
                 Ok(depth)
             };
-            complete(g)?;
+            complete(g, (format, true, s), (w, h))?;
             Ok(Self {
                 scene_copy: None,
                 smaa: None,
@@ -997,7 +1028,7 @@ impl Shadow {
             );
             g.draw_buffers(&[gl::NONE]);
             g.read_buffer(gl::NONE);
-            complete(g)?;
+            complete(g, (0, true, 1), (size, size))?;
             Ok(Self { fbo, depth, size })
         }
     }

@@ -77,7 +77,7 @@ pub(super) unsafe fn surface_of(g: &Context, x: i32, y: i32, format: u32) -> Res
             Some(texture),
             0,
         );
-        let vao = complete(g)
+        let vao = complete(g, (format, false, 1), (x, y))
             .and_then(|_| g.create_vertex_array())
             .inspect_err(|_| {
                 g.delete_framebuffer(fbo);

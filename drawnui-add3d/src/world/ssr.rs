@@ -83,7 +83,7 @@ impl SceneCopy {
                 g.framebuffer_texture_2d(gl::FRAMEBUFFER, slot, gl::TEXTURE_2D, Some(tex), 0);
             }
             let result = Self { fb, color, depth };
-            if let Err(e) = complete(g) {
+            if let Err(e) = complete(g, (format, true, 1), (x, y)) {
                 result.free(g);
                 return Err(e);
             }
