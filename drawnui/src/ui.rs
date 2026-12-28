@@ -526,6 +526,9 @@ pub struct Ui<S: 'static> {
     active_modal: Option<ControlId>,
     /// An item of a recycled group a key asked for, not drawn yet: scrolled in, then focused.
     group_request: Option<GroupRequest>,
+    /// A carousel the keyboard or a screen reader turned: the focus goes to the first control of
+    /// its new slide once the snapshot has it.
+    carousel_turned: Option<ControlId>,
     /// The recycled layout, item index and row the accessibility focus is in, when it is in one.
     focus_item: Option<(ControlId, usize, ControlId)>,
     /// A recycled layout and the item index the focus had when its row was given to another item:
@@ -689,6 +692,7 @@ impl<S: 'static> Ui<S> {
             after_frame: None,
             active_modal: None,
             group_request: None,
+            carousel_turned: None,
             focus_item: None,
             parked_item: None,
             text_drag: None,
@@ -1437,7 +1441,7 @@ impl<S: 'static> Ui<S> {
                 had
             }
             _ if self.arrow_starts_navigation(key) => self.tab(matches!(key, "ArrowUp" | "ArrowLeft")),
-            _ if GROUP_KEYS.contains(&key) => self.move_in_group(key),
+            _ if GROUP_KEYS.contains(&key) => self.move_in_group(key) || self.turn_carousel(key),
             _ => false,
         }
     }
@@ -1471,6 +1475,46 @@ impl<S: 'static> Ui<S> {
             let scale = self.scale.max(0.1);
             let size = self.tree.canvas_size;
             self.build_accessibility(size.width * scale, size.height * scale, scale, self.tree.time_ms);
+        }
+    }
+
+    /// An arrow along a carousel around the keyboard focus that neither the focused control nor
+    /// its group used turns the carousel by one slide (C# TurnCarousel).
+    fn turn_carousel(&mut self, key: InputKey) -> bool {
+        use crate::controls::carousel::SkiaCarousel;
+        let Some(focused) = self.accessibility_focused().filter(|_| !self.has_no_keyboard_focus()) else { return false };
+        let tree = &self.tree;
+        for c in std::iter::successors(tree.parent(focused), |c| tree.parent(*c)) {
+            let Some(carousel) = tree.find::<SkiaCarousel>(c) else { continue };
+            let forward = match (carousel.p.is_vertical, key) {
+                (false, "ArrowRight") | (true, "ArrowDown") => true,
+                (false, "ArrowLeft") | (true, "ArrowUp") => false,
+                _ => continue,
+            };
+            return self.turn(c, forward);
+        }
+        false
+    }
+
+    /// Turns `carousel` by one slide for the keyboard or a screen reader; false when it cannot.
+    fn turn(&mut self, carousel: ControlId, forward: bool) -> bool {
+        use crate::controls::carousel::SkiaCarousel;
+        let Some(index) = self.tree.find::<SkiaCarousel>(carousel).and_then(|c| c.accessibility_turn(forward)) else { return false };
+        if let Some(mut me) = self.tree.find_mut::<SkiaCarousel>(carousel) {
+            me.scroll_to(index, true);
+        }
+        self.carousel_turned = Some(carousel);
+        self.accessibility_now();
+        true
+    }
+
+    /// After a turn: the keyboard on the first control of the slide that came.
+    fn focus_turned_carousel(&mut self) {
+        let Some(carousel) = self.carousel_turned.take() else { return };
+        let tree = &self.tree;
+        let inside = |c: ControlId| std::iter::successors(tree.parent(c), |p| tree.parent(*p)).any(|p| p == carousel);
+        if let Some(first) = tree.accessibility.iter().find(|n| n.can_interact && inside(n.control)).map(|n| n.control) {
+            self.keyboard_focus(first);
         }
     }
 
@@ -1568,7 +1612,7 @@ impl<S: 'static> Ui<S> {
         let tree = &self.tree;
         let recycled = |control: ControlId| {
             std::iter::successors(Some(control), |c| tree.parent(*c))
-                .find_map(|cell| tree.parent(cell).and_then(|l| Some((l, tree.find::<SkiaLayout>(l)?.templated_index(cell)?))))
+                .find_map(|cell| tree.parent(cell).filter(|l| tree.find::<crate::controls::carousel::SkiaCarousel>(*l).is_none()).and_then(|l| Some((l, tree.find::<SkiaLayout>(l)?.templated_index(cell)?))))
         };
         let inside = |control: ControlId, layout: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == layout);
         let count = |layout: ControlId| tree.find::<SkiaLayout>(layout).map_or(0, |l| l.items_count());
@@ -2211,6 +2255,20 @@ impl<S: 'static> Ui<S> {
     pub fn accessibility_scroll(&mut self, id: u32, x: f32, y: f32) {
         use crate::controls::scroll::SkiaScroll;
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
+        // Inside a carousel (and no scroll in between): the page turns it.
+        if self.tree.find::<SkiaScroll>(control).is_none() {
+            use crate::controls::carousel::SkiaCarousel;
+            let tree = &self.tree;
+            let found = std::iter::successors(Some(control), |c| tree.parent(*c)).find(|c| tree.find::<SkiaScroll>(*c).is_some() || tree.find::<SkiaCarousel>(*c).is_some());
+            if let Some(carousel) = found.filter(|c| tree.find::<SkiaCarousel>(*c).is_some()) {
+                let vertical = tree.find::<SkiaCarousel>(carousel).is_some_and(|c| c.p.is_vertical);
+                let step = if vertical { y } else { x };
+                if step != 0.0 {
+                    self.turn(carousel, step > 0.0);
+                }
+                return;
+            }
+        }
         let (Some(scroll), Some(base)) = (self.tree.find::<SkiaScroll>(control), self.tree.base(control)) else { return };
         let page = base.rect.size() * (0.9 / base.scale.max(0.1));
         let (to_x, to_y) = (scroll.viewport_offset_x() - x * page.width, scroll.viewport_offset_y() - y * page.height);
@@ -3034,6 +3092,7 @@ impl<S: 'static> Ui<S> {
             }
             if rebuilt {
                 self.focus_follows_snapshot();
+                self.focus_turned_carousel();
             }
         }
         if self.group_request.is_some() {
@@ -3249,7 +3308,14 @@ impl<S: 'static> Ui<S> {
             below.pre_translate(node.base.content_offset);
             // Reversed: children come off the stack in tree order, which equal positions keep.
             let children_cut_off = cut_off || locks_taps(p.lock_children_gestures);
-            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look, children_cut_off, open)));
+            // A carousel: only its current slide is read and has Tab stops; the neighbours that peek
+            // in are reached by turning it (C# InOtherSlide).
+            let current = self.tree.find::<crate::controls::carousel::SkiaCarousel>(id).map(|c| c.selected_index());
+            let tree = &self.tree;
+            let other_slide = |(i, c): &(usize, &ControlId)| {
+                current.is_some_and(|sel| tree.find::<crate::controls::layout::SkiaLayout>(id).and_then(|l| l.templated_index(**c)).unwrap_or(*i) != sel)
+            };
+            stack.extend(node.children.iter().enumerate().rev().filter(|e| !other_slide(e)).map(|(_, c)| (*c, below, below_parent, children_look, children_cut_off, open)));
         }
             if seed == 0 {
                 main_len = list.len();

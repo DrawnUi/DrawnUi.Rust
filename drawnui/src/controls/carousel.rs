@@ -574,6 +574,15 @@ impl SkiaCarousel {
         self.scroll_to_offset(target, Point::default(), animate);
     }
 
+    /// The slide a turn for the keyboard or a screen reader goes to (C# AccessibilityPage):
+    /// none when the carousel takes no gestures, has one slide, or is not looped and at that end.
+    pub(crate) fn accessibility_turn(&self, forward: bool) -> Option<usize> {
+        if !self.sp.responds_to_gestures || self.max_index() < 1 {
+            return None;
+        }
+        if forward { self.next_index() } else { self.prev_index() }
+    }
+
     pub(crate) fn next_index(&self) -> Option<usize> {
         match self.selected < self.max_index() {
             true => Some(self.selected + 1),
