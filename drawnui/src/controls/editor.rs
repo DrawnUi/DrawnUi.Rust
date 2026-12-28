@@ -535,7 +535,8 @@ impl SkiaEditor {
             }
             "Home" => self.move_caret(|_, _| 0, true, m.shift),
             "End" => self.move_caret(|me, _| me.chars, false, m.shift),
-            "KeyA" if ctrl => {
+            // Not with Alt: AltGr arrives as Ctrl + Alt on Windows and types a letter.
+            "KeyA" if ctrl && !m.alt => {
                 self.keyboard_edges = Some((0, self.chars));
                 self.select(0, self.chars)
             }
@@ -1347,7 +1348,8 @@ impl Control for SkiaEditor {
     }
 
     fn on_key(&mut self, cx: &mut GestureCx, event: &KeyEvent) -> bool {
-        let ctrl = event.modifiers().ctrl || event.modifiers().meta;
+        // Shortcuts need Ctrl or Cmd without Alt: AltGr arrives as Ctrl + Alt and types a letter.
+        let ctrl = (event.modifiers().ctrl || event.modifiers().meta) && !event.modifiers().alt;
         if event.kind == KeyKind::Down && ctrl {
             match event.key {
                 "KeyC" | "KeyX" if self.selection > 0 => {
