@@ -258,11 +258,12 @@ impl Buffers {
             };
             s.uploads += stream.sync(g, data)?;
             let r = &w.meshes[mesh.0].range;
+            let (kind, size) = if w.meshes[mesh.0].vertices.len() <= u16::MAX as usize { (gl::UNSIGNED_SHORT, 2) } else { (gl::UNSIGNED_INT, 4) };
             g.draw_elements_instanced(
                 gl::TRIANGLES,
                 r.len() as i32,
-                gl::UNSIGNED_INT,
-                (r.start * 4) as i32,
+                kind,
+                (r.start * size) as i32,
                 data.len() as i32,
             );
             Ok(())
@@ -1480,7 +1481,7 @@ pub(crate) fn batches(
 ) -> Result<(), String> {
     batches_at(w, draws, vp, light, depth, if mirror { w.active_mirror() } else { None }, s, emit)
 }
-/// Materials of the distant LODs of visible nodes (a prepared state lists them all); `casters`:
+/// Materials of the distant LODs and planar meshes of visible nodes (a prepared state lists them all); `casters`:
 /// only nodes that cast a shadow (the sun's shadow pass).
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn distant_materials(w: &World3D, casters: bool) -> Vec<(MaterialId, bool)> {

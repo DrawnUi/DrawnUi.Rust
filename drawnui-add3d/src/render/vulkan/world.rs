@@ -338,7 +338,12 @@ fn make_pipeline(
             .enumerate()
             .map(|(i, offset)| vk::VertexInputAttributeDescription {
                 location: i as u32,
-                binding: (i >= 8) as u32,
+                binding: match i {
+                    0 => 0,
+                    1..=4 => 2,
+                    5..=7 => 3,
+                    _ => 1,
+                },
                 offset,
                 format: match i {
                     0 | 1 => vk::Format::R32G32B32_SFLOAT,
