@@ -44,7 +44,7 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                     .margin((0, 16, 0, 0))
                     .accessibility_role(Aria::IMG)
                     .accessibility_label("DrawnUI logo"),
-                SkiaLabel::new("DrawnUI for Rust")
+                SkiaLabel::new(crate::app_menu::app_name())
                     .font_size(48)
                     .font_family("FontTextBold")
                     .text_color(Color::WHITE)

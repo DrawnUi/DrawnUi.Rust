@@ -233,7 +233,7 @@ fn configure(ui: Ui<App>) -> Ui<App> {
 /// Runs the app: the desktop window, the browser canvas, the Android activity.
 pub fn run() {
     // The hello apps open at 980 x 820 points on the desktop (every head).
-    drawnui::run_sized("DrawnUI for Rust", 980.0, 820.0, || {
+    drawnui::run_sized(crate::app_menu::app_name(), 980.0, 820.0, || {
         // Same fonts and aliases as the React demo's ConfigureFonts. The first one is the default
         // font, which is what its styles give every label and button caption; Bold and
         // FontWeight 600 pick the Semibold face. The symbol and emoji fonts (the Noto Color Emoji
