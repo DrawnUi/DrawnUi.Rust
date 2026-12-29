@@ -466,7 +466,7 @@ fn url(hash: Option<String>) -> String {
 ///                    role, label, hint, left, top, width, height (CSS pixels), interactive 1, 0,
 ///                    or `-` for a control that takes no input (disabled),
 ///                    pressed -1 / 0 / 1, live, group `G:I` (the group's id and the item's) or
-///                    empty, then the text lines of a selectable text: lines separated by U+001E,
+///                    empty, value, expanded, a text field's typed text, then the text lines of a selectable text: lines separated by U+001E,
 ///                    each with U+001F-separated text, left, top, width, height, font family,
 ///                    weight, size. The overlay is flat: a title that repeats the name of the
 ///                    control it is in is left out, a group named by its title has no name.
@@ -545,7 +545,8 @@ pub extern "C" fn dui_poll_output(s: *mut WebState) -> *const c_char {
             // A range control's value: now, min, max and the text read instead of the number.
             let value = n.value.as_ref().map_or(String::new(), |v| format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", v.now, v.min, v.max, clean(&v.text)));
             let expanded = n.is_expanded.map_or(-1, |e| e as i32);
-            let _ = write!(out, "\n{id}\t{role}\t{label}\t{hint}\t{left}\t{top}\t{width}\t{height}\t{interactive}\t{pressed}\t{live}\t{group}\t{value}\t{expanded}\t");
+            let typed = clean(&n.text_value);
+            let _ = write!(out, "\n{id}\t{role}\t{label}\t{hint}\t{left}\t{top}\t{width}\t{height}\t{interactive}\t{pressed}\t{live}\t{group}\t{value}\t{expanded}\t{typed}\t");
             for (i, l) in n.text_lines.iter().enumerate() {
                 let (text, family) = (clean(&l.text), clean(&l.font_family));
                 let separator = if i > 0 { "\u{1e}" } else { "" };

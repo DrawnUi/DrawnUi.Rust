@@ -12,9 +12,26 @@ struct App {
     badge: Handle<SkiaShape>,
 }
 
+/// The app's title: the framework and the platform it runs on.
+fn app_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "DrawnUI for Rust on Windows"
+    } else if cfg!(target_os = "macos") {
+        "DrawnUI for Rust on macOS"
+    } else if cfg!(target_os = "ios") {
+        "DrawnUI for Rust on iOS"
+    } else if cfg!(target_os = "android") {
+        "DrawnUI for Rust on Android"
+    } else if cfg!(target_os = "emscripten") {
+        "DrawnUI for Rust on Web"
+    } else {
+        "DrawnUI for Rust on Linux"
+    }
+}
+
 fn build(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column().spacing(16).padding(24).children((
-        SkiaLabel::new("DrawnUI for Rust").font_size(28).text_color(Color::WHITE),
+        SkiaLabel::new(app_name()).font_size(28).text_color(Color::WHITE),
         SkiaLabel::new("")
             .font_size(18)
             .text_color(Color::from_rgb(180, 190, 210))
@@ -45,7 +62,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
 }
 
 fn main() {
-    drawnui::run("DrawnUI for Rust", || {
+    drawnui::run(app_name(), || {
         Box::new(Ui::new(App::default(), build).font("Default", "assets/OpenSans-Regular.ttf").background(Color::from_rgb(18, 18, 24)))
     });
 }

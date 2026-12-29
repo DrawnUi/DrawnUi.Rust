@@ -88,8 +88,8 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
                 effect("Tint #0D6EFD Multiply", |i| {
                     i.add_effect(SkiaImageEffect::Tint).color_tint(hex(0x0D6EFD)).effect_blend_mode(BlendMode::Multiply)
                 }),
-                effect("Darken={80}", |i| i.add_effect(SkiaImageEffect::Darken).darken(80)),
-                effect("Lighten={80}", |i| i.add_effect(SkiaImageEffect::Lighten).lighten(80)),
+                effect("Darken={0.3}", |i| i.add_effect(SkiaImageEffect::Darken).darken(0.3)),
+                effect("Lighten={0.3}", |i| i.add_effect(SkiaImageEffect::Lighten).lighten(0.3)),
                 effect("Contrast={1.5}", |i| i.add_effect(SkiaImageEffect::Contrast).contrast(1.5)),
                 effect("Saturation={2}", |i| i.add_effect(SkiaImageEffect::Saturation).saturation(2)),
                 // A tuple of children holds twelve at most.

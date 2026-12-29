@@ -281,6 +281,9 @@ pub struct AccessibilityNode {
     pub is_expanded: Option<bool>,
     /// A range control's value.
     pub value: Option<AccessibilityValue>,
+    /// A text field's typed text, read as its value (its name is its label or placeholder).
+    /// Empty for a password field.
+    pub text_value: String,
     /// A scroll's node: the axes its content can move along (horizontal, vertical).
     pub scrolls: (bool, bool),
     pub live: std::borrow::Cow<'static, str>,
@@ -309,6 +312,8 @@ pub(crate) fn children_presentational(role: &str) -> bool {
     matches!(
         role,
         Aria::BUTTON | Aria::CHECKBOX | Aria::RADIO | Aria::SWITCH | Aria::TAB | Aria::OPTION | Aria::SLIDER | Aria::PROGRESS_BAR | "meter" | "scrollbar" | Aria::SEPARATOR | Aria::IMG | Aria::MENU_ITEM_CHECKBOX | Aria::MENU_ITEM_RADIO
+            // What a text field draws (typed text, placeholder, password dots) is the field itself.
+            | Aria::TEXT_BOX | Aria::SEARCH_BOX
     )
 }
 
@@ -522,7 +527,7 @@ pub struct Ui<S: 'static> {
     /// The walk's stack and the next snapshot, kept for their allocations.
     /// The snapshot walk: control, matrix, nearest node above, inside a control whose children
     /// are presentational.
-    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool, bool)>,
+    accessibility_stack: Vec<(ControlId, Matrix, Option<u32>, bool, bool, Option<Rect>)>,
     /// The host has no keyboard navigation of its own (`Host::keyboard_navigation`).
     keyboard_navigation: bool,
     /// The focus ring shows: the keyboard moved the focus; a pointer press hides it.
@@ -577,6 +582,9 @@ pub struct Ui<S: 'static> {
     active_modal: Option<ControlId>,
     /// An item of a recycled group a key asked for, not drawn yet: scrolled in, then focused.
     group_request: Option<GroupRequest>,
+    /// A carousel the keyboard or a screen reader turned: the focus goes to the first control of
+    /// its new slide once the snapshot has it.
+    carousel_turned: Option<ControlId>,
     /// The recycled layout, item index and row the accessibility focus is in, when it is in one.
     focus_item: Option<(ControlId, usize, ControlId)>,
     /// A recycled layout and the item index the focus had when its row was given to another item:
@@ -742,6 +750,7 @@ impl<S: 'static> Ui<S> {
             after_frame: None,
             active_modal: None,
             group_request: None,
+            carousel_turned: None,
             focus_item: None,
             parked_item: None,
             text_drag: None,
@@ -1501,7 +1510,7 @@ impl<S: 'static> Ui<S> {
                 had
             }
             _ if self.arrow_starts_navigation(key) => self.tab(matches!(key, "ArrowUp" | "ArrowLeft")),
-            _ if GROUP_KEYS.contains(&key) => self.move_in_group(key),
+            _ if GROUP_KEYS.contains(&key) => self.move_in_group(key) || self.turn_carousel(key),
             _ => false,
         }
     }
@@ -1535,6 +1544,46 @@ impl<S: 'static> Ui<S> {
             let scale = self.scale.max(0.1);
             let size = self.tree.canvas_size;
             self.build_accessibility(size.width * scale, size.height * scale, scale, self.tree.time_ms);
+        }
+    }
+
+    /// An arrow along a carousel around the keyboard focus that neither the focused control nor
+    /// its group used turns the carousel by one slide (C# TurnCarousel).
+    fn turn_carousel(&mut self, key: InputKey) -> bool {
+        use crate::controls::carousel::SkiaCarousel;
+        let Some(focused) = self.accessibility_focused().filter(|_| !self.has_no_keyboard_focus()) else { return false };
+        let tree = &self.tree;
+        for c in std::iter::successors(tree.parent(focused), |c| tree.parent(*c)) {
+            let Some(carousel) = tree.find::<SkiaCarousel>(c) else { continue };
+            let forward = match (carousel.p.is_vertical, key) {
+                (false, "ArrowRight") | (true, "ArrowDown") => true,
+                (false, "ArrowLeft") | (true, "ArrowUp") => false,
+                _ => continue,
+            };
+            return self.turn(c, forward);
+        }
+        false
+    }
+
+    /// Turns `carousel` by one slide for the keyboard or a screen reader; false when it cannot.
+    fn turn(&mut self, carousel: ControlId, forward: bool) -> bool {
+        use crate::controls::carousel::SkiaCarousel;
+        let Some(index) = self.tree.find::<SkiaCarousel>(carousel).and_then(|c| c.accessibility_turn(forward)) else { return false };
+        if let Some(mut me) = self.tree.find_mut::<SkiaCarousel>(carousel) {
+            me.scroll_to(index, true);
+        }
+        self.carousel_turned = Some(carousel);
+        self.accessibility_now();
+        true
+    }
+
+    /// After a turn: the keyboard on the first control of the slide that came.
+    fn focus_turned_carousel(&mut self) {
+        let Some(carousel) = self.carousel_turned.take() else { return };
+        let tree = &self.tree;
+        let inside = |c: ControlId| std::iter::successors(tree.parent(c), |p| tree.parent(*p)).any(|p| p == carousel);
+        if let Some(first) = tree.accessibility.iter().find(|n| n.can_interact && inside(n.control)).map(|n| n.control) {
+            self.keyboard_focus(first);
         }
     }
 
@@ -1586,7 +1635,13 @@ impl<S: 'static> Ui<S> {
         let current = focused.and_then(|f| stops.iter().position(|s| *s == f || (group.is_some() && self.group_of(*s) == group)));
         // In an open popup or an active modal Tab goes round its stops, as in a native menu or dialog.
         let round = (self.active_modal.is_some() || self.tree.popups.iter().any(|p| !p.options.passive)) && !stops.is_empty();
+        // A focused control that is no stop any more (a button that disabled itself): Tab goes on
+        // from its place in the page (C# TabStart from).
+        let place = |c: ControlId| self.tree.accessibility.iter().position(|n| n.control == c);
+        let from = focused.filter(|_| current.is_none()).and_then(place);
         let next = match (current, back) {
+            (None, false) if let Some(at) = from => stops.iter().position(|s| place(*s).is_some_and(|p| p > at)).or_else(|| round.then_some(0)),
+            (None, true) if let Some(at) = from => stops.iter().rposition(|s| place(*s).is_some_and(|p| p < at)).or_else(|| if round { stops.len().checked_sub(1) } else { None }),
             (None, false) => (!stops.is_empty()).then_some(0),
             (None, true) => stops.len().checked_sub(1),
             (Some(i), false) if round => Some((i + 1) % stops.len()),
@@ -1626,7 +1681,7 @@ impl<S: 'static> Ui<S> {
         let tree = &self.tree;
         let recycled = |control: ControlId| {
             std::iter::successors(Some(control), |c| tree.parent(*c))
-                .find_map(|cell| tree.parent(cell).and_then(|l| Some((l, tree.find::<SkiaLayout>(l)?.templated_index(cell)?))))
+                .find_map(|cell| tree.parent(cell).filter(|l| tree.find::<crate::controls::carousel::SkiaCarousel>(*l).is_none()).and_then(|l| Some((l, tree.find::<SkiaLayout>(l)?.templated_index(cell)?))))
         };
         let inside = |control: ControlId, layout: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == layout);
         let count = |layout: ControlId| tree.find::<SkiaLayout>(layout).map_or(0, |l| l.items_count());
@@ -1865,13 +1920,17 @@ impl<S: 'static> Ui<S> {
             return;
         };
         let inside = |tree: &Tree, control: ControlId, ancestor: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == ancestor);
-        if !inside(&self.tree, focused, cell) {
+        // A recycled layout's slots stay with their items and the views move between them: a view
+        // that went to another slot shows another item.
+        let now = templated_row(&self.tree, focused).filter(|(g, i, _)| *g == group && *i != index);
+        if !inside(&self.tree, focused, cell) && now.is_none() {
             self.focus_item = None;
             return;
         }
-        if self.tree.find::<SkiaLayout>(group).and_then(|l| l.templated_index(cell)) == Some(index) {
+        if now.is_none() && self.tree.find::<SkiaLayout>(group).and_then(|l| l.templated_index(cell)) == Some(index) {
             return;
         }
+        let cell = now.map_or(cell, |(_, _, c)| c);
         self.accessibility_focus(focused.index, false);
         if self.tree.focused.is_some_and(|f| inside(&self.tree, f, cell)) {
             self.focus(None);
@@ -2156,6 +2215,11 @@ impl<S: 'static> Ui<S> {
         if !tap_reaches(&self.tree, control) {
             return;
         }
+        // A label whose whole text is a link follows it, wherever the text lies in its box.
+        if crate::controls::label::activate_link_label(&mut self.tree, control) {
+            self.accessibility_now();
+            return;
+        }
         let Some(rect) = self.tree.base(control).map(|b| b.rect) else { return };
         let scale = self.scale.max(0.1);
         let in_window = self.tree.popup_of(control).is_some_and(|p| p.in_window(self.popup_windows_on));
@@ -2279,6 +2343,20 @@ impl<S: 'static> Ui<S> {
     pub fn accessibility_scroll(&mut self, id: u32, x: f32, y: f32) {
         use crate::controls::scroll::SkiaScroll;
         let Some(control) = self.tree.nodes.get(id as usize).and_then(|n| n.as_ref()).map(|n| n.id) else { return };
+        // Inside a carousel (and no scroll in between): the page turns it.
+        if self.tree.find::<SkiaScroll>(control).is_none() {
+            use crate::controls::carousel::SkiaCarousel;
+            let tree = &self.tree;
+            let found = std::iter::successors(Some(control), |c| tree.parent(*c)).find(|c| tree.find::<SkiaScroll>(*c).is_some() || tree.find::<SkiaCarousel>(*c).is_some());
+            if let Some(carousel) = found.filter(|c| tree.find::<SkiaCarousel>(*c).is_some()) {
+                let vertical = tree.find::<SkiaCarousel>(carousel).is_some_and(|c| c.p.is_vertical);
+                let step = if vertical { y } else { x };
+                if step != 0.0 {
+                    self.turn(carousel, step > 0.0);
+                }
+                return;
+            }
+        }
         let (Some(scroll), Some(base)) = (self.tree.find::<SkiaScroll>(control), self.tree.base(control)) else { return };
         let page = base.rect.size() * (0.9 / base.scale.max(0.1));
         let (to_x, to_y) = (scroll.viewport_offset_x() - x * page.width, scroll.viewport_offset_y() - y * page.height);
@@ -2432,6 +2510,12 @@ impl<S: 'static> Ui<S> {
                         _ => None,
                     };
                     let touches = self.fingers.count().max(1) as u32;
+                    if kind == PointerKind::Up
+                        && let Some(gesture) = self.recognizer.long_press_before_release(time_ms)
+                    {
+                        self.input_popup = self.press_popup;
+                        self.long_press_menu(gesture);
+                    }
                     for mut gesture in self.recognizer.feed(kind, button, touch, location, time_ms, scale).into_iter().flatten() {
                         gesture.touches = touches;
                         if gesture.kind == GestureKind::Panning {
@@ -2447,8 +2531,10 @@ impl<S: 'static> Ui<S> {
                 }
             }
         }
-        // The press was held long enough: fires once, between the frames' input.
-        if let Some(gesture) = self.recognizer.long_press(self.tree.time_ms) {
+        // The press was held long enough: fires once, between the frames' input. A frame two
+        // refresh periods late waits one more frame for the input behind it.
+        let late_ms = 2000.0 / crate::display_refresh_rate().max(1.0) as f64;
+        if let Some(gesture) = self.recognizer.long_press(self.tree.time_ms, late_ms) {
             self.input_popup = self.press_popup;
             self.long_press_menu(gesture);
         }
@@ -3128,6 +3214,7 @@ impl<S: 'static> Ui<S> {
             }
             if rebuilt {
                 self.focus_follows_snapshot();
+                self.focus_turned_carousel();
             }
         }
         if self.group_request.is_some() {
@@ -3255,13 +3342,19 @@ impl<S: 'static> Ui<S> {
                     None => continue,
                 },
             };
-            stack.push((seed_root, seed_matrix, None, false, !tap_reaches_ancestors(&self.tree, seed_root)));
-        while let Some((id, matrix, parent, inside_look, cut_off)) = stack.pop() {
+            stack.push((seed_root, seed_matrix, None, false, !tap_reaches_ancestors(&self.tree, seed_root), None));
+        while let Some((id, matrix, parent, inside_look, cut_off, open)) = stack.pop() {
             let mut below_parent = parent;
             let Some(node) = self.tree.node(id) else { continue };
             if !node.base.p.is_visible || node.base.p.opacity <= 0.0 || node.base.offscreen {
                 continue;
             }
+            // A drawer slid away (C# InClosedDrawer): its open place is its rect without its
+            // translation; what lies outside that place is not read until it opens (its header stays).
+            let open = match self.tree.find::<crate::controls::drawer::SkiaDrawer>(id) {
+                Some(_) if node.base.p.translation_x != 0.0 || node.base.p.translation_y != 0.0 => Some(matrix.map_rect(node.base.rect).0),
+                _ => open,
+            };
             let matrix = match self.tree.render.get(id.index as usize).and_then(|r| r.matrix) {
                 Some(own) => Matrix::concat(&matrix, &own),
                 None => matrix,
@@ -3294,7 +3387,8 @@ impl<S: 'static> Ui<S> {
             if !role.is_empty() && role != Aria::PRESENTATION && !look {
                 let rect = matrix.map_rect(node.base.rect).0;
                 let outside = !popup && !crate::PRERENDER.get() && (rect.right < -width || rect.bottom < -height || rect.left > 2.0 * width || rect.top > 2.0 * height);
-                if rect.width() > 0.0 && rect.height() > 0.0 && !outside {
+                let slid_away = open.is_some_and(|o| rect.right.min(o.right) - rect.left.max(o.left) <= 1.0 || rect.bottom.min(o.bottom) - rect.top.max(o.top) <= 1.0);
+                if rect.width() > 0.0 && rect.height() > 0.0 && !outside && !slid_away {
                     let label = match p.accessibility_label.as_str() {
                         "" => kind.and_then(|k| k.accessibility_label()).map(|l| l.into_owned()).unwrap_or_default(),
                         label => label.to_owned(),
@@ -3317,6 +3411,7 @@ impl<S: 'static> Ui<S> {
                         is_pressed: p.accessibility_is_pressed.or_else(|| kind.and_then(|k| k.accessibility_is_pressed())),
                         is_expanded: p.accessibility_is_expanded,
                         value: kind.and_then(|k| k.accessibility_value()),
+                        text_value: kind.and_then(|k| k.accessibility_text_value()).map(|v| v.into_owned()).unwrap_or_default(),
                         scrolls: self.tree.find::<crate::controls::scroll::SkiaScroll>(id).map_or((false, false), |s| s.scroll_axes()),
                         live: p.accessibility_live.clone(),
                         text_lines: match (p.accessibility_text_selectable, kind) {
@@ -3335,7 +3430,14 @@ impl<S: 'static> Ui<S> {
             below.pre_translate(node.base.content_offset);
             // Reversed: children come off the stack in tree order, which equal positions keep.
             let children_cut_off = cut_off || locks_taps(p.lock_children_gestures);
-            stack.extend(node.children.iter().rev().map(|c| (*c, below, below_parent, children_look, children_cut_off)));
+            // A carousel: only its current slide is read and has Tab stops; the neighbours that peek
+            // in are reached by turning it (C# InOtherSlide).
+            let current = self.tree.find::<crate::controls::carousel::SkiaCarousel>(id).map(|c| c.selected_index());
+            let tree = &self.tree;
+            let other_slide = |(i, c): &(usize, &ControlId)| {
+                current.is_some_and(|sel| tree.find::<crate::controls::layout::SkiaLayout>(id).and_then(|l| l.templated_index(**c)).unwrap_or(*i) != sel)
+            };
+            stack.extend(node.children.iter().enumerate().rev().filter(|e| !other_slide(e)).map(|(_, c)| (*c, below, below_parent, children_look, children_cut_off, open)));
         }
             if seed == 0 {
                 main_len = list.len();
@@ -3588,9 +3690,10 @@ const GROUP_ROLES: [&str; 8] = [Aria::LIST, Aria::LIST_BOX, Aria::GRID, Aria::TO
 /// of a scroll take the scroll's place among the nodes around it, and are ordered among themselves
 /// inside it, so the order is the same at any scroll position (the content scrolled up under a
 /// fixed header still reads after it, the content below the view before the footer). On each
-/// level: top to bottom; nodes whose tops are within half the smaller height of the row's first one
-/// form a row, read left to right, so a row of vertically centered controls of different heights
-/// keeps its visual order.
+/// level: by top, then left, then depth (a container before what it holds); a node joins a row
+/// when its top or middle is within half the smaller height of every node already in the row
+/// (its own containers excepted); a row is read left to right, so vertically centered controls
+/// of different heights keep their visual order.
 fn reading_order(tree: &Tree, scale: f32, list: &mut [AccessibilityNode]) {
     // The scrolls each node is in, outermost first.
     let chains: Vec<Vec<ControlId>> = list
@@ -3617,11 +3720,13 @@ fn order_level(tree: &Tree, scale: f32, list: &[AccessibilityNode], chains: &[Ve
         Node(usize),
         Scroll(Vec<usize>),
     }
-    let mut items: Vec<(Rect, Item)> = Vec::with_capacity(nodes.len());
+    // (rect, item, control, depth): control and depth put a container before what it holds.
+    let mut items: Vec<(Rect, Item, ControlId, usize)> = Vec::with_capacity(nodes.len());
     let mut scrolls: Vec<(ControlId, usize)> = Vec::new();
+    let depth_of = |id: ControlId| std::iter::successors(tree.parent(id), |c| tree.parent(*c)).count();
     for i in nodes {
         let Some(&scroll) = chains[i].get(depth) else {
-            items.push((list[i].rect, Item::Node(i)));
+            items.push((list[i].rect, Item::Node(i), list[i].control, depth_of(list[i].control)));
             continue;
         };
         match scrolls.iter().find(|(s, _)| *s == scroll) {
@@ -3635,23 +3740,31 @@ fn order_level(tree: &Tree, scale: f32, list: &[AccessibilityNode], chains: &[Ve
                 let s = scale.max(0.1);
                 let rect = drawn_rect(tree, scroll).map_or(list[i].rect, |r| Rect::new(r.left / s, r.top / s, r.right / s, r.bottom / s));
                 scrolls.push((scroll, items.len()));
-                items.push((rect, Item::Scroll(vec![i])));
+                items.push((rect, Item::Scroll(vec![i]), scroll, depth_of(scroll)));
             }
         }
     }
-    items.sort_by(|a, b| a.0.top.total_cmp(&b.0.top).then(a.0.left.total_cmp(&b.0.left)));
+    items.sort_by(|a, b| a.0.top.total_cmp(&b.0.top).then(a.0.left.total_cmp(&b.0.left)).then(a.3.cmp(&b.3)));
+    // A node joins a row only when it matches every node already in it (its own containers
+    // excepted): tops or middles within half the smaller height. Beside the middle of a tall
+    // picture, a text is not in its title's row.
+    let inside = |id: ControlId, of: ControlId| std::iter::successors(Some(id), |c| tree.parent(*c)).any(|c| c == of);
+    let joins = |items: &[(Rect, Item, ControlId, usize)], row: usize, i: usize| {
+        let (next, id) = (items[i].0, items[i].2);
+        items[row..i].iter().all(|m| {
+            let half = m.0.height().min(next.height()) / 2.0;
+            inside(id, m.2) || next.top - m.0.top < half || ((next.top + next.bottom) / 2.0 - (m.0.top + m.0.bottom) / 2.0).abs() < half
+        })
+    };
     let mut row = 0;
     for i in 1..=items.len() {
-        if let Some(next) = items.get(i).map(|n| n.0) {
-            let first = items[row].0;
-            if next.top - first.top < first.height().min(next.height()) / 2.0 {
-                continue;
-            }
+        if i < items.len() && joins(&items, row, i) {
+            continue;
         }
-        items[row..i].sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
+        items[row..i].sort_by(|a, b| a.0.left.total_cmp(&b.0.left).then(a.0.top.total_cmp(&b.0.top)).then(a.3.cmp(&b.3)));
         row = i;
     }
-    for (_, item) in items {
+    for (_, item, _, _) in items {
         match item {
             Item::Node(i) => out.push(i),
             Item::Scroll(members) => order_level(tree, scale, list, chains, depth + 1, members, out),
@@ -4532,6 +4645,13 @@ impl Cx<'_> {
         self.tree.needs_frame = true;
     }
 
+    /// Scrolls every scroll above the control, over 250 ms, just far enough to show it with 8
+    /// points to spare, as the keyboard focus does (DrawnUI SkiaScroll.EnsureVisible). Uses the
+    /// control's place in the last layout.
+    pub fn ensure_visible(&mut self, id: impl Into<ControlId>) {
+        ensure_visible(self.tree, id.into());
+    }
+
     /// `Ui::arrows_start_keyboard_navigation` at run time: menu screens turn it on, a game screen
     /// turns it off while it plays, so its first arrow is only the game's (DrawnUI
     /// `ArrowsStartKeyboardNavigation`).
@@ -5002,10 +5122,21 @@ impl<S: 'static> Ui<S> {
         let shows = |id: ControlId| {
             let mut at = Some(id);
             let mut top = id;
+            // Where the modal is drawn, pixels: its laid-out rect moved by the drawers around it.
+            let mut drawn = tree.base(id).map_or(Rect::default(), |b| b.rect);
             while let Some(c) = at {
                 let Some(base) = tree.base(c) else { return false };
                 if !base.p.is_visible || base.p.opacity <= 0.0 || base.offscreen {
                     return false;
+                }
+                // A sheet always flagged modal counts once its drawer slides it in (C# InClosedDrawer).
+                if tree.find::<crate::controls::drawer::SkiaDrawer>(c).is_some() && (base.p.translation_x != 0.0 || base.p.translation_y != 0.0) {
+                    let s = base.scale.max(0.1);
+                    drawn = Rect::new(drawn.left + base.p.translation_x * s, drawn.top + base.p.translation_y * s, drawn.right + base.p.translation_x * s, drawn.bottom + base.p.translation_y * s);
+                    let open = base.rect;
+                    if drawn.right.min(open.right) - drawn.left.max(open.left) <= 1.0 || drawn.bottom.min(open.bottom) - drawn.top.max(open.top) <= 1.0 {
+                        return false;
+                    }
                 }
                 top = c;
                 at = tree.parent(c);
@@ -5055,9 +5186,20 @@ impl<S: 'static> Ui<S> {
         if behind_modal || (self.tree.node(focused).is_some() && self.tree.accessibility.iter().any(|n| n.control == focused)) {
             return;
         }
+        // Only scrolled off the screen (left out of the snapshot, still shown): it keeps the focus
+        // (DrawnUi.Net); a recycled row that went to another item is released on its own.
+        let tree = &self.tree;
+        let scrolled_away = tree.node(focused).is_some()
+            && shown(tree, focused)
+            && std::iter::successors(tree.parent(focused), |c| tree.parent(*c)).any(|c| tree.find::<crate::controls::scroll::SkiaScroll>(c).is_some());
+        if scrolled_away {
+            return;
+        }
         let height = self.tree.canvas_size.height;
         let next = match self.screen_reader {
-            true => self.tree.accessibility.iter().filter(|n| n.can_interact || !n.label.is_empty()).find(|n| n.rect.bottom > 0.0 && n.rect.top < height).map(|n| n.control),
+            // A reader: the first control on screen it can act on; a group or a text is no place to
+            // land (a list with nothing to focus would take the focus and scroll to its start).
+            true => self.tree.accessibility.iter().filter(|n| n.can_interact).find(|n| n.rect.bottom > 0.0 && n.rect.top < height).map(|n| n.control),
             // No reader: the Tab stop that followed it in the last order that held it and is still on
             // the page, else the last one before it (a pin turned to the back of a globe, a row
             // removed: never to nothing); a whole screen replaced leaves none, and the keys are the

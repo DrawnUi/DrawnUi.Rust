@@ -383,12 +383,15 @@ struct Token {
     start: usize,
     end: usize,
     style: usize,
-    /// A space of its own span before it (between words, or the span starts with one).
-    space_before: bool,
-    trailing_space: bool,
-    /// The style of the space the span before it ends with: a space keeps the style of the span
-    /// it was written in (C#), so a highlighted or underlined span does not take the space before it.
-    carried: Option<usize>,
+    /// Spaces of its own span before it (between words, or the span starts with them); several
+    /// stay several, as C#.
+    space_before: u16,
+    /// Spaces its span ends with.
+    trailing_space: u16,
+    /// The style and count of the spaces the span before it ends with: a space keeps the style of
+    /// the span it was written in (C#), so a highlighted or underlined span does not take the space
+    /// before it.
+    carried: Option<(usize, u16)>,
 }
 
 /// A line being filled.
@@ -1245,17 +1248,20 @@ impl Layout {
                     if let Some(missing) = missing {
                         self.replace_missing(start, style, missing);
                     }
-                    self.tokens.push(Token { start, end: self.source.len(), style, space_before: false, trailing_space: false, carried: None });
+                    self.tokens.push(Token { start, end: self.source.len(), style, space_before: 0, trailing_space: 0, carried: None });
                     self.paragraphs[para].end = self.tokens.len();
                     rest = &rest[end..];
                 }
                 continue;
             }
-            let leading_space = part.starts_with(' ');
-            for (w, word) in part.split(' ').enumerate() {
+            // Words, each with the count of spaces before it.
+            let mut spaces: u16 = 0;
+            for word in part.split(' ') {
                 if word.is_empty() {
+                    spaces = spaces.saturating_add(1);
                     continue;
                 }
+                let space_before = std::mem::replace(&mut spaces, 1);
                 let start = self.source.len();
                 push_transformed(&mut self.source, word, transform);
                 self.add_system_faces(fonts, start, style);
@@ -1263,13 +1269,14 @@ impl Layout {
                     self.replace_missing(start, style, missing);
                 }
                 let tokens = &mut self.paragraphs[para];
-                let space_before = w > 0 || (tokens.end > tokens.start && leading_space);
-                self.tokens.push(Token { start, end: self.source.len(), style, space_before, trailing_space: false, carried: None });
+                self.tokens.push(Token { start, end: self.source.len(), style, space_before, trailing_space: 0, carried: None });
                 tokens.end = self.tokens.len();
             }
+            // `spaces` is one more than the spaces after the last word (the split leaves an empty
+            // part after each).
             let tokens = self.paragraphs[para].clone();
-            if part.ends_with(' ') && let Some(last) = self.tokens[tokens].last_mut() {
-                last.trailing_space = true;
+            if spaces > 1 && let Some(last) = self.tokens[tokens].last_mut() {
+                last.trailing_space = last.trailing_space.saturating_add(spaces - 1);
             }
         }
     }
@@ -1317,8 +1324,9 @@ impl Layout {
     fn spread_trailing_spaces(&mut self) {
         for para in &self.paragraphs {
             for i in para.clone() {
-                if self.tokens[i].trailing_space && i + 1 < para.end {
-                    self.tokens[i + 1].carried = Some(self.tokens[i].style);
+                if self.tokens[i].trailing_space > 0 && i + 1 < para.end {
+                    self.tokens[i + 1].carried = Some((self.tokens[i].style, self.tokens[i].trailing_space));
+                    self.tokens[i].trailing_space = 0;
                 }
             }
         }
@@ -1326,7 +1334,8 @@ impl Layout {
 
     /// The spaces before a token, in order: the one the span before it ends with, then its own.
     fn spaces_before(token: Token) -> impl Iterator<Item = usize> {
-        [token.carried, token.space_before.then_some(token.style)].into_iter().flatten()
+        let (carried, n) = token.carried.unwrap_or((0, 0));
+        std::iter::repeat_n(carried, n as usize).chain(std::iter::repeat_n(token.style, token.space_before as usize))
     }
 
     /// Puts the spaces before a token on the open line, each in its style.
@@ -1571,7 +1580,7 @@ impl Layout {
             self.word_widths.clear();
             self.segment_at(i, sp);
             // Glued fragments (no space between spans) wrap as one word.
-            while !keep && i + 1 < para.end && !self.tokens[i + 1].space_before && self.tokens[i + 1].carried.is_none() {
+            while !keep && i + 1 < para.end && self.tokens[i + 1].space_before == 0 && self.tokens[i + 1].carried.is_none() {
                 i += 1;
                 self.segment_at(i, sp);
             }
@@ -1581,7 +1590,8 @@ impl Layout {
                 let word_width: f32 = self.word_runs.iter().map(|r| r.width).sum();
                 // Spaces that end the word hang past the line's end (kept spaces only).
                 let hang = if keep { self.hang } else { 0.0 };
-                let space = has_runs && (token.space_before || token.carried.is_some());
+                // Spaces at a paragraph's start stay (C#); at a wrapped line's start they go.
+                let space = (has_runs || new_paragraph) && (token.space_before > 0 || token.carried.is_some());
                 let space_width = if space { Self::spaces_before(token).map(|st| self.styles[st].space + sp).sum() } else { 0.0 };
                 let fits = |width: f32| width - sp <= prm.max_width;
                 if !prm.wrap || fits(open.width + space_width + word_width - hang) || (!has_runs && fits(word_width - hang)) {
@@ -1618,6 +1628,9 @@ impl Layout {
                     continue;
                 }
                 // A word wider than the line breaks by characters.
+                if space {
+                    self.append_spaces(&mut open, token, sp);
+                }
                 let count = self.word_widths.len();
                 for k in 0..count {
                     let width = self.word_widths[k];
@@ -1629,6 +1642,11 @@ impl Layout {
                 }
                 break;
             }
+        }
+        // Spaces the paragraph ends with stay on its last line (C#).
+        if let Some(last) = para.end.checked_sub(1).filter(|l| *l >= para.start).map(|l| self.tokens[l]).filter(|t| t.trailing_space > 0) {
+            let spaces = Token { space_before: last.trailing_space, carried: None, ..last };
+            self.append_spaces(&mut open, spaces, sp);
         }
         self.close(&mut open, new_paragraph, sp, last_style);
     }
@@ -1672,7 +1690,7 @@ impl Layout {
         self.word_widths.clear();
         let at = self.source.len();
         self.source.push_str(ELLIPSIS);
-        let token = Token { start: at, end: self.source.len(), style: tail_style, space_before: false, trailing_space: false, carried: None };
+        let token = Token { start: at, end: self.source.len(), style: tail_style, space_before: 0, trailing_space: 0, carried: None };
         self.segment(token, sp);
         let ellipsis: f32 = self.word_runs.iter().map(|r| r.width).sum();
         let mut width: f32 = self.runs[self.lines[line].runs.clone()].iter().map(|r| r.width).sum();
@@ -1713,7 +1731,7 @@ impl Layout {
     /// changes and gets its level. A paragraph is right to left when its first strong letter is.
     /// Text without right-to-left letters is left as it is.
     fn split_bidi(&mut self) {
-        if !self.text.chars().any(shaping::is_rtl) {
+        if !self.text.chars().any(|c| shaping::is_rtl(c) || c == '\u{200F}') {
             return;
         }
         let old = std::mem::take(&mut self.runs);
@@ -1722,7 +1740,16 @@ impl Layout {
             if li == 0 || self.lines[li].new_paragraph {
                 let end = self.lines[li + 1..].iter().position(|l| l.new_paragraph).map_or(self.lines.len(), |k| li + 1 + k);
                 let para = &self.text[self.lines[li].text.start..self.lines[end - 1].text.end];
-                let rtl = para.chars().find(|c| shaping::is_rtl(*c) || c.is_alphabetic()).is_some_and(shaping::is_rtl);
+                // The first strong character decides; the direction marks LRM, RLM and ALM count
+                // as strong (C# SkiaLabel.Bidi).
+                let strong_rtl = |c: char| match c {
+                    '\u{200E}' => Some(false),
+                    '\u{200F}' | '\u{061C}' => Some(true),
+                    c if shaping::is_rtl(c) => Some(true),
+                    c if c.is_alphabetic() => Some(false),
+                    _ => None,
+                };
+                let rtl = para.chars().find_map(strong_rtl).unwrap_or(false);
                 base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
             }
             self.lines[li].base_rtl = base.is_rtl();
@@ -1879,6 +1906,33 @@ fn place_runs(runs: &mut [Run], bidi: bool) {
         runs[k].x = x;
         x += runs[k].width;
     }
+}
+
+/// Enter, Space or a screen reader's activation on a label whose whole text is links or tapped
+/// spans (C# SkiaLabel.OnAccessibilityActivated): its first one is tapped. False for any other
+/// label, which is tapped as every control.
+pub(crate) fn activate_link_label(tree: &mut crate::Tree, id: ControlId) -> bool {
+    let Some(mut node) = tree.take(id) else { return false };
+    let mut hit = false;
+    if let Some(control) = node.kind.as_deref_mut() {
+        let links = part_mut::<SkiaRichLabel>(control).is_some_and(|r| r.link_tapped.is_some());
+        if let Some(label) = part_mut::<SkiaLabel>(control) {
+            let linked = |s: &TextSpan| s.tapped.is_some() || (links && !s.tag.is_empty());
+            let mut texts = label.spans.iter().enumerate().filter(|(_, s)| !s.text.trim().is_empty()).peekable();
+            let first = texts.peek().map(|(i, _)| *i);
+            if let Some(first) = first
+                && texts.all(|(_, s)| linked(s))
+            {
+                label.pending_tap = Some(first);
+                hit = true;
+            }
+        }
+    }
+    tree.put_back(node);
+    if hit {
+        animators::start_frame(tree, id, fire_span_tap);
+    }
+    hit
 }
 
 /// A frame animator that runs the handler of a tapped span with the app state, then ends.

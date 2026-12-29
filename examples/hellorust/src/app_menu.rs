@@ -18,7 +18,22 @@ pub const NARROW: f32 = 500.0;
 /// The bar's height.
 pub const HEIGHT: f32 = 40.0;
 /// The name in the drawer and the About dialog, also the window title.
-pub const APP_NAME: &str = "DrawnUI for Rust";
+/// The app's title: the framework and the platform it runs on.
+pub fn app_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "DrawnUI for Rust on Windows"
+    } else if cfg!(target_os = "macos") {
+        "DrawnUI for Rust on macOS"
+    } else if cfg!(target_os = "ios") {
+        "DrawnUI for Rust on iOS"
+    } else if cfg!(target_os = "android") {
+        "DrawnUI for Rust on Android"
+    } else if cfg!(target_os = "emscripten") {
+        "DrawnUI for Rust on Web"
+    } else {
+        "DrawnUI for Rust on Linux"
+    }
+}
 
 const BAR: Color = hex(0x2B3035);
 const HOVER: Color = hex(0x495057);
@@ -489,7 +504,7 @@ pub fn drawer_layer(app: &mut App) -> Build<SkiaLayout> {
                     .on_tapped(|_me, app: &mut App, cx| leave_bar(app, cx))
                     .consume_gestures(|_me, app: &mut App, _cx, g| note_pointer(app, g))
                     .children(SkiaStack::new().spacing(0).vertical_options(LayoutOptions::Fill).children((
-                        SkiaLabel::new(APP_NAME)
+                        SkiaLabel::new(app_name())
                             .font_size(18)
                             .font_family("FontTextBold")
                             .text_color(Color::WHITE)
@@ -949,7 +964,7 @@ fn write_screenshot(shot: &Screenshot) -> Result<std::path::PathBuf, String> {
     let png = shot.encode_png().ok_or("the picture could not be encoded")?;
     let folder = pictures_folder().ok_or("no Pictures folder")?.join("DrawnUI");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let path = folder.join(format!("{}-{}.png", APP_NAME.replace(' ', "-"), timestamp()));
+    let path = folder.join(format!("{}-{}.png", app_name().replace(' ', "-"), timestamp()));
     std::fs::write(&path, png).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -1079,7 +1094,7 @@ fn show_about(app: &mut App, cx: &mut Cx) {
         .accessibility_label("About")
         .children(SkiaStack::new().spacing(10).children((
             SkiaSvg::new("assets/images/drawnui.svg").width_request(96).height_request(80).horizontal_options(LayoutOptions::Center).accessibility_role(Aria::PRESENTATION),
-            SkiaLabel::new(APP_NAME).font_size(20).font_family("FontTextBold").text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
+            SkiaLabel::new(app_name()).font_size(20).font_family("FontTextBold").text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
             SkiaLabel::new(versions).font_size(13).text_color(MUTED).horizontal_options(LayoutOptions::Center).horizontal_text_alignment(TextAlignment::Center),
             SkiaLabel::new("github.com/DrawnUi/DrawnUi.Rust").font_size(13).text_color(ACCENT).horizontal_options(LayoutOptions::Center),
             SkiaShape::new()

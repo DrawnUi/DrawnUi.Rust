@@ -479,3 +479,18 @@ fn started_and_finished_report_playing() {
     let tail = &host.ui.state.played[2..];
     assert_eq!(tail, ["started", "finished", "started", "finished"], "started, restarted, stopped");
 }
+
+/// A play that ends by itself shows `default_frame`; a stop keeps the frame it stopped at
+/// (DrawnUi.Net 2d3864b40).
+#[test]
+fn a_finished_play_ends_on_the_default_frame() {
+    let mut host = sprite_host(ten_fps("sheet4x1.png").default_frame(2).repeat(0));
+    host.frame_after(550.0);
+    assert_eq!(shown(&mut host), Color::BLUE, "ended on the default frame");
+    let mut host = sprite_host(ten_fps("sheet4x1.png").default_frame(2).repeat(-1));
+    host.frame_after(350.0);
+    assert_eq!(shown(&mut host), Color::YELLOW);
+    host.ui.tree.find_mut::<SkiaSprite>(host.ui.state.sprite).unwrap().stop();
+    host.frame_after(16.0);
+    assert_eq!(shown(&mut host), Color::YELLOW, "a stop keeps its frame");
+}

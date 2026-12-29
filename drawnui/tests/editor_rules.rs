@@ -589,3 +589,20 @@ fn each_line_is_as_tall_as_its_own_text() {
     let height = host.rect(host.ui.state.editor).height();
     assert!((height - one - lines[0] - small * 0.25).abs() <= 1.0, "{height} {one} {lines:?}");
 }
+
+/// AltGr arrives as Ctrl + Alt on Windows (desktop and browser): AltGr + A, C, X, V type a letter
+/// (Polish ą, ć, ź), never run select all, copy, cut or paste (DrawnUi.Net 79271d0ed).
+#[test]
+fn altgr_letters_type_text_and_run_no_shortcut() {
+    const CTRL_ALT: Modifiers = Modifiers { shift: false, ctrl: true, alt: true, meta: false };
+    let mut host = host(SkiaEditor::new().text("copy me"));
+    focus(&mut host);
+    for name in ["KeyA", "KeyC", "KeyX", "KeyV"] {
+        key(&mut host, name, CTRL_ALT);
+    }
+    assert_eq!(editor(&host).selection_length(), 0);
+    typed(&mut host, "ą");
+    assert_eq!(text(&host).chars().count(), 8, "{}", text(&host));
+    key(&mut host, "KeyA", CTRL);
+    assert_eq!(editor(&host).selection_length(), 8);
+}

@@ -124,6 +124,12 @@ pub struct SkiaLottie {
 const DEFAULT_CACHE: CacheType = if cfg!(target_os = "emscripten") { CacheType::Operations } else { CacheType::ImageDoubleBuffered };
 
 impl SkiaLottie {
+    /// Takes out or puts back the success (`loaded`) or error handler, for the image events.
+    pub(crate) fn swap_loaded(&mut self, loaded: bool, handler: Option<Loaded>) -> Option<Loaded> {
+        let slot = if loaded { &mut self.on_success } else { &mut self.on_error };
+        std::mem::replace(slot, handler)
+    }
+
     /// A Lottie from a path or URL (`source`).
     #[allow(clippy::new_ret_no_self)]
     pub fn new(source: impl IntoProp<String>) -> Build<SkiaLottie> {
@@ -402,6 +408,27 @@ impl SkiaLottie {
     /// What the tree has to do after a change: record the cache again, register the ticker
     /// that plays and delivers the events. Returns (redraw, register).
     fn take_work(&mut self) -> (bool, bool) {
+        self.take_work_only()
+    }
+
+    /// The same; success and error of a hidden control go to the image events instead, which run
+    /// in the next frame also while it is hidden (C#): its frame animator is paused.
+    fn take_work_in(&mut self, tree: &mut Tree, id: ControlId) -> (bool, bool) {
+        if tree.hidden(id) {
+            let source = &self.p.source;
+            self.events.retain(|e| match e {
+                Event::Success | Event::Error => {
+                    tree.images.events.push((id, source.clone(), *e == Event::Success));
+                    tree.needs_frame = true;
+                    false
+                }
+                _ => true,
+            });
+        }
+        self.take_work_only()
+    }
+
+    fn take_work_only(&mut self) -> (bool, bool) {
         let register = (self.playing || !self.events.is_empty()) && !self.ticking;
         self.ticking |= register;
         (std::mem::take(&mut self.redraw), register)
@@ -484,6 +511,25 @@ fn delivered(tree: &mut Tree, url: &str, bytes: Vec<u8>) {
     for id in waiting.unwrap_or_default() {
         let Some(mut me) = tree.find_mut::<SkiaLottie>(id) else { continue };
         me.control_mut().arrived(url);
+        drop(me);
+        let mut events = Vec::new();
+        if tree.hidden(id) {
+            let Some(mut me) = tree.find_mut::<SkiaLottie>(id) else { continue };
+            let lottie = me.control_mut();
+            let source = lottie.p.source.clone();
+            lottie.events.retain(|e| match e {
+                Event::Success | Event::Error => {
+                    events.push((id, source.clone(), *e == Event::Success));
+                    false
+                }
+                _ => true,
+            });
+        }
+        if !events.is_empty() {
+            tree.images.events.append(&mut events);
+            tree.needs_frame = true;
+        }
+        let Some(mut me) = tree.find_mut::<SkiaLottie>(id) else { continue };
         let (redraw, register) = me.control_mut().take_work();
         if redraw {
             me.mark(Dirty::DRAW);
@@ -585,7 +631,8 @@ impl Control for SkiaLottie {
         }
         self.applied = Some(self.p.clone());
         self.resolve(cx.tree);
-        let (redraw, register) = self.take_work();
+        let id = self.id;
+        let (redraw, register) = self.take_work_in(cx.tree, id);
         if redraw {
             cx.tree.invalidate(self.id, Dirty::DRAW);
         }
@@ -596,7 +643,7 @@ impl Control for SkiaLottie {
 
     fn arrange(&mut self, cx: &mut LayoutCx) {
         self.placed();
-        let (redraw, register) = self.take_work();
+        let (redraw, register) = self.take_work_in(cx.tree, cx.id);
         if redraw {
             cx.tree.invalidate(cx.id, Dirty::DRAW);
         }

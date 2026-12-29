@@ -240,3 +240,17 @@ fn a_shaped_run_sits_on_a_whole_pixel() {
     assert!(!drawn.is_empty());
     assert_eq!(drawn, from_left(lit(&mut alone)));
 }
+
+/// A direction mark at a paragraph's start is its first strong character (C# SkiaLabel.Bidi): RLM
+/// and ALM make a paragraph that starts with Latin right to left, LRM makes an Arabic one left to
+/// right.
+#[test]
+fn direction_marks_at_a_paragraph_start_set_its_direction() {
+    let base = |text: String| label(&aligned(text.leak(), None)).text_lines().map(|l| l.base_rtl).collect::<Vec<_>>();
+    let arabic = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
+    assert_eq!(base(format!("\u{200F}NX74 {arabic}")), [true]);
+    assert_eq!(base(format!("\u{061C}NX74 {arabic}")), [true]);
+    assert_eq!(base(format!("\u{200E}{arabic} NX74")), [false]);
+    assert_eq!(base("\u{200F}NX74 Naples".into()), [true]);
+    assert_eq!(base(format!("NX74 {arabic}")), [false]);
+}

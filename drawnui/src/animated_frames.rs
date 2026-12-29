@@ -133,15 +133,16 @@ impl FramePlayer {
         if progress < 1.0 {
             return (self.seek(progress * self.range()), started, false);
         }
-        // A run is over: the next one starts at this frame, or the player stops on its range's end.
-        let changed = self.seek(self.range());
+        // A run is over: the next one starts at this frame, or the player stops on its default
+        // frame (C# OnFinished; a stop keeps the frame it stopped at).
         if self.repeats_left != 0 {
+            let changed = self.seek(self.range());
             self.repeats_left -= (self.repeats_left > 0) as i32;
             self.started_ms = Some(time_ms);
             return (changed, started, false);
         }
         self.playing = false;
-        (changed, started, true)
+        (self.seek(self.p.default_frame as f32), started, true)
     }
 }
 

@@ -735,6 +735,21 @@ ${drawnUiDecodeImage}
       textInput.value = " ";
       textInput.setSelectionRange(1, 1);
     };
+    // The focused field's name and state go on the input that has the page focus, so a screen
+    // reader names the field it types into; closed, the input is hidden from readers again.
+    const nameTextInput = () => {
+      if (!textInput) return;
+      const owner = textOpen && textNode != null ? a11yNodes.get(String(textNode)) : null;
+      if (!owner) {
+        textInput.setAttribute("aria-hidden", "true");
+        for (const name of ["aria-label", "aria-description", "aria-disabled", "aria-readonly", "aria-required", "aria-invalid"]) textInput.removeAttribute(name);
+        return;
+      }
+      textInput.removeAttribute("aria-hidden");
+      setAttribute(textInput, "aria-label", owner.getAttribute("aria-label"));
+      setAttribute(textInput, "aria-description", owner.getAttribute("title"));
+      for (const name of ["aria-disabled", "aria-readonly", "aria-required", "aria-invalid"]) setAttribute(textInput, name, owner.getAttribute(name));
+    };
     const tapKey = (code, e) => {
       sendKey(0, code, "", e);
       sendKey(1, code, "", e);
@@ -796,9 +811,11 @@ ${drawnUiDecodeImage}
       textArea = rect;
       if (!rect) {
         if (textInput && document.activeElement === textInput) textInput.blur();
+        nameTextInput();
         return;
       }
       textInput ??= makeTextInput();
+      nameTextInput();
       placeTextInput(touching || (moved && tapFocused));
       if (moved) return;
       resetTextInput();
@@ -1081,7 +1098,7 @@ ${drawnUiDecodeImage}
           a11yNodes.delete(id);
         }
       }
-      nodes.forEach(([id, role, label, hint, left, top, width, height, interactive, pressed, live, group, value, expanded, lines], i) => {
+      nodes.forEach(([id, role, label, hint, left, top, width, height, interactive, pressed, live, group, value, expanded, typed, lines], i) => {
         const canInteract = interactive === "1";
         const kind = canInteract ? "i" : lines ? "t" : "p";
         let el = a11yNodes.get(id);
@@ -1089,6 +1106,7 @@ ${drawnUiDecodeImage}
           el.remove();
           el = undefined;
         }
+        const fresh = !el;
         if (!el) a11yNodes.set(id, (el = makeA11yNode(id, kind)));
         if (group) el.dataset.group = group;
         else delete el.dataset.group;
@@ -1117,11 +1135,19 @@ ${drawnUiDecodeImage}
             renderTextLines(el, lines);
             stretch.push(el);
           }
-        } else if (el.textContent !== label) el.textContent = label;
+        } else {
+          // A text field's content is what was typed (its name is the label or placeholder).
+          const text = role === "textbox" || role === "searchbox" ? typed || "" : label;
+          // A live region that appears with its first text is read: browsers announce a change
+          // inside a live region, not one that arrives already filled.
+          if (fresh && live && text) requestAnimationFrame(() => (el.textContent = text));
+          else if (el.textContent !== text) el.textContent = text;
+        }
         Object.assign(el.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
         if (overlay.children[i] !== el) overlay.insertBefore(el, overlay.children[i] ?? null);
       });
       stretch.forEach(stretchTextLines);
+      nameTextInput();
       rove();
     };
 

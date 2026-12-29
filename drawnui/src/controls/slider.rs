@@ -115,6 +115,8 @@ pub struct SkiaSlider {
     pub is_user_panning: bool,
     touch: RangeZone,
     last_touch_x: f32,
+    /// Pressed where both thumbs stand: the first move decides which one is dragged.
+    thumbs_together: bool,
     /// Width at the last arrange, points.
     width: f32,
     /// The values the handlers last saw; `None` before the first apply.
@@ -123,6 +125,8 @@ pub struct SkiaSlider {
     /// A frame animator will run the handlers.
     firing: bool,
     on_start_changed: Option<Changed>,
+    /// The text screen readers get for the value, from start and end (`accessibility_value_text`).
+    value_text: Option<Box<dyn Fn(f32, f32) -> String>>,
     on_end_changed: Option<Changed>,
     /// The thumb shadow for (style, scale).
     shadow: Option<(PrebuiltControlStyle, f32, Option<ImageFilter>)>,
@@ -141,11 +145,13 @@ impl SkiaSlider {
             is_user_panning: false,
             touch: RangeZone::Unknown,
             last_touch_x: 0.0,
+            thumbs_together: false,
             width: 0.0,
             reported: None,
             pending: (None, None),
             firing: false,
             on_start_changed: None,
+            value_text: None,
             on_end_changed: None,
             shadow: None,
         };
@@ -209,6 +215,12 @@ impl SkiaSlider {
         if p.max > p.min { p.range_min / (p.max - p.min) * self.total_length() } else { 0.0 }
     }
 
+    /// The lowest value `end` can take: in range mode `range_min` above `start`, as when dragged
+    /// (C# LowestEnd).
+    fn lowest_end(&self) -> f32 {
+        if self.p.enable_range { (self.p.start + self.p.range_min).min(self.p.max) } else { self.p.min }
+    }
+
     fn set_start_offset_clamped(&mut self, x: f32) {
         let max = if self.p.enable_range { self.end_thumb_x - self.range_gap() } else { self.total_length() };
         self.start_thumb_x = x.min(max).max(0.0);
@@ -268,7 +280,8 @@ impl SkiaSlider {
         let range = p.max - p.min;
         let small = if p.step > 0.0 { p.step } else { range / 100.0 };
         let large = small.max(range / 10.0);
-        let low = if p.enable_range { p.start } else { p.min };
+        let low = self.lowest_end();
+        let p = &self.p;
         let value = match key {
             "ArrowRight" | "ArrowUp" => p.end + small,
             "ArrowLeft" | "ArrowDown" => p.end - small,
@@ -431,13 +444,16 @@ impl Control for SkiaSlider {
         match gesture.kind {
             GestureKind::Down => {
                 self.is_user_panning = false;
-                self.touch = if self.p.enable_range && over(self.start_thumb_x) {
-                    RangeZone::Start
-                } else if over(self.end_thumb_x) {
-                    RangeZone::End
-                } else {
-                    RangeZone::Unknown
-                };
+                let mut on_start = self.p.enable_range && over(self.start_thumb_x);
+                let on_end = over(self.end_thumb_x);
+                self.thumbs_together = false;
+                if on_start && on_end {
+                    // Both under the finger: the nearer one; at the same place the drag's way tells.
+                    self.thumbs_together = (self.start_thumb_x - self.end_thumb_x).abs() < 1.0;
+                    let center = local_x - h / 2.0;
+                    on_start = (center - self.start_thumb_x).abs() <= (center - self.end_thumb_x).abs();
+                }
+                self.touch = if on_start { RangeZone::Start } else if on_end { RangeZone::End } else { RangeZone::Unknown };
                 self.is_pressed = true;
                 if self.touch == RangeZone::Unknown && self.p.click_on_trail_enabled {
                     if self.p.enable_range && local_x <= self.width / 2.0 {
@@ -458,6 +474,10 @@ impl Control for SkiaSlider {
                     return Handled::No;
                 }
                 self.is_user_panning = true;
+                if self.thumbs_together && gesture.total.x != 0.0 {
+                    self.thumbs_together = false;
+                    self.touch = if gesture.total.x > 0.0 { RangeZone::End } else { RangeZone::Start };
+                }
                 let x = self.last_touch_x + gesture.total.x / scale;
                 if self.touch == RangeZone::Start {
                     self.set_start_offset_clamped(x);
@@ -493,7 +513,7 @@ impl Control for SkiaSlider {
         if !self.p.responds_to_gestures {
             return false;
         }
-        let low = if self.p.enable_range { self.p.start } else { self.p.min };
+        let low = self.lowest_end();
         self.p.end = self.adjust_to_step(value as f32).min(self.p.max).max(low);
         self.end_thumb_x = self.position_from_value(self.p.end);
         self.report(cx.tree);
@@ -511,9 +531,10 @@ impl Control for SkiaSlider {
             min: p.min as f64,
             max: p.max as f64,
             step: if p.step > 0.0 { p.step } else { (p.max - p.min) / 100.0 } as f64,
-            text: match p.enable_range {
-                true => format!("{} \u{2013} {}", p.start, p.end),
-                false => String::new(),
+            text: match (&self.value_text, p.enable_range) {
+                (Some(text), _) => text(p.start, p.end),
+                (None, true) => format!("{} \u{2013} {}", p.start, p.end),
+                (None, false) => String::new(),
             },
         })
     }
@@ -535,6 +556,14 @@ impl Build<SkiaSlider> {
     /// (DrawnUI StartChanged); several changes in one frame are reported once, with the last.
     pub fn on_start_changed<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, SkiaSlider>, &mut S, &mut Cx<'_>, f32) + 'static) -> Self {
         self.control_mut().on_start_changed = Some(changed(f));
+        self
+    }
+
+    /// The text screen readers get for the value instead of the number, from `start` and `end`
+    /// (`start` matters in range mode): `|_, end| format!("{end:.0} %")`, `|s, e| format!("{s}
+    /// to {e} km")`. Asked only when the accessibility snapshot is built.
+    pub fn accessibility_value_text(mut self, f: impl Fn(f32, f32) -> String + 'static) -> Self {
+        self.control_mut().value_text = Some(Box::new(f));
         self
     }
 

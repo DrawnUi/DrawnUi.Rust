@@ -1512,6 +1512,10 @@ fn aim(tree: &Tree, id: ControlId, order: Order) -> Option<(f32, bool)> {
     let content = slot(tree, id, scroll.slots.content)?;
     let list = find_list(tree, content)?;
     let layout = tree.find::<SkiaLayout>(list)?;
+    // The rows were changed and the list has not taken it yet: aim once it has.
+    if layout.has_pending_changes() {
+        return None;
+    }
     if order.index >= layout.items_count() {
         return None;
     }

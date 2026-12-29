@@ -65,7 +65,8 @@ fn page_spans() -> Vec<TextSpan> {
     ]
 }
 
-const SYMBOLS_TEXT: &str = "Arrows \u{2190} \u{2191} \u{2192} \u{2193} \u{21D2} \u{21D4}  math \u{2211} \u{221E} \u{2248} \u{2260} \u{2264} \u{2265} \u{221A}  misc \u{2665} \u{2605} \u{2713} \u{2717} \u{26A0} via FontFamilyFallback=\"FontSymbols,FontSymbols2\"";
+/// One space between words: the React tables below collapse a run of spaces, DrawnUi.Net keeps it.
+const SYMBOLS_TEXT: &str = "Arrows \u{2190} \u{2191} \u{2192} \u{2193} \u{21D2} \u{21D4} math \u{2211} \u{221E} \u{2248} \u{2260} \u{2264} \u{2265} \u{221A} misc \u{2665} \u{2605} \u{2713} \u{2717} \u{26A0} via FontFamilyFallback=\"FontSymbols,FontSymbols2\"";
 const EMOJI_TEXT: &str = "Emoji \u{1F600} \u{1F60E} \u{1F916} \u{1F602} \u{1F44D} \u{1F64C} via FontFamilyFallback=\"FontEmoji\" (Noto Color Emoji faces + hands subset)";
 const LOREM: &str = "DrawnUI draws every pixel itself: text is shaped and rasterized by Skia, so a label wraps by words, respects MaxLines with an ellipsis, aligns horizontally and vertically, and never leaves the canvas for a native view. This paragraph is long on purpose so it wraps across several lines at whatever width the layout gives it.";
 const MARKDOWN: &str = "# Heading 1\n## Heading 2\n### Heading 3\nA paragraph with **bold**, *italic*, ~~strikethrough~~, `inline code` and a [tappable link](https://drawnui.net).\nSoft line breaks stay inside the paragraph.\n\n- Bullet item with **bold**\n- Second bullet\n1. Numbered item\n2. Another one, *emphasised*\n\n```\nconst label = new SkiaRichLabel();\nlabel.Text = \"# Hello\";\n```";

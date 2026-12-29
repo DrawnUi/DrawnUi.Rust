@@ -69,6 +69,28 @@ fn increment_and_decrement_move_a_slider_by_its_step() {
     assert_eq!(end(&host, id), 10.0);
 }
 
+/// `accessibility_value_text` gives the text screen readers get for the value, from start and
+/// end; it follows the value.
+#[test]
+fn a_slider_reads_the_value_text_the_app_gives() {
+    let mut host = host(400, 200, |app: &mut App| {
+        let slider = SkiaSlider::new().width_request(300).height_request(40).min(0).max(100).step(5).end(40).accessibility_value_text(|_, end| format!("{end} km"));
+        let range = SkiaSlider::new().width_request(300).height_request(40).enable_range(true).min(0).max(100).start(20).end(60).accessibility_value_text(|s, e| format!("{s} to {e} km"));
+        app.ids = vec![slider.id(), range.id()];
+        SkiaLayout::column().children((slider, range))
+    });
+    let text = |host: &Headless<App>, i: usize| {
+        let id = host.ui.state.ids[i];
+        host.ui.accessibility_nodes().iter().find(|n| n.control == id).and_then(|n| n.value.as_ref()).map(|v| v.text.clone()).unwrap()
+    };
+    assert_eq!(text(&host, 0), "40 km");
+    assert_eq!(text(&host, 1), "20 to 60 km");
+    let node = host.ui.accessibility_nodes().iter().find(|n| n.control == host.ui.state.ids[0]).unwrap().id;
+    host.ui.accessibility_adjust(node, true);
+    host.frame_after(INTERVAL + 16.0);
+    assert_eq!(text(&host, 0), "45 km");
+}
+
 /// A scroll is a node of its own that holds its content's nodes and pages it for a screen reader
 /// (VoiceOver's three-finger swipe, TalkBack's scroll forward / back) by the viewport less a tenth.
 #[test]

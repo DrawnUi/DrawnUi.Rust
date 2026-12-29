@@ -1203,7 +1203,8 @@ mod tests {
         let page = &host.ui.state.a11y;
         assert_eq!(page.last_activated, "sound");
         assert!(page.nodes > 10, "{} nodes", page.nodes);
-        showing(&host, &format!("Nodes in the overlay: {} · focused: none · last activated: sound", page.nodes));
+        showing(&host, &format!("Nodes in the overlay: {} · focused: none", page.nodes));
+        showing(&host, "Last activated: sound");
         let nodes = host.ui.accessibility_nodes();
         let sound = nodes.iter().find(|n| n.label == "Sound").expect("a Sound node");
         assert_eq!((&*sound.role, sound.is_pressed), (Aria::BUTTON, Some(false)));

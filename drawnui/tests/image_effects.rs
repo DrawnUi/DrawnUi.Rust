@@ -1,9 +1,8 @@
 //! The color effects of SkiaImage on pixels. Where the C# engine and the TypeScript engine
 //! (DrawnUi.React) agree, the expected colors were read from the built upstream engine
 //! (DrawnUi.Net, HeadlessCanvasHost, a SkiaImage of the same two-color source with the same
-//! properties). Five effects follow the TypeScript engine instead, because upstream puts their
-//! offset on the wrong scale (1 is full white for Skia, upstream passes steps of 255): Darken and
-//! Lighten take their amount in steps of 255, InvertColors inverts, Contrast only scales.
+//! properties). InvertColors and Contrast follow the TypeScript engine instead, because upstream puts their
+//! offset on the wrong scale (1 is full white for Skia, upstream passes steps of 255).
 //! Those colors are computed from the matrices of ImageEffects.ts; what upstream draws is kept
 //! next to each case.
 
@@ -100,8 +99,7 @@ type Setup = fn(&mut Mut<'_, SkiaImage>);
 #[test]
 fn every_effect_gives_its_colors() {
     use SkiaImageEffect::*;
-    const WHITE: (u8, u8, u8) = (255, 255, 255);
-    let cases: [(&str, SkiaImageEffect, Setup, (u8, u8, u8), (u8, u8, u8)); 14] = [
+    let cases: [(&str, SkiaImageEffect, Setup, (u8, u8, u8), (u8, u8, u8)); 15] = [
         ("None", None, |_| {}, (200, 100, 50), (40, 160, 220)),
         ("BlackAndWhite", BlackAndWhite, |_| {}, (124, 124, 124), (131, 131, 131)),
         ("Sepia", Sepia, |_| {}, (165, 147, 114), (180, 161, 125)),
@@ -110,17 +108,17 @@ fn every_effect_gives_its_colors() {
         ("Contrast 1.5", Contrast, |i| i.set_contrast(1.5), (255, 250, 125), (100, 255, 255)),
         ("Saturation 2", Saturation, |i| i.set_saturation(2), (255, 82, 0), (0, 181, 255)),
         ("Gamma 0.6", Gamma, |i| i.set_gamma(0.6), (172, 57, 18), (13, 120, 201)),
-        // As ImageEffects.ts: every channel minus or plus amount / 255 of full white. Upstream
-        // draws black for Darken and white for Lighten at both amounts, (149, 49, 0) and
-        // (0, 109, 169) for Darken 0.2, (251, 151, 101) and (91, 211, 255) for Lighten 0.2.
-        ("Darken 80", Darken, |i| i.set_darken(80), (120, 20, 0), (0, 80, 140)),
-        ("Darken default", Darken, |i| i.set_darken(5), (195, 95, 45), (35, 155, 215)),
-        ("Lighten 80", Lighten, |i| i.set_lighten(80), (255, 180, 130), (120, 240, 255)),
-        ("Lighten default", Lighten, |i| i.set_lighten(5), (205, 105, 55), (45, 165, 225)),
+        // As DrawnUi.Net: every channel minus or plus the amount of full white, 0.2 by default.
+        // The defaults first: the cases share one image.
+        ("Darken default", Darken, |_| {}, (149, 49, 0), (0, 109, 169)),
+        ("Darken 0.3", Darken, |i| i.set_darken(0.3f32), (124, 24, 0), (0, 84, 144)),
+        ("Lighten default", Lighten, |_| {}, (251, 151, 101), (91, 211, 255)),
+        ("Lighten 0.3", Lighten, |i| i.set_lighten(0.3f32), (255, 176, 126), (116, 236, 255)),
         // As ImageEffects.ts: 255 minus every channel. Upstream draws white (offset 255).
         ("InvertColors", InvertColors, |_| {}, (55, 155, 205), (215, 95, 35)),
-        // The amount is the part of full white added; it must be 1 or more, so both engines draw white.
-        ("Brightness 1", Brightness, |i| i.set_brightness(1), WHITE, WHITE),
+        // 1 is the picture as it is; above 1 the part over 1 is the share of white added.
+        ("Brightness 1", Brightness, |i| i.set_brightness(1), (200, 100, 50), (40, 160, 220)),
+        ("Brightness 1.2", Brightness, |i| i.set_brightness(1.2f32), (251, 151, 101), (91, 211, 255)),
         ("Tint", Tint, |i| {
             i.set_color_tint(Color::from_rgb(0x0D, 0x6E, 0xFD));
             i.set_effect_blend_mode(BlendMode::Multiply);

@@ -961,6 +961,9 @@ fn swap_handler(tree: &mut Tree, id: ControlId, loaded: bool, handler: Option<Ha
         let slot = if loaded { &mut gif.on_success } else { &mut gif.on_error };
         return std::mem::replace(slot, handler);
     }
+    if let Some(mut lottie) = tree.find_mut::<crate::controls::lottie::SkiaLottie>(id) {
+        return lottie.control_mut().swap_loaded(loaded, handler);
+    }
     let mut image = tree.find_mut::<SkiaImage>(id)?;
     let image = image.control_mut();
     let slot = if loaded { &mut image.on_success } else { &mut image.on_error };

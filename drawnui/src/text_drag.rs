@@ -133,7 +133,10 @@ impl<S: 'static> Ui<S> {
                 let label = drag.labels[drag.anchor.0];
                 drag.scroll = scrolls_above(&self.tree, label).next();
                 // A click elsewhere drops the selection; the pressed label keeps what its press took.
-                self.clear_text_selection(anchor.map(|_| label));
+                // A control that took the press (a button: "Copy") leaves it, as DrawnUi.Net.
+                if consumed.is_none_or(|c| drag.labels.contains(&c)) {
+                    self.clear_text_selection(anchor.map(|_| label));
+                }
             }
             GestureKind::Panning => {
                 if gesture.touch || !gesture.is_primary() || consumed.is_some_and(|c| !drag.labels.contains(&c)) {

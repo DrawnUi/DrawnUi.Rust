@@ -102,8 +102,10 @@ fn paragraphs_spacing_and_line_height() {
 
     assert_eq!(lines(SkiaLabel::new("a\n\nb")), ["a", "", "b"]);
     assert_eq!(lines(SkiaLabel::new("a\u{2028}b")), ["a", "b"]);
-    // DrawnUi.React: a run of spaces is one (C#: it loses one).
-    assert_eq!(lines(SkiaLabel::new("a   b")), ["a b"]);
+    // Several spaces stay several, at a paragraph's start and end too (DrawnUi.Net).
+    assert_eq!(lines(SkiaLabel::new("a   b")), ["a   b"]);
+    assert_eq!(lines(SkiaLabel::new("  a b  ")), ["  a b  "]);
+    assert_eq!(lines(SkiaLabel::new("a\n  b")), ["a", "  b"]);
 
     let tall = host(SkiaLabel::new("a").line_height(2));
     assert!((label(&tall).measured_line_height() - line * 2.0).abs() <= 1.0);
