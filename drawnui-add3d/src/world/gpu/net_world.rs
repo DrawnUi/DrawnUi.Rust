@@ -1153,6 +1153,16 @@ pub extern "C" fn dui_world_mirror_v1(id: u64, enabled: u32, height: f32) -> u32
     })
 }
 
+/// World3D::mirror_divisor: the mirror's size is the picture's divided by this, 1 to 255.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_mirror_divisor_v1(id: u64, divisor: u32) -> u32 {
+    let Ok(divisor @ 1..) = u8::try_from(divisor) else { return 0 };
+    access(id, |h| {
+        h.w.mirror_divisor = divisor;
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_emissive_v1(
     id: u64, index: usize, r: f32, g: f32, b: f32, strength: f32,
