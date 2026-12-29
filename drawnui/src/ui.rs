@@ -2279,10 +2279,13 @@ impl<S: 'static> Ui<S> {
         }
         let y = self.tree.find::<SkiaScroll>(scroll).map_or(0.0, |s| s.viewport_offset_y());
         let Some(rect) = drawn_rect(&self.tree, field) else { return };
-        // Never past the top of the scroll's own viewport (a header above it would cover the
-        // field): when the field and its gap do not fit above the keyboard, its top stays visible.
+        // Only the gap gives way (as DrawnUi.Net): with less room between the scroll's viewport top
+        // and the keyboard than the field and its gap, the gap shrinks so the top stays under a
+        // header above the scroll; the bottom (a tall editor's caret line) never goes behind the
+        // keyboard.
         let view_top = view.map_or(top, |v| v.top.max(top));
-        let dy = (rect.bottom + gap * scale - bottom).min(rect.top - view_top);
+        let gap_px = (bottom - view_top - rect.height()).clamp(0.0, gap * scale);
+        let dy = rect.bottom + gap_px - bottom;
         if dy > 0.5 {
             Cx { tree: &mut self.tree }.scroll_to(scroll, x, y - dy / scale, 250);
         }
