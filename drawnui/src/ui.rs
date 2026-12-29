@@ -2400,6 +2400,12 @@ impl<S: 'static> Ui<S> {
                         _ => None,
                     };
                     let touches = self.fingers.count().max(1) as u32;
+                    if kind == PointerKind::Up
+                        && let Some(gesture) = self.recognizer.long_press_before_release(time_ms)
+                    {
+                        self.input_popup = self.press_popup;
+                        self.long_press_menu(gesture);
+                    }
                     for mut gesture in self.recognizer.feed(kind, button, touch, location, time_ms, scale).into_iter().flatten() {
                         gesture.touches = touches;
                         if gesture.kind == GestureKind::Panning {
@@ -2415,8 +2421,10 @@ impl<S: 'static> Ui<S> {
                 }
             }
         }
-        // The press was held long enough: fires once, between the frames' input.
-        if let Some(gesture) = self.recognizer.long_press(self.tree.time_ms) {
+        // The press was held long enough: fires once, between the frames' input. A frame two
+        // refresh periods late waits one more frame for the input behind it.
+        let late_ms = 2000.0 / crate::display_refresh_rate().max(1.0) as f64;
+        if let Some(gesture) = self.recognizer.long_press(self.tree.time_ms, late_ms) {
             self.input_popup = self.press_popup;
             self.long_press_menu(gesture);
         }

@@ -383,6 +383,8 @@ pub(crate) struct Recognizer {
     down: Option<Pressed>,
     /// The time of the latest press, kept after its release: which press a context menu belongs to.
     last_down_ms: f64,
+    /// The long press of the current press came due in a late frame and waits one frame.
+    long_press_waited: bool,
 }
 
 impl Recognizer {
@@ -402,8 +404,21 @@ impl Recognizer {
     }
 
     /// The LongPressing gesture when the press was held long enough at `time_ms`; fires once.
-    pub fn long_press(&mut self, time_ms: f64) -> Option<Gesture> {
+    /// A frame more than `late_ms` after the long press came due waits one frame: input that waited
+    /// behind the late frame (a release that happened in time) arrives first and makes it a tap.
+    pub fn long_press(&mut self, time_ms: f64, late_ms: f64) -> Option<Gesture> {
+        let due = self.long_press_due()?;
+        if time_ms >= due && time_ms - due > late_ms && !std::mem::replace(&mut self.long_press_waited, true) {
+            return None;
+        }
         self.long_press_when(time_ms, false)
+    }
+
+    /// The long press that waited behind a late frame, when the release that arrives after it
+    /// happened past the long press time: the finger was held long enough.
+    pub fn long_press_before_release(&mut self, time_ms: f64) -> Option<Gesture> {
+        let due = self.long_press_due().filter(|due| self.long_press_waited && time_ms >= *due)?;
+        self.long_press_when(due, false)
     }
 
     /// The LongPressing gesture of the current press now, before its time (the browser asked for
@@ -502,6 +517,7 @@ impl Recognizer {
                 let mut trail = Trail::default();
                 trail.push(location, time_ms);
                 self.last_down_ms = time_ms;
+                self.long_press_waited = false;
                 self.down = Some(Pressed { start, previous, velocity, trail, button, down_ms, long_ms: TouchEffect::long_press_time_ms_default(), long_press_done, long_pressed, touch, multi: false, dragging: false });
                 [Some(gesture(GestureKind::Down, location, location, zero, button)), None]
             }
