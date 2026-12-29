@@ -562,6 +562,28 @@ pub extern "C" fn dui_world_lod_v1(id: u64, index: u32, template: i32, near: f32
     })
 }
 
+/// Node::set_planar_mesh: planar reflections show the mesh and material of `template`, -1 = what the camera sees.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_planar_mesh_v1(id: u64, index: u32, template: i32) -> u32 {
+    access(id, |h| {
+        let Some(&node) = h.nodes.get(index as usize) else { return 0 };
+        // A surface in stretches draws nothing itself.
+        if h.w.node(node).geometry.is_none() || h.stretches.iter().any(|s| s.0 == index as usize || s.0 as i64 == template as i64) {
+            return 0;
+        }
+        let version = match template {
+            -1 => None,
+            i => {
+                let other = usize::try_from(i).ok().and_then(|i| h.nodes.get(i)).copied();
+                let Some(version) = other.and_then(|n| h.w.node(n).geometry) else { return 0 };
+                Some(version)
+            }
+        };
+        h.w.node(node).set_planar_mesh(version);
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_parent_v1(id: u64, index: u32, parent: i32) -> u32 {
     access(id, |h| {
