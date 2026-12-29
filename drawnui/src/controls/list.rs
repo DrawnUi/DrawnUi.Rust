@@ -372,6 +372,14 @@ pub(crate) fn is_list(p: &LayoutProps) -> bool {
 type Bind = Box<dyn FnMut(&dyn Any, &dyn Any, usize, &mut Cx<'_>)>;
 
 /// The templated part of a SkiaLayout.
+/// Sizes put aside with what they were measured for (`Items::spare`).
+struct Spare {
+    key: (f32, f32, MeasuringStrategy, RecyclingTemplate),
+    sizes: Sizes,
+    frontier: usize,
+    max_width: f32,
+}
+
 pub(crate) struct Items {
     count_of: Rc<dyn Fn(&dyn Any) -> usize>,
     template: Box<dyn FnMut() -> (Detached, Box<dyn Any>)>,
@@ -381,6 +389,10 @@ pub(crate) struct Items {
     sizes: Sizes,
     /// What the sizes were measured for: width, scale, and the two modes.
     key: Option<(f32, f32, MeasuringStrategy, RecyclingTemplate)>,
+    /// The sizes of the last bounded width, put aside while a parent measures the list at an
+    /// unbounded width (a grid's Auto column); they come back with that width. Data changes reach
+    /// them too.
+    spare: Option<Spare>,
     /// Spacing and top padding of the last measure, pixels.
     gap: f32,
     lead: f32,
@@ -679,6 +691,10 @@ impl Items {
         match change {
             Change::Inserted(index, count) if index <= len => {
                 self.sizes.insert(index, count);
+                if let Some(s) = &mut self.spare {
+                    s.sizes.insert(index, count);
+                    s.frontier = s.frontier.min(index);
+                }
                 let above = anchor.as_mut().filter(|(a, _)| index <= *a).map(|(a, _)| *a += count).is_some();
                 self.reindex(cx, index, index, |i| Some(if i >= index { i + count } else { i }));
                 // MeasureVisible, as DrawnUi.React: rows that come in above the rows on screen are
@@ -697,6 +713,10 @@ impl Items {
             }
             Change::Removed(index, count) if index + count <= len => {
                 self.sizes.remove(index, count);
+                if let Some(s) = &mut self.spare {
+                    s.sizes.remove(index, count);
+                    s.frontier = s.frontier.min(index);
+                }
                 *anchor = match *anchor {
                     Some((a, offset)) if index + count <= a => Some((a - count, offset)),
                     Some(kept) if index > kept.0 => Some(kept),
@@ -713,6 +733,10 @@ impl Items {
                     return;
                 }
                 self.sizes.move_row(from, to);
+                if let Some(s) = &mut self.spare {
+                    s.sizes.move_row(from, to);
+                    s.frontier = s.frontier.min(from.min(to));
+                }
                 let (low, high) = (from.min(to), from.max(to));
                 let moved = move |i: usize| match i {
                     i if i == from => to,
@@ -726,6 +750,10 @@ impl Items {
             }
             Change::Reordered(order) if order.len() == len && is_permutation(&order) => {
                 self.sizes.reorder(&order);
+                if let Some(s) = &mut self.spare {
+                    s.sizes.reorder(&order);
+                    s.frontier = 0;
+                }
                 // Where each item went: old index to new index.
                 let mut now = vec![0; len];
                 for (new, old) in order.iter().enumerate() {
@@ -736,6 +764,10 @@ impl Items {
             }
             Change::Changed(index) if index < len => {
                 self.sizes.set(index, f32::NAN);
+                if let Some(s) = &mut self.spare {
+                    s.sizes.set(index, f32::NAN);
+                    s.frontier = s.frontier.min(index);
+                }
                 self.frontier = self.frontier.min(index);
                 if let Some(cell) = index.checked_sub(self.first).and_then(|at| self.cells.get_mut(at)) {
                     self.touched = bind_cell(&mut self.bind, cell, cx, index);
@@ -748,7 +780,7 @@ impl Items {
                 self.release_all(cx);
                 self.pool.iter_mut().for_each(|cell| cell.bound = None);
                 self.sizes.reset((self.count_of)(cx.state), self.sizes.first_only);
-                (self.frontier, self.max_width) = (0, 0.0);
+                (self.frontier, self.max_width, self.spare) = (0, 0.0, None);
             }
         }
     }
@@ -789,9 +821,24 @@ impl Items {
             if self.key.is_some_and(|k| k.3 != key.3) {
                 self.drop_cells(cx);
             }
-            self.key = Some(key);
-            self.sizes.reset(self.sizes.len, key.2 == MeasuringStrategy::MeasureFirst);
-            (self.frontier, self.max_width, anchor) = (0, 0.0, None);
+            let old = self.key.replace(key);
+            let len = self.sizes.len;
+            match self.spare.take() {
+                // Back at the bounded width the sizes were put aside for.
+                Some(spare) if spare.key == key && spare.sizes.len == len => {
+                    (self.sizes, self.frontier, self.max_width) = (spare.sizes, spare.frontier, spare.max_width);
+                    // Where the rows on screen are by these sizes (the probe's sizes said another place).
+                    anchor = self.anchor(cx);
+                }
+                _ => {
+                    if let Some(old) = old.filter(|o| o.0.is_finite() && !key.0.is_finite() && (o.1, o.2, o.3) == (key.1, key.2, key.3)) {
+                        let sizes = std::mem::take(&mut self.sizes);
+                        self.spare = Some(Spare { key: old, sizes, frontier: self.frontier, max_width: self.max_width });
+                    }
+                    self.sizes.reset(len, key.2 == MeasuringStrategy::MeasureFirst);
+                    (self.frontier, self.max_width, anchor) = (0, 0.0, None);
+                }
+            }
         }
         self.sync(cx, &mut anchor);
 
@@ -1157,6 +1204,7 @@ impl Items {
     /// What the app reported, for slots. Slots and the views in them keep their items: an insert
     /// or a move measures and binds nothing that was there.
     fn apply_to_slots(&mut self, cx: &mut LayoutCx, change: Change) {
+        self.spare = None;
         let len = self.sizes.len;
         self.touched = true;
         let remap = |pool: &mut Vec<Cell>, new_index: &dyn Fn(usize) -> Option<usize>| {
@@ -1481,6 +1529,7 @@ impl<T: Control> Build<T> {
             pending: Vec::new(),
             sizes: Sizes::default(),
             key: None,
+            spare: None,
             gap: 0.0,
             lead: 0.0,
             max_width: 0.0,
