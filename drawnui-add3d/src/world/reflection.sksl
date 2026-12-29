@@ -1,0 +1,18 @@
+// Signed distance inside nearest boundary. Zero outside.
+float worldZoneWeight(float inside, float fade) {
+    return smoothstep(0.0, max(fade, 0.000001), inside);
+}
+
+// Width combines aperture, material blur and projected footprint in world units.
+float worldStripWidth(float radius, float softness, float spread, float distanceToLight, float slope) {
+    return max(0.000001, radius + softness * spread + distanceToLight * slope);
+}
+
+float worldStripProfile(float offset, float width) {
+    float ratio = abs(offset) / width;
+    return exp(-ratio * ratio);
+}
+
+float worldStripEnd(float along, float inner, float outer) {
+    return 1.0 - smoothstep(inner, outer, abs(along));
+}

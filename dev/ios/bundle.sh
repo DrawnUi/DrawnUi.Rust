@@ -6,9 +6,12 @@
 
 # Skia: the prebuilt archive from the DrawnUi/rust-skia release of the pinned drawnui-skia-bindings
 # (its default address), or SKIA_BINARIES_URL when the shell sets one (a local
-# file://.../skia-binaries-{key}.tar.gz). Forced, so the patched ../rust-skia checkout downloads
-# instead of compiling Skia from source.
-export FORCE_SKIA_BINARIES_DOWNLOAD=1
+# file://.../skia-binaries-{key}.tar.gz). Forced only with the Skia crates patched to a
+# ../rust-skia checkout (Cargo.toml): a checkout downloads only when forced, a published crate must
+# never be.
+if grep -q '^drawnui-skia-bindings = { path' "$root/Cargo.toml"; then
+    export FORCE_SKIA_BINARIES_DOWNLOAD=1
+fi
 
 if [ "$profile" = release ]; then
     cargo build -p "$crate" --target "$target" --release

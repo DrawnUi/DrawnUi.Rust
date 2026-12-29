@@ -1,0 +1,18 @@
+// Dielectric F0 = 0.04 (IOR 1.5), matching Model3D lacquer.
+float worldCoatFresnel(float cosine) {
+    float t = 1.0 - clamp(cosine, 0.0, 1.0);
+    return 0.04 + 0.96 * t*t*t*t*t;
+}
+
+// GGX with height-correlated Smith visibility. Includes N.L.
+// Stable denominator at grazing angles and for polished surfaces.
+float worldCoatDirect(float nv, float nl, float nh, float vh, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float h = clamp(nh, 0.0, 1.0);
+    float q = (1.0 - h*h) + h*h*a2;
+    float D = a2 / (3.14159265 * q*q);
+    float gv = nl * sqrt(nv*nv*(1.0-a2) + a2);
+    float gl = nv * sqrt(nl*nl*(1.0-a2) + a2);
+    return nl * D * worldCoatFresnel(vh) * 0.5 / max(gv+gl, 0.000001);
+}

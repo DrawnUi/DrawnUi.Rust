@@ -1,0 +1,4 @@
+// Match opaque receiver against nearest D16 sample. Raster depth is unquantized.
+bool sameReceiver(float fragment, float stored) {
+    return abs(fragment - stored) <= 0.75 / 65535.0;
+}

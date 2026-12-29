@@ -1,5 +1,6 @@
 //! The browser: Web Audio through emscripten's OpenAL. The page's own thread mixes on a 10 ms
-//! timer and queues 10 ms buffers about 80 ms ahead. The audio context is made inside the user's
+//! timer and queues 43 ms buffers about 85 ms ahead (few large buffers: each queued buffer
+//! costs the page thread a Web Audio source node). The audio context is made inside the user's
 //! first click, tap or key on the page (the autoplay rule), so it starts running at once and the
 //! console stays clean; until then the output is silent and the streams keep their samples.
 
@@ -13,8 +14,13 @@ use crate::{AudioError, Output};
 
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
-const FRAMES: usize = 512;
-const BUFFERS: usize = 8;
+const FRAMES: usize = 2048;
+// Keep default latency for interactive audio (2 x 43 ms). Heavy scenes can opt into
+// 171 ms of queued audio to survive occasional stalls on the page thread.
+const BUFFERS: usize = if cfg!(feature = "web-long-buffer") { 4 } else { 2 };
+
+// Reserve extra ids, not extra playback latency, for exceptional frames.
+const CAPACITY: usize = if cfg!(feature = "web-long-buffer") { 10 } else { BUFFERS };
 
 const ALC_FREQUENCY: i32 = 0x1007;
 const AL_SOURCE_STATE: i32 = 0x1010;
@@ -145,7 +151,7 @@ extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> 
             if !w.device.is_null() {
                 // A sound and the output's first buffers start inside this gesture.
                 emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
-                w.queue();
+                w.queue(0);
             }
         }
     });
@@ -174,7 +180,7 @@ extern "C" fn visible(_kind: i32, event: *const c_void, _user: *mut c_void) -> b
 
 impl Web {
     /// The buffers that played are mixed again and queued; the source plays.
-    fn queue(&mut self) {
+    fn queue(&mut self, reserve_ms: u32) {
         self.output.feed();
         // SAFETY: OpenAL calls on the page's thread with the ids `start` made; the chunk outlives
         // the alBufferData call, which copies it.
@@ -189,7 +195,10 @@ impl Web {
                 alSourceUnqueueBuffers(self.source, 1, &mut buffer);
                 self.free.push(buffer);
             }
-            while let Some(buffer) = self.free.pop() {
+            let requested = (reserve_ms.min(400) as usize * 48).div_ceil(FRAMES);
+            let keep_free = CAPACITY - requested.clamp(BUFFERS, CAPACITY);
+            while self.free.len() > keep_free {
+                let buffer = self.free.pop().unwrap();
                 self.mixer.render(&mut self.chunk, CHANNELS, RATE);
                 alBufferData(buffer, AL_FORMAT_STEREO_FLOAT32, self.chunk.as_ptr().cast(), (self.chunk.len() * 4) as i32, RATE as i32);
                 alSourceQueueBuffers(self.source, 1, &buffer);
@@ -206,6 +215,9 @@ impl Web {
     unsafe fn start(&mut self) {
         // SAFETY: OpenAL calls on the page's thread.
         unsafe {
+            // Set scheduling horizon to capacity. Only explicitly queued samples play.
+            #[cfg(feature = "web-long-buffer")]
+            emscripten_run_script(c"AL.QUEUE_LOOKAHEAD=0.41".as_ptr());
             let device = alcOpenDevice(std::ptr::null());
             if device.is_null() {
                 return;
@@ -219,8 +231,8 @@ impl Web {
             alcMakeContextCurrent(context);
             let mut source = 0;
             alGenSources(1, &mut source);
-            let mut buffers = [0u32; BUFFERS];
-            alGenBuffers(BUFFERS as i32, buffers.as_mut_ptr());
+            let mut buffers = [0u32; CAPACITY];
+            alGenBuffers(CAPACITY as i32, buffers.as_mut_ptr());
             (self.device, self.context, self.source) = (device, context, source);
             self.free = buffers.to_vec();
             self.all = buffers.to_vec();
@@ -249,12 +261,19 @@ impl Web {
 
 /// Every 10 ms: the buffers that played are mixed again and queued.
 extern "C" fn pump(_user: *mut c_void) {
-    WEB.with_borrow_mut(|w| {
+    refill(0);
+}
+
+pub(crate) fn refill(reserve_ms: u32) {
+    WEB.with(|slot| {
+        // A generator may already be running inside this same mixer.
+        let Ok(mut output) = slot.try_borrow_mut() else { return };
+        let w = output.as_mut();
         let Some(w) = w else { return };
         if w.device.is_null() || w.output.paused.load(Ordering::Acquire) {
             return;
         }
-        w.queue();
+        w.queue(reserve_ms);
     });
 }
 
