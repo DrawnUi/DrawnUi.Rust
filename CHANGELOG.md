@@ -19,6 +19,11 @@ written for the version before it. Commits in parentheses.
   of the scroll.
 - Pull to refresh in horizontal scrolls, as in DrawnUI for .NET: pull to the right; the indicator
   lies along the left edge and moves along X.
+- `SkiaScroll::show_scroll_bars_on_hover`, on by default, as in DrawnUI for .NET: scroll bars
+  that hide by themselves stay visible while the mouse is over the scroll, and while the keyboard
+  focus is on a control inside it.
+- A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
+  `scroll_to_index`), also when the list binds new rows for it.
 
 ## 1.8.16 (crates.io, 2026-12-27)
 

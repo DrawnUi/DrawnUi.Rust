@@ -2984,6 +2984,8 @@ impl<S: 'static> Ui<S> {
         self.tree.frame_deadline = Some(started + std::time::Duration::from_secs_f32(left_ms / 1000.0));
         self.apply_woken();
         self.run_postponed();
+        let keyboard = self.accessibility_focused().filter(|_| !self.has_no_keyboard_focus());
+        crate::controls::scroll::hold_scroll_bars(&mut self.tree, &self.over, keyboard);
         // Not fullscreen: the root's place is the canvas less the safe area.
         let inset = if self.tree.mobile_fullscreen { crate::types::Thickness::default() } else { self.tree.safe_insets };
         let content = Rect::from_ltrb(inset.left * scale, inset.top * scale, width - inset.right * scale, height - inset.bottom * scale);
