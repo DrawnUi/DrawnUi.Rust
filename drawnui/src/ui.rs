@@ -5020,9 +5020,20 @@ impl<S: 'static> Ui<S> {
         if behind_modal || (self.tree.node(focused).is_some() && self.tree.accessibility.iter().any(|n| n.control == focused)) {
             return;
         }
+        // Only scrolled off the screen (left out of the snapshot, still shown): it keeps the focus
+        // (DrawnUi.Net); a recycled row that went to another item is released on its own.
+        let tree = &self.tree;
+        let scrolled_away = tree.node(focused).is_some()
+            && shown(tree, focused)
+            && std::iter::successors(tree.parent(focused), |c| tree.parent(*c)).any(|c| tree.find::<crate::controls::scroll::SkiaScroll>(c).is_some());
+        if scrolled_away {
+            return;
+        }
         let height = self.tree.canvas_size.height;
         let next = match self.screen_reader {
-            true => self.tree.accessibility.iter().filter(|n| n.can_interact || !n.label.is_empty()).find(|n| n.rect.bottom > 0.0 && n.rect.top < height).map(|n| n.control),
+            // A reader: the first control on screen it can act on; a group or a text is no place to
+            // land (a list with nothing to focus would take the focus and scroll to its start).
+            true => self.tree.accessibility.iter().filter(|n| n.can_interact).find(|n| n.rect.bottom > 0.0 && n.rect.top < height).map(|n| n.control),
             // No reader: the Tab stop that followed it in the last order that held it and is still on
             // the page, else the last one before it (a pin turned to the back of a globe, a row
             // removed: never to nothing); a whole screen replaced leaves none, and the keys are the
