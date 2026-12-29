@@ -2160,10 +2160,25 @@ impl<S: 'static> Ui<S> {
             return;
         }
         use skia_safe::{AlphaType, ColorType, ImageInfo};
-        let (width, height) = (surface.width().max(0) as u32, surface.height().max(0) as u32);
+        // A frame drawn turned (Android Vulkan in landscape) is turned back, so the screenshot
+        // shows what the screen shows.
+        let base = surface.canvas().local_to_device_as_3x3();
+        let turned = base.scale_x() == 0.0 && base.scale_y() == 0.0;
+        let (sw, sh) = (surface.width().max(0), surface.height().max(0));
+        let (width, height) = if turned { (sh as u32, sw as u32) } else { (sw as u32, sh as u32) };
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
-        if !surface.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0)) {
+        let read = match (turned, base.invert()) {
+            (true, Some(back)) => {
+                let image = surface.image_snapshot();
+                skia_safe::surfaces::raster(&info, None, None).is_some_and(|mut upright| {
+                    upright.canvas().concat(&back).draw_image(&image, (0, 0), None);
+                    upright.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0))
+                })
+            }
+            _ => surface.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0)),
+        };
+        if !read {
             rgba.clear();
         }
         let shot = Screenshot { width, height, rgba };
@@ -5091,6 +5106,30 @@ fn masonry_target(tree: &Tree, items: &[ControlId], current: usize, key: InputKe
         }
     };
     Some(found.map_or(current, |(i, _)| *i))
+}
+
+#[cfg(test)]
+#[test]
+fn a_screenshot_of_a_turned_frame_is_upright() {
+    // A 200 x 100 frame drawn turned onto a 100 x 200 surface (Android Vulkan in landscape), red
+    // in its top left corner.
+    for clockwise in [true, false] {
+        let mut ui = Ui::new((), |_| crate::controls::layout::SkiaLayout::new());
+        let mut surface = skia_safe::surfaces::raster_n32_premul((100, 200)).unwrap();
+        let canvas = surface.canvas();
+        canvas.clear(Color::BLUE);
+        canvas.concat(&crate::paint::quarter_turn(clockwise, 100.0, 200.0));
+        canvas.draw_rect(skia_safe::Rect::from_wh(20.0, 10.0), &skia_safe::Paint::new(skia_safe::Color4f::from(Color::RED), None));
+        let shot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let got = shot.clone();
+        ui.tree.cx().take_screenshot(move |_: &mut (), s: Screenshot, _| *got.borrow_mut() = Some(s));
+        ui.deliver_screenshots(&mut surface);
+        let s = shot.borrow_mut().take().unwrap();
+        assert_eq!((s.width, s.height), (200, 100));
+        let at = |x: usize, y: usize| s.rgba[(y * 200 + x) * 4..][..3].to_vec();
+        assert_eq!(at(5, 5), [255, 0, 0], "clockwise {clockwise}");
+        assert_eq!(at(150, 80), [0, 0, 255], "clockwise {clockwise}");
+    }
 }
 
 #[cfg(test)]
