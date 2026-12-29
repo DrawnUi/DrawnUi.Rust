@@ -583,7 +583,6 @@ struct NodeOverride {
 enum Event {
     Ended(String),
     Tapped(ModelHit),
-    LoadState(LoadState3D),
 }
 
 /// A view: yaw, pitch (degrees) and zoom.
@@ -825,6 +824,8 @@ pub struct SkiaModel3D {
     waiting_url: Option<String>,
     load_state: LoadState3D,
     on_load_state: Option<LoadHandler>,
+    /// Hands a load state to `on_load_state`, for the app state the handler takes.
+    report_load: Option<fn(ControlId, LoadState3D, &mut Cx<'_>)>,
     /// The SkSL slots (`glow_shader`, `color_shader`, ...) and their inputs.
     shaders: ShaderState,
     /// Snow or rain over the scene (`particles`), its material and, once drawn, its mesh, and the
@@ -952,6 +953,7 @@ impl SkiaModel3D {
             waiting_url: None,
             load_state: LoadState3D::Ready,
             on_load_state: None,
+            report_load: None,
             shaders: ShaderState::default(),
             particles: None,
             particle_materials: Vec::new(),
@@ -1109,7 +1111,7 @@ impl SkiaModel3D {
     }
 
     /// The scene of the url is read (or could not be).
-    fn loaded(&mut self, read: Result<Rc<Scene>, String>) {
+    fn loaded(&mut self, cx: &mut Cx, read: Result<Rc<Scene>, String>) {
         match read {
             Ok(scene) => {
                 // What the app set before the scene was there: play or not, speed, crossfade, and
@@ -1124,7 +1126,15 @@ impl SkiaModel3D {
             }
             Err(why) => (self.scene, self.error, self.load_state) = (None, Some(why), LoadState3D::Failed),
         }
-        self.events.push(Event::LoadState(self.load_state));
+        self.report_load(cx);
+    }
+
+    /// Tells the app how the load stands, at the start of the next frame: a hidden control has no
+    /// frames of its own, and the app may wait for the model to show it.
+    fn report_load(&self, cx: &mut Cx) {
+        if let Some(report) = self.report_load {
+            report(self.id, self.load_state, cx);
+        }
     }
 
     /// The animation the app named to start with (`animation`), once the scene is there: the start
@@ -1148,11 +1158,11 @@ impl SkiaModel3D {
             self.waiting_url = None;
             match scene::load_url(cx, &url, self.id) {
                 // Another control holds the scene of this url: shared at once.
-                Some(read) => self.loaded(read),
+                Some(read) => self.loaded(cx, read),
                 None => {
                     self.waiting_url = Some(url);
                     self.load_state = LoadState3D::Loading;
-                    self.events.push(Event::LoadState(LoadState3D::Loading));
+                    self.report_load(cx);
                 }
             }
         }
@@ -1160,7 +1170,7 @@ impl SkiaModel3D {
         if let Some(read) = self.waiting_url.as_deref().and_then(|url| scene::take_url(url, self.id)) {
             self.waiting_url = None;
             self.last.stale();
-            self.loaded(read);
+            self.loaded(cx, read);
         }
     }
 
@@ -1409,13 +1419,6 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
                     if let Some(mut handler) = me.control_mut().on_tapped.take() {
                         handler(me, state, cx, &hit);
                         me.control_mut().on_tapped.get_or_insert(handler);
-                        touched = true;
-                    }
-                }
-                Event::LoadState(load) => {
-                    if let Some(mut handler) = me.control_mut().on_load_state.take() {
-                        handler(me, state, cx, load);
-                        me.control_mut().on_load_state.get_or_insert(handler);
                         touched = true;
                     }
                 }
@@ -2391,7 +2394,18 @@ impl Model3DBuild for Build<SkiaModel3D> {
     }
 
     fn on_load_state<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaModel3D>, &mut S, &mut Cx<'_>, LoadState3D) + 'static) -> Self {
-        self.control_mut().on_load_state = Some(Box::new(move |me, state, cx, load| f(me, downcast_state::<S>(state), cx, load)));
+        let model = self.control_mut();
+        model.on_load_state = Some(Box::new(move |me, state, cx, load| f(me, downcast_state::<S>(state), cx, load)));
+        model.report_load = Some(|id, load, cx| {
+            cx.postpone_before_draw::<S>(move |state, cx| {
+                cx.with_control::<SkiaModel3D, _>(id, state, |me, state, cx| {
+                    if let Some(mut handler) = me.control_mut().on_load_state.take() {
+                        handler(me, state, cx, load);
+                        me.control_mut().on_load_state.get_or_insert(handler);
+                    }
+                });
+            });
+        });
         self
     }
 

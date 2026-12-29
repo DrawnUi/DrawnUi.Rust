@@ -1848,6 +1848,7 @@ pub(crate) fn draw(
         let renderer = slot.as_mut()?;
         if w.warming_shaders() {
             let result = renderer.warm(c, w);
+            if let Err(e) = &result { fail!("Add3D Metal World3D: a shader could not be built, the view stays empty: {e}"); }
             let complete = result.as_ref().is_ok_and(|s| s.complete);
             *w.warmup.borrow_mut() = Some(result);
             if !complete {

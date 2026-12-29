@@ -273,6 +273,16 @@ fn a_model_from_a_url_tells_loading_then_ready_or_failed() {
     assert_eq!(host.ui.state.loads.last(), Some(&LoadState3D::Ready));
 }
 
+/// As in DrawnUI for .NET: a control the app hides until its model is there still loads it.
+#[test]
+fn a_hidden_model_loads_from_its_url() {
+    let mut host = single(SkiaModel3D::from_url("models/dragon.glb").is_visible(false));
+    assert_eq!(host.deliver_assets(|_| Some(DRAGON.to_vec())), ["models/dragon.glb"]);
+    frames_until(&mut host, |h| model(h).load_state() != LoadState3D::Loading);
+    assert_eq!(model(&host).load_state(), LoadState3D::Ready);
+    assert_eq!(host.ui.state.loads, [LoadState3D::Loading, LoadState3D::Ready]);
+}
+
 #[test]
 fn tilt_to_pointer_turns_toward_the_mouse_and_back_home_when_it_leaves() {
     let mut host = single(SkiaModel3D::from_model(&ball()).view_angles(0.0, 0.0).tilt_to_pointer(20.0));

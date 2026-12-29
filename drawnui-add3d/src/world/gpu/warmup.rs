@@ -222,6 +222,7 @@ impl Renderer {
             return !matches!(&*status, Some(Err(_)));
         }
         let next = self.poll_queue(w);
+        if let Err(e) = &next { fail!("Add3D World3D: a shader could not be built, the view stays empty: {e}"); }
         let done = matches!(next,Ok(s) if s.complete);
         *status = Some(next);
         done
