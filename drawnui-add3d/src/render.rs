@@ -2373,6 +2373,14 @@ void main() {
     const STENCIL_TEST: u32 = 0x0B90;
     const TRIANGLES: u32 = 0x0004;
     const LESS: u32 = 0x0201;
+    const LEQUAL: u32 = 0x0203;
+
+    /// The frame's opaque surfaces write their depth first, then each pixel is lit once, as the Vulkan
+    /// renderer does: a tiled phone GPU otherwise lights every surface behind the nearest one. Desktop
+    /// and browser GPUs draw in one step. The `prepass` / `noprepass` debug flags pick one (measurement).
+    fn prepass() -> bool {
+        super::debug_flag("prepass") || cfg!(target_os = "android") && !super::debug_flag("noprepass")
+    }
     const BACK: u32 = 0x0405;
     const FRONT: u32 = 0x0404;
     const CW: u32 = 0x0900;
@@ -4329,10 +4337,11 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 let planes = super::frustum(vp);
                 let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
-                let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool| {
+                let mut use_program = |p: Option<&SlotProgram>, u: &Uniforms, outline_pass: bool, depth_only: bool| {
                     let id = p.map_or(context.program, |p| p.program);
                     glUseProgram(id);
-                    glUniform1i(u.pick, pick);
+                    // 4 = depth only: placed as the lit step places it (3 would place it for a light), the lighting skipped.
+                    glUniform1i(u.pick, if depth_only { 4 } else { pick });
                     glUniform1i(u.outline_pass, outline_pass as i32);
                     glUniform1f(u.outline, if outline_pass { style.outline } else { 0.0 });
                     if primed.contains(&id) {
@@ -4425,6 +4434,21 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                     } else {
                         HashMap::new()
                     };
+                    // A custom fragment stage does not know the depth step: lit at once.
+                    let depth_first = pick == 0 && !outline_pass && !pass_blend && mirror.is_none() && style.fragment.is_none() && prepass();
+                    for depth_only in [true, false] {
+                    if depth_only && !depth_first {
+                        continue;
+                    }
+                    if depth_only {
+                        glColorMask(0, 0, 0, 0);
+                    } else if depth_first {
+                        glColorMask(1, 1, 1, 1);
+                        glDepthFunc(LEQUAL);
+                        // The program in use still skips the lighting: its values for this step go in again.
+                        current = None;
+                        lights_set = None;
+                    }
                     for (n, (item, gl)) in items.iter().zip(&models).enumerate() {
                         if waiting[n] {
                             continue;
@@ -4457,7 +4481,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                                 let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
                                 let program = if skin.is_some() && !p.joints.is_empty() { skinned } else { plain };
                                 let blend = material.is_some_and(|m| m.blend) || program.is_some_and(|p| p.blend) || changed.is_some_and(|c| c.transmission.is_some_and(|t| t[0] > 0.0));
-                                if changed.is_some_and(|c| c.hidden) || blend != pass_blend {
+                                // A cut surface leaves holes: it writes its depth where it is lit.
+                                if changed.is_some_and(|c| c.hidden) || blend != pass_blend || depth_only && cut > 0.0 {
                                     continue;
                                 }
                                 if !kept[n] && !super::may_show(&planes, item, i, m, pi, pick == 3) {
@@ -4483,13 +4508,13 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                                 if current != Some(id) {
                                     current = Some(id);
                                     u = program.map_or(&context.uniforms, |p| &p.uniforms);
-                                    use_program(program, u, outline_pass);
+                                    use_program(program, u, outline_pass, depth_only);
                                     node_set = false;
                                     lights_set = None;
                                     seen = Seen::default();
                                 }
                                 // Many lights: this surface's own (the program's first ones were the control's).
-                                if let (true, Some(sp)) = (many && pick == 0, program) {
+                                if let (true, Some(sp)) = (many && pick == 0 && !depth_only, program) {
                                     let values = picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], scene.sphere(m, pi));
                                     if lights_set.as_ref().is_none_or(|v| !Rc::ptr_eq(v, &values)) {
                                         write_values(sp, &values.uniforms);
@@ -4677,7 +4702,9 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                             }
                         }
                     }
+                    }
                 }
+                glDepthFunc(LESS);
                 };
                 timer_draw();
                 // Shadows first: each casting light's depth map, the objects seen from the light.
