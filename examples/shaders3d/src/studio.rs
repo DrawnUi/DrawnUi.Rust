@@ -34,24 +34,26 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column().fill_x().spacing(14).padding(20).children((
         SkiaLabel::new("Environment").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
         tiles(780.0).children((
-            SkiaLayout::column().width_request(460).spacing(6).children((
+            SkiaLayout::column().width_request(460).horizontal_options(LayoutOptions::Center).spacing(6).children((
                 SkiaModel3D::from_model(&spheres())
                     .camera(Camera3D::new([0.0, 0.0, 7.4], [0.0, 0.0, 0.0], 40.0, 0.1, 100.0))
                     .tone_mapping(ToneMapping::AcesFilmic)
                     .width_request(460)
                     .height_request(280)
                     .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(30, 34, 52), Color::from_rgb(64, 70, 96)]).angle(0.0))
+                    .accessibility_role(Aria::IMG)
                     .accessibility_label("Two rows of spheres, red paint above and gold below, from polished on the left to matte on the right")
                     .assign(&mut app.studio_spheres),
                 caption("Polished to matte, left to right: red paint above, gold below."),
             )),
-            SkiaLayout::column().width_request(300).spacing(6).children((
+            SkiaLayout::column().width_request(300).horizontal_options(LayoutOptions::Center).spacing(6).children((
                 SkiaModel3D::from_url("assets/brass_vase.glb")
                     .tone_mapping(ToneMapping::AcesFilmic)
                     .auto_rotate(20.0)
                     .width_request(300)
                     .height_request(280)
                     .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(30, 34, 52), Color::from_rgb(64, 70, 96)]).angle(0.0))
+                    .accessibility_role(Aria::IMG)
                     .accessibility_label("A brass vase turning slowly")
                     .assign(&mut app.studio_vase),
                 caption("Brass vase, Poly Haven (CC0)."),

@@ -39,7 +39,7 @@ struct Host {
     w: World3D,
     /// Between dui_world_prepare_begin_v1 and _end_v1: the live world, while `w` is the copy the
     /// setters change.
-    live: Option<(World3D, Option<f32>)>,
+    live: Option<(World3D, Option<f32>, ScreenReflections)>,
     /// States made with dui_world_prepare_end_v1, by number, until dui_world_state_free_v1.
     states: std::collections::HashMap<u64, crate::world::PreparedState>,
 #[cfg(not(any(world_metal,target_os="android")))]
@@ -60,6 +60,8 @@ struct Host {
     /// Orthographic view height (dui_world_ortho_height_v1); None = perspective. Kept here because
     /// every frame builds its camera anew.
     ortho: Option<f32>,
+    /// What a frame that asks for screen reflections draws them with (dui_world_screen_reflections_v1).
+    reflections: ScreenReflections,
 }
 /// Android: the MAUI canvas draws with Vulkan, or with OpenGL ES where Vulkan failed.
 #[cfg(target_os="android")]
@@ -132,6 +134,7 @@ pub unsafe extern "C" fn dui_world_create_metal_v1(
                     stretches: vec![],
                     marks: Default::default(),
                     ortho: None,
+                    reflections: ScreenReflections::default(),
                 },
             );
         });
@@ -192,7 +195,7 @@ pub extern "C" fn dui_world_create_vulkan_v1(instance:u64, physical_device:u64, 
         }) else { return 0 };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let w = World3D::new(Camera3D::perspective(45.,0.05,500.));
-        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],stretches:vec![],marks:Default::default(),ortho:None }));
+        HOSTS.with_borrow_mut(|hosts| hosts.insert(id,Host { w,r:Back::Vulkan(r),live:None,reflections:ScreenReflections::default(),states:Default::default(),import_info:vec![],skies:vec![],pictures:vec![],nodes:vec![],glows:vec![],particles:vec![],rain:vec![],ribbons:vec![],stretches:vec![],marks:Default::default(),ortho:None }));
         id
     }).unwrap_or(0)
 }
@@ -290,6 +293,7 @@ fn create(_angle:bool) -> u64 {
                     stretches: Vec::new(),
                     marks: Default::default(),
                     ortho: None,
+                    reflections: ScreenReflections::default(),
                 },
             )
         });
@@ -323,7 +327,7 @@ pub unsafe extern "C" fn dui_world_warmup_v1(id:u64,flags:u32,out:*mut [u32;3])-
         let r = &mut h.r;
         if flags&1!=0 {r.cancel_queue();return 2;}
         if out.is_null(){return 0}
-        h.w.screen_reflections=(flags&2!=0).then(ScreenReflections::default);
+        h.w.screen_reflections=(flags&2!=0).then_some(h.reflections);
         #[cfg(world_metal)]
         { h.w.msaa = flags & 4 == 0; h.w.msaa_samples = if flags & 8 != 0 { 2 } else { 4 }; }
         match r.poll_queue(&h.w){
@@ -685,7 +689,7 @@ unsafe fn frame(
         // Frame v1 keeps 0=off and 1=legacy on. 2 requests a strict two-sample ceiling.
         h.w.msaa = a[10] > 0.;
         h.w.msaa_samples = if a[10] == 2. { 2 } else { 4 };
-        h.w.screen_reflections = (a[11] > 0.).then(ScreenReflections::default);
+        h.w.screen_reflections = (a[11] > 0.).then_some(h.reflections);
         let size = ISize::new(width, height);
         #[allow(unused_mut)] // GL takes it by value; Vulkan and Metal fill it here
         let mut stats = Stats {
@@ -1028,14 +1032,16 @@ pub unsafe extern "C" fn dui_world_wet_v1(id: u64, index: u32, params: *const [f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_panorama_v1(
     id: u64,
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     pixels: *const [f32; 3],
     output: *mut [u8; 4],
-    side: usize,
+    side: u32,
     exposure: f32,
     peak: f32,
 ) -> u32 {
+    // .NET passes 32-bit ints: a usize would read stray upper bits.
+    let (width, height, side) = (width as usize, height as usize, side as usize);
     access(id, |h| {
         if h.live.is_some() { return 0; }
         if !(8..=2048).contains(&height)
@@ -1139,6 +1145,18 @@ pub extern "C" fn dui_world_density_v1(id: u64, hz: f32, dt: f32, min: f32, max:
     })
 }
 
+/// ScreenReflections: ray steps (4 to 64), ray distance and surface thickness in world units.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_screen_reflections_v1(id: u64, steps: u32, distance: f32, thickness: f32) -> u32 {
+    if !(4..=64).contains(&steps) || [distance, thickness].iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return 0;
+    }
+    access(id, |h| {
+        h.reflections = ScreenReflections { steps: steps as u8, distance, thickness };
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_mirror_batches_v1(id: u64) -> u32 {
     access(id, |h| h.w.stats.get().reflection_batches as u32)
@@ -1234,7 +1252,7 @@ pub extern "C" fn dui_world_prepare_begin_v1(id: u64) -> u32 {
     access(id, |h| {
         if h.live.is_some() { return 0; }
         let copy = h.w.state_copy();
-        h.live = Some((std::mem::replace(&mut h.w, copy), h.ortho));
+        h.live = Some((std::mem::replace(&mut h.w, copy), h.ortho, h.reflections));
         1
     })
 }
@@ -1247,13 +1265,14 @@ pub extern "C" fn dui_world_prepare_begin_v1(id: u64) -> u32 {
 pub extern "C" fn dui_world_prepare_end_v1(id: u64, msaa: u32, screen_reflections: u32) -> u64 {
     let mut state = 0;
     access(id, |h| {
-        let Some((live, ortho)) = h.live.take() else { return 0 };
+        let Some((live, ortho, reflections)) = h.live.take() else { return 0 };
         let mut copy = std::mem::replace(&mut h.w, live);
         copy.camera.ortho_height = h.ortho;
         h.ortho = ortho;
         copy.msaa = msaa > 0;
         copy.msaa_samples = if msaa == 2 { 2 } else { 4 };
-        copy.screen_reflections = (screen_reflections > 0).then(ScreenReflections::default);
+        copy.screen_reflections = (screen_reflections > 0).then_some(h.reflections);
+        h.reflections = reflections;
         let s = h.w.push_prepared(copy);
         state = s.id();
         h.states.insert(state, s);
@@ -1330,14 +1349,14 @@ pub extern "C" fn dui_world_ortho_height_v1(id: u64, height: f32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_surface_v1(
     id: u64,
-    index: usize,
+    index: u32,
     reflectivity: f32,
     exposure: f32,
     cutoff: f32,
     flags: u32,
 ) -> u32 {
     access(id, |h| {
-        let Some(&node) = h.nodes.get(index) else {
+        let Some(&node) = h.nodes.get(index as usize) else {
             return 0;
         };
         let Some((_, mat)) = h.w.node(node).geometry else {
@@ -1355,7 +1374,7 @@ pub extern "C" fn dui_world_surface_v1(
         m.exposure = exposure;
         m.alpha_cutoff = cutoff;
         m.double_sided = flags & 1 != 0;
-        let marks = h.marks.groups.iter().any(|(i, _)| *i == index);
+        let marks = h.marks.groups.iter().any(|(i, _)| *i == index as usize);
         let blended = flags & 16 != 0 || marks;
         m.blend = if blended { Blend::Alpha } else { Blend::Opaque };
         m.depth_write = !blended;

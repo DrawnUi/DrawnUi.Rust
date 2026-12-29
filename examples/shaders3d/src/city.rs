@@ -27,7 +27,7 @@ fn camera(time_ms: f64) -> Camera3D {
 pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column().fill_x().spacing(10).padding(20).children((
         SkiaLabel::new("Daylight city").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
-        SkiaModel3D::from_url("assets/city.glb")
+        crate::loading(SkiaModel3D::from_url("assets/city.glb")
             .camera(camera(0.0))
             .lights(&[
                 Light::Sky { top: Color::from_rgb(110, 155, 225), bottom: Color::from_rgb(128, 122, 112) },
@@ -48,8 +48,9 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                     .color_positions(vec![0.0, 0.22, 0.42, 1.0])
                     .angle(0.0),
             )
+            .accessibility_role(Aria::IMG)
             .accessibility_label("A city from above in daylight, the camera drifting around downtown")
-            .assign(&mut app.city),
+            .assign(&mut app.city), "Loading the city…", &mut app.city_loading),
         SkiaLayout::row()
             .spacing(8)
             .horizontal_options(LayoutOptions::Center)

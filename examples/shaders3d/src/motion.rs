@@ -56,6 +56,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .height_request(460)
             .observe(|me, app: &App| me.set_height_request(if app.width <= 0.0 { 460.0 } else { ((app.width - 40.0) * 0.5).clamp(320.0, 460.0) }))
             .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(30, 34, 52), Color::from_rgb(64, 70, 96)]).angle(0.0))
+            .accessibility_role(Aria::IMG)
             .accessibility_label("Six colored balls racing around a track and a spinning fan, with motion blur on or off")
             .assign(&mut app.motion),
         SkiaLayout::row().spacing(8).horizontal_options(LayoutOptions::Center).children((blur_button("Blur off", false), blur_button("Blur on", true))),

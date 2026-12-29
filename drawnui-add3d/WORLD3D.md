@@ -167,6 +167,26 @@ world.material_mut(material_id).set_emissive(Vec3::new(1., 0.6, 0.2), 5.)?;
 
 C# strength defaults to 1. For textured emission, bind `World3DGl.Map.Emissive` with `SetMap` and use `Vector3.One` for untinted texture. Default emission is zero. Negative or nonfinite inputs and overflowing products are rejected without changing material.
 
+### Phone settings of a World3D scene
+
+A starting point for mid-range phones, C# `SkiaWorld3D` (Rust names in brackets). Tune per scene and measure on the phone.
+
+```csharp
+Add3dSettings.RenderScale = 1;                              // Android default .8 multiplies the scale below
+view.MinimumScale = .5f;                                    // lowest sharpness you accept
+view.MaximumScale = .8f;
+view.TargetFps = 38;                                        // resolution.auto_target_fps; null = half the display's refresh rate
+view.AdaptiveTiming = new AdaptiveTiming3D(250, 2500);      // resolution.set_adaptive_timing
+view.Msaa = false;
+view.Smaa = true;
+view.ScreenReflectionSettings = new ScreenReflections3D(Steps: 8, Distance: 12);   // world.screen_reflections
+view.SpecializedShaders = true;                             // world.specialized_shaders
+```
+
+- `ScreenReflections3D(Steps = 24, Distance = 25, Thickness = .35)`: 4 to 64 steps. Fewer steps and a shorter distance cost less.
+- Leave bloom, volumetric fog and the finishing pass off, and raise the lighting fog density for foggy weather instead.
+- Keep small plants out of `SetPlane`: a planar mirror draws every listed mesh a second time.
+
 ### Adaptive timing
 
 Local Alpha requires matching bridge with `dui_world_adaptive_timing_v1`. Downshift after 250 ms of sustained overload. Increase by 5 percentage points after 6,000 ms of consecutive recovery windows. Each increase starts fresh. No frame-count thresholds or separate retry timer. Slow, neutral or interrupted timing breaks recovery. Ignore pauses over 250 ms and reset accumulated timing. Auto FPS target and scale limits are unchanged.

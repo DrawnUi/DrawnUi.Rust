@@ -22,7 +22,7 @@ const SHAFTS: LightShafts = LightShafts { strength: 0.8, length: 0.85, sun_size:
 pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
     SkiaLayout::column().fill_x().spacing(10).padding(20).children((
         SkiaLabel::new("Sunset").font_size(20).text_color(Color::WHITE).horizontal_options(LayoutOptions::Center),
-        SkiaModel3D::from_url("assets/city.glb")
+        crate::loading(SkiaModel3D::from_url("assets/city.glb")
             .camera(camera(0.0))
             .lights(&[
                 Light::Sky { top: Color::from_rgb(70, 80, 120), bottom: Color::from_rgb(90, 60, 50) },
@@ -41,8 +41,9 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
                     .color_positions(vec![0.0, 0.3, 0.5, 1.0])
                     .angle(0.0),
             )
+            .accessibility_role(Aria::IMG)
             .accessibility_label("A street at sunset, the low sun shining between the towers")
-            .assign(&mut app.sunset),
+            .assign(&mut app.sunset), "Loading the city…", &mut app.sunset_loading),
         SkiaLayout::row().spacing(8).horizontal_options(LayoutOptions::Center).children((SkiaButton::new("Light shafts")
             .accessibility_role(Aria::BUTTON)
             .observe(|me, app: &App| {

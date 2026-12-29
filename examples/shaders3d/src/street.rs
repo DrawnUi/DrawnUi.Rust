@@ -106,6 +106,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .height_request(460)
             .observe(|me, app: &App| me.set_height_request(if app.width <= 0.0 { 460.0 } else { ((app.width - 40.0) * 0.5).clamp(320.0, 460.0) }))
             .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(8, 10, 24), Color::from_rgb(24, 26, 48)]).angle(0.0))
+            .accessibility_role(Aria::IMG)
             .accessibility_label("A night street with 24 colored lanterns, each lighting the paving around it")
             .assign(&mut app.street),
         SkiaLayout::row().spacing(8).horizontal_options(LayoutOptions::Center).children((lights_button("All 24 lights", true), lights_button("First 8 only", false))),

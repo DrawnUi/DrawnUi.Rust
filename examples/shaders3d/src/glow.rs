@@ -96,6 +96,7 @@ pub(crate) fn page(app: &mut App) -> Build<SkiaLayout> {
             .height_request(560)
             .observe(|me, app: &App| me.set_height_request(if app.width <= 0.0 { 560.0 } else { ((app.width - 40.0) * 0.6).clamp(380.0, 560.0) }))
             .fill_gradient(SkiaGradient::new(GradientType::Linear, [Color::from_rgb(10, 12, 28), Color::from_rgb(28, 30, 54)]).angle(0.0))
+            .accessibility_role(Aria::IMG)
             .accessibility_label("A night square with glowing lanterns, a glowing ring and a burning brazier")
             .assign(&mut app.glow_square),
         SkiaLayout::row().spacing(8).horizontal_options(LayoutOptions::Center).children((bloom_button("No bloom", 0), bloom_button("Tight", 1), bloom_button("Wide", 2))),

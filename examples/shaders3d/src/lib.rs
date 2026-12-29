@@ -43,10 +43,12 @@ pub(crate) struct App {
     lights_toon: bool,
     // City
     city: Handle<SkiaModel3D>,
+    city_loading: Handle<SkiaLabel>,
     /// The City's weather: 0 clear, 1 snow, 2 rain.
     city_weather: usize,
     // Sunset
     sunset: Handle<SkiaModel3D>,
+    sunset_loading: Handle<SkiaLabel>,
     /// Light shafts on the Sunset screen.
     shafts: bool,
     // Glow
@@ -72,7 +74,7 @@ pub(crate) struct App {
     ao: bool,
 }
 
-use drawnui_add3d::prelude::{SkiaModel3D, SkiaScene3D};
+use drawnui_add3d::prelude::{LoadState3D, Model3DBuild, SkiaModel3D, SkiaScene3D};
 
 /// The ambient occlusion switch under a screen: filled while it is on; `apply` gives the control its new setting.
 pub(crate) fn ao_button(apply: fn(&App, &mut Cx)) -> Build<SkiaButton> {
@@ -86,6 +88,27 @@ pub(crate) fn ao_button(apply: fn(&App, &mut Cx)) -> Build<SkiaButton> {
             app.ao = !app.ao;
             apply(app, cx);
         })
+}
+
+/// A 3D view with `text` over its middle until its file is there; `label` holds the text.
+pub(crate) fn loading(view: Build<SkiaModel3D>, text: &str, label: &mut Handle<SkiaLabel>) -> Build<SkiaLayout> {
+    let message = SkiaLabel::new(text)
+        .font_size(16)
+        .text_color(Color::from_rgb(13, 16, 23))
+        .horizontal_options(LayoutOptions::Center)
+        .vertical_options(LayoutOptions::Center)
+        .input_transparent(true)
+        .assign(label);
+    let label = *label;
+    let view = view.on_load_state(move |_me, _app: &mut App, cx, state| {
+        if let Some(mut me) = cx.get_mut(label) {
+            me.set_is_visible(state != LoadState3D::Ready);
+            if state == LoadState3D::Failed {
+                me.set_text("This model did not load. Check the connection and open the page again.");
+            }
+        }
+    });
+    SkiaLayout::new().fill_x().children((view, message))
 }
 
 /// A caption under a demo item.
@@ -329,6 +352,30 @@ mod tests {
             }
             let alert = host.ui.accessibility_nodes().into_iter().any(|n| n.label.contains("barrel.glb") && n.label.contains("fetch-assets.sh"));
             assert_eq!(alert, shown);
+        }
+    }
+
+    /// On a phone the Studio tiles stand centered under each other, and a city screen says that its
+    /// file is still loading.
+    #[test]
+    fn phone_layout_and_loading_text() {
+        let show = |tab| {
+            let state = App { tab, width: 420.0, ..App::default() };
+            let mut host = Headless::new(Ui::new(state, build).default_accessibility_role::<SkiaLabel>(Aria::TEXT), 420, 900, 1.0);
+            host.ui.set_accessibility_enabled(true);
+            for _ in 0..4 {
+                host.frame_after(16.0);
+            }
+            host.ui.accessibility_nodes().to_vec()
+        };
+        let nodes = show(6); eprintln!("{:?}", nodes.iter().map(|n| (n.label.clone(), n.rect)).collect::<Vec<_>>());
+        for name in ["Two rows of spheres", "A brass vase"] {
+            let tile = nodes.iter().find(|n| n.label.starts_with(name)).unwrap();
+            assert!((tile.rect.center_x() - 210.0).abs() < 1.0, "{name}: {:?}", tile.rect);
+        }
+        // The city file may be missing in a checkout: the text then says that it did not load.
+        for tab in [2, 8] {
+            assert!(show(tab).iter().any(|n| n.label == "Loading the city…" || n.label.starts_with("This model did not load")));
         }
     }
 }
