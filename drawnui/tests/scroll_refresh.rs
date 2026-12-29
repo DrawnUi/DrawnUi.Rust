@@ -297,3 +297,66 @@ fn a_pull_that_is_still_held_when_the_refresh_ends_starts_another_one() {
     host.settle();
     assert_eq!(y(&host), 50.0);
 }
+
+/// DrawnUI: a horizontal scroll refreshes with a pull to the right; its indicator lies along the
+/// left edge, as tall as the viewport, and moves along X.
+fn horizontal_scene() -> Host {
+    let ui = Ui::new(App::default(), |app: &mut App| {
+        let columns: Vec<Build<SkiaShape>> = (0..12).map(|_| SkiaShape::new().fill_y().width_request(40).background_color(Color::BLUE)).collect();
+        let indicator = SkiaShape::new().fill_y().width_request(50).background_color(GREEN).assign(&mut app.indicator);
+        let scroll = SkiaScroll::new()
+            .orientation(ScrollOrientation::Horizontal)
+            .friction_scrolled(0.3)
+            .max_velocity(3000.0)
+            .width_request(220)
+            .height_request(200)
+            .background_color(Color::WHITE)
+            .refresh_enabled(true)
+            .refresh_distance_limit(60.0)
+            .refresh_indicator(indicator)
+            .on_refresh(|_me, app: &mut App, _cx| app.refreshes += 1)
+            .assign(&mut app.scroll)
+            .content(SkiaLayout::row().spacing(0).fill_y().children(columns));
+        SkiaLayout::new().fill().children((scroll,))
+    });
+    let mut host = Headless::new(ui.background(Color::BLACK), 300, 300, 1.0);
+    host.settle();
+    host
+}
+
+#[test]
+fn a_horizontal_scroll_refreshes_with_a_pull_to_the_right() {
+    let mut host = horizontal_scene();
+    let x = |host: &Host| scroll(host).viewport_offset_x();
+    pointer(&mut host, PointerKind::Down, 20.0, 100.0);
+    let mut pulled = Vec::new();
+    for step in 1..=16 {
+        pointer(&mut host, PointerKind::Move, 20.0 + step as f32 * 10.0, 100.0);
+        pulled.push(x(&host));
+    }
+    // The same rubber band as down, over the 220 point viewport.
+    assert_all(&pulled, &PULLED);
+    assert_eq!(scroll(&host).viewport_offset_y(), 0.0);
+    assert_eq!(refreshing(&host), (true, 1));
+    let base = host.ui.tree.base(host.ui.state.indicator).unwrap();
+    assert_eq!((base.p.translation_y, base.p.opacity), (0.0, 1.0));
+    assert!(close(base.p.translation_x, 0.0), "indicator at {}", base.p.translation_x);
+    assert_eq!(base.rect.height(), 200.0);
+    pointer(&mut host, PointerKind::Up, 180.0, 100.0);
+    host.settle();
+    assert_eq!(host.ui.state.refreshes, 1);
+    assert!(close(x(&host), 50.0), "held at {}", x(&host));
+    set_refreshing(&mut host, false);
+    host.settle();
+    assert!(close(x(&host), 0.0), "back at {}", x(&host));
+    assert_eq!(indicator(&host).1, 0.0);
+}
+
+#[test]
+fn a_horizontal_refresh_started_by_the_app_holds_the_content_to_the_right() {
+    let mut host = horizontal_scene();
+    set_refreshing(&mut host, true);
+    host.settle();
+    assert!(close(scroll(&host).viewport_offset_x(), 50.0));
+    assert_eq!(scroll(&host).viewport_offset_y(), 0.0);
+}

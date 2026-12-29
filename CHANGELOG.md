@@ -4,6 +4,13 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- Pull to refresh in horizontal scrolls, as in DrawnUI for .NET: pull to the right; the indicator
+  lies along the left edge and moves along X.
+
 ## 1.8.16 (crates.io, 2026-12-27)
 
 ### Added
