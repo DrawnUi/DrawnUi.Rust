@@ -17,6 +17,8 @@ written for the version before it. Commits in parentheses.
 
 - A recycled list inside a cached scroll builds views only for the rows on screen, also at the top
   of the scroll.
+- Pull to refresh in horizontal scrolls, as in DrawnUI for .NET: pull to the right; the indicator
+  lies along the left edge and moves along X.
 
 ## 1.8.16 (crates.io, 2026-12-27)
 

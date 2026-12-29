@@ -525,6 +525,8 @@ struct Placement {
     indicator: Option<usize>,
     indicator_top: f32,
     indicator_opacity: f32,
+    /// The refresh pulls along X (a horizontal scroll): `indicator_top` is its left then.
+    indicator_horizontal: bool,
 }
 
 impl Placement {
@@ -536,7 +538,10 @@ impl Placement {
             header.set_top(self.header_shift.y);
         }
         if let Some(mut indicator) = slot(tree, id, self.indicator).and_then(|indicator| tree.any_mut(indicator)) {
-            indicator.set_translation_y(self.indicator_top);
+            match self.indicator_horizontal {
+                true => indicator.set_translation_x(self.indicator_top),
+                false => indicator.set_translation_y(self.indicator_top),
+            }
             indicator.set_opacity(self.indicator_opacity);
         }
     }
@@ -693,7 +698,7 @@ impl SkiaScroll {
         let toward_start = moved > 0.0;
         let edge = 0.5 / self.scale.max(0.1);
         let at_end = if toward_start { offset >= -edge } else { offset <= end + edge };
-        if !at_end || (toward_start && vertical && self.p.refresh_enabled) {
+        if !at_end || (toward_start && vertical != self.refresh_horizontal() && self.p.refresh_enabled) {
             return false;
         }
         // The scrolls around that are asking their children about this pan, by the axes they move on.
@@ -848,7 +853,8 @@ impl SkiaScroll {
         let back = if pulled || self.scale == 0.0 { 0.0 } else { (follows - 1.0) / self.scale };
         let header_shift = if self.horizontal() { Point::new(pixels.x * back, 0.0) } else { Point::new(0.0, pixels.y * back) };
         let (indicator_top, indicator_opacity) = self.indicator();
-        Placement { pixels, header: self.slots.header, header_shift, indicator: self.slots.indicator, indicator_top, indicator_opacity }
+        let indicator_horizontal = self.refresh_horizontal();
+        Placement { pixels, header: self.slots.header, header_shift, indicator: self.slots.indicator, indicator_top, indicator_opacity, indicator_horizontal }
     }
 
     /// React RefreshIndicator.SetDragRatio: where the indicator stands in the viewport (points) and
@@ -856,13 +862,24 @@ impl SkiaScroll {
     /// stays, centered in the gap when that is taller than it; the opacity is the pull as a share
     /// of that distance. While refreshing it is all there. (C# has another position curve.)
     fn indicator(&self) -> (f32, f32) {
-        let (over, show, height) = (self.overscroll_distance().y, self.p.refresh_show_distance, self.indicator_height);
+        let (over, show, height) = (self.refresh_along(self.overscroll_distance()), self.p.refresh_show_distance, self.indicator_height);
         let ratio = if self.refreshing { 1.0 } else if show > 0.0 { (over / show).clamp(0.0, 1.0) } else { 0.0 };
         if self.slots.indicator.is_none() || !self.p.refresh_enabled || ratio <= 0.0 {
             return (-height, 0.0);
         }
-        let shown = if self.refreshing { show } else { self.offset.y.max(0.0).min(show) };
+        let shown = if self.refreshing { show } else { self.refresh_along(self.offset).max(0.0).min(show) };
         (shown - height + ((show - height) / 2.0).max(0.0), ratio)
+    }
+
+    /// DrawnUI: a horizontal scroll refreshes with a pull to the right, every other one with a pull
+    /// down (ClampOffsetWithRubberBand, ShowRefreshIndicatorForced, ApplyScrollPositionToRefreshView).
+    fn refresh_horizontal(&self) -> bool {
+        self.p.orientation == ScrollOrientation::Horizontal
+    }
+
+    /// `point` along the refresh axis.
+    fn refresh_along(&self, point: Point) -> f32 {
+        if self.refresh_horizontal() { point.x } else { point.y }
     }
 
     /// DrawnUI SetIsRefreshing: `is_refreshing` was set, by a pull or by the app. A refresh holds
@@ -876,8 +893,8 @@ impl SkiaScroll {
         self.stop_scrolling();
         if self.refreshing {
             (self.was_refreshing, self.refresh_due, self.order) = (true, true, None);
-            if self.overscroll_distance().y <= self.p.refresh_show_distance {
-                self.offset.y = self.p.refresh_show_distance;
+            if self.refresh_along(self.overscroll_distance()) <= self.p.refresh_show_distance {
+                *self.along(self.refresh_horizontal()) = self.p.refresh_show_distance;
             }
         } else if !self.offset.is_zero() {
             self.was_refreshing = false;
@@ -1327,7 +1344,7 @@ impl SkiaScroll {
         }
         self.is_user_panning = true;
         // The content went back since the last refresh: a pull may start the next one.
-        self.was_refreshing &= self.overscroll_distance().y > 0.0;
+        self.was_refreshing &= self.refresh_along(self.overscroll_distance()) > 0.0;
         self.snap_due = self.p.snap_to_children != SnapToChildrenType::Disabled;
         self.accumulator.capture(self.velocity, gesture.time_ms);
 
@@ -1344,8 +1361,9 @@ impl SkiaScroll {
         self.scrolled |= self.offset != before;
         // React CheckNeedRefresh: pulled far enough, a refresh starts, once per pull.
         let limit = self.p.refresh_distance_limit.max(self.p.refresh_show_distance);
-        let can = self.p.refresh_enabled && orientation == ScrollOrientation::Vertical && !self.was_refreshing && !self.refreshing;
-        if can && self.slots.indicator.is_some() && self.on_refresh.is_some() && self.offset.y > limit {
+        let axis = matches!(orientation, ScrollOrientation::Vertical | ScrollOrientation::Horizontal);
+        let can = self.p.refresh_enabled && axis && !self.was_refreshing && !self.refreshing;
+        if can && self.slots.indicator.is_some() && self.on_refresh.is_some() && self.refresh_along(self.offset) > limit {
             self.p.is_refreshing = true;
             self.sync_refresh(gesture.time_ms);
         }
@@ -1379,7 +1397,7 @@ impl SkiaScroll {
             for (horizontal, over, velocity) in [(true, over.x, velocity.x), (false, over.y, velocity.y)] {
                 if over != 0.0 {
                     let mut edge = *self.along(horizontal) - over;
-                    if self.refreshing && !horizontal && over > 0.0 {
+                    if self.refreshing && horizontal == self.refresh_horizontal() && over > 0.0 {
                         edge = self.p.refresh_show_distance;
                     }
                     self.bounce(horizontal, edge, velocity);
@@ -1861,9 +1879,14 @@ impl Control for SkiaScroll {
         // At the start of the viewport; it shows only, as the upstream RefreshIndicator.
         let indicator = visible(cx, self.slots.indicator);
         if let Some(indicator) = indicator {
-            let height = measured(cx, indicator).height;
-            cx.arrange_child(indicator, Rect::from_xywh(viewport.left, viewport.top, viewport.width(), height));
-            self.indicator_height = cx.child_base(indicator).rect.height() / scale;
+            let size = measured(cx, indicator);
+            let (along, rect) = match self.refresh_horizontal() {
+                true => (true, Rect::from_xywh(viewport.left, viewport.top, size.width, viewport.height())),
+                false => (false, Rect::from_xywh(viewport.left, viewport.top, viewport.width(), size.height)),
+            };
+            cx.arrange_child(indicator, rect);
+            let arranged = cx.child_base(indicator).rect;
+            self.indicator_height = if along { arranged.width() } else { arranged.height() } / scale;
             if let Some(node) = cx.tree.node_mut(indicator) {
                 node.base.p.input_transparent = true;
             }
@@ -1875,7 +1898,9 @@ impl Control for SkiaScroll {
             (node.base.p.left, node.base.p.top) = (placement.header_shift.x, placement.header_shift.y);
         }
         if let Some(node) = indicator.and_then(|indicator| cx.tree.node_mut(indicator)) {
-            (node.base.p.translation_y, node.base.p.opacity) = (placement.indicator_top, placement.indicator_opacity);
+            let along = if placement.indicator_horizontal { &mut node.base.p.translation_x } else { &mut node.base.p.translation_y };
+            *along = placement.indicator_top;
+            node.base.p.opacity = placement.indicator_opacity;
         }
 
         let tracks = self.p.track_index_position != RelativePositionType::None;
@@ -2052,8 +2077,9 @@ impl<T: Has<ScrollProps>> Build<T> {
     }
 
     /// Shown over the start of the viewport while the content is pulled past its start, with
-    /// `refresh_enabled` (DrawnUI RefreshIndicator): any control, as wide as the viewport. The
-    /// scroll moves it with its `translation_y` and fades it with its `opacity`.
+    /// `refresh_enabled` (DrawnUI RefreshIndicator): any control, as wide as the viewport (as tall
+    /// in a horizontal scroll, over its left edge). The scroll moves it with its `translation_y`
+    /// (`translation_x` in a horizontal scroll) and fades it with its `opacity`.
     pub fn refresh_indicator(self, indicator: impl Into<Detached>) -> Self {
         self.push_slot(indicator, |slots| &mut slots.indicator)
     }
