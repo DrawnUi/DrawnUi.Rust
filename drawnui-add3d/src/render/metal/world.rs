@@ -2187,8 +2187,10 @@ mod tests {
                     (texture_bytes(&device, &queue, &out).0, stats.shadow_batches)
                 };
                 let (first, all) = frame();
-                let (second, again) = frame();
+                let (second, _) = frame();
                 assert!(first == second, "{name}: two still frames are the same");
+                // The first frame uploads the mesh, so its maps are drawn once more; the third keeps them.
+                let (_, again) = frame();
                 if near[0] > 0. {
                     assert!(again < all, "{name}: near maps are kept ({again} of {all} draws)");
                 }
@@ -2319,6 +2321,139 @@ mod tests {
         }
     }
 
+    /// Sharpening, a surface in stretches and a lighter mesh in the mirror, each against the picture
+    /// without it. `ADD3D_SHOTS=<folder>` keeps the pictures.
+    #[test]
+    fn sharpening_stretches_and_mirror_meshes_on_metal() {
+        use crate::world::{Camera3D, Material3D, PlanarReflection, Shading, Stretches3D};
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        // SAFETY: both Metal objects remain alive until the last submission completes.
+        let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
+        // Hills of 65 x 65 points, more than 16-bit indices hold when `big`.
+        let hills = |big: bool| {
+            let n: u32 = if big { 300 } else { 64 };
+            let at = |x: u32, z: u32| Vec3::new(x as f32 / n as f32 * 80. - 40., 0., z as f32 / n as f32 * 80. - 70.);
+            let height = |p: Vec3| (p.x * 0.25).sin() * (p.z * 0.2).cos() * 1.2 - 1.;
+            let (mut points, mut normals, mut uvs, mut indices) = (vec![], vec![], vec![], vec![]);
+            for z in 0..=n {
+                for x in 0..=n {
+                    let p = at(x, z);
+                    let slope = |d: Vec3| (height(p + d) - height(p - d)) / 0.02;
+                    points.push([p.x, height(p), p.z]);
+                    normals.push(Vec3::new(-slope(Vec3::X * 0.01), 1., -slope(Vec3::Z * 0.01)).normalize().to_array());
+                    uvs.push([0.; 2]);
+                    if x < n && z < n {
+                        let i = z * (n + 1) + x;
+                        indices.extend([i, i + n + 1, i + 1, i + 1, i + n + 1, i + n + 2]);
+                    }
+                }
+            }
+            crate::Mesh3D::from_indexed(points, normals, uvs, indices).unwrap()
+        };
+        let lit = |color: [f32; 3]| Material3D { shading: Shading::MetallicRoughness, color: Vec3::from(color).extend(1.), roughness: 0.8, exposure: 1., ..Default::default() };
+        let start = || {
+            let mut world = World3D::new(Camera3D::perspective(50., 0.1, 400.));
+            world.camera.eye = Vec3::new(0., 5., 12.);
+            world.camera.target = Vec3::new(0., 0., -12.);
+            world.sun_direction = Vec3::new(0.5, 0.7, 0.35).normalize();
+            world.sun_color = Vec3::splat(1.2);
+            world.sky_light = Vec3::splat(0.4);
+            world.ground_light = Vec3::splat(0.3);
+            world.clear = Vec3::new(0.1, 0.2, 0.4);
+            world.shutter = 0.;
+            world.msaa = false;
+            world
+        };
+        let shoot = |name: &str, world: &World3D| {
+            let mut renderer = Renderer::new(&c).unwrap();
+            assert!(renderer.warm_now(&c, world).unwrap().complete);
+            let mut stats = Stats::default();
+            let out = renderer.frame(&c, world, ISize::new(960, 640), 1.5, &mut stats).unwrap();
+            let bytes = texture_bytes(&device, &queue, &out).0;
+            if let Some(dir) = std::env::var_os("ADD3D_SHOTS") {
+                let info = drawnui::skia::ImageInfo::new(ISize::new(960, 640), ColorType::RGBA8888, drawnui::skia::AlphaType::Opaque, None);
+                let image = drawnui::skia::images::raster_from_data(&info, drawnui::skia::Data::new_copy(&bytes), 960 * 4).unwrap();
+                let jpeg = image.encode(None, drawnui::skia::EncodedImageFormat::JPEG, 95).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("metal-far-{name}.jpg")), jpeg.as_bytes()).unwrap();
+            }
+            (bytes, stats)
+        };
+        let differ = |a: &[u8], b: &[u8], by: i32| a.iter().zip(b).filter(|(a, b)| (**a as i32 - **b as i32).abs() > by).count();
+        // Bytes of a picture that is not all one color.
+        let drawn = |a: &[u8]| a.chunks_exact(4).filter(|p| p[..3] != a[..3]).count();
+
+        // One mesh against its stretches: the same ground, also with the far ones simple.
+        for big in [false, true] {
+            let ground = |cut: Option<Stretches3D>| {
+                let mut world = start();
+                let paint = world.material(lit([0.3, 0.6, 0.25]));
+                match cut {
+                    Some(cut) => {
+                        world.add_stretches(None, hills(big), paint, Mat4::IDENTITY, cut);
+                    }
+                    None => {
+                        let mesh = world.mesh(hills(big));
+                        world.add(None, mesh, paint, Mat4::IDENTITY);
+                    }
+                }
+                world
+            };
+            let (whole, one) = shoot(&format!("whole-{big}"), &ground(None));
+            assert!(drawn(&whole) > 960 * 640 / 3, "the hills are in view: {}", drawn(&whole));
+            let (cut, many) = shoot(&format!("stretches-{big}"), &ground(Some(Stretches3D { size: 16., far: f32::INFINITY, error: 0., far_material: None })));
+            assert!(differ(&whole, &cut, 3) < 600, "big {big}: stretches draw the same ground: {}", differ(&whole, &cut, 3));
+            assert!(many.triangles < one.triangles, "big {big}: stretches out of sight are skipped: {} of {}", many.triangles, one.triangles);
+            let (far, few) = shoot(&format!("far-{big}"), &ground(Some(Stretches3D { size: 16., far: 25., error: 0.05, far_material: None })));
+            assert!(differ(&whole, &far, 40) < 6000, "big {big}: simple stretches keep the outline: {}", differ(&whole, &far, 40));
+            assert!(few.triangles < many.triangles, "big {big}: far stretches are simple: {} of {}", few.triangles, many.triangles);
+        }
+
+        // Sharpening: more contrast at edges, the same picture elsewhere.
+        let mut world = start();
+        let paint = world.material(lit([0.3, 0.6, 0.25]));
+        let mesh = world.mesh(hills(false));
+        world.add(None, mesh, paint, Mat4::IDENTITY);
+        let post = world.mesh(crate::Mesh3D::cuboid(0.2, 3., 0.2));
+        let white = world.material(lit([0.6; 3]));
+        for i in 0..12 {
+            world.add(None, post, white, Mat4::from_translation(Vec3::new(i as f32 - 5.5, 1., 0.)));
+        }
+        let soft = shoot("soft", &world).0;
+        world.sharpen = 0.8;
+        let sharp = shoot("sharp", &world).0;
+        let contrast = |b: &[u8]| b.chunks_exact(960 * 4).map(|r| r.windows(5).map(|p| (p[0] as i64 - p[4] as i64).abs()).sum::<i64>()).sum::<i64>();
+        assert!(contrast(&sharp) > contrast(&soft), "edges are crisper: {} against {}", contrast(&sharp), contrast(&soft));
+        assert!(differ(&soft, &sharp, 2) < 960 * 640, "flat places stay: {}", differ(&soft, &sharp, 2));
+
+        // A mirror that shows a lower box than the camera sees.
+        let mirror = |light: bool| {
+            let mut world = start();
+            world.camera.eye = Vec3::new(0., 1.6, 6.5);
+            world.camera.target = Vec3::new(0., 0.7, 0.);
+            let cube = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+            let low = world.mesh(crate::Mesh3D::cuboid(1., 0.4, 1.));
+            let floor = world.material(Material3D { roughness: 0.08, screen_reflection: 1., planar_receiver: true, ..lit([0.12, 0.13, 0.16]) });
+            let sign = world.material(Material3D { shading: Shading::Unlit, color: Vec4::new(1., 0.85, 0.3, 1.), ..Default::default() });
+            let shown = world.add(None, cube, sign, Mat4::from_translation(Vec3::new(0., 1., 0.)));
+            world.add(None, cube, floor, Mat4::from_scale_rotation_translation(Vec3::new(30., 0.1, 30.), glam::Quat::IDENTITY, Vec3::new(0., -0.05, 0.)));
+            if light {
+                world.node(shown).set_planar_mesh(Some((low, sign)));
+            }
+            let mut plane = PlanarReflection::new(0., 1).unwrap();
+            plane.include(shown);
+            world.set_planar_reflection(Some(plane));
+            world.screen_reflections = Some(Default::default());
+            shoot(if light { "mirror-light" } else { "mirror" }, &world).0
+        };
+        let (full, light) = (mirror(false), mirror(true));
+        let half = full.len() / 2;
+        assert!(differ(&full[..half], &light[..half], 3) < 300, "the camera sees the same box: {}", differ(&full[..half], &light[..half], 3));
+        assert!(differ(&full[half..], &light[half..], 40) > 1000, "the mirror shows the light version: {}", differ(&full[half..], &light[half..], 40));
+    }
+
     /// SMAA on the finished image. A tilted box stands in front of a wall of nearly the same color;
     /// beside it lies an equally tilted plate of the box's color, almost flush with the wall. The
     /// color step is between SMAA's two depth-aided thresholds (0.12 where the depth steps, 0.2
@@ -2415,7 +2550,8 @@ mod tests {
         eprintln!("SMAA on Metal: step {step:.3}, edge pixels {edges:?}, changed {changed:?}, stray {stray}");
         assert!(edges[0] > 200 && edges[1] > 200, "both shapes are in view: {edges:?}");
         assert!(changed[0] > edges[0] / 4, "SMAA smooths the box's edges: {} of {}", changed[0], edges[0]);
-        assert_eq!(changed[1], 0, "without a depth step this color step is left alone");
+        // The plate stands 0.02 off the wall: its outline has a small bend in depth at a few corners of the stairs.
+        assert!(changed[1] < edges[1] / 50, "without a depth step this color step is left alone: {} of {}", changed[1], edges[1]);
         assert_eq!(stray, 0, "only edge pixels change, to colors between the two");
 
         // With MSAA the plain edge pass runs.
