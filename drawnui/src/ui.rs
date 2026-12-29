@@ -2272,13 +2272,17 @@ impl<S: 'static> Ui<S> {
         let Some(sc) = self.tree.find::<SkiaScroll>(scroll) else { return };
         let (x, gap) = (sc.viewport_offset_x(), sc.p.adapt_to_keyboard_gap.max(0.0));
         let scale = self.tree.base(scroll).map_or(1.0, |b| b.scale.max(0.1));
-        if covered && let Some(view) = drawn_rect(&self.tree, scroll) {
+        let view = drawn_rect(&self.tree, scroll);
+        if covered && let Some(view) = view {
             let room = if view.bottom > bottom { (view.bottom - bottom) / scale + gap } else { 0.0 };
             Cx { tree: &mut self.tree }.set_keyboard_room(scroll, room);
         }
         let y = self.tree.find::<SkiaScroll>(scroll).map_or(0.0, |s| s.viewport_offset_y());
         let Some(rect) = drawn_rect(&self.tree, field) else { return };
-        let dy = (rect.bottom + gap * scale - bottom).min(rect.top - top - gap * scale);
+        // Never past the top of the scroll's own viewport (a header above it would cover the
+        // field): when the field and its gap do not fit above the keyboard, its top stays visible.
+        let view_top = view.map_or(top, |v| v.top.max(top));
+        let dy = (rect.bottom + gap * scale - bottom).min(rect.top - view_top);
         if dy > 0.5 {
             Cx { tree: &mut self.tree }.scroll_to(scroll, x, y - dy / scale, 250);
         }
