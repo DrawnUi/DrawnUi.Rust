@@ -1629,6 +1629,12 @@ impl SkiaLayout {
         self.items.as_ref().is_some_and(|items| index < items.sizes.len && items.sizes.known(index))
     }
 
+    /// Changes told by the app (`items_reset`, `items_inserted`...) not applied yet: the sizes
+    /// it knows are those of the rows before them.
+    pub(crate) fn has_pending_changes(&self) -> bool {
+        self.items.as_ref().is_some_and(|items| !items.pending.is_empty())
+    }
+
     /// How many rows have a measured height.
     pub fn measured_items(&self) -> usize {
         let Some(sizes) = self.items.as_ref().map(|items| &items.sizes) else { return 0 };
