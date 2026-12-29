@@ -127,7 +127,7 @@ impl Control for SkiaBackdrop {
         // C#): said once, the parent's cache is the app's to change (DrawnUI cf18cf29).
         if effects::recording_picture(cx) && !self.warned_picture.replace(true) {
             eprintln!(
-                "drawnui: a SkiaBackdrop is recorded into a parent's picture cache (Operations / OperationsFull, the default of SkiaShape): its copy of what is behind freezes. Set use_cache(CacheType::None) on its picture-cached parents."
+                "drawnui: a SkiaBackdrop is recorded into a parent's picture cache (Operations / OperationsFull, the default of SkiaShape): its copy of what is behind freezes. Set use_cache(CacheType::None) on its picture-cached parents, and auto_cache(false) on a SkiaScroll or SkiaDrawer above it (their AutoCache draws a picture at rest or while moving)."
             );
         }
         let (blur, brightness) = (self.p.blur * cx.scale, self.p.brightness);

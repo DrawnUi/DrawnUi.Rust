@@ -4,6 +4,20 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- `SkiaScroll::auto_cache` and `SkiaDrawer::auto_cache`, on by default, as in DrawnUI for .NET: a
+  resting scroll draws one picture of what shows in its viewport and its own `use_cache` while it
+  scrolls; a drawer draws a picture while it slides. `auto_cache(false)` keeps the control on its
+  `use_cache` at all times.
+
+### Changed
+
+- A recycled list inside a cached scroll builds views only for the rows on screen, also at the top
+  of the scroll.
+
 ## 1.8.16 (crates.io, 2026-12-27)
 
 ### Added

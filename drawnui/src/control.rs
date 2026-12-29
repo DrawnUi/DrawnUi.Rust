@@ -215,6 +215,14 @@ pub trait Control: Any {
         self.inner().and_then(|inner| inner.moves_content())
     }
 
+    /// DrawnUI AutoCache: a control that manages its own cache type says whether it wants
+    /// `Operations` now (`true`) or the cache type the app set (`false`); `None` when its
+    /// `auto_cache` is off or it has no content. SkiaScroll: Operations at rest, the app's type
+    /// while scrolling. SkiaDrawer: Operations during its transitions, the app's type at rest.
+    fn auto_cache_operations(&self) -> Option<bool> {
+        self.inner().and_then(|inner| inner.auto_cache_operations())
+    }
+
     /// aria-pressed / aria-checked when `accessibility_is_pressed` is not set: a toggle's state.
     fn accessibility_is_pressed(&self) -> Option<bool> {
         self.inner().and_then(|inner| inner.accessibility_is_pressed())

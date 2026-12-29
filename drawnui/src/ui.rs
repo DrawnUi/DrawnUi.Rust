@@ -3053,6 +3053,7 @@ impl<S: 'static> Ui<S> {
             layout::measure(&mut self.tree, &self.fonts, &self.state, root, content.width(), content.height(), scale);
             layout::arrange(&mut self.tree, &self.fonts, &self.state, root, content, scale);
             self.layout_popups(content, scale);
+            paint::auto_cache(&mut self.tree);
             // A popup in a window of its own takes the keyboard once its window is shown: before,
             // it has no place on the screen, so no node to focus.
             let shown = |p: &crate::popups::Popup| p.window.is_some() || !p.in_window(self.popup_windows_on);

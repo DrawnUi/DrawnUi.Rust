@@ -40,6 +40,10 @@ props!(@table DrawerProps, DrawerBuild, DrawerSet {
     /// Open or closed. Set by the app, the drawer goes there (animated once it was laid out); a
     /// drag sets it too.
     is_open / set_is_open: bool = false, APPLY;
+    /// DrawnUI AutoCache: during a transition the drawer draws with `Operations`, at rest with the
+    /// `use_cache` the app set (Operations too until its first transition ends, as DrawnUI). Off:
+    /// always the app's `use_cache`.
+    auto_cache / set_auto_cache: bool = true, DRAW;
 });
 
 /// A handler that gets the drawer as `me`, the app state untyped, and the open state.
@@ -63,6 +67,9 @@ pub struct SkiaDrawer {
     had_down: bool,
     ticking: bool,
     moved: bool,
+    /// AutoCache wants `Operations` (DrawnUI _autoCacheContent): from the start, then whether a
+    /// transition runs, each time that changes.
+    auto_operations: bool,
     /// `on_is_open_changed` and `on_state_transition_complete` are due, with the state.
     open_changed: Option<bool>,
     transition_complete: Option<bool>,
@@ -99,6 +106,7 @@ impl Default for SkiaDrawer {
             had_down: false,
             ticking: false,
             moved: false,
+            auto_operations: true,
             open_changed: None,
             transition_complete: None,
             on_is_open_changed: None,
@@ -226,6 +234,9 @@ impl SkiaDrawer {
         if ended && self.s.in_transition {
             self.report_from_snap();
             self.transition_complete = Some(self.open);
+        }
+        if self.s.in_transition == ended {
+            self.auto_operations = !ended;
         }
         self.s.in_transition = !ended;
     }
@@ -365,6 +376,9 @@ impl Control for SkiaDrawer {
     }
     fn moves_content(&self) -> Option<bool> {
         Some(self.s.in_transition)
+    }
+    fn auto_cache_operations(&self) -> Option<bool> {
+        self.p.auto_cache.then_some(self.auto_operations)
     }
     fn inner(&self) -> Option<&dyn Control> {
         Some(&self.layout)

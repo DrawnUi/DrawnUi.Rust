@@ -431,7 +431,7 @@ pub(crate) fn flush(tree: &mut Tree, within: Option<ControlId>) {
                 if own && is_self {
                     node.base.own_epoch = node.base.own_epoch.wrapping_add(1);
                 }
-                let (at, composite) = (node.id, node.base.p.use_cache.resolved() == CacheType::ImageComposite);
+                let (at, composite) = (node.id, node.base.cache_type() == CacheType::ImageComposite);
                 current = node.parent;
                 // An ImageComposite control draws again only the children a change came through,
                 // or only the area of a change deeper in them; its own change or a new layout draws
