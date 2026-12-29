@@ -30,7 +30,8 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
                 add(key, true)
             }
         }
-        if casts_shadow || (w.active_ambient().is_some() && m.blend == Blend::Opaque) {
+        // Contact shading draws the same surfaces in `ambient.rs`: a sky without depth is not one.
+        if casts_shadow || (w.active_ambient().is_some() && m.blend == Blend::Opaque && m.depth_test && m.depth_write) {
             add(skinned(material_key(w, m, true), skin), false)
         }
     }
@@ -253,6 +254,20 @@ mod tests {
         w.material_mut(coated).set_clearcoat(Some((0.8, 0.15)));
         w.node(node).set_distant_lod(5., 6., mesh, coated);
         assert_eq!(specialised_variants(&w).len(), 2);
+    }
+    #[test]
+    fn a_sky_without_depth_gets_no_depth_program() {
+        const SKY: &str = "void main(){}";
+        let mut w = World3D::new(Camera3D::perspective(55., 0.1, 120.));
+        w.ambient_occlusion = Some(Default::default());
+        let mesh = w.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let sky = w.material(Material3D { vertex: Some(SKY), depth_write: false, ..Default::default() });
+        let node = w.add(None, mesh, sky, Mat4::IDENTITY);
+        w.node(node).casts_shadow = false;
+        let depth = |w: &World3D| variants(w).iter().any(|(k, _)| *k == (SKY, DEPTH));
+        assert!(!depth(&w));
+        w.material_mut(sky).depth_write = true;
+        assert!(depth(&w));
     }
     #[test]
     fn deduplicates_and_includes_optional_passes() {
