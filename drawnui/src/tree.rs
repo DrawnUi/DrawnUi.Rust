@@ -412,6 +412,10 @@ base_props! {
     /// Higher draws later and receives gestures first.
     z_index / set_z_index: i32 = 0, REPAINT;
     input_transparent / set_input_transparent: bool = false, NONE;
+    /// A change of this control's size never changes the layout around it (DrawnUI
+    /// IsParentIndependent): it is measured and arranged again on its own, in the box it had, and
+    /// its parents only draw again. For overlays and readouts that change often (an FPS label).
+    is_parent_independent / set_is_parent_independent: bool = false, NONE;
     block_gestures_below / set_block_gestures_below: bool = false, NONE;
     /// Makes the control follow the mouse: `is_hovered` and `on_hovered` change while it is over
     /// the control. `None` = the control's default: on for buttons, sliders, toggles, radio
@@ -856,6 +860,9 @@ pub struct Tree {
     /// Controls that move their content by themselves (`Control::moves_content`: scrolls,
     /// carousels, drawers): while one moves, hover waits.
     pub(crate) movers: Vec<ControlId>,
+    /// Controls with `is_parent_independent` whose own measure is due: laid out again on their
+    /// own after the tree's layout (`layout::relayout_independent`).
+    pub(crate) independent: Vec<ControlId>,
     /// Counts the changes that can show or hide a control (`is_visible` set, a mount, a list
     /// cell shown or released): what follows visibility looks again only after one, never on
     /// every frame.

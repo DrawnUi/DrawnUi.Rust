@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- `is_parent_independent` on every control, as DrawnUI's IsParentIndependent: a size change of
+  the control is laid out on its own, in the box it has, and the layout around it stays.
+  SkiaLabelFps sets it.
+
 ## 1.8.16 (crates.io, 2026-12-27)
 
 ### Added

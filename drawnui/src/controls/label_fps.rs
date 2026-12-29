@@ -39,6 +39,7 @@ impl SkiaLabelFps {
             .text_color(LIME_GREEN)
             .background_color(Color::BLACK)
             .input_transparent(true)
+            .is_parent_independent(true)
             .z_index(i32::MAX)
             .accessibility_role(Aria::PRESENTATION)
     }

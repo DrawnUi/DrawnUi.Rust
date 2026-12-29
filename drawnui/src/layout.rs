@@ -423,6 +423,29 @@ pub(crate) fn flush(tree: &mut Tree, within: Option<ControlId>) {
                 }
                 if measure {
                     node.base.need_measure = true;
+                    // DrawnUI IsParentIndependent: the parents keep their layout and only draw again.
+                    if node.base.p.is_parent_independent && node.base.scale > 0.0 && node.parent.is_some() {
+                        measure = false;
+                        let at = node.id;
+                        if !tree.independent.contains(&at) {
+                            tree.independent.push(at);
+                        }
+                        let Some(node) = tree.node_mut(at) else { break };
+                        if own || !is_self {
+                            node.base.content_epoch = node.base.content_epoch.wrapping_add(1);
+                        }
+                        if own && is_self {
+                            node.base.own_epoch = node.base.own_epoch.wrapping_add(1);
+                        }
+                        let (composite, parent) = (node.base.p.use_cache.resolved() == CacheType::ImageComposite, node.parent);
+                        if composite {
+                            crate::paint::composite_changed(&mut tree.render, at, None);
+                        }
+                        through = Some(at);
+                        is_self = false;
+                        current = parent;
+                        continue;
+                    }
                 }
                 if own || !is_self {
                     node.base.content_epoch = node.base.content_epoch.wrapping_add(1);
@@ -449,5 +472,28 @@ pub(crate) fn flush(tree: &mut Tree, within: Option<ControlId>) {
             }
         }
         tree.queue_spare = batch;
+    }
+}
+
+/// DrawnUI IsParentIndependent: the controls whose own size changed while their parents keep
+/// their layout are measured again with the constraints they had and arranged in the box they
+/// had. Runs after the tree's layout; nothing to do on most frames.
+pub(crate) fn relayout_independent(tree: &mut Tree, fonts: &Fonts, state: &dyn Any) {
+    let mut ids = std::mem::take(&mut tree.independent);
+    for &id in &ids {
+        let Some(node) = tree.node_mut(id) else { continue };
+        if !node.base.need_measure {
+            continue;
+        }
+        let ((width, height), scale, destination) = (node.base.last_constraints, node.base.scale, node.base.last_destination);
+        measure(tree, fonts, state, id, width, height, scale);
+        if let Some(node) = tree.node_mut(id) {
+            node.base.need_arrange = true;
+        }
+        arrange(tree, fonts, state, id, destination, scale);
+    }
+    ids.clear();
+    if tree.independent.is_empty() {
+        tree.independent = ids;
     }
 }
