@@ -1851,13 +1851,17 @@ impl<S: 'static> Ui<S> {
             return;
         };
         let inside = |tree: &Tree, control: ControlId, ancestor: ControlId| std::iter::successors(Some(control), |c| tree.parent(*c)).any(|c| c == ancestor);
-        if !inside(&self.tree, focused, cell) {
+        // A recycled layout's slots stay with their items and the views move between them: a view
+        // that went to another slot shows another item.
+        let now = templated_row(&self.tree, focused).filter(|(g, i, _)| *g == group && *i != index);
+        if !inside(&self.tree, focused, cell) && now.is_none() {
             self.focus_item = None;
             return;
         }
-        if self.tree.find::<SkiaLayout>(group).and_then(|l| l.templated_index(cell)) == Some(index) {
+        if now.is_none() && self.tree.find::<SkiaLayout>(group).and_then(|l| l.templated_index(cell)) == Some(index) {
             return;
         }
+        let cell = now.map_or(cell, |(_, _, c)| c);
         self.accessibility_focus(focused.index, false);
         if self.tree.focused.is_some_and(|f| inside(&self.tree, f, cell)) {
             self.focus(None);

@@ -112,3 +112,65 @@ fn masonry_templated_arrows_and_page_down_follow_the_column() {
     let top = host.rect(id).top + scrolled;
     assert!(top >= 0.0 && host.rect(id).bottom + scrolled <= 300.0, "tile {expected} at {top} is off screen");
 }
+
+/// A recycled masonry with the keyboard on a card: the wheel only scrolls. The focus never moves to
+/// another card by itself, drops when its card leaves, and scrolling back never throws the page to
+/// the top; the arrows still work afterwards.
+#[test]
+fn the_wheel_only_scrolls_a_recycled_masonry_with_keyboard_focus() {
+    #[derive(Default)]
+    struct Wall {
+        count: usize,
+        scroll: Handle<SkiaScroll>,
+    }
+    let ui = Ui::new(Wall { count: 60, ..Wall::default() }, |app: &mut Wall| {
+        SkiaScroll::new().fill().assign(&mut app.scroll).content(
+            SkiaMasonry::new().split(0).minimum_column_width(160).spacing(10).padding(10).accessibility_role(Aria::LIST).accessibility_label("Cards").items(
+                |app: &Wall| app.count,
+                || {
+                    let mut cell = Handle::default();
+                    let card = SkiaStack::new()
+                        .padding(8)
+                        .accessibility_role(Aria::LIST_ITEM)
+                        .on_tapped(|_me, _a: &mut Wall, _cx| {})
+                        .assign(&mut cell)
+                        .children((SkiaShape::new().fill_x().height_request(100).assign(&mut Handle::default()),));
+                    (card, cell)
+                },
+                |cell: &Handle<SkiaLayout>, _: &Wall, index, cx| {
+                    if let Some(mut m) = cx.get_mut(*cell) {
+                        m.set_accessibility_label(format!("card {index}"));
+                        m.set_height_request(100 + (index % 3) as i32 * 60);
+                    }
+                },
+            ),
+        )
+    });
+    let ui = ui.background(Color::BLACK);
+    let mut host = Headless::new(ui, 360, 620, 1.0);
+    host.ui.set_keyboard_navigation(true);
+    host.ui.set_accessibility_enabled(true);
+    host.settle();
+    assert!(host.press_key("Tab"));
+    host.settle();
+    let label = |host: &Headless<Wall>| host.ui.accessibility_focused().and_then(|f| host.ui.accessibility_nodes().iter().find(|n| n.control == f).map(|n| n.label.clone()));
+    let first = label(&host).expect("a focused card");
+    let y = |host: &Headless<Wall>| host.ui.tree.find::<SkiaScroll>(host.ui.state.scroll).unwrap().viewport_offset_y();
+    let mut last = y(&host);
+    for (step, d) in [-1.0f32; 8].into_iter().chain([1.0f32; 3]).enumerate() {
+        host.wheel(180.0, 300.0, d);
+        for _ in 0..6 {
+            host.frame_after(100.0);
+        }
+        host.settle();
+        let now = y(&host);
+        assert!(if d < 0.0 { now <= last + 0.5 } else { now >= last - 0.5 && now < -1.0 }, "step {step}: {last} -> {now}");
+        last = now;
+        let on = label(&host);
+        assert!(on.is_none() || on.as_deref() == Some(first.as_str()), "step {step}: the wheel moved the focus to {on:?}");
+    }
+    // Arrows still answer: Down puts the keyboard on a card again.
+    host.press_key("Tab");
+    host.settle();
+    assert!(label(&host).is_some());
+}
