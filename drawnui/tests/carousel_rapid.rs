@@ -1,6 +1,8 @@
-//! Swipes and index changes that arrive while a SkiaCarousel still animates (DrawnUi.Net): every
-//! swipe moves one slide, counted from the slide the running animation goes to; none is lost and
-//! none moves two.
+//! Swipes and index changes that arrive while a SkiaCarousel still animates, as DrawnUi.Net
+//! 1.11.0.13: no swipe moves more than one slide. A looped carousel counts a swipe from the slide
+//! the running animation goes to (C# _releaseHome); one without a loop snaps from where the
+//! slides are when the finger lifts (C# SnappingLayout.ScrollToNearestAnchor), so a swipe that
+//! comes early in the animation lands on the slide that animation was already going to.
 
 use drawnui::PointerKind;
 use drawnui::prelude::*;
@@ -67,7 +69,10 @@ fn swipes_during_the_animation_move_one_slide_each() {
                     host.frame_after(16.0);
                 }
             }
-            assert_rests_on(&mut host, 3, &format!("looped {looped}, {gap} frames apart"));
+            // Without a loop, swipes 2 and 6 frames apart catch the slides still short of the
+            // middle: they go to the slide already targeted.
+            let expected = if looped || gap >= 12 { 3 } else { 2 };
+            assert_rests_on(&mut host, expected, &format!("looped {looped}, {gap} frames apart"));
         }
     }
 }
@@ -91,10 +96,11 @@ fn next_during_the_animation_is_kept() {
             host.frame_after(16.0);
         }
         assert_rests_on(&mut host, 3, &format!("go_next, looped {looped}"));
-        // A swipe right after a code move counts from where that move goes.
+        // A swipe right after a code move: looped, it counts from where that move goes; without a
+        // loop, from where the slides are.
         host.ui.tree.get_mut(host.ui.state.carousel).unwrap().go_next();
         host.frame_after(16.0);
         swipe(&mut host, 25.0);
-        assert_rests_on(&mut host, 5, &format!("go_next then swipe, looped {looped}"));
+        assert_rests_on(&mut host, if looped { 5 } else { 4 }, &format!("go_next then swipe, looped {looped}"));
     }
 }
