@@ -142,8 +142,14 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// Thumb and track color given to the scroll bars; `None` leaves them their own.
     scroll_bar_thumb_color / set_scroll_bar_thumb_color: Option<Color> = None, APPLY;
     scroll_bar_track_color / set_scroll_bar_track_color: Option<Color> = None, APPLY;
-    /// Scroll bars that hide by themselves stay visible while this is set.
+    /// Scroll bars that hide by themselves stay visible while this is set. They also stay while
+    /// the keyboard focus is on a control inside the scroll, and while the mouse is over it
+    /// (`show_scroll_bars_on_hover`).
     keep_scroll_bars_visible / set_keep_scroll_bars_visible: bool = false, APPLY;
+    /// Scroll bars that hide by themselves fade in and stay while the mouse or pen is over the
+    /// scroll, its content included, and hide as usual once it leaves (DrawnUI
+    /// ShowScrollBarsOnHover). Touch never hovers.
+    show_scroll_bars_on_hover / set_show_scroll_bars_on_hover: bool = true, APPLY;
     /// The point of the viewport that says which child of the content is the current one: the
     /// start of the viewport, its center, or `track_index_position_offset` before its end.
     track_index_position / set_track_index_position: RelativePositionType = RelativePositionType::None, APPLY;
@@ -592,6 +598,8 @@ pub struct SkiaScroll {
     tick_ms: f64,
     /// Frames left that count as scrolling after the last `Cx::scroll_by` (DrawnUI ScrollBy).
     scroll_by_frames: u8,
+    /// The mouse is over the scroll or the keyboard focus is inside it (`hold_scroll_bars`).
+    held: bool,
     had_down: bool,
     /// This press stopped the content moving (a fling, a bounce): it taps no child, as phone
     /// lists do (C# SkiaScroll `_pannedThisPress`).
@@ -613,6 +621,9 @@ pub struct SkiaScroll {
     visible: Option<(usize, usize)>,
     /// The offset `current` was looked up for; `None`: it must be looked up again.
     index_at: Option<Point>,
+    /// The content was laid out since the last look: its children (recycled cells bound to other
+    /// items) may stand elsewhere, so the tracked child is looked up again.
+    track_due: bool,
     /// Something moved the content: when all of it comes to rest, a snap is looked at.
     snap_due: bool,
     /// One snap per press (React `snapped`): set by a snap, cleared by the next press.
@@ -1586,7 +1597,8 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     let order = scroll.order;
     // React TrackIndex: the tracked child is looked up when the offset changed, not before.
     let tracks = scroll.p.track_index_position != RelativePositionType::None || scroll.current.is_some();
-    let look_at = Some(scroll.offset).filter(|offset| tracks && scroll.index_at.is_some_and(|at| at != *offset));
+    let laid_out = std::mem::take(&mut scroll.track_due);
+    let look_at = Some(scroll.offset).filter(|offset| tracks && scroll.index_at.is_some_and(|at| at != *offset || laid_out));
     // Not tracking: turned on later, it waits for the next move, as React.
     if scroll.index_at.is_none() || !tracks {
         scroll.index_at = Some(scroll.offset);
@@ -1628,7 +1640,7 @@ fn tick(id: ControlId, time_ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> Fr
     // a wheel or a touchpad moving the content that fast.
     let holds = scroll.fling_speed().max(scroll.wheel_speed(time_ms)) >= scroll.p.velocity_image_loader_lock;
     let hold_changed = (holds != std::mem::replace(&mut scroll.holds_images, holds)).then_some(holds);
-    let (bars, bars_state, keep) = (scroll.bars, scroll.bars_state(), scroll.p.keep_scroll_bars_visible);
+    let (bars, bars_state, keep) = (scroll.bars, scroll.bars_state(), scroll.p.keep_scroll_bars_visible || scroll.held);
     let (more, more_top) = scroll.edges_due(time_ms, items);
     // The handlers leave the control while they run.
     let mut on_scrolled = if std::mem::take(&mut scroll.scrolled) { scroll.on_scrolled.take() } else { None };
@@ -1870,6 +1882,7 @@ impl Control for SkiaScroll {
         let tracks = self.p.track_index_position != RelativePositionType::None;
         // Other rows in the viewport after this layout (the first one included): the tick reports them.
         let visible_moved = self.reports_visible() && visible_range(cx.tree, id, child, viewport) != self.visible;
+        self.track_due |= tracks;
         if tracks || visible_moved || self.refresh_due || self.check_edges && (self.on_load_more.is_some() || self.on_load_more_top.is_some() || self.bars != [None; 2]) {
             self.start_ticking(cx.tree, id);
         }
@@ -2256,5 +2269,31 @@ impl Cx<'_> {
             scroll.order = Some(order);
             scroll.pursue(aim);
         })
+    }
+}
+
+/// DrawnUI UpdateScrollBarsHold: the bars of each scroll stay visible while the mouse is over it
+/// (`show_scroll_bars_on_hover`) or the keyboard focus is on a control inside it. `over`: the
+/// controls under the mouse; `focused`: the control with the keyboard focus. Runs once a frame
+/// over the controls that move their content, a handful.
+pub(crate) fn hold_scroll_bars(tree: &mut Tree, over: &[ControlId], focused: Option<ControlId>) {
+    for index in 0..tree.movers.len() {
+        let id = tree.movers[index];
+        let inside = focused.is_some_and(|mut at| loop {
+            if at == id {
+                break true;
+            }
+            match tree.parent(at) {
+                Some(parent) => at = parent,
+                None => break false,
+            }
+        });
+        let Some(mut me) = tree.find_mut::<SkiaScroll>(id) else { continue };
+        let scroll = me.control_mut();
+        let held = inside || (scroll.p.show_scroll_bars_on_hover && over.contains(&id));
+        if scroll.held != held {
+            scroll.held = held;
+            tree.invalidate(id, crate::types::Dirty::APPLY);
+        }
     }
 }

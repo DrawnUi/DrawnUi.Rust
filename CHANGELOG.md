@@ -4,6 +4,19 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Added
+
+- `SkiaScroll::show_scroll_bars_on_hover`, on by default, as in DrawnUI for .NET: scroll bars
+  that hide by themselves stay visible while the mouse is over the scroll, and while the keyboard
+  focus is on a control inside it.
+
+### Changed
+
+- A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
+  `scroll_to_index`), also when the list binds new rows for it.
+
 ## 1.8.16 (crates.io, 2026-12-27)
 
 ### Added

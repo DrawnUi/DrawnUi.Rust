@@ -337,7 +337,7 @@ fn a_bar_that_does_not_hide_costs_no_frames_after_the_scroll() {
 /// vertical bar over a button and 800 points, the bar hiding 0.05 s after a scroll, at once.
 fn hold_scene() -> Host {
     let ui = Ui::new(App::default(), |app: &mut App| {
-        let button = SkiaButton::new("Go").width_request(100).height_request(40);
+        let button = SkiaButton::new("Go").width_request(100).height_request(40).accessibility_role(Aria::BUTTON).accessibility_label("Go");
         let content = SkiaLayout::column().spacing(0).children((button, SkiaLayout::new().height_request(800)));
         let scroll = SkiaScroll::new().fill_x().height_request(200).scroll_bars_visibility(ScrollBarVisibility::Vertical);
         SkiaLayout::layer().fill().children((scroll.assign(&mut app.scroll).content(content),))
@@ -358,8 +358,59 @@ fn hold_shown(host: &Host) -> f32 {
     children.iter().find_map(|child| host.ui.tree.find::<SkiaScrollBar>(*child)).unwrap().shown()
 }
 
-/// Upstream KeyboardFocusInside_And_KeepScrollBarsVisible_HoldTheBar, the part this engine has:
-/// there is no keyboard focus and no pointer-over here yet.
+/// Upstream Hover_KeepsBarVisible_UntilPointerLeaves: the mouse over the scroll holds the bar,
+/// also over the button inside it; below the scroll or out of the window it hides as usual.
+#[test]
+fn the_mouse_over_the_scroll_holds_the_bar_until_it_leaves() {
+    let mut host = hold_scene();
+    assert_eq!(hold_shown(&host), 0.0);
+    host.hover(150.0, 150.0);
+    host.settle();
+    assert_eq!(hold_shown(&host), 1.0);
+    host.hover(50.0, 20.0);
+    host.settle();
+    assert_eq!(hold_shown(&host), 1.0, "the button inside took the bar's hold");
+    host.hover(150.0, 280.0);
+    host.settle();
+    assert_eq!(hold_shown(&host), 0.0);
+    host.hover(150.0, 150.0);
+    host.settle();
+    assert_eq!(hold_shown(&host), 1.0);
+    host.leave();
+    host.settle();
+    assert_eq!(hold_shown(&host), 0.0);
+}
+
+/// Upstream ShowScrollBarsOnHover_False_IgnoresHover.
+#[test]
+fn without_show_scroll_bars_on_hover_the_mouse_holds_nothing() {
+    let mut host = hold_scene();
+    let scroll = host.ui.state.scroll;
+    host.ui.tree.get_mut(scroll).unwrap().set_show_scroll_bars_on_hover(false);
+    host.settle();
+    host.hover(150.0, 150.0);
+    host.settle();
+    assert_eq!(hold_shown(&host), 0.0);
+}
+
+/// Upstream KeyboardFocusInside_And_KeepScrollBarsVisible_HoldTheBar, the keyboard half: the
+/// keyboard focus on the button inside holds the bar.
+#[test]
+fn the_keyboard_focus_inside_the_scroll_holds_the_bar() {
+    let mut host = hold_scene();
+    host.ui.set_keyboard_navigation(true);
+    host.press_key("Tab");
+    host.settle();
+    assert!(host.ui.accessibility_focused().is_some(), "Tab reached the button");
+    assert_eq!(hold_shown(&host), 1.0);
+    host.press_key("Escape");
+    host.ui.focus_out();
+    host.settle();
+    assert_eq!(hold_shown(&host), 0.0);
+}
+
+/// Upstream KeyboardFocusInside_And_KeepScrollBarsVisible_HoldTheBar, the KeepScrollBarsVisible
+/// half.
 #[test]
 fn keep_scroll_bars_visible_holds_the_bar() {
     let mut host = hold_scene();
