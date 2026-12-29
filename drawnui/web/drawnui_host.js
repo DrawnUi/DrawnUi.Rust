@@ -171,7 +171,7 @@ function drawnUiVersioned(url) {
 }
 
 window.DrawnUi = {
-  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [], fiddleMode }) {
+  async start({ canvas, create, configure, imageWorker = true, history: useHistory = true, resolveAsset, fonts = [], fiddleMode, maxCanvasPixels = 0 }) {
     // The page's loading screen (dev/build.ps1 puts one in every page): it shows how much of the
     // app's wasm arrived, and goes with the app's first drawn frame.
     let loader = document.querySelector(".drawnui-loader");
@@ -246,9 +246,13 @@ window.DrawnUi = {
       const ratio = window.devicePixelRatio || 1;
       const boxed = devicePixels && canvas.clientWidth > 0 ? devicePixels[0] / canvas.clientWidth : ratio;
       const scale = Math.abs(boxed - ratio) > 0.02 * ratio ? boxed : ratio;
-      canvas.width = Math.max(1, devicePixels ? devicePixels[0] : Math.round(canvas.clientWidth * scale));
-      canvas.height = Math.max(1, devicePixels ? devicePixels[1] : Math.round(canvas.clientHeight * scale));
-      return scale;
+      const width = Math.max(1, devicePixels ? devicePixels[0] : Math.round(canvas.clientWidth * scale));
+      const height = Math.max(1, devicePixels ? devicePixels[1] : Math.round(canvas.clientHeight * scale));
+      // Optional backing-store budget. CSS dimensions and logical layout stay unchanged.
+      const factor = maxCanvasPixels > 0 ? Math.min(1, Math.sqrt(maxCanvasPixels / (width * height))) : 1;
+      canvas.width = Math.max(1, Math.round(width * factor));
+      canvas.height = Math.max(1, Math.round(height * factor));
+      return scale * factor;
     };
     const scale = size();
     if (!module._dui_attach(app, canvas.width, canvas.height, scale, gl ? 1 : 0) && gl) throw new Error("drawnui: no GPU context on WebGL2");
@@ -460,9 +464,7 @@ ${drawnUiDecodeImage}
     module.duiRequestFrame = requestFrame;
 
     // Resize draws at once, so the canvas never shows a blank frame.
-    const resizes = new ResizeObserver((entries) => {
-      const box = entries[0]?.devicePixelContentBoxSize?.[0];
-      if (box) devicePixels = [box.inlineSize, box.blockSize];
+    const resizeCanvas = () => {
       if (lost) return; // the size is taken when the context is back
       const scale = size();
       module._dui_resize(app, canvas.width, canvas.height, scale);
@@ -472,6 +474,16 @@ ${drawnUiDecodeImage}
       draw(performance.now());
       // A keyboard that resized the page (Android) leaves less room for the focused field.
       aboveKeyboard();
+    };
+    const setMaxCanvasPixels = (value) => {
+      if (value === maxCanvasPixels) return;
+      maxCanvasPixels = value;
+      resizeCanvas();
+    };
+    const resizes = new ResizeObserver((entries) => {
+      const box = entries[0]?.devicePixelContentBoxSize?.[0];
+      if (box) devicePixels = [box.inlineSize, box.blockSize];
+      resizeCanvas();
     });
     // Browsers without the device-pixel box (Safari) take the rounded size.
     try {
@@ -1387,6 +1399,6 @@ ${drawnUiDecodeImage}
     // Fiddle::hold_ready: the page that sends "ready" asks this first and, while it is true,
     // waits for the "drawnui-ready-released" event.
     const isHoldingReady = () => !!(module._dui_fiddle_holding && module._dui_fiddle_holding());
-    return { module, app, requestFrame, snapshot, isHoldingReady, ...(module._dui_hot_swap ? { hotSwap } : {}) };
+    return { module, app, requestFrame, snapshot, setMaxCanvasPixels, isHoldingReady, ...(module._dui_hot_swap ? { hotSwap } : {}) };
   },
 };

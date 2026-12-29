@@ -6,7 +6,7 @@
     <!-- The product viewer's "From a link" and the shop's sofa download from the demo's site. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <application
-        android:label="DrawnUI 3D Demo"
+        android:label="3D Rust"
         android:icon="@mipmap/ic_launcher"
         android:enableOnBackInvokedCallback="false"
         android:theme="@style/Theme.AppCompat.NoActionBar">

@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use drawnui::skia::{Canvas, Color, Font, Image, Paint, PaintStyle, PathBuilder, Point, Rect, SamplingOptions};
-use drawnui::{Build, Container, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Handled, Images, KeyEvent, KeyKind, LayoutCx, Mut, PaintCx, VelocityAccumulator, downcast_state};
+use drawnui::{Build, Container, Control, ControlId, Cx, Dirty, FrameTick, Gesture, GestureCx, GestureKind, Handled, Images, KeyEvent, KeyKind, LayoutCx, Mut, PaintCx, Thickness, VelocityAccumulator, downcast_state};
 
 pub use tiles::{Placed, TileKey};
 
@@ -251,6 +251,7 @@ pub struct SkiaMap {
     icons: HashMap<String, Image>,
     motion: Option<Motion>,
     fling: bool,
+    credit_margin: Thickness,
     velocity: VelocityAccumulator,
     dragged: bool,
     focused: bool,
@@ -292,6 +293,7 @@ impl SkiaMap {
             icons: HashMap::new(),
             motion: None,
             fling: true,
+            credit_margin: Thickness::default(),
             velocity: VelocityAccumulator::default(),
             dragged: false,
             focused: false,
@@ -836,7 +838,8 @@ impl Control for SkiaMap {
         if !text.is_empty() {
             let (w, _) = font.measure_str(text, None);
             let pad = 4.0 * scale;
-            let band = Rect::from_xywh(rect.right - w - 2.0 * pad, rect.bottom - 11.0 * scale - 2.0 * pad, w + 2.0 * pad, 11.0 * scale + 2.0 * pad);
+            let (right, bottom) = (rect.right - self.credit_margin.right * scale, rect.bottom - self.credit_margin.bottom * scale);
+            let band = Rect::from_xywh(right - w - 2.0 * pad, bottom - 11.0 * scale - 2.0 * pad, w + 2.0 * pad, 11.0 * scale + 2.0 * pad);
             canvas.draw_rect(band, &fill(Color::from_argb(200, 255, 255, 255)));
             canvas.draw_str(text, Point::new(band.left + pad, band.bottom - pad - 1.0 * scale), &font, &fill(Color::from_rgb(0x33, 0x33, 0x33)));
         }
@@ -874,6 +877,10 @@ pub trait MapBuild: Sized {
     fn layers(self, layers: Vec<MapLayer>) -> Self;
     /// A drag let go keeps the map gliding, slowing down (on by default).
     fn fling(self, on: bool) -> Self;
+    /// Room in points between the attribution line and the map's right and bottom edges (.NET
+    /// `CreditMargin`), 0 by default: a map that runs under a phone's cutout or rounded corners
+    /// passes its safe area here, so the line stays readable while the tiles reach the edges.
+    fn credit_margin(self, margin: Thickness) -> Self;
     /// The view moved or zoomed: center latitude, longitude and zoom.
     fn on_moved<S: Any>(self, f: impl FnMut(&mut Mut<'_, SkiaMap>, &mut S, &mut Cx<'_>, f64, f64, f64) + 'static) -> Self;
     /// A pin was tapped: its index in `pins`.
@@ -914,6 +921,11 @@ impl MapBuild for Build<SkiaMap> {
         self
     }
 
+    fn credit_margin(mut self, margin: Thickness) -> Self {
+        self.control_mut().credit_margin = margin;
+        self
+    }
+
     fn on_moved<S: Any>(mut self, mut f: impl FnMut(&mut Mut<'_, SkiaMap>, &mut S, &mut Cx<'_>, f64, f64, f64) + 'static) -> Self {
         self.control_mut().on_moved = Some(Box::new(move |me, state, cx, lat, lon, zoom| f(me, downcast_state::<S>(state), cx, lat, lon, zoom)));
         self
@@ -931,6 +943,8 @@ pub trait MapSet {
     fn set_zoom(&mut self, zoom: f64);
     fn set_pins(&mut self, pins: Vec<MapPin>);
     fn set_layers(&mut self, layers: Vec<MapLayer>);
+    /// Room around the attribution line (see `MapBuild::credit_margin`), when the phone turns.
+    fn set_credit_margin(&mut self, margin: Thickness);
     /// Glides to a place and zoom (700 ms, easing out).
     fn fly_to(&mut self, lat: f64, lon: f64, zoom: f64);
 }
@@ -960,6 +974,11 @@ impl MapSet for Mut<'_, SkiaMap> {
     fn set_layers(&mut self, layers: Vec<MapLayer>) {
         self.control_mut().layers = layers;
         self.mark(Dirty::DRAW);
+    }
+
+    fn set_credit_margin(&mut self, margin: Thickness) {
+        self.control_mut().credit_margin = margin;
+        self.mark(Dirty::DRAW_APPLY);
     }
 
     fn fly_to(&mut self, lat: f64, lon: f64, zoom: f64) {

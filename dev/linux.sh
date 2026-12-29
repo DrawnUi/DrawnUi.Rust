@@ -11,9 +11,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 cache=${DRAWNUI_LINUX_CACHE:-$HOME/.cache/drawnui-linux}
 # The target dir on a Linux filesystem: inside WSL a build on the Windows drive (/mnt/c) is slow.
 export CARGO_TARGET_DIR=$cache/target
-# .cargo/config.toml names the Windows path of the Skia archives; this checkout's path instead.
-export SKIA_BINARIES_URL="file://$repo/target/skia-bin/skia-binaries-{key}.tar.gz"
-export FORCE_SKIA_BINARIES_DOWNLOAD=1
+# Published Skia crates download their prebuilt Skia. Patched to ../rust-skia (Cargo.toml), they take
+# the archive `dev/linux.sh skia` made.
+if grep -q '^drawnui-skia-bindings = { path' "$repo/Cargo.toml"; then
+  export SKIA_BINARIES_URL="file://$repo/target/skia-bin/skia-binaries-{key}.tar.gz"
+  export FORCE_SKIA_BINARIES_DOWNLOAD=1
+fi
 
 # A checkout on the Windows drive (WSL) is built from a copy on the Linux filesystem, synced by
 # content: WSL's clock can run ahead of Windows' (a minute here), so a file edited on Windows right

@@ -1,0 +1,13 @@
+city.glb: a downtown generated for the DrawnUI 3D samples.
+
+Textures: ambientCG.com, CC0 1.0 (public domain): Facade018A, Facade019A, Facade020A, Gravel041,
+Concrete031, Concrete034, CorrugatedSteel007A, WoodSiding008, Road007, Road012A, PavingStones128.
+Glass curtain wall, crosswalks and contact shadows: made for this sample, CC0 1.0.
+
+Cars, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), by DanielZhabotinsky on Sketchfab,
+simplified and recolored for this scene:
+- "Riverside '88 - Low poly model" https://sketchfab.com/3d-models/8509a7f82665442592627940b7a1cfab
+- "Negotiator '80 - Low poly model" https://sketchfab.com/3d-models/892b2684fb37442299bfad9222cf331c
+- "Illinois '90 - Low poly model" https://sketchfab.com/3d-models/d604871eee5b4181bb298163b0b675b7
+- "Fairheaven LT '80 - Low poly model" https://sketchfab.com/3d-models/e2678da920cc4be68dbc193727919ffb
+- "Fairheaven SW '84 - Low poly model" https://sketchfab.com/3d-models/aa0becb6e854422596cac6b21bf79787

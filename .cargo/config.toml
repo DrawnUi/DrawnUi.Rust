@@ -33,10 +33,9 @@ rustflags = [
     "-C", "link-arg=-sERROR_ON_UNDEFINED_SYMBOLS=0",
 ]
 
-# Skia comes prebuilt from DrawnUi/rust-skia's release of the Skia crates' version (their default
-# address), keyed by the commit of the ../rust-skia checkout: from a checkout skia-bindings downloads
-# only when forced. A Skia commit that is not released yet: build its archives with
-# dev/skia-binaries.ps1 and set SKIA_BINARIES_URL to file://<this repo>/target/skia-bin/skia-binaries-{key}.tar.gz.
-[env]
-FORCE_SKIA_BINARIES_DOWNLOAD = "1"
-
+# Skia comes prebuilt from DrawnUi/rust-skia's release of the Skia crates' version, their default
+# address: nothing to set. With the Skia crates patched to a ../rust-skia checkout (Cargo.toml), set
+# FORCE_SKIA_BINARIES_DOWNLOAD=1 in the shell (a checkout downloads only when forced, a published
+# crate must never be forced) and, for a Skia commit that is not released yet, build its archives
+# with dev/skia-binaries.ps1 and set SKIA_BINARIES_URL to
+# file://<this repo>/target/skia-bin/skia-binaries-{key}.tar.gz.

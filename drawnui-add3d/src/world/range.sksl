@@ -1,0 +1,19 @@
+// The tone curve of World3D's materials: light in, display light out, white from 7.2417 on.
+float3 worldCurve(float3 c) {
+    return min((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), float3(1.0));
+}
+
+// What an HDR frame holds: the curve, then what lies above white, up to nine times as bright as it.
+// Edges between a lamp and the night stay smooth, and cut at 1 it is the picture without HDR.
+float3 worldWide(float3 c) {
+    return worldCurve(c) + 0.25 * max(min(c, float3(64.0)) - 7.2417, float3(0.0));
+}
+
+// The light behind such a value.
+float3 worldReal(float3 shown) {
+    float3 e = min(shown, float3(1.0));
+    float3 a = 2.51 - 2.43 * e;
+    float3 b = 0.59 * e - 0.03;
+    float3 c = (b + sqrt(max(b * b + 0.56 * a * e, float3(0.0)))) / (2.0 * a);
+    return max(c, float3(0.0)) + 4.0 * min(max(shown - 1.0, float3(0.0)), float3(14.19));
+}

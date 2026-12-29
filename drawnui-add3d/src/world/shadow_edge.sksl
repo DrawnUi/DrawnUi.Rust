@@ -1,0 +1,6 @@
+// Normalized distance to nearest of six orthographic shadow volume faces.
+// Fade toward unshadowed lighting (or analytic atmosphere) over outer 8 percent.
+float worldShadowCoverage(float x, float y, float z) {
+    float nearest = min(min(x, 1.0 - x), min(y, 1.0 - y));
+    return smoothstep(0.0, 0.08, min(nearest, min(z, 1.0 - z)));
+}
