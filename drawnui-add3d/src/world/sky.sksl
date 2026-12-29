@@ -1,0 +1,14 @@
+// Daylight fill from the sky picture: 9 harmonics packed per color channel (Ramamoorthi and
+// Hanrahan 2001), already the light a white surface facing n shows.
+float3 worldSkyFill(float4x4 a, float4x4 b, float3 n) {
+    float4 m = float4(n, 1.0);
+    float4 q = float4(n.x*n.y, n.y*n.z, n.z*n.z, n.z*n.x);
+    float3 light = float3(dot(a[0], m) + dot(b[0], q), dot(a[1], m) + dot(b[1], q), dot(a[2], m) + dot(b[2], q));
+    return max(light + a[3].xyz * (n.x*n.x - n.y*n.y), float3(0.0));
+}
+
+// Mirror blur of a sky cube: its levels hold even steps of roughness. Below zero: a cube of
+// environment_hdr, with averaged levels.
+float worldSkyLevel(float roughness, float last) {
+    return last < 0.0 ? roughness * roughness * 7.0 : roughness * last;
+}

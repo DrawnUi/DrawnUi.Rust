@@ -1,0 +1,27 @@
+// Shared bounded lights. Same GGX terms as directional PBR. Skip outside radius before normalization.
+float3 worldPointTerm(float4 source, float3 energy, float3 pos, float3 n, float3 view,
+                      float3 base, float3 f0, float a2, float k, float nv) {
+    float3 delta=source.xyz-pos;
+    float d2=dot(delta,delta);
+    float edge=1.-d2*source.w;
+    if(edge<=0.)return float3(0.);
+    float3 l=delta*inversesqrt(max(.00001,d2));
+    float nl=dot(n,l);
+    if(nl<=0.)return float3(0.);
+    float3 halfRay=l+view;
+    float3 h=halfRay*inversesqrt(max(.00001,dot(halfRay,halfRay)));
+    float nh=clamp(dot(n,h),0.,1.);
+    float q=nh*nh*(a2-1.)+1.;
+    float spec=a2*.25/(3.141593*q*q*mix(nv,1.,k)*mix(nl,1.,k));
+    float t=1.-clamp(dot(view,h),0.,1.);
+    float3 f=f0+(1.-f0)*t*t*t*t*t;
+    return energy*(edge*edge*nl)*((1.-f)*base+spec*f);
+}
+float worldGlow(float2 uv) {
+    float2 p=uv*2.-1.;
+    float r=dot(p,p);
+    float core=1.-smoothstep(.003,.009,r);
+    float halo=.62*exp2(-18.*r)+.16*exp2(-6.*r);
+    float streak=.16*exp2(-9.*p.x*p.x-1700.*p.y*p.y);
+    return (core+halo+streak)*(1.-smoothstep(.6,1.,r));
+}

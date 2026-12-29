@@ -1,0 +1,20 @@
+// Hit coordinates stay fixed through impact. World scrolling continues independently.
+float3 rainPath(float3 hit,float3 velocity,float remaining,float scroll,float depth){
+    float3 p=hit-velocity*max(0.0,remaining);
+    p.z=(fract((p.z+scroll)/(2.0*depth)+0.5)-0.5)*(2.0*depth);
+    return p;
+}
+float rainMask(float2 st,float phase,float progress){
+    if(phase<0.5){
+        float taper=smoothstep(-1.0,-0.62,st.y)*(1.0-smoothstep(-0.35,1.0,st.y));
+        return taper*(1.0-smoothstep(0.0,0.92,abs(st.x)));
+    }
+    if(phase<1.5){
+        float2 bead=float2(abs(st.x)-0.41,st.y-0.12);
+        return max(1.0-smoothstep(0.03,0.35,length(bead)),1.0-smoothstep(0.04,0.45,length(st-float2(0.0,-0.55))));
+    }
+    float r=length(st);
+    float outer=1.0-smoothstep(0.0,0.21,abs(r-0.76));
+    float inner=1.0-smoothstep(0.0,0.14,abs(r-0.48));
+    return (outer+inner*0.36)*(1.0-progress);
+}

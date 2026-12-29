@@ -53,7 +53,9 @@ try {
     $stage = Join-Path $out "stage"
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force (Join-Path $stage "assets") | Out-Null
+    & "$PSScriptRoot\fetch-assets.ps1" -Example $Example
     Copy-Item -Recurse (Join-Path $repo "examples\$Example\assets") (Join-Path $stage "assets\assets")
+    Get-ChildItem (Join-Path $stage "assets\assets") -Filter *.fetch -Recurse | Remove-Item
 
     # The APK (examples\hellorust\android\build.gradle): the libraries, the assets and GameActivity;
     # not debuggable, signed with the debug key. Gradle's own files stay under target\android.

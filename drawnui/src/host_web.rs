@@ -16,6 +16,8 @@ thread_local! {
 }
 
 pub fn run(title: &str, make: fn() -> Box<dyn App>) {
+    // Local time for code that reads TZ (chrono's Local), before the app is made.
+    crate::web_tz::set_from_page();
     MAKE.set(Some(make));
     TITLE.set(title.to_owned());
 }
