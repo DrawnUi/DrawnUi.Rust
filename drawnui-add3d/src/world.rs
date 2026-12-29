@@ -1204,7 +1204,8 @@ pub struct World3D {
     /// blend into it without a line. About a quarter of the next one each: `[12., 50.]` in a
     /// `shadow` of 200. Set them before the shaders warm up.
     pub near_shadows: [f32; 2],
-    /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Combines with MSAA; off by default.
+    /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Use it
+    /// with `msaa` off: over an MSAA picture it only softens. Off by default.
     /// Without MSAA it reads the main pass's depth (no extra draw): edges are found where colour
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
     /// pixels. With MSAA it finds edges from colour alone.
