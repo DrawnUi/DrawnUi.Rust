@@ -99,8 +99,9 @@ pub(crate) struct MultiTap {
 
 impl MultiTap {
     /// Adds a tap at `at` (canvas pixels, `scale` pixels per point) on `item`; true when it
-    /// completes a series, the next tap starts a new one. Without a time (the keyboard) a tap
-    /// starts a series.
+    /// completes a series, the next tap starts a new one. Keyboard and screen reader activations
+    /// come as taps with the frame time, so they count the same way. A tap without a time starts a
+    /// series.
     fn add(&mut self, time_ms: Option<f64>, at: Point, scale: f32, item: Option<usize>) -> bool {
         let gap = if self.max_gap_ms < 0.0 { multi_tap_gap_ms_default() } else { self.max_gap_ms };
         let (dx, dy, distance) = (at.x - self.last.x, at.y - self.last.y, MULTI_TAP_DISTANCE * scale);

@@ -96,3 +96,34 @@ fn in_a_recycled_list_both_taps_hit_the_same_item() {
     host.tap_quick(50.0, 25.0, 100.0);
     assert_eq!(host.ui.state.items, vec![1], "two taps on item 1");
 }
+
+#[test]
+fn two_quick_keyboard_activations_run_the_double() {
+    let ui = Ui::new(App::default(), |_: &mut App| {
+        SkiaShape::new()
+            .width_request(200)
+            .height_request(200)
+            .background_color(Color::GRAY)
+            .accessibility_role(Aria::BUTTON)
+            .accessibility_label("Zoom")
+            .on_tapped(|_, app: &mut App, _| app.taps += 1)
+            .on_taps(2, |_, app: &mut App, _| app.doubles += 1)
+    });
+    let mut host = Headless::new(ui, 300, 300, 1.0);
+    host.ui.set_keyboard_navigation(true);
+    host.settle();
+    host.press_key("Tab");
+    host.frame_after(16.0);
+    host.press_key("Enter");
+    host.frame_after(100.0);
+    assert_eq!(host.ui.state.doubles, 0, "one activation is not a double");
+    host.press_key("Enter");
+    host.frame_after(16.0);
+    assert_eq!(host.ui.state.taps, 2, "on_tapped runs on every activation");
+    assert_eq!(host.ui.state.doubles, 1, "the second Enter within the gap completes the double");
+    host.frame_after(500.0);
+    host.press_key("Enter");
+    host.frame_after(500.0);
+    host.press_key("Enter");
+    assert_eq!(host.ui.state.doubles, 1, "activations 500 ms apart are no double");
+}
