@@ -195,6 +195,13 @@ pub(crate) struct Handlers {
     pub input: Option<Box<crate::ui::InputHandlers>>,
 }
 
+impl Handlers {
+    /// A tap does something here: `on_tapped` or an `on_taps` series.
+    pub(crate) fn taps(&self) -> bool {
+        self.tapped.is_some() || self.input.as_ref().is_some_and(|i| !i.multi_taps.is_empty())
+    }
+}
+
 pub struct Node {
     pub(crate) id: ControlId,
     pub(crate) parent: Option<ControlId>,
@@ -241,6 +248,11 @@ pub(crate) struct Raw<'a> {
 }
 
 impl<'a> Raw<'a> {
+    /// The same access for a shorter time: several handlers in a row.
+    pub(crate) fn reborrow(&mut self) -> Raw<'_> {
+        Raw { id: self.id, control: &mut *self.control, base: &mut *self.base, queue: &mut *self.queue }
+    }
+
     pub(crate) fn typed<T: Control>(self) -> Mut<'a, T> {
         let control = part_mut::<T>(self.control).expect("handler bound to its own control type");
         Mut { id: self.id, control, base: self.base, queue: self.queue }
