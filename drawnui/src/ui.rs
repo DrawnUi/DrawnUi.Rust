@@ -4491,6 +4491,13 @@ impl Cx<'_> {
         self.tree.needs_frame = true;
     }
 
+    /// Scrolls every scroll above the control, over 250 ms, just far enough to show it with 8
+    /// points to spare, as the keyboard focus does (DrawnUI SkiaScroll.EnsureVisible). Uses the
+    /// control's place in the last layout.
+    pub fn ensure_visible(&mut self, id: impl Into<ControlId>) {
+        ensure_visible(self.tree, id.into());
+    }
+
     /// `Ui::arrows_start_keyboard_navigation` at run time: menu screens turn it on, a game screen
     /// turns it off while it plays, so its first arrow is only the game's (DrawnUI
     /// `ArrowsStartKeyboardNavigation`).
