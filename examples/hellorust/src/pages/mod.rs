@@ -797,14 +797,14 @@ mod tests {
         assert_eq!(host.ui.state.app_menu.bar_title(), None, "the window lost the keyboard");
     }
 
-    /// Another window in front: the titles turn gray (#ADB5BD), white again when it comes back.
+    /// Another window in front: the titles turn gray (#6C757D), white again when it comes back.
     #[test]
     fn app_menu_titles_go_gray_while_the_window_is_behind() {
         let mut host = app_host(1000, 900);
         assert_eq!(host.ui.state.app_menu.title_color(), Color::WHITE);
         drawnui::App::window_focus(&mut host.ui, false);
         bar_frames(&mut host);
-        assert_eq!(host.ui.state.app_menu.title_color(), hex(0xADB5BD), "behind another window");
+        assert_eq!(host.ui.state.app_menu.title_color(), hex(0x6C757D), "behind another window");
         drawnui::App::window_focus(&mut host.ui, true);
         bar_frames(&mut host);
         assert_eq!(host.ui.state.app_menu.title_color(), Color::WHITE, "in front again");

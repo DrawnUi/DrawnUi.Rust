@@ -25,6 +25,8 @@ const HOVER: Color = hex(0x495057);
 const SELECTED: Color = hex(0x0D6EFD);
 const LINE_HOVER: Color = hex(0x343B52);
 const MUTED: Color = hex(0xADB5BD);
+/// The titles and the hamburger while another window is in front (Hello apps rule 12).
+const INACTIVE: Color = hex(0x6C757D);
 const EDGE: Color = hex(0x3B4256);
 const ACCENT: Color = hex(0x6EA8FE);
 const PANEL: Color = hex(0x262B3B);
@@ -118,7 +120,7 @@ pub struct State {
     narrow: bool,
     /// The title or the hamburger under the mouse.
     hovered: Option<usize>,
-    /// Desktop: another window is in front, the titles and the hamburger show gray.
+    /// Desktop: another window is in front, the titles and the hamburger show gray (`INACTIVE`).
     inactive: bool,
 
     /// The open menu (`HAMBURGER`: the drawer) and the popup of a title's menu.
@@ -311,7 +313,7 @@ pub fn window_active(app: &mut App, active: bool) {
 
 /// The color of the titles' text and the hamburger.
 fn title_color(state: &State) -> Color {
-    if state.inactive { MUTED } else { Color::WHITE }
+    if state.inactive { INACTIVE } else { Color::WHITE }
 }
 
 /// A screen opened: it goes to the top of Recent.
