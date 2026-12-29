@@ -1051,6 +1051,7 @@ impl World3D {
         copy.specialized_shaders = self.specialized_shaders;
         copy.shadow_samples = self.shadow_samples;
         copy.mirror_y = self.mirror_y;
+        copy.mirror_divisor = self.mirror_divisor;
         copy.time = self.time;
         copy.nodes = self.nodes.clone();
         // The copy's emitters add nothing: its meshes have no vertices.
@@ -1231,6 +1232,9 @@ pub struct World3D {
     pub shadow_samples: Option<u8>,
     /// Optional horizontal mirror (world Y). Sampler planarMap uses texture unit 8.
     pub mirror_y: Option<f32>,
+    /// The mirror's size is the picture's divided by this: 1 is the sharpest, 10 a soft blur for
+    /// choppy water. 3 by default.
+    pub mirror_divisor: u8,
     pub time: f32,
     pub stats: Cell<Stats>,
     nodes: Vec<Node>,
@@ -1349,6 +1353,7 @@ impl World3D {
             specialized_shaders: false,
             shadow_samples: None,
             mirror_y: None,
+            mirror_divisor: 3,
             time: 0.,
             stats: Cell::default(),
             nodes: vec![],

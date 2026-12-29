@@ -2399,7 +2399,8 @@ impl Renderer {
             }
             let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
             if w.active_mirror().is_some() {
-                let dims = ((x / 3).max(1), (y / 3).max(1), 1);
+                let d = w.mirror_divisor.max(1) as i32;
+                let dims = ((x / d).max(1), (y / d).max(1), 1);
                 if r.mirror.as_ref().is_none_or(|t| t.size != dims) {
                     if let Some(old) = r.mirror.take() {
                         old.free(g)
@@ -2459,7 +2460,8 @@ impl Renderer {
             let subjects = r.capture_planar(g, w, planar, light.unwrap_or_default(), s)?;
             g.active_texture(gl::TEXTURE8);
             if let Some(h) = w.active_mirror() {
-                let dims = ((x / 3).max(1), (y / 3).max(1), 1);
+                let d = w.mirror_divisor.max(1) as i32;
+                let dims = ((x / d).max(1), (y / d).max(1), 1);
                 let reflected = mirror_projection(vp, h);
                 let t = r.mirror.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.fbo));

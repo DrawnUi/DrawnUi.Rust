@@ -960,7 +960,10 @@ impl Resources {
             } else if i == BLOOM {
                 ISize::new((size.width + 3) / 4, (size.height + 3) / 4)
             } else if i == 1 {
-                ISize::new((size.width / 3).max(1), (size.height / 3).max(1))
+                {
+                    let d = w.mirror_divisor.max(1) as i32;
+                    ISize::new((size.width / d).max(1), (size.height / d).max(1))
+                }
             } else {
                 size
             };
