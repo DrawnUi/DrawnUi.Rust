@@ -775,6 +775,9 @@ pub struct Tree {
     /// Caches replaced during a frame; dropped after the frame was submitted.
     pub(crate) drops: Vec<CachedObject>,
     pub(crate) needs_frame: bool,
+    /// Layout to do that changes nothing on screen (a list measuring rows ahead at rest): the host
+    /// lays out at its next display tick without drawing (`Ui::layout_tick`).
+    pub(crate) layout_due: bool,
     /// Marks from other threads (`Cx::waker`), and the list they are handed over in.
     pub(crate) waker: crate::waker::Waker,
     pub(crate) woken: Vec<(ControlId, Dirty)>,

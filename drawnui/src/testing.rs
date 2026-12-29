@@ -105,6 +105,14 @@ impl<S: 'static> Headless<S> {
         self.time_ms = ms;
     }
 
+    /// Moves the clock forward by `ms`, then lays out without drawing, as a host does while
+    /// `Ui::layout_due`. True when the host would draw a frame now (`frame` takes this layout).
+    pub fn layout_tick_after(&mut self, ms: f64) -> bool {
+        self.time_ms += ms;
+        let (width, height) = (self.width as f32, self.height as f32);
+        self.ui.layout_tick(width, height, self.scale, self.time_ms)
+    }
+
     /// Moves the clock forward by `ms`, then renders one frame.
     pub fn frame_after(&mut self, ms: f64) {
         self.time_ms += ms;
@@ -121,6 +129,11 @@ impl<S: 'static> Headless<S> {
         for _ in 0..600 {
             match (self.ui.needs_frame(), self.ui.busy_wake_at()) {
                 (true, _) => self.frame_after(16.0),
+                (false, _) if self.ui.layout_due() => {
+                    if self.layout_tick_after(16.0) {
+                        self.frame();
+                    }
+                }
                 (false, Some(wake)) => self.frame_after(wake - self.time_ms),
                 (false, None) => return,
             }

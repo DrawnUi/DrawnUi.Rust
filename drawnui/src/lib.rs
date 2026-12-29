@@ -432,6 +432,16 @@ pub trait App {
     fn run_due(&mut self, _time_ms: f64) -> Option<f64> {
         None
     }
+    /// After a frame that asked for no other: layout waits that draws nothing (a list measuring
+    /// rows ahead). The host calls `layout_tick` at its next display tick, never while hidden.
+    fn layout_due(&self) -> bool {
+        false
+    }
+    /// Lays out at `time_ms` without drawing. True: something to see changed, the host draws a
+    /// frame now (it takes this layout).
+    fn layout_tick(&mut self, _width: f32, _height: f32, _scale: f32, _time_ms: f64) -> bool {
+        true
+    }
     /// GPU or CPU; the host asks once, before the first frame.
     fn rendering_mode(&self) -> RenderingModeType {
         RenderingModeType::Accelerated

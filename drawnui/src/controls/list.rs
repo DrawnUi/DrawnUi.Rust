@@ -956,6 +956,8 @@ impl Items {
         }
         let window = self.window(cx);
         let mut shift = std::mem::take(&mut self.shift);
+        // What the rows measured off screen added to the height: no row on screen moved for it.
+        let mut ahead = 0.0;
         if let Some((top, bottom)) = window {
             let (mut first, mut last) = self.sizes.range(top, bottom, gap);
             // By the estimate first, so the rows that enter find cells in the pool.
@@ -986,10 +988,12 @@ impl Items {
             // compared), so the rows about to come on screen are measured before they are needed
             // and no frame measures several of them at once. Far rows only at rest.
             let moved = self.shown.map(|(t, _)| top - t).filter(|d| d.abs() >= 0.5);
+            let before_ahead = self.sizes.total(gap);
             self.measure_near(cx, first, last, moved.is_none_or(|d| d > 0.0), bottom - top);
             if moved.is_none() {
                 self.measure_ahead(cx);
             }
+            ahead = self.sizes.total(gap) - before_ahead;
             shift += self.sizes.offset(anchor, gap) - before;
             self.shown = (shift == 0.0).then_some((top, bottom));
         } else {
@@ -1023,9 +1027,16 @@ impl Items {
             }
         }
         let measuring = self.frontier < len && p.measure_budget != MeasureBudget::Items(0);
-        if grew != 0.0 || shift != 0.0 || (measuring && p.measure_items_strategy == MeasuringStrategy::MeasureVisible) {
-            // This arrange runs again on the next frame.
-            cx.tree.needs_frame = true;
+        let measuring = measuring && p.measure_items_strategy == MeasuringStrategy::MeasureVisible;
+        if grew != 0.0 || shift != 0.0 || measuring {
+            // This arrange runs again on the next frame. Rows measured off screen change nothing
+            // on it (as upstream, which measures them on a thread): only layout is due, the host
+            // draws when something shows the change (a scroll bar marks itself).
+            if shift != 0.0 || grew != ahead {
+                cx.tree.needs_frame = true;
+            } else {
+                cx.tree.layout_due = true;
+            }
             let mut current = Some(cx.id);
             while let Some(node) = current.and_then(|c| cx.tree.node_mut(c)) {
                 node.base.need_arrange = true;

@@ -485,6 +485,8 @@ pub struct Ui<S: 'static> {
     /// What `prepare` left for the paint of the same frame: its time, the content rect, when the
     /// frame's work started, whether a tree was laid out.
     prepared: Option<(f64, Rect, std::time::Instant, bool)>,
+    /// `layout_tick` found something to draw: the next frame draws that layout.
+    reuse_prepared: bool,
     /// When the frame being drawn finished its layout (`prepare`).
     laid_out_at: Option<std::time::Instant>,
     /// The controls under the mouse, root first (DrawnUI IsPointerOver), and the list being
@@ -701,6 +703,7 @@ impl<S: 'static> Ui<S> {
             insets_changed: false,
             frame_times: VecDeque::with_capacity(256),
             prepared: None,
+            reuse_prepared: false,
             laid_out_at: None,
             over: Vec::with_capacity(32),
             over_next: Vec::with_capacity(32),
@@ -1137,6 +1140,21 @@ impl<S: 'static> Ui<S> {
 
     /// `wake_at` without the wakes that only keep controls at rest alive (a caret blink): what the
     /// headless host's `settle` waits for.
+    /// Only layout waits, nothing to draw (a MeasureVisible list measuring rows ahead at rest, as
+    /// upstream does on a thread): the host calls `layout_tick` at its next display tick instead
+    /// of drawing a frame. A hidden window or tab runs none.
+    pub fn layout_due(&self) -> bool {
+        self.tree.layout_due && !self.needs_frame()
+    }
+
+    /// Lays out at `time_ms` without drawing, inside the frame's budget. True when it changed
+    /// something on screen: the host draws a frame then, which takes this layout.
+    pub fn layout_tick(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) -> bool {
+        self.prepare(width, height, scale, time_ms);
+        self.reuse_prepared = self.needs_frame();
+        self.reuse_prepared
+    }
+
     pub(crate) fn busy_wake_at(&self) -> Option<f64> {
         let accessibility = (self.accessibility_on && self.accessibility_stale).then(|| self.accessibility_built_ms + ACCESSIBILITY_INTERVAL_MS);
         let leave = self.left_all_at.filter(|_| self.tree.popups.iter().any(|p| p.options.close_on_pointer_leave));
@@ -2963,7 +2981,13 @@ impl<S: 'static> Ui<S> {
     }
 
     pub fn prepare(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) {
+        // `layout_tick` laid out for the frame that follows it: no input came since.
+        if self.reuse_prepared && self.prepared.is_some() && self.input.is_empty() {
+            return;
+        }
+        self.reuse_prepared = false;
         self.tree.needs_frame = false;
+        self.tree.layout_due = false;
         self.tree.time_ms = time_ms;
         self.tree.images.now_ms = time_ms;
         self.scale = scale;
@@ -3096,6 +3120,7 @@ impl<S: 'static> Ui<S> {
             self.prepare(width, height, scale, time_ms);
         }
         let Some((_, content, started, laid_out)) = self.prepared.take() else { return };
+        self.reuse_prepared = false;
         // Caches replaced during the previous frame: that frame was submitted, they can go now.
         self.tree.drops.clear();
         // A new GPU context (the old one was lost): what lived on the old one is dead.
@@ -4710,6 +4735,14 @@ impl<S: 'static> App for Ui<S> {
 
     fn run_due(&mut self, time_ms: f64) -> Option<f64> {
         Ui::run_due(self, time_ms)
+    }
+
+    fn layout_due(&self) -> bool {
+        Ui::layout_due(self)
+    }
+
+    fn layout_tick(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) -> bool {
+        Ui::layout_tick(self, width, height, scale, time_ms)
     }
 
     fn page_font(&mut self, alias: &str, url: &str, weight: i32, host: &mut Host) {
