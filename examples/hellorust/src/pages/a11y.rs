@@ -54,20 +54,23 @@ pub fn build(app: &mut App) -> Build<SkiaLayout> {
         card(
             "Accessibility snapshot (Canvas.AccessibilityManager)",
             (
+                // Plain text: a live region here would be read again on every focus move.
+                SkiaLabel::new("")
+                    .font_size(14)
+                    .text_color(BODY)
+                    .fill_x()
+                    .assign(&mut app.a11y.status)
+                    .observe(|me, app: &App| {
+                        let page = &app.a11y;
+                        me.set_text(format!("Nodes in the overlay: {} · focused: {}", page.nodes, page.focused))
+                    }),
                 SkiaLabel::new("")
                     .font_size(14)
                     .text_color(BODY)
                     .fill_x()
                     .accessibility_role(Aria::STATUS)
                     .accessibility_live(Aria::LIVE_POLITE)
-                    .assign(&mut app.a11y.status)
-                    .observe(|me, app: &App| {
-                        let page = &app.a11y;
-                        me.set_text(format!(
-                            "Nodes in the overlay: {} · focused: {} · last activated: {}",
-                            page.nodes, page.focused, page.last_activated
-                        ))
-                    }),
+                    .observe(|me, app: &App| me.set_text(format!("Last activated: {}", app.a11y.last_activated))),
             ),
         ),
         card(
