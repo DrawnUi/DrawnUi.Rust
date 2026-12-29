@@ -140,12 +140,25 @@ fn an_image_goes_on_a_material_by_name() {
 }
 
 #[test]
-fn smooth_edges_are_off_until_asked() {
+fn smooth_edges_are_on_by_default_and_a_control_can_choose_its_own() {
     let mut host = host();
     let boss = host.ui.state.boss;
-    assert!(!host.ui.tree.find::<SkiaModel3D>(boss).unwrap().antialias(), "off by default");
-    host.ui.tree.get_mut(boss).unwrap().set_antialias(true);
-    assert!(host.ui.tree.find::<SkiaModel3D>(boss).unwrap().antialias());
-    let mut built = SkiaModel3D::from_model(&Model3D::new().part("p", Mesh3D::sphere(1.0), Color::WHITE)).antialias(true);
-    assert!(built.control_mut().antialias());
+    assert!(host.ui.tree.find::<SkiaModel3D>(boss).unwrap().antialias(), "the app's level, 4x by default");
+    host.ui.tree.get_mut(boss).unwrap().set_antialias(false);
+    assert!(!host.ui.tree.find::<SkiaModel3D>(boss).unwrap().antialias(), "its own choice");
+    let mut built = SkiaModel3D::from_model(&Model3D::new().part("p", Mesh3D::sphere(1.0), Color::WHITE)).antialias(false);
+    assert!(!built.control_mut().antialias());
+}
+
+#[test]
+fn a_moved_model_still_answers_taps_where_no_gpu_draws_it() {
+    // Without a GPU (this host) a model a movement slot moves is hit where it rests.
+    let mut host = host();
+    let boss = host.ui.state.boss;
+    host.ui.tree.get_mut(boss).unwrap().set_movement_shader(Some("half4 main(float2 p) { return half4(0.3, 0.0, 0.0, 0.0); }"));
+    tap(&mut host, 200.0, 200.0);
+    let hit = host.ui.state.hits.last().cloned().expect("the boss was hit");
+    assert!(hit.uv.iter().all(|c| c.is_finite()), "{hit:?}");
+    let length = hit.normal.iter().map(|c| c * c).sum::<f32>().sqrt();
+    assert!((length - 1.0).abs() < 1e-3, "a unit normal: {hit:?}");
 }

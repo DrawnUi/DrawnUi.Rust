@@ -1,0 +1,20 @@
+[package]
+name = "drawnui-add3d-glsl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The 3D add-on's GL ES to Vulkan SPIR-V and Metal MSL translator as a C library, for DrawnUI for .NET on Android and Apple"
+publish = false
+
+[lib]
+# cdylib for Android, staticlib for the Apple xcframework.
+crate-type = ["cdylib", "staticlib", "rlib"]
+# The translator's own tests run in drawnui-add3d, where its GL programs are.
+test = false
+
+[dependencies]
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"] }
+
+# Metal: the same text through naga's MSL writer; vk_glsl.rs builds it everywhere but Android.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }

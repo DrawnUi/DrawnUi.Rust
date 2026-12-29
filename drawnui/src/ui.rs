@@ -383,6 +383,8 @@ pub struct Ui<S: 'static> {
     /// DrawnUI `Canvas.Gestures`, read by the browser host at start.
     gestures: GesturesMode,
     input: VecDeque<PointerInput>,
+    touch_filter: Option<Box<dyn FnMut(&mut S, Option<u64>, PointerKind, f32, f32) -> bool>>,
+    gesture_finger: Option<u64>,
     recognizer: Recognizer,
     /// The touch press (its `Recognizer::last_press_ms`) whose long press raised the context menu,
     /// and whether it was taken: one menu per press, also where the browser raises its own.
@@ -618,6 +620,8 @@ impl<S: 'static> Ui<S> {
             gpu_reorder: false,
             gestures: GesturesMode::Enabled,
             input: VecDeque::new(),
+            touch_filter: None,
+            gesture_finger: None,
             recognizer: Recognizer::default(),
             touch_menu: None,
             fingers: Multitouch::default(),
@@ -922,6 +926,17 @@ impl<S: 'static> Ui<S> {
     /// Right) or Shift+Tab (Up, Left) would. Off by default.
     pub fn arrows_start_keyboard_navigation(mut self, on: bool) -> Self {
         self.tree.arrows_start = on;
+        self
+    }
+
+    /// Claim individual touches before gesture recognition, e.g. for simultaneous game controls.
+    /// Coordinates are in canvas pixels. None identifies host primary contact. Return true for
+    /// every event of a claimed contact through Up or Cancel. First unclaimed Down drives gestures.
+    pub fn filter_touches(
+        mut self,
+        f: impl FnMut(&mut S, Option<u64>, PointerKind, f32, f32) -> bool + 'static,
+    ) -> Self {
+        self.touch_filter = Some(Box::new(f));
         self
     }
 
@@ -2224,10 +2239,25 @@ impl<S: 'static> Ui<S> {
             return;
         }
         use skia_safe::{AlphaType, ColorType, ImageInfo};
-        let (width, height) = (surface.width().max(0) as u32, surface.height().max(0) as u32);
+        // A frame drawn turned (Android Vulkan in landscape) is turned back, so the screenshot
+        // shows what the screen shows.
+        let base = surface.canvas().local_to_device_as_3x3();
+        let turned = base.scale_x() == 0.0 && base.scale_y() == 0.0;
+        let (sw, sh) = (surface.width().max(0), surface.height().max(0));
+        let (width, height) = if turned { (sh as u32, sw as u32) } else { (sw as u32, sh as u32) };
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
-        if !surface.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0)) {
+        let read = match (turned, base.invert()) {
+            (true, Some(back)) => {
+                let image = surface.image_snapshot();
+                skia_safe::surfaces::raster(&info, None, None).is_some_and(|mut upright| {
+                    upright.canvas().concat(&back).draw_image(&image, (0, 0), None);
+                    upright.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0))
+                })
+            }
+            _ => surface.read_pixels(&info, &mut rgba, width as usize * 4, (0, 0)),
+        };
+        if !read {
             rgba.clear();
         }
         let shot = Screenshot { width, height, rgba };
@@ -2350,13 +2380,20 @@ impl<S: 'static> Ui<S> {
         let Some(sc) = self.tree.find::<SkiaScroll>(scroll) else { return };
         let (x, gap) = (sc.viewport_offset_x(), sc.p.adapt_to_keyboard_gap.max(0.0));
         let scale = self.tree.base(scroll).map_or(1.0, |b| b.scale.max(0.1));
-        if covered && let Some(view) = drawn_rect(&self.tree, scroll) {
+        let view = drawn_rect(&self.tree, scroll);
+        if covered && let Some(view) = view {
             let room = if view.bottom > bottom { (view.bottom - bottom) / scale + gap } else { 0.0 };
             Cx { tree: &mut self.tree }.set_keyboard_room(scroll, room);
         }
         let y = self.tree.find::<SkiaScroll>(scroll).map_or(0.0, |s| s.viewport_offset_y());
         let Some(rect) = drawn_rect(&self.tree, field) else { return };
-        let dy = (rect.bottom + gap * scale - bottom).min(rect.top - top - gap * scale);
+        // Only the gap gives way (as DrawnUi.Net): with less room between the scroll's viewport top
+        // and the keyboard than the field and its gap, the gap shrinks so the top stays under a
+        // header above the scroll; the bottom (a tall editor's caret line) never goes behind the
+        // keyboard.
+        let view_top = view.map_or(top, |v| v.top.max(top));
+        let gap_px = (bottom - view_top - rect.height()).clamp(0.0, gap * scale);
+        let dy = rect.bottom + gap_px - bottom;
         if dy > 0.5 {
             Cx { tree: &mut self.tree }.scroll_to(scroll, x, y - dy / scale, 250);
         }
@@ -2366,6 +2403,25 @@ impl<S: 'static> Ui<S> {
     fn flush_input(&mut self) {
         while let Some((kind, button, touch, location, time_ms, finger, popup)) = self.input.pop_front() {
             self.input_popup = popup;
+            let mut finger = finger;
+            if touch && popup.is_none() && let Some(filter) = &mut self.touch_filter {
+                if filter(&mut self.state, finger, kind, location.x, location.y) {
+                    self.state_dirty = true;
+                    continue;
+                }
+                let id = finger.unwrap_or(POINTER_FINGER);
+                if kind == PointerKind::Down && self.gesture_finger.is_none() {
+                    self.gesture_finger = Some(id);
+                }
+                if self.gesture_finger == Some(id) {
+                    finger = None;
+                    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
+                        self.gesture_finger = None;
+                    }
+                } else {
+                    finger = Some(if id == POINTER_FINGER { POINTER_FINGER - 1 } else { id });
+                }
+            }
             if let Some(finger) = finger {
                 self.flush_finger(finger, kind, location, time_ms);
                 continue;
@@ -4696,6 +4752,7 @@ impl<S: 'static> App for Ui<S> {
     }
 
     fn window_focus(&mut self, focused: bool) {
+        if !focused { self.gesture_finger = None; }
         if self.tree.window_focused == Some(focused) {
             return;
         }
@@ -5233,6 +5290,30 @@ fn masonry_target(tree: &Tree, items: &[ControlId], current: usize, key: InputKe
         }
     };
     Some(found.map_or(current, |(i, _)| *i))
+}
+
+#[cfg(test)]
+#[test]
+fn a_screenshot_of_a_turned_frame_is_upright() {
+    // A 200 x 100 frame drawn turned onto a 100 x 200 surface (Android Vulkan in landscape), red
+    // in its top left corner.
+    for clockwise in [true, false] {
+        let mut ui = Ui::new((), |_| crate::controls::layout::SkiaLayout::new());
+        let mut surface = skia_safe::surfaces::raster_n32_premul((100, 200)).unwrap();
+        let canvas = surface.canvas();
+        canvas.clear(Color::BLUE);
+        canvas.concat(&crate::paint::quarter_turn(clockwise, 100.0, 200.0));
+        canvas.draw_rect(skia_safe::Rect::from_wh(20.0, 10.0), &skia_safe::Paint::new(skia_safe::Color4f::from(Color::RED), None));
+        let shot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let got = shot.clone();
+        ui.tree.cx().take_screenshot(move |_: &mut (), s: Screenshot, _| *got.borrow_mut() = Some(s));
+        ui.deliver_screenshots(&mut surface);
+        let s = shot.borrow_mut().take().unwrap();
+        assert_eq!((s.width, s.height), (200, 100));
+        let at = |x: usize, y: usize| s.rgba[(y * 200 + x) * 4..][..3].to_vec();
+        assert_eq!(at(5, 5), [255, 0, 0], "clockwise {clockwise}");
+        assert_eq!(at(150, 80), [0, 0, 255], "clockwise {clockwise}");
+    }
 }
 
 #[cfg(test)]

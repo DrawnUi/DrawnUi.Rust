@@ -1,0 +1,15 @@
+// Color look of World3D, on display encoded color. `cover` is the share of the pixel a surface
+// covers (its color comes multiplied by it): 1 opaque, alpha for blended, 0 for additive light.
+// Shift and saturation keep blends exact: the look of a blend is the blend of the looks.
+float3 worldLook(float3 c,float cover,float3 gain,float shift,float saturation){
+    c=clamp(c,0.0,1.0)*gain+shift*cover;
+    return max(mix(float3(dot(c,float3(0.2126,0.7152,0.0722))),c,saturation),0.0);
+}
+// Where a color sits on a strip of `n` tiles, n x n each: red across a tile, green down, blue from
+// tile to tile. xy the lower tile, z the next one, w the share of the next.
+float4 worldLookCell(float3 c,float n){
+    float3 p=clamp(c,0.0,1.0)*(n-1.0);
+    float tile=min(floor(p.z),n-2.0);
+    float x=(p.x+0.5)/(n*n);
+    return float4(x+tile/n,(p.y+0.5)/n,x+(tile+1.0)/n,p.z-tile);
+}

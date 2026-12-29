@@ -1,0 +1,26 @@
+// Evaluate analytic rectangles in reflection direction. No visibility or shadow rays.
+float3 worldStrip(float3 p, float3 ray, float softness, float4 center, float4 u, float4 v, float3 color) {
+    if (center.w == 0.0) return float3(0.0);
+    float3 normal = cross(u.xyz, v.xyz);
+    float facing = dot(ray, normal);
+    if (abs(facing) < 0.0001) return float3(0.0);
+    float t = dot(center.xyz - p, normal) / facing;
+    if (t <= 0.0) return float3(0.0);
+    float3 delta = p + ray * t - center.xyz;
+    float blur = worldStripWidth(0.0, softness, t * 0.45, t, 0.001);
+    float width = v.w + blur;
+    float across = worldStripProfile(dot(delta, v.xyz), width);
+    float along = worldStripEnd(dot(delta, u.xyz), max(0.0, u.w - blur), u.w + blur);
+    return color * across * along * (v.w / width) * (u.w / (u.w + blur));
+}
+
+float3 worldEnvironment(float3 p, float3 ray, float rough, float3 fallback) {
+    float3 margin = zoneExtent.xyz - abs(p - zoneCenter.xyz);
+    float weight = worldZoneWeight(min(margin.x, min(margin.y, margin.z)), zoneCenter.w);
+    if (weight <= 0.0) return fallback;
+    float3 localLight = mix(zoneGround.xyz, zoneSky.xyz, ray.y * 0.5 + 0.5);
+    float softness = rough * rough;
+    localLight += worldStrip(p, ray, softness, strip0Center, strip0U, strip0V, strip0Color.xyz);
+    localLight += worldStrip(p, ray, softness, strip1Center, strip1U, strip1V, strip1Color.xyz);
+    return mix(fallback, localLight, weight);
+}

@@ -25,6 +25,10 @@
 mod mixer;
 mod ring;
 mod sample;
+#[cfg(feature = "spatial")]
+mod spatial;
+#[cfg(feature = "spatial")]
+pub use spatial::{SpatialGenerator, Spatializer};
 
 #[cfg(not(target_os = "emscripten"))]
 mod native;
@@ -281,6 +285,20 @@ impl Audio {
     /// Plays again after `pause`.
     pub fn resume(&self) {
         self.set_paused(false);
+    }
+
+    /// Refill the browser output before potentially expensive main-thread work.
+    /// Call after updating sound parameters and before drawing. This only replaces
+    /// played buffers. With web-long-buffer, request up to 400 ms total coverage
+    /// for an exceptional frame. Pass zero for normal frames. Extra samples drain
+    /// before regular refills resume. Other backends ignore this hint.
+    pub fn prepare_frame(&self, reserve_ms: u32) {
+        #[cfg(not(target_os = "emscripten"))]
+        let _ = reserve_ms;
+        #[cfg(target_os = "emscripten")]
+        if matches!(&self.backend, Backend::Web) {
+            web::refill(reserve_ms);
+        }
     }
 
     /// Pauses while the app is hidden, plays when it is shown: pass the value of
