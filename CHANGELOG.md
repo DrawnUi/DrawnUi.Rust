@@ -24,6 +24,9 @@ written for the version before it. Commits in parentheses.
   focus is on a control inside it.
 - A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
   `scroll_to_index`), also when the list binds new rows for it.
+- `is_parent_independent` on every control, as DrawnUI's IsParentIndependent: a size change of
+  the control is laid out on its own, in the box it has, and the layout around it stays.
+  SkiaLabelFps sets it.
 
 ## 1.8.16 (crates.io, 2026-12-27)
 
