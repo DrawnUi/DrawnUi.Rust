@@ -1713,7 +1713,7 @@ impl Layout {
     /// changes and gets its level. A paragraph is right to left when its first strong letter is.
     /// Text without right-to-left letters is left as it is.
     fn split_bidi(&mut self) {
-        if !self.text.chars().any(shaping::is_rtl) {
+        if !self.text.chars().any(|c| shaping::is_rtl(c) || c == '\u{200F}') {
             return;
         }
         let old = std::mem::take(&mut self.runs);
@@ -1722,7 +1722,16 @@ impl Layout {
             if li == 0 || self.lines[li].new_paragraph {
                 let end = self.lines[li + 1..].iter().position(|l| l.new_paragraph).map_or(self.lines.len(), |k| li + 1 + k);
                 let para = &self.text[self.lines[li].text.start..self.lines[end - 1].text.end];
-                let rtl = para.chars().find(|c| shaping::is_rtl(*c) || c.is_alphabetic()).is_some_and(shaping::is_rtl);
+                // The first strong character decides; the direction marks LRM, RLM and ALM count
+                // as strong (C# SkiaLabel.Bidi).
+                let strong_rtl = |c: char| match c {
+                    '\u{200E}' => Some(false),
+                    '\u{200F}' | '\u{061C}' => Some(true),
+                    c if shaping::is_rtl(c) => Some(true),
+                    c if c.is_alphabetic() => Some(false),
+                    _ => None,
+                };
+                let rtl = para.chars().find_map(strong_rtl).unwrap_or(false);
                 base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
             }
             self.lines[li].base_rtl = base.is_rtl();
