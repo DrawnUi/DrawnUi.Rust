@@ -15,7 +15,6 @@ use skia_safe::{Rect, Size};
 
 use super::{LayoutProps, LayoutType, MeasureBudget, MeasuringStrategy, RecyclingTemplate, SkiaLayout, cell, cross_slot};
 use crate::control::{Control, LayoutCx, part_mut};
-use crate::controls::scroll::SkiaScroll;
 use crate::layout::{self, fills_height};
 use crate::tree::{Base, Build, ControlId, ControlProps, Cx, Detached, Mut, Tree, wrong_state};
 use crate::types::{CacheType, Dirty, LayoutOptions, Thickness};
@@ -53,15 +52,37 @@ impl Sizes {
         self.rebuild();
     }
 
-    // ponytail: every insert, remove and move rebuilds the trees, O(n) additions per collection
-    // change (an append and a drag step included). Push to the trees in O(log n) when appends to
-    // huge lists or drags in them show up.
+    // ponytail: an insert before the end, a remove and a move rebuild the trees, O(n) additions
+    // (a prepend and a drag step included). An append extends them in O(log n) a row.
     fn insert(&mut self, index: usize, count: usize) {
+        if !self.first_only && index == self.heights.len() && self.sums.len() == index + 1 {
+            for _ in 0..count {
+                self.push_unmeasured();
+            }
+            self.len += count;
+            return;
+        }
         self.len += count;
         if !self.first_only {
             self.heights.splice(index..index, std::iter::repeat_n(f32::NAN, count));
         }
         self.rebuild();
+    }
+
+    /// Appends a row not measured yet: its tree nodes take the rows they cover before it (a
+    /// Fenwick node `i` covers `i - lowbit(i)` to `i`; the new row itself counts 0).
+    fn push_unmeasured(&mut self) {
+        self.heights.push(f32::NAN);
+        let i = self.heights.len();
+        let (mut sum, mut count, mut at) = (0f64, 0u32, i - 1);
+        let stop = i - (i & i.wrapping_neg());
+        while at > stop {
+            sum += self.sums[at];
+            count += self.counts[at];
+            at -= at & at.wrapping_neg();
+        }
+        self.sums.push(sum);
+        self.counts.push(count);
     }
 
     fn remove(&mut self, index: usize, count: usize) {
@@ -1760,5 +1781,36 @@ impl Cx<'_> {
     /// a permutation of every item is a reset.
     pub fn items_reordered(&mut self, list: impl Into<ControlId>, order: Vec<usize>) {
         self.items_change(list.into(), Change::Reordered(order))
+    }
+}
+
+#[cfg(test)]
+mod sizes_tests {
+    use super::Sizes;
+
+    /// An append extends the trees to what a rebuild over all rows gives.
+    #[test]
+    fn an_append_matches_a_rebuild() {
+        let mut appended = Sizes::default();
+        appended.reset(5, false);
+        for (i, h) in [(0, 30.0), (2, 50.0)] {
+            appended.set(i, h);
+        }
+        for step in 0..40 {
+            appended.insert(appended.len, 1 + step % 3);
+            let at = appended.len - 1;
+            appended.set(at, 20.0 + step as f32);
+            let mut rebuilt = Sizes::default();
+            rebuilt.reset(appended.len, false);
+            for i in 0..appended.len {
+                if appended.known(i) {
+                    rebuilt.set(i, appended.height(i));
+                }
+            }
+            assert_eq!((&appended.sums, &appended.counts), (&rebuilt.sums, &rebuilt.counts), "after append {step}");
+            for i in 0..=appended.len {
+                assert_eq!(appended.offset(i, 2.0), rebuilt.offset(i, 2.0));
+            }
+        }
     }
 }
