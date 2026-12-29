@@ -1964,6 +1964,9 @@ pub(crate) fn motion(
         let span = (jet.flow_speed * w.shutter / length).clamp(0., 0.24);
         jets[2 * i + 1] = Vec4::new(to.x - from.x, to.y - from.y, span, 0.);
     }
+    // Longest streak is 19 texels. Phones keep three taps a side: their streaks are a few points long.
+    // ponytail: by platform, a phone's browser counts as a computer; needs the quality level if one turns shutter on there.
+    jets[1].w = if cfg!(any(target_os = "android", target_os = "ios")) { 3. } else { 10. };
     set(
         "jets",
         &Uniform::Matrix(Mat4::from_cols(jets[0], jets[1], jets[2], jets[3])),

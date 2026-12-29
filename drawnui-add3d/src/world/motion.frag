@@ -61,13 +61,17 @@ void main(){
     vec2 shift=(prev.xy/prev.w*.5+.5-uv)*params.z;
     float pixels=length(shift*vec2(textureSize(sourceImage,0)));
     if(pixels<1.15)return;
-    shift*=min(1.,19./pixels)/6.;
-    vec3 rgb=c.rgb*4.;
-    float weight=4.;
-    for(int i=-3;i<=3;i++){
+    // Taps wider apart than a texel leave sharp lettering as a comb of copies: one tap a texel,
+    // three a side at least, over the same length with the same falloff.
+    int reach=int(clamp(ceil(pixels*.5),3.,jets[1].w));
+    float n=float(reach);
+    shift*=min(1.,19./pixels)/(2.*n);
+    vec3 rgb=c.rgb*(n+1.);
+    float weight=n+1.;
+    for(int i=-reach;i<=reach;i++){
         if(i==0)continue;
         vec4 tap=texture(sourceImage,at+float(i)*shift);
-        float w=(4.-abs(float(i)))*step(tap.a,.995);
+        float w=(n+1.-abs(float(i)))*step(tap.a,.995);
         rgb+=tap.rgb*w;
         weight+=w;
     }
