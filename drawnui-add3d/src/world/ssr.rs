@@ -163,6 +163,14 @@ pub(crate) fn subjects(
             selected[i]
         },
     );
+    if objects.iter().any(|o| w.nodes[o.node.0].planar.is_some()) {
+        for o in objects.iter_mut().filter(|o| o.skin == 0) {
+            if let Some(version) = w.nodes[o.node.0].planar {
+                (o.mesh, o.mat) = version;
+            }
+        }
+        sort_view(w, &mut objects);
+    }
     let eligible = |o: &Draw| {
         let m = &w.materials[o.mat.0];
         m.blend == Blend::Opaque
@@ -539,6 +547,27 @@ mod tests {
         assert_eq!(w.mirror_y, Some(-4.5));
         w.clear();
         assert!(w.planar_reflection_mut().is_none());
+    }
+    #[test]
+    fn planar_mesh_replaces_only_the_mirrored_version() {
+        let mut w = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        let (full, simple) = (w.mesh(Mesh3D::cuboid(1., 1., 1.)), w.mesh(Mesh3D::cuboid(1., 1., 1.)));
+        let mut m = Material3D::default();
+        m.reflected = false;
+        let (own, plain) = (w.material(m.clone()), w.material(m));
+        let root = w.add(None, full, own, Mat4::IDENTITY);
+        let mut p = PlanarReflection::new(0., 2).unwrap();
+        p.include(root);
+        let drawn = |w: &World3D| {
+            let (mirrored, mask) = subjects(w, &p, Mat4::IDENTITY, Mat4::IDENTITY);
+            [&mirrored[0], &mask[0]].map(|d| (d.mesh, d.mat))
+        };
+        assert!(drawn(&w) == [(full, own); 2]);
+        w.node(root).set_planar_mesh(Some((simple, plain)));
+        // The mask follows what the main picture draws.
+        assert!(drawn(&w) == [(simple, plain), (full, own)]);
+        w.node(root).set_planar_mesh(None);
+        assert!(drawn(&w) == [(full, own); 2]);
     }
     #[test]
     fn kernel_compiles_as_sksl() {

@@ -555,6 +555,8 @@ GL/WebGL2 only. Enable perspective SSR, set receiver material screen_reflection 
 
 GL and WebGL2 retain 1 planar color/depth target while both SSR and planar reflection remain configured, even when no receiver is visible. Capture clears it before reuse and replaces it if dimensions change. Disable either feature to release it on next render. At 1536 x 864 with divisor 2, RGBA8 and 24-bit depth stored in 32 bits use about 2.53 MiB together.
 
+Give a detailed node a lighter version for this capture with `world.node(id).set_planar_mesh(Some((mesh, material)))`. Its picture there is small and blurred by roughness, so fewer triangles look the same, and main view keeps full mesh. Both meshes share one local origin. `None` restores mesh camera sees. Skinned nodes ignore it.
+
 Divisor 2 uses quarter pixel count for capture. Stats.planar_batches includes mirrored geometry and depth-tested exclusion redraw into copied alpha. Selected opaque meshes need depth writes and tests, no billboards, no receiver feedback. Exclusion uses standard vertex positions, so custom deformation and cutouts may leave edge errors. Unselected objects do not occlude capture. Unit 4 in SSR pass supplies mirror. Wetness, Fresnel, normal distortion and roughness affect composition. Screen rays skip mirror hits, reject selected silhouettes elsewhere and retain original shading on misses. Android Vulkan uses separate capture and exclusion targets.
 
 ## Local lighting and visible glow (Rust World3D, web-seo development)

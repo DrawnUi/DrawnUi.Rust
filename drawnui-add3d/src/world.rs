@@ -315,6 +315,8 @@ pub struct Node {
     parent: Option<NodeId>,
     geometry: Option<(MeshId, MaterialId)>,
     distant: Option<Box<DistanceLod>>,
+    /// What a planar reflection shows instead (`set_planar_mesh`).
+    planar: Option<(MeshId, MaterialId)>,
     pub local: Mat4,
     pub tint: Vec4,
     pub data: Vec4,
@@ -373,6 +375,14 @@ impl Node {
 
     pub fn clear_distant_lod(&mut self) {
         self.distant = None;
+    }
+
+    /// Mesh and material a planar reflection shows for this node, near or far: its picture is
+    /// smaller and blurred, so a lighter mesh looks the same there. Both meshes must share a
+    /// local origin. `None`: what the camera sees. Nothing on a skinned node.
+    pub fn set_planar_mesh(&mut self, version: Option<(MeshId, MaterialId)>) {
+        assert!(self.geometry.is_some(), "a planar mesh requires a mesh node");
+        self.planar = version;
     }
 
     fn geometry_at(&self, matrix: Mat4, eye: Vec3) -> Option<(MeshId, MaterialId)> {
@@ -1471,6 +1481,7 @@ impl World3D {
             effect: WorldFeatures3D::NONE,
             geometry: None,
             distant: None,
+            planar: None,
             tint: Vec4::ONE,
             data: Vec4::ZERO,
             casts_shadow: true,

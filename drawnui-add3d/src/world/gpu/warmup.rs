@@ -85,7 +85,7 @@ fn specialised_variants(w: &World3D) -> Vec<Variant> {
     let mut seen = std::collections::HashSet::new();
     let mut draws = Vec::new();
     for (index, node) in w.nodes.iter().enumerate().filter(|(_, n)| w.feature_enabled(n.effect)) {
-        for (mesh, mat) in node.geometry.into_iter().chain(node.distant.as_ref().map(|l| l.geometry)) {
+        for (mesh, mat) in node.geometry.into_iter().chain(node.distant.as_ref().map(|l| l.geometry)).chain(node.planar) {
             let skin = w.is_skinned(node, (mesh, mat)) as u32;
             if seen.insert((mat, skin)) {
                 draws.push(Draw { node: NodeId(index), mesh, mat, instance: [0.; 24], distance: 0., opacity: 255, lights: 0, skin, near: 0 });

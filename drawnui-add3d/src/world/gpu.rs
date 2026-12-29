@@ -1486,7 +1486,7 @@ pub(crate) fn batches(
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn distant_materials(w: &World3D, casters: bool) -> Vec<(MaterialId, bool)> {
     let mut ids: Vec<_> = w.nodes.iter().filter(|n| n.visible && (!casters || n.casts_shadow))
-        .filter_map(|n| n.distant.as_ref().map(|l| (l.geometry.1, w.is_skinned(n, l.geometry)))).collect();
+        .flat_map(|n| n.distant.as_ref().map(|l| l.geometry).into_iter().chain(n.planar.filter(|_| !casters)).map(|g| (g.1, w.is_skinned(n, g)))).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -1519,7 +1519,9 @@ pub(crate) fn material_uses(w: &World3D) -> impl Iterator<Item = (&Material3D, b
     w.nodes.iter().filter(move |n| w.feature_enabled(n.effect)).flat_map(move |node| {
         node.geometry.into_iter()
             .chain(node.distant.as_ref().map(|lod| lod.geometry))
-            .map(move |g| (&w.materials[g.1.0], w.shadow.is_some() && node.casts_shadow, w.is_skinned(node, g)))
+            .map(move |g| (g, true))
+            .chain(node.planar.map(|g| (g, false)))
+            .map(move |(g, casts)| (&w.materials[g.1.0], casts && w.shadow.is_some() && node.casts_shadow, w.is_skinned(node, g)))
     })
 }
 
