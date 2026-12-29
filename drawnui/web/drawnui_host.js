@@ -723,6 +723,21 @@ ${drawnUiDecodeImage}
       textInput.value = " ";
       textInput.setSelectionRange(1, 1);
     };
+    // The focused field's name and state go on the input that has the page focus, so a screen
+    // reader names the field it types into; closed, the input is hidden from readers again.
+    const nameTextInput = () => {
+      if (!textInput) return;
+      const owner = textOpen && textNode != null ? a11yNodes.get(String(textNode)) : null;
+      if (!owner) {
+        textInput.setAttribute("aria-hidden", "true");
+        for (const name of ["aria-label", "aria-description", "aria-disabled", "aria-readonly", "aria-required", "aria-invalid"]) textInput.removeAttribute(name);
+        return;
+      }
+      textInput.removeAttribute("aria-hidden");
+      setAttribute(textInput, "aria-label", owner.getAttribute("aria-label"));
+      setAttribute(textInput, "aria-description", owner.getAttribute("title"));
+      for (const name of ["aria-disabled", "aria-readonly", "aria-required", "aria-invalid"]) setAttribute(textInput, name, owner.getAttribute(name));
+    };
     const tapKey = (code, e) => {
       sendKey(0, code, "", e);
       sendKey(1, code, "", e);
@@ -784,9 +799,11 @@ ${drawnUiDecodeImage}
       textArea = rect;
       if (!rect) {
         if (textInput && document.activeElement === textInput) textInput.blur();
+        nameTextInput();
         return;
       }
       textInput ??= makeTextInput();
+      nameTextInput();
       placeTextInput(touching || (moved && tapFocused));
       if (moved) return;
       resetTextInput();
@@ -1118,6 +1135,7 @@ ${drawnUiDecodeImage}
         if (overlay.children[i] !== el) overlay.insertBefore(el, overlay.children[i] ?? null);
       });
       stretch.forEach(stretchTextLines);
+      nameTextInput();
       rove();
     };
 
