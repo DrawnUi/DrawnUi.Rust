@@ -8,25 +8,47 @@ written for the version before it. Commits in parentheses.
 
 ### Added
 
+- `on_taps(n, ...)` and `on_taps_within(n, max_gap_ms, ...)`: double, triple and longer tap
+  series, keyboard and screen-reader activations included.
+- `Cx::ensure_visible`: scrolls a control into view the way the keyboard focus does.
+- `SkiaSlider::accessibility_value_text`: the text screen readers get for the value.
+- SkiaCarousel with keyboard and screen readers: the current slide is read and has the Tab stops,
+  the arrow keys and a reader's page gesture turn it.
 - `SkiaScroll::auto_cache` and `SkiaDrawer::auto_cache`, on by default, as in DrawnUI for .NET: a
   resting scroll draws one picture of what shows in its viewport and its own `use_cache` while it
   scrolls; a drawer draws a picture while it slides. `auto_cache(false)` keeps the control on its
   `use_cache` at all times.
-
-### Changed
-
-- A recycled list inside a cached scroll builds views only for the rows on screen, also at the top
-  of the scroll.
 - Pull to refresh in horizontal scrolls, as in DrawnUI for .NET: pull to the right; the indicator
   lies along the left edge and moves along X.
 - `SkiaScroll::show_scroll_bars_on_hover`, on by default, as in DrawnUI for .NET: scroll bars
   that hide by themselves stay visible while the mouse is over the scroll, and while the keyboard
   focus is on a control inside it.
-- A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
-  `scroll_to_index`), also when the list binds new rows for it.
 - `is_parent_independent` on every control, as DrawnUI's IsParentIndependent: a size change of
   the control is laid out on its own, in the box it has, and the layout around it stays.
   SkiaLabelFps sets it.
+
+### Changed
+
+- Accessibility as in DrawnUI for .NET: reading order (a container before what it holds, rows by
+  their top or middle), text fields named by their label or placeholder with the typed text as
+  value, Tab goes on from a control that disabled itself, a sheet is modal once it slides in.
+- The keyboard focus comes back to the control that opened a shell page, as after a popup, and
+  stays on a control that only scrolled off the screen.
+- `SkiaImage` brightness, darken and lighten work in shares as in DrawnUI for .NET: brightness 1
+  draws the picture as it is, darken and lighten 0.2 mean 20%.
+- SkiaLabel keeps runs of spaces at a paragraph's start and end, and LRM, RLM and ALM at its start
+  set its direction.
+- A selectable label keeps its selection while a button takes the press.
+- SkiaSlider range: thumbs on the same spot part both ways, the nearer thumb is dragged.
+- SkiaSprite and SkiaGif show `default_frame` when a play ends by itself; a stop keeps the frame.
+- `scroll_to_index` right after an items change lands on the row asked for.
+- A list in a SkiaGrid keeps its row sizes when a row on screen changes.
+- SkiaEditor shortcuts need Ctrl or Cmd without Alt, so AltGr letters type text.
+- Web: the focused text field is named for screen readers.
+- A recycled list inside a cached scroll builds views only for the rows on screen, also at the top
+  of the scroll.
+- A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
+  `scroll_to_index`), also when the list binds new rows for it.
 
 ## 1.8.16 (crates.io, 2026-12-27)
 
