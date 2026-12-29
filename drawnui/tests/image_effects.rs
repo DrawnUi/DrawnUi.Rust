@@ -100,8 +100,7 @@ type Setup = fn(&mut Mut<'_, SkiaImage>);
 #[test]
 fn every_effect_gives_its_colors() {
     use SkiaImageEffect::*;
-    const WHITE: (u8, u8, u8) = (255, 255, 255);
-    let cases: [(&str, SkiaImageEffect, Setup, (u8, u8, u8), (u8, u8, u8)); 14] = [
+    let cases: [(&str, SkiaImageEffect, Setup, (u8, u8, u8), (u8, u8, u8)); 15] = [
         ("None", None, |_| {}, (200, 100, 50), (40, 160, 220)),
         ("BlackAndWhite", BlackAndWhite, |_| {}, (124, 124, 124), (131, 131, 131)),
         ("Sepia", Sepia, |_| {}, (165, 147, 114), (180, 161, 125)),
@@ -119,8 +118,9 @@ fn every_effect_gives_its_colors() {
         ("Lighten default", Lighten, |i| i.set_lighten(5), (205, 105, 55), (45, 165, 225)),
         // As ImageEffects.ts: 255 minus every channel. Upstream draws white (offset 255).
         ("InvertColors", InvertColors, |_| {}, (55, 155, 205), (215, 95, 35)),
-        // The amount is the part of full white added; it must be 1 or more, so both engines draw white.
-        ("Brightness 1", Brightness, |i| i.set_brightness(1), WHITE, WHITE),
+        // 1 is the picture as it is; above 1 the part over 1 is the share of white added.
+        ("Brightness 1", Brightness, |i| i.set_brightness(1), (200, 100, 50), (40, 160, 220)),
+        ("Brightness 1.2", Brightness, |i| i.set_brightness(1.2f32), (251, 151, 101), (91, 211, 255)),
         ("Tint", Tint, |i| {
             i.set_color_tint(Color::from_rgb(0x0D, 0x6E, 0xFD));
             i.set_effect_blend_mode(BlendMode::Multiply);

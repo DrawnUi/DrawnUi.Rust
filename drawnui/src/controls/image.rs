@@ -365,7 +365,8 @@ fn color_filter(p: &ImageProps, background: Option<Color>) -> Option<ColorFilter
         // gives a plain black or white picture.
         SkiaImageEffect::Darken if p.darken != 0.0 => shift(-p.darken / 255.0),
         SkiaImageEffect::Lighten if p.lighten != 0.0 => shift(p.lighten / 255.0),
-        SkiaImageEffect::Brightness if p.brightness >= 1.0 => shift(p.brightness),
+        // 1 = unchanged, 1.2 = 20% of white added (DrawnUi.Net aa1fa5549).
+        SkiaImageEffect::Brightness if p.brightness >= 1.0 => shift(p.brightness - 1.0),
         SkiaImageEffect::BlackAndWhite | SkiaImageEffect::Grayscale => {
             rows([0.2989, 0.587, 0.114], [0.2989, 0.587, 0.114], [0.2989, 0.587, 0.114], 0.0)
         }
