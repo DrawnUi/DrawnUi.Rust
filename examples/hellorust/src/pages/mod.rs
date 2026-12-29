@@ -797,6 +797,19 @@ mod tests {
         assert_eq!(host.ui.state.app_menu.bar_title(), None, "the window lost the keyboard");
     }
 
+    /// Another window in front: the titles turn gray (#ADB5BD), white again when it comes back.
+    #[test]
+    fn app_menu_titles_go_gray_while_the_window_is_behind() {
+        let mut host = app_host(1000, 900);
+        assert_eq!(host.ui.state.app_menu.title_color(), Color::WHITE);
+        drawnui::App::window_focus(&mut host.ui, false);
+        bar_frames(&mut host);
+        assert_eq!(host.ui.state.app_menu.title_color(), hex(0xADB5BD), "behind another window");
+        drawnui::App::window_focus(&mut host.ui, true);
+        bar_frames(&mut host);
+        assert_eq!(host.ui.state.app_menu.title_color(), Color::WHITE, "in front again");
+    }
+
     /// A screen reader moving its cursor off the bar (no key pressed) lets the bar go at once; the
     /// cursor stays where it went (C# OnFocusMoved).
     #[test]

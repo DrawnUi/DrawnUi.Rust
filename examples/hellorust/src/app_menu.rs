@@ -118,6 +118,8 @@ pub struct State {
     narrow: bool,
     /// The title or the hamburger under the mouse.
     hovered: Option<usize>,
+    /// Desktop: another window is in front, the titles and the hamburger show gray.
+    inactive: bool,
 
     /// The open menu (`HAMBURGER`: the drawer) and the popup of a title's menu.
     open: Option<usize>,
@@ -194,6 +196,10 @@ impl State {
 
     pub(crate) fn narrow(&self) -> bool {
         self.narrow
+    }
+
+    pub(crate) fn title_color(&self) -> Color {
+        title_color(self)
     }
 
     pub(crate) fn title_handle(&self, index: usize) -> ControlId {
@@ -297,6 +303,17 @@ pub fn window_unfocused(app: &mut App, cx: &mut Cx) {
     }
 }
 
+/// The window came to the front or went behind another one: on the desktop the titles and the
+/// hamburger turn gray behind it, as desktop menu bars do; the browser and phones keep them white.
+pub fn window_active(app: &mut App, active: bool) {
+    app.app_menu.inactive = !active && cfg!(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")));
+}
+
+/// The color of the titles' text and the hamburger.
+fn title_color(state: &State) -> Color {
+    if state.inactive { MUTED } else { Color::WHITE }
+}
+
 /// A screen opened: it goes to the top of Recent.
 pub fn route_changed(app: &mut App, route: Option<&'static str>) {
     let Some(route) = route else { return };
@@ -362,7 +379,14 @@ pub fn bar(app: &mut App) -> Build<SkiaShape> {
                     false
                 })
                 .on_tapped(|_me, app: &mut App, cx| tap_title(app, cx, HAMBURGER))
-                .children(SkiaSvg::from_string(HAMBURGER_ICON).width_request(20).height_request(20).center().accessibility_role(Aria::PRESENTATION)),
+                .children(
+                    SkiaSvg::from_string(HAMBURGER_ICON)
+                        .width_request(20)
+                        .height_request(20)
+                        .center()
+                        .accessibility_role(Aria::PRESENTATION)
+                        .observe(|me, app: &App| me.set_tint_color(title_color(&app.app_menu))),
+                ),
             // The line under the bar.
             SkiaShape::new().height_request(1).fill_x().vertical_options(LayoutOptions::End).background_color(hex(0x343A40)).margin((-8, 0)),
             Build::new(Mailbox { inbox: app.app_menu.shot.clone() }).assign(&mut app.app_menu.mailbox),
@@ -398,6 +422,7 @@ fn title(index: usize, handle: &mut Handle<SkiaShape>) -> Build<SkiaShape> {
                 .font_size(14)
                 .text_color(Color::WHITE)
                 .accessibility_role(Aria::PRESENTATION)
+                .observe(|me, app: &App| me.set_text_color(title_color(&app.app_menu)))
                 .spans((TextSpan::new(&text[..1]).underline(true), TextSpan::new(&text[1..]))),
         )
 }
