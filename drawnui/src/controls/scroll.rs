@@ -160,6 +160,10 @@ props!(@table ScrollProps, ScrollBuild, ScrollSet {
     /// comes back to `refresh_show_distance` and stays there until your app sets it to false; a pan
     /// still moves it. Setting it from your app starts a refresh too.
     is_refreshing / set_is_refreshing: bool = false, APPLY;
+    /// DrawnUI AutoCache: while the content rests the scroll draws with `Operations` (a picture of
+    /// what shows in the viewport), while it scrolls with the `use_cache` the app set. Off: always
+    /// the app's `use_cache`. Switch it off for a scroll that code moves every frame.
+    auto_cache / set_auto_cache: bool = true, DRAW;
     /// Points the content must be pulled for a refresh, `refresh_show_distance` at least.
     refresh_distance_limit / set_refresh_distance_limit: f32 = 150.0, NONE;
     /// Points of pull at which the indicator is all there.
@@ -1719,6 +1723,9 @@ impl Has<ScrollProps> for SkiaScroll {
 impl Control for SkiaScroll {
     fn moves_content(&self) -> Option<bool> {
         Some(self.is_scrolling())
+    }
+    fn auto_cache_operations(&self) -> Option<bool> {
+        (self.p.auto_cache && self.slots.content.is_some()).then(|| !self.is_scrolling())
     }
     /// A node of its own in a screen reader's tree, which pages it (`Ui::accessibility_scroll`);
     /// the browser overlay leaves it out.

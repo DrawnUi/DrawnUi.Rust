@@ -132,6 +132,12 @@ pub struct Base {
     pub(crate) tracks_viewport: bool,
     /// The item a recycled cell shows (DrawnUI ContextIndex); `None` for every other control.
     pub context_index: Option<usize>,
+    /// AutoCache (`Control::auto_cache_operations`): the control draws with `Operations` now
+    /// instead of the `use_cache` the app set, which is never written (`Base::cache_type`).
+    pub(crate) auto_operations: bool,
+    /// The control is a SkiaScroll, known also while its own hooks run (its kind is out of the
+    /// tree then, during the arrange of its content).
+    pub(crate) is_scroll: bool,
     /// Pixels the content above the visible rows of a virtualized list grew by during its last
     /// arrange. A scroll takes it right after arranging its content (`LayoutCx::take_viewport_shift`)
     /// and moves its offset back by it, so the rows on screen stay where they are.
@@ -176,6 +182,8 @@ impl Default for Base {
             content_offset: Point::default(),
             tracks_viewport: false,
             context_index: None,
+            auto_operations: false,
+            is_scroll: false,
             viewport_shift: 0.0,
             visual_effects: Vec::new(),
             hovered: false,
@@ -646,6 +654,12 @@ impl<T: Control> Build<T> {
 }
 
 impl Base {
+    /// The cache type the control draws with: `Operations` while AutoCache asks for it (a resting
+    /// scroll, a moving drawer), else the app's `use_cache` resolved.
+    pub fn cache_type(&self) -> CacheType {
+        if self.auto_operations { CacheType::Operations } else { self.p.use_cache.resolved() }
+    }
+
     /// `Build::accessibility_modal`.
     pub fn accessibility_modal(&self) -> bool {
         self.accessibility_modal
@@ -962,6 +976,7 @@ impl Tree {
         if d.control.moves_content().is_some() {
             self.movers.push(d.id);
         }
+        base.is_scroll = crate::control::part::<crate::controls::scroll::SkiaScroll>(&*d.control).is_some();
         self.hover_check = true;
         self.visibility_epoch += 1;
         self.nodes[index] = Some(Node {

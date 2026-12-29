@@ -1334,11 +1334,11 @@ impl Items {
     fn slot_area(&self, cx: &LayoutCx) -> Option<Rect> {
         let mut current = Some(cx.id);
         while let Some(node) = current.and_then(|id| cx.tree.node(id)) {
-            let scroll = node.id != cx.id && (!node.base.content_offset.is_zero() || cx.tree.find::<SkiaScroll>(node.id).is_some());
+            let scroll = node.id != cx.id && (!node.base.content_offset.is_zero() || node.base.is_scroll);
             if scroll {
                 break;
             }
-            if node.base.p.use_cache.resolved() != CacheType::None {
+            if node.base.cache_type() != CacheType::None {
                 return None;
             }
             current = node.parent;

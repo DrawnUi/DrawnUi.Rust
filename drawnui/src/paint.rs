@@ -276,9 +276,10 @@ fn will_draw_distorted(cx: &PaintCx) -> bool {
 
 /// Left/Top on a cached control with no other transform: the cache is blitted at an offset, no
 /// matrix on the canvas.
-fn offset_only(p: &ControlProps) -> bool {
+fn offset_only(base: &Base) -> bool {
+    let p = &base.p;
     (p.left != 0.0 || p.top != 0.0)
-        && p.use_cache != CacheType::None
+        && base.cache_type() != CacheType::None
         && p.translation_x == 0.0
         && p.translation_y == 0.0
         && !has_matrix_transform(p)
@@ -287,7 +288,7 @@ fn offset_only(p: &ControlProps) -> bool {
 /// The matrix a control is drawn with, when it has one (see `render`).
 fn control_matrix(base: &Base, scale: f32) -> Option<Matrix> {
     let p = &base.p;
-    if offset_only(p) {
+    if offset_only(base) {
         return Some(Matrix::translate((p.left * scale, p.top * scale)));
     }
     let moved = p.translation_x != 0.0 || p.translation_y != 0.0 || p.left != 0.0 || p.top != 0.0;
@@ -329,7 +330,7 @@ pub(crate) fn render(cx: &mut PaintCx, id: ControlId) {
     let canvas = cx.canvas;
     let scale = cx.scale;
     let moved = p.translation_x != 0.0 || p.translation_y != 0.0 || p.left != 0.0 || p.top != 0.0;
-    let offset_only = offset_only(p);
+    let offset_only = offset_only(base);
     let need_transform = (moved || has_matrix_transform(p)) && !offset_only;
 
     let mut offset = Point::default();
@@ -408,7 +409,7 @@ fn fold_opacity(cx: &PaintCx, id: ControlId, node: &crate::tree::Node) -> bool {
     if cx.offthread || effects::has_post_renderer(base) || cx.animators.iter().any(|a| a.control == id && a.overlay.is_some()) {
         return false;
     }
-    match base.p.use_cache.resolved() {
+    match base.cache_type() {
         CacheType::Image => true,
         CacheType::None | CacheType::Operations => node.children.is_empty() && node.kind.as_deref().is_some_and(|k| k.folds_opacity(base)),
         _ => false,
@@ -418,7 +419,7 @@ fn fold_opacity(cx: &PaintCx, id: ControlId, node: &crate::tree::Node) -> bool {
 /// Cache blit or live paint, then the post renderer effects: the part a transform or an opacity
 /// layer wraps.
 fn render_content(cx: &mut PaintCx, id: ControlId, base: &Base, offset: Point) {
-    let cache_type = base.p.use_cache.resolved();
+    let cache_type = base.cache_type();
     let slot = id.index as usize;
     let rect = base.rect.with_offset(offset);
     let post = effects::has_post_renderer(base);
@@ -654,6 +655,21 @@ fn double_buffered(cx: &mut PaintCx, id: ControlId, base: &Base, r: Rect, margin
         }
     }
     Missing::Nothing
+}
+
+/// DrawnUI AutoCache for the controls that move their content (`Tree::movers`): each one that
+/// wants `Operations` now draws with it (`Base::cache_type`), the app's `use_cache` untouched, so
+/// switched off it draws with the app's type again. A handful of controls per frame.
+pub(crate) fn auto_cache(tree: &mut crate::tree::Tree) {
+    for index in 0..tree.movers.len() {
+        let id = tree.movers[index];
+        let Some(node) = tree.node_mut(id) else { continue };
+        let wants = node.kind.as_deref().and_then(|k| k.auto_cache_operations()) == Some(true);
+        if node.base.auto_operations != wants {
+            node.base.auto_operations = wants;
+            tree.invalidate(id, crate::types::Dirty::DRAW);
+        }
+    }
 }
 
 /// The recycled list item `id` shows: the `context_index` of the cell it is in (itself or the
