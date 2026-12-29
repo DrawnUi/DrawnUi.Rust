@@ -230,13 +230,41 @@ fn matrix_3d(p: &ControlProps) -> Matrix {
     m
 }
 
-/// The matrix only moves (or mirrors) what is drawn, so an image keeps its pixels 1:1 and nearest
+/// Draws a frame lying on its side onto a surface of `width` x `height` pixels: a quarter turn
+/// clockwise, or the other way.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn quarter_turn(clockwise: bool, width: f32, height: f32) -> Matrix {
+    if clockwise {
+        Matrix::new_all(0.0, -1.0, width, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    } else {
+        Matrix::new_all(0.0, 1.0, 0.0, -1.0, 0.0, height, 0.0, 0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_turned_frame_fills_the_surface_and_stays_sharp() {
+    // A 200 x 100 frame on a 100 x 200 surface: its top left corner, then its top right one.
+    for (clockwise, corners) in [(true, [(100.0, 0.0), (100.0, 200.0)]), (false, [(0.0, 200.0), (0.0, 0.0)])] {
+        let m = quarter_turn(clockwise, 100.0, 200.0);
+        assert_eq!(m.map_xy(0.0, 0.0), corners[0].into());
+        assert_eq!(m.map_xy(200.0, 0.0), corners[1].into());
+        assert_eq!(m.map_rect(Rect::from_wh(200.0, 100.0)).0, Rect::from_wh(100.0, 200.0));
+        assert!(is_move_only(&m) && m.rect_stays_rect());
+    }
+    assert!(!is_move_only(&Matrix::scale((2.0, 2.0))));
+}
+
+/// The matrix only moves, mirrors or turns by quarters what is drawn, so an image keeps its pixels 1:1 and nearest
 /// sampling stays sharp (DrawnUI SkiaSamplingOptions.IsMoveOnly).
 fn is_move_only(m: &Matrix) -> bool {
     let mut v = [0.0; 9];
     m.get_9(&mut v);
     let [scale_x, skew_x, _, skew_y, scale_y, _, persp_0, persp_1, persp_2] = v;
-    skew_x == 0.0 && skew_y == 0.0 && persp_0 == 0.0 && persp_1 == 0.0 && persp_2 == 1.0 && scale_x.abs() == 1.0 && scale_y.abs() == 1.0
+    let straight = skew_x == 0.0 && skew_y == 0.0 && scale_x.abs() == 1.0 && scale_y.abs() == 1.0;
+    // A phone in landscape: the whole frame is drawn turned (`host_desktop` Vulkan `turn`).
+    let quarter = scale_x == 0.0 && scale_y == 0.0 && skew_x.abs() == 1.0 && skew_y.abs() == 1.0;
+    (straight || quarter) && persp_0 == 0.0 && persp_1 == 0.0 && persp_2 == 1.0
 }
 
 /// What is drawn now on the canvas of `cx` ends up scaled, turned, skewed or projected on screen:

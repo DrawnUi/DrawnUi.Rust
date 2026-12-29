@@ -1051,7 +1051,7 @@ impl Desktop {
         let more = match &mut self.cpu {
             None => self.app.frame(&mut Frame { surface, gpu: &mut self.gpu, width, height, scale, time_ms, host: &mut self.host }),
             Some(cpu) => {
-                let Some((pixels, gpu)) = cpu.frame(surface.width(), surface.height()) else { return };
+                let Some((pixels, gpu)) = cpu.frame(size.width.max(1) as i32, size.height.max(1) as i32) else { return };
                 let more = self.app.frame(&mut Frame { surface: pixels, gpu, width, height, scale, time_ms, host: &mut self.host });
                 let mut paint = skia::Paint::default();
                 paint.set_blend_mode(skia::BlendMode::Src);
@@ -3926,6 +3926,10 @@ mod vulkan {
         rgba: bool,
         usage: vk::ImageUsageFlags,
         extent: vk::Extent2D,
+        /// How the window lies on the panel (`current_transform`), quarter turns only: frames are
+        /// drawn turned this way, so a panel that cannot turn a layer shows them without the
+        /// compositor copying every frame with the GPU.
+        turn: vk::SurfaceTransformFlagsKHR,
         images: Vec<vk::Image>,
         /// Skia's surfaces on the swapchain images, made on first use; Skia follows their layout.
         surfaces: Vec<Option<skia::Surface>>,
@@ -4045,6 +4049,7 @@ mod vulkan {
                     rgba: true,
                     usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     extent: vk::Extent2D::default(),
+                turn: vk::SurfaceTransformFlagsKHR::IDENTITY,
                     images: Vec::new(),
                     surfaces: Vec::new(),
                     acquire: Vec::new(),
@@ -4079,6 +4084,7 @@ mod vulkan {
                 rgba: true,
                 usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 extent: vk::Extent2D::default(),
+                turn: vk::SurfaceTransformFlagsKHR::IDENTITY,
                 images: Vec::new(),
                 surfaces: Vec::new(),
                 acquire: Vec::new(),
@@ -4200,6 +4206,8 @@ mod vulkan {
                 }
             };
             let (w, h) = (self.extent.width as i32, self.extent.height as i32);
+            let turned = self.turn != vk::SurfaceTransformFlagsKHR::IDENTITY;
+            let (w, h) = if turned { (h, w) } else { (w, h) };
             let (raw, rgba, usage) = (self.images[index as usize].as_raw(), self.rgba, self.usage.as_raw());
             let slot = &mut self.surfaces[index as usize];
             if slot.is_none() {
@@ -4207,6 +4215,10 @@ mod vulkan {
                 *slot = unsafe { gpu.vulkan_surface(raw, rgba, usage, w, h) };
             }
             let mut image = slot.clone()?;
+            if turned {
+                let m = crate::paint::quarter_turn(self.turn == vk::SurfaceTransformFlagsKHR::ROTATE_90, w as f32, h as f32);
+                image.canvas().restore_to_count(1).reset_matrix().concat(&m);
+            }
             // SAFETY: the semaphore the acquire signals; unused again before this frame is presented.
             unsafe { gpu.vulkan_wait(&mut image, self.acquire[self.next].as_raw()) };
             self.frame = Some((index, false));
@@ -4239,11 +4251,25 @@ mod vulkan {
                 // rotation handles an IDENTITY swapchain. Images remain usable. Rebuilding
                 // with identical parameters would idle the device every frame. Resize,
                 // surface replacement and OUT_OF_DATE still invalidate the swapchain.
-                Ok(_) => {},
+                Ok(false) => {}
+                // The window lies another way on the panel now (landscape to the other landscape
+                // keeps its size).
+                Ok(true) => self.stale |= self.window_turn() != self.turn,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
                 Err(e) => super::android::log(&format!("drawnui: Vulkan present: {e}")),
             }
             self.next = (self.next + 1) % self.acquire.len().max(1);
+        }
+
+        /// `current_transform` when it is a quarter turn, else none.
+        fn window_turn(&self) -> vk::SurfaceTransformFlagsKHR {
+            use vk::SurfaceTransformFlagsKHR as T;
+            // SAFETY: the window's live surface.
+            let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.physical, self.surface) };
+            match caps {
+                Ok(c) if [T::ROTATE_90, T::ROTATE_270].contains(&c.current_transform) => c.current_transform,
+                _ => T::IDENTITY,
+            }
         }
 
         fn acquire_image(&mut self) -> Option<u32> {
@@ -4285,7 +4311,12 @@ mod vulkan {
                 }
                 let optional = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
                 let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & optional);
-                let transform = if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+                let turn = self.window_turn();
+                let turned = turn != vk::SurfaceTransformFlagsKHR::IDENTITY;
+                let drawn = if turned { vk::Extent2D { width: extent.height, height: extent.width } } else { extent };
+                let transform = if turned {
+                    turn
+                } else if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
                     vk::SurfaceTransformFlagsKHR::IDENTITY
                 } else {
                     caps.current_transform
@@ -4305,7 +4336,7 @@ mod vulkan {
                     .min_image_count(count)
                     .image_format(format.format)
                     .image_color_space(format.color_space)
-                    .image_extent(extent)
+                    .image_extent(drawn)
                     .image_array_layers(1)
                     .image_usage(usage)
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -4331,7 +4362,7 @@ mod vulkan {
                 self.acquire = (0..=self.images.len()).filter_map(|_| semaphore()).collect();
                 self.rendered = (0..self.images.len()).filter_map(|_| semaphore()).collect();
                 self.rgba = format.format == vk::Format::R8G8B8A8_UNORM;
-                (self.usage, self.extent, self.next, self.stale) = (usage, extent, 0, false);
+                (self.usage, self.extent, self.turn, self.next, self.stale) = (usage, extent, turn, 0, false);
             }
             Some(())
         }
