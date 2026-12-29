@@ -239,11 +239,15 @@ impl Buffers {
                     g.bind_vertex_array(Some(vao));
                     g.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, Some(self.ibo));
                     g.bind_buffer(gl::ARRAY_BUFFER, Some(self.vbo));
-                    let mut offset = 0;
-                    for (index, n) in [3, 3, 2, 4, 4, 4, 4, 4].into_iter().enumerate() {
-                        g.enable_vertex_attrib_array(index as u32);
-                        g.vertex_attrib_pointer_f32(index as u32, n, gl::FLOAT, false, 112, offset);
-                        offset += n * 4;
+                    let mut index = 0;
+                    let starts = stream_offsets(w.meshes[mesh.0].vertices.len());
+                    for ((mut offset, stride), sizes) in starts.into_iter().zip(STREAMS).zip([&[3][..], &[3, 2, 4, 4], &[4, 4, 4]]) {
+                        for &n in sizes {
+                            g.enable_vertex_attrib_array(index);
+                            g.vertex_attrib_pointer_f32(index, n, gl::FLOAT, false, stride as i32, offset as i32);
+                            offset += n as usize * 4;
+                            index += 1;
+                        }
                     }
                     for i in 0..6 {
                         g.enable_vertex_attrib_array(8 + i);
@@ -695,11 +699,61 @@ unsafe fn finish_program(g:&Context,p:gl::Program,key:Key,receive:bool)->Result<
     }
 }
 // Only used for packed arrays of numbers and repr(C) Vertex (28 f32, no padding).
-#[cfg(not(world_metal))]
 unsafe fn bytes<T>(s: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
 }
 const _: () = assert!(size_of::<Vertex>() == 112);
+/// Bytes per vertex of the streams a mesh has on the GPU, one after the other in one buffer:
+/// position; normal, UV, color and the first custom attribute; the other three (skins). Phones
+/// place all vertices from the position alone and read the rest only for triangles in view, so
+/// positions side by side save most of the memory a dense scene reads.
+pub(crate) const STREAMS: [usize; 3] = [12, 52, 48];
+/// Offset of each stream in the buffer of a mesh of `count` vertices.
+pub(crate) fn stream_offsets(count: usize) -> [usize; 3] {
+    [0, count * STREAMS[0], count * (STREAMS[0] + STREAMS[1])]
+}
+pub(crate) fn vertex_streams(vertices: &[Vertex]) -> Vec<u8> {
+    // SAFETY: a repr(C) struct of f32 arrays, without padding.
+    let all = unsafe { bytes(vertices) };
+    let mut out = Vec::with_capacity(all.len());
+    let mut from = 0;
+    for size in STREAMS {
+        for v in all.chunks_exact(size_of::<Vertex>()) {
+            out.extend_from_slice(&v[from..from + size]);
+        }
+        from += size;
+    }
+    out
+}
+#[test]
+fn streams_hold_the_same_numbers_side_by_side() {
+    let f = |i: usize, k: usize| (i * 100 + k) as f32;
+    let vertices: Vec<_> = (0..3).map(|i| Vertex {
+        position: std::array::from_fn(|k| f(i, k)),
+        normal: std::array::from_fn(|k| f(i, 3 + k)),
+        uv: std::array::from_fn(|k| f(i, 6 + k)),
+        color: std::array::from_fn(|k| f(i, 8 + k)),
+        attributes: std::array::from_fn(|a| std::array::from_fn(|k| f(i, 12 + a * 4 + k))),
+    }).collect();
+    let data = vertex_streams(&vertices);
+    assert_eq!(STREAMS.iter().sum::<usize>(), size_of::<Vertex>());
+    let mut k = 0;
+    for (start, stride) in stream_offsets(3).into_iter().zip(STREAMS) {
+        for at in (0..stride).step_by(4) {
+            for i in 0..3 {
+                let from = start + i * stride + at;
+                assert_eq!(f32::from_le_bytes(data[from..from + 4].try_into().unwrap()), f(i, k));
+            }
+            k += 1;
+        }
+    }
+    assert_eq!(short_indices(65535, &[0, 65534]), Some(vec![0, 65534]));
+    assert_eq!(short_indices(65536, &[0]), None);
+}
+/// The indices as 16-bit numbers when every vertex has one.
+pub(crate) fn short_indices(vertices: usize, indices: &[u32]) -> Option<Vec<u16>> {
+    (vertices <= u16::MAX as usize).then(|| indices.iter().map(|&i| i as u16).collect())
+}
 #[cfg(not(world_metal))]
 impl Buffers {
     unsafe fn new(g: &Context, m: &Geometry) -> Result<Self, String> {
@@ -708,10 +762,13 @@ impl Buffers {
             g.bind_vertex_array(Some(vao));
             let vbo = g.create_buffer()?;
             g.bind_buffer(gl::ARRAY_BUFFER, Some(vbo));
-            g.buffer_data_u8_slice(gl::ARRAY_BUFFER, bytes(&m.vertices), gl::DYNAMIC_DRAW);
+            g.buffer_data_u8_slice(gl::ARRAY_BUFFER, &vertex_streams(&m.vertices), gl::DYNAMIC_DRAW);
             let ibo = g.create_buffer()?;
             g.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            g.buffer_data_u8_slice(gl::ELEMENT_ARRAY_BUFFER, bytes(&m.indices), gl::STATIC_DRAW);
+            match short_indices(m.vertices.len(), &m.indices) {
+                Some(short) => g.buffer_data_u8_slice(gl::ELEMENT_ARRAY_BUFFER, bytes(&short), gl::STATIC_DRAW),
+                None => g.buffer_data_u8_slice(gl::ELEMENT_ARRAY_BUFFER, bytes(&m.indices), gl::STATIC_DRAW),
+            }
 
             m.dirty.set(None);
             Ok(Self {
@@ -1054,8 +1111,12 @@ impl Resources {
                 if let Some((a, b)) = m.dirty.take() {
                     self.changed_meshes.push(i);
                     g.bind_buffer(gl::ARRAY_BUFFER, Some(self.meshes[i].vbo));
-                    let data = bytes(&m.vertices[a..b]);
-                    g.buffer_sub_data_u8_slice(gl::ARRAY_BUFFER, (a * 112) as i32, data);
+                    let data = vertex_streams(&m.vertices[a..b]);
+                    let (into, from) = (stream_offsets(m.vertices.len()), stream_offsets(b - a));
+                    for (k, stride) in STREAMS.into_iter().enumerate() {
+                        let part = &data[from[k]..from[k] + (b - a) * stride];
+                        g.buffer_sub_data_u8_slice(gl::ARRAY_BUFFER, (into[k] + a * stride) as i32, part);
+                    }
                     s.uploads += data.len();
                 }
             }

@@ -26,15 +26,20 @@ fn alloc<T>(v: Option<T>) -> Result<T> {
 
 fn layout() -> Retained<MTLVertexDescriptor> {
     let desc = MTLVertexDescriptor::new();
-    // SAFETY: slots 0..13 are valid attributes. World vertices and instance
-    // rows match the same two packed streams consumed by GL and Vulkan.
+    // SAFETY: slots 0..13 are valid attributes. The vertex streams
+    // (`gpu::STREAMS`) sit around the instances' buffer 1, as on Vulkan.
     unsafe {
-        for (i, offset) in [0, 12, 24, 32, 48, 64, 80, 96, 0, 16, 32, 48, 64, 80]
+        for (i, offset) in [0, 0, 12, 20, 36, 0, 16, 32, 0, 16, 32, 48, 64, 80]
             .into_iter()
             .enumerate()
         {
             let a = desc.attributes().objectAtIndexedSubscript(i);
-            a.setBufferIndex(usize::from(i >= 8));
+            a.setBufferIndex(match i {
+                0 => 0,
+                1..=4 => 2,
+                5..=7 => 3,
+                _ => 1,
+            });
             a.setOffset(offset);
             a.setFormat(match i {
                 0 | 1 => MTLVertexFormat::Float3,
@@ -42,8 +47,9 @@ fn layout() -> Retained<MTLVertexDescriptor> {
                 _ => MTLVertexFormat::Float4,
             });
         }
-        let v = desc.layouts().objectAtIndexedSubscript(0);
-        v.setStride(size_of::<Vertex>());
+        for (slot, stride) in [0, 2, 3].into_iter().zip(gpu::STREAMS) {
+            desc.layouts().objectAtIndexedSubscript(slot).setStride(stride);
+        }
         let inst = desc.layouts().objectAtIndexedSubscript(1);
         inst.setStride(size_of::<[f32; 24]>());
         inst.setStepFunction(MTLVertexStepFunction::PerInstance);
@@ -638,11 +644,12 @@ impl Renderer {
         self.changed.clear();
         for (i, m) in w.meshes.iter().enumerate() {
             if i == self.meshes.len() || m.dirty.get().is_some() {
-                let v = bytes(&m.vertices);
-                let vb = alloc(buffer(d, if v.is_empty() { &[0; 4] } else { v }))?;
+                let v = gpu::vertex_streams(&m.vertices);
+                let vb = alloc(buffer(d, if v.is_empty() { &[0; 4] } else { &v }))?;
                 s.uploads += v.len();
                 if i == self.meshes.len() {
-                    let ix = bytes(&m.indices);
+                    let short = gpu::short_indices(m.vertices.len(), &m.indices);
+                    let ix = short.as_deref().map_or_else(|| bytes(&m.indices), |s| bytes(s));
                     self.meshes.push((
                         vb,
                         alloc(buffer(d, if ix.is_empty() { &[0; 4] } else { ix }))?,
@@ -1427,9 +1434,12 @@ impl Renderer {
                 let data = bytes(b.instances);
                 stats.uploads += data.len();
                 // SAFETY: the vertex layout matches Vertex and the six instance
-                // vectors. Geometry::set_draw_range bounds the uint32 index span.
+                // vectors. Geometry::set_draw_range bounds the index span.
                 unsafe {
-                    enc.setVertexBuffer_offset_atIndex(Some(vb), 0, 0);
+                    let count = w.meshes[b.mesh.0].vertices.len();
+                    for (slot, offset) in [0, 2, 3].into_iter().zip(gpu::stream_offsets(count)) {
+                        enc.setVertexBuffer_offset_atIndex(Some(vb), offset, slot);
+                    }
                     // Metal copies up to 4 KiB of inline vertex data immediately.
                     // Avoid creating a separate MTLBuffer for each small draw.
                     if data.len() <= 4096 {
@@ -1439,7 +1449,8 @@ impl Renderer {
                         let instances = alloc(buffer(c.device(), data))?;
                         enc.setVertexBuffer_offset_atIndex(Some(&instances), 0, 1);
                     }
-                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle,range.len(),MTLIndexType::UInt32,ib,range.start*4,b.instances.len());
+                    let (kind, size) = if count <= u16::MAX as usize { (MTLIndexType::UInt16, 2) } else { (MTLIndexType::UInt32, 4) };
+                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle,range.len(),kind,ib,range.start*size,b.instances.len());
                 }
                 Ok(())
             };

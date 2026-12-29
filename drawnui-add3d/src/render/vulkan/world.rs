@@ -326,19 +326,14 @@ fn make_pipeline(
                 .stage(stage)
                 .name(c"main")
         });
-        let bindings = [
-            vk::VertexInputBindingDescription {
-                binding: 0,
-                stride: 112,
-                input_rate: vk::VertexInputRate::VERTEX,
-            },
-            vk::VertexInputBindingDescription {
-                binding: 1,
-                stride: 96,
-                input_rate: vk::VertexInputRate::INSTANCE,
-            },
-        ];
-        let attrs: Vec<_> = [0, 12, 24, 32, 48, 64, 80, 96, 0, 16, 32, 48, 64, 80]
+        // The vertex streams (`gpu::STREAMS`) around the instances' binding 1.
+        let [a, b, c] = gpu::STREAMS;
+        let bindings = [(0, a), (1, 96), (2, b), (3, c)].map(|(binding, stride)| vk::VertexInputBindingDescription {
+            binding,
+            stride: stride as u32,
+            input_rate: if binding == 1 { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX },
+        });
+        let attrs: Vec<_> = [0, 0, 12, 20, 36, 0, 16, 32, 0, 16, 32, 48, 64, 80]
             .into_iter()
             .enumerate()
             .map(|(i, offset)| vk::VertexInputAttributeDescription {
@@ -1050,8 +1045,11 @@ impl Resources {
         for (i, m) in w.meshes.iter().enumerate() {
             if i == self.meshes.len() {
                 self.meshes.push((
-                    ok(c.buffer_with(vk::BufferUsageFlags::VERTEX_BUFFER, bytes(&m.vertices)))?,
-                    ok(c.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&m.indices)))?,
+                    ok(c.buffer_with(vk::BufferUsageFlags::VERTEX_BUFFER, &gpu::vertex_streams(&m.vertices)))?,
+                    ok(match gpu::short_indices(m.vertices.len(), &m.indices) {
+                        Some(short) => c.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&short)),
+                        None => c.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&m.indices)),
+                    })?,
                     false,
                 ));
                 m.dirty.take();
@@ -1389,7 +1387,7 @@ impl Resources {
         let mut dynamic = HashMap::new();
         for (i, (_, _, changed)) in self.meshes.iter().enumerate() {
             if *changed {
-                dynamic.insert(i, push(&mut data, bytes(&w.meshes[i].vertices), 16));
+                dynamic.insert(i, push(&mut data, &gpu::vertex_streams(&w.meshes[i].vertices), 16));
             }
         }
         // Every skin's joints, once per frame; a skinned draw binds its window of them.
@@ -2197,9 +2195,12 @@ impl Resources {
                         let (v, i, _) = &self.meshes[draw.mesh];
                         let (vertex, offset) =
                             dynamic.get(&draw.mesh).map_or((v.buffer, 0), |&o| (buf, o));
-                        d.cmd_bind_vertex_buffers(cmd, 0, &[vertex, buf], &[offset, draw.offset]);
+                        let count = w.meshes[draw.mesh].vertices.len();
+                        let [a, b, c] = gpu::stream_offsets(count).map(|o| offset + o as vk::DeviceSize);
+                        d.cmd_bind_vertex_buffers(cmd, 0, &[vertex, buf, vertex, vertex], &[a, draw.offset, b, c]);
                         if mesh != Some(draw.mesh) {
-                            d.cmd_bind_index_buffer(cmd, i.buffer, 0, vk::IndexType::UINT32);
+                            let short = count <= u16::MAX as usize;
+                            d.cmd_bind_index_buffer(cmd, i.buffer, 0, if short { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 });
                             mesh = Some(draw.mesh);
                         }
                         let r = &w.meshes[draw.mesh].range;
