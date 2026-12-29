@@ -59,6 +59,20 @@ const LOADS_AT_ONCE: usize = 2;
 const FONT_FILE: &str = "assets/OpenSans-Regular.ttf";
 const TITLE_FONT_FILE: &str = "assets/OpenSans-Semibold.ttf";
 
+/// The header's second line: the framework and the platform this build runs on.
+#[cfg(target_os = "emscripten")]
+const FRAMEWORK: &str = "DrawnUI for Rust on Web";
+#[cfg(target_os = "ios")]
+const FRAMEWORK: &str = "DrawnUI for Rust on iOS";
+#[cfg(target_os = "android")]
+const FRAMEWORK: &str = "DrawnUI for Rust on Android";
+#[cfg(target_os = "windows")]
+const FRAMEWORK: &str = "DrawnUI for Rust on Windows";
+#[cfg(target_os = "macos")]
+const FRAMEWORK: &str = "DrawnUI for Rust on macOS";
+#[cfg(target_os = "linux")]
+const FRAMEWORK: &str = "DrawnUI for Rust on Linux";
+
 /// The product viewer's model from a link: in the browser a file of the page's own site,
 /// elsewhere the same file from the demo's site on the web; the broken one shows the error state.
 #[cfg(target_os = "emscripten")]
@@ -2074,7 +2088,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
                         .children(SkiaLabel::new("3D").font_size(13).font_family(TITLE).text_color(Color::WHITE).center().accessibility_role(Aria::PRESENTATION)),
                     SkiaLayout::column().spacing(0).vertical_options(LayoutOptions::Center).children((
                         copyable("DrawnUI 3D Demo").font_size(17).font_family(TITLE).text_color(INK).accessibility_role(Aria::HEADING),
-                        copyable("Add3D addon to DrawnUI for Rust").font_size(12).text_color(MUTED),
+                        copyable(FRAMEWORK).font_size(12).text_color(MUTED),
                     )),
                 )),
                 SkiaLayout::row()
@@ -2290,7 +2304,7 @@ fn footer() -> Build<SkiaLayout> {
 pub fn run() {
     // Titles and descriptions can be selected and copied: their selection in the gallery's gold.
     SkiaLabel::set_selection_color(ACCENT.with_a(102));
-    drawnui::run("DrawnUI 3D Demo", || {
+    drawnui::run("DrawnUI 3D Demo (Rust)", || {
         Box::new(
             Ui::new(App::default(), build)
                 .font("Default", "assets/OpenSans-Regular.ttf")
