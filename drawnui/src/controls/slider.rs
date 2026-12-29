@@ -125,6 +125,8 @@ pub struct SkiaSlider {
     /// A frame animator will run the handlers.
     firing: bool,
     on_start_changed: Option<Changed>,
+    /// The text screen readers get for the value, from start and end (`accessibility_value_text`).
+    value_text: Option<Box<dyn Fn(f32, f32) -> String>>,
     on_end_changed: Option<Changed>,
     /// The thumb shadow for (style, scale).
     shadow: Option<(PrebuiltControlStyle, f32, Option<ImageFilter>)>,
@@ -149,6 +151,7 @@ impl SkiaSlider {
             pending: (None, None),
             firing: false,
             on_start_changed: None,
+            value_text: None,
             on_end_changed: None,
             shadow: None,
         };
@@ -528,9 +531,10 @@ impl Control for SkiaSlider {
             min: p.min as f64,
             max: p.max as f64,
             step: if p.step > 0.0 { p.step } else { (p.max - p.min) / 100.0 } as f64,
-            text: match p.enable_range {
-                true => format!("{} \u{2013} {}", p.start, p.end),
-                false => String::new(),
+            text: match (&self.value_text, p.enable_range) {
+                (Some(text), _) => text(p.start, p.end),
+                (None, true) => format!("{} \u{2013} {}", p.start, p.end),
+                (None, false) => String::new(),
             },
         })
     }
@@ -552,6 +556,14 @@ impl Build<SkiaSlider> {
     /// (DrawnUI StartChanged); several changes in one frame are reported once, with the last.
     pub fn on_start_changed<S: Any>(mut self, f: impl FnMut(&mut Mut<'_, SkiaSlider>, &mut S, &mut Cx<'_>, f32) + 'static) -> Self {
         self.control_mut().on_start_changed = Some(changed(f));
+        self
+    }
+
+    /// The text screen readers get for the value instead of the number, from `start` and `end`
+    /// (`start` matters in range mode): `|_, end| format!("{end:.0} %")`, `|s, e| format!("{s}
+    /// to {e} km")`. Asked only when the accessibility snapshot is built.
+    pub fn accessibility_value_text(mut self, f: impl Fn(f32, f32) -> String + 'static) -> Self {
+        self.control_mut().value_text = Some(Box::new(f));
         self
     }
 
