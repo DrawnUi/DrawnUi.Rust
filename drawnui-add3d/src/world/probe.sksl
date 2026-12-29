@@ -1,0 +1,13 @@
+// Parallax correction on local bounding sphere, in radius-normalized space.
+float3 probeDirection(float3 offset, float3 ray) {
+    float b = dot(offset, ray);
+    float t = sqrt(max(0.0, b*b + 1.0 - dot(offset,offset))) - b;
+    return offset + ray*t;
+}
+
+// Clear texels have zero coverage. Undo filtered coverage before decoding display RGB.
+float3 probeComposite(float3 fallback, float4 hit, float strength) {
+    float3 srgb = clamp(hit.rgb / max(hit.a, 0.0001), 0.0, 1.0);
+    float3 linearColor = pow(srgb, float3(2.2));
+    return mix(fallback, linearColor, clamp(hit.a * strength, 0.0, 1.0));
+}

@@ -54,8 +54,15 @@ function Restore-WebEnv([hashtable]$Saved) {
     }
 }
 
-# The wasm Skia archive skia-binaries.ps1 -Web made for the current rust-skia commit, if any.
+# Whether the Skia crates are patched to the ../rust-skia checkout. Published ones download their
+# prebuilt wasm Skia by themselves.
+function Test-SkiaCheckout([string]$Root) {
+    [bool](Select-String -Quiet '^drawnui-skia-bindings = \{ path' "$Root\Cargo.toml")
+}
+
+# With a ../rust-skia checkout: the wasm Skia archive skia-binaries.ps1 -Web made for its commit, if any.
 function Get-WebSkiaArchive([string]$Root) {
+    if (-not (Test-SkiaCheckout $Root)) { return }
     $commit = (git -C "$Root\..\rust-skia" rev-parse HEAD).Substring(0, 20)
     Get-ChildItem "$Root\target\skia-bin" -Filter "skia-binaries-$commit-wasm32-unknown-emscripten-*.tar.gz" -ErrorAction SilentlyContinue |
         Select-Object -First 1

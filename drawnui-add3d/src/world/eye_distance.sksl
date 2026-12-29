@@ -1,0 +1,4 @@
+float eyeDistance(float z, float2 clipRange, float ortho) {
+    float n=clipRange.x, f=clipRange.y;
+    return mix(n*f/(f-z*(f-n)),mix(n,f,z),ortho);
+}

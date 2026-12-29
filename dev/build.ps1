@@ -7,8 +7,9 @@
 #                                      -> plus a static HTML page per shell route (search engines)
 # Web output: target\web\<example>\ (serve that folder over http).
 #
-# The browser build takes Skia from the wasm binaries archive of skia-binaries.ps1 -Web, else
-# compiles it from source (about 6 minutes, once): the prebuilt Skia that rust-skia publishes for
+# The browser build downloads the prebuilt Skia of the published Skia crates. With them patched to a
+# ../rust-skia checkout it takes the archive of skia-binaries.ps1 -Web, else
+# compiles it from source (about 6 minutes, once): the prebuilt Skia the upstream rust-skia publishes for
 # wasm uses the old emscripten exception ABI, which cannot be linked with Rust 1.93+ (rust-skia
 # issue 1287). Needs emsdk 5+; a source build also needs Python, Ninja and LLVM (libclang).
 param(
@@ -23,6 +24,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
+    & "$PSScriptRoot\fetch-assets.ps1" -Example $Example
     $common = @("build", "--release", "-p", $Example)
     if ($Features) { $common += @("--features", $Features) }
 
@@ -38,7 +40,7 @@ try {
     # -Web; only for the default features), else compiled from source (about 6 minutes, once).
     $archive = if ($Features) { $null } else { Get-WebSkiaArchive $root }
     if ($archive) { Write-Host "wasm Skia: $($archive.Name)" }
-    $saved = Set-WebEnv -Root $root -Emsdk $Emsdk -BuildSkia:(-not $archive)
+    $saved = Set-WebEnv -Root $root -Emsdk $Emsdk -BuildSkia:($Features -or ((Test-SkiaCheckout $root) -and -not $archive))
     $code = 1
     try {
         cargo @common --target wasm32-unknown-emscripten
@@ -55,6 +57,7 @@ try {
     Copy-Item "$built\$Example.js", "$built\$Example.wasm", "$root\drawnui\web\drawnui_host.js" $out -Force
     Copy-Item "$root\examples\$Example\web\*" $out -Recurse -Force
     Copy-Item "$root\examples\$Example\assets" $out -Recurse -Force
+    Get-ChildItem "$out\assets" -Filter *.fetch -Recurse -ErrorAction SilentlyContinue | Remove-Item
 
     # Version stamps. The page is checked with the server on every load, but a browser may keep
     # .js, images and fonts for hours (a zone's browser cache TTL): a returning visitor would run
@@ -92,10 +95,17 @@ try {
         Set-Content $page.FullName $html -NoNewline
     }
 
-    # Files for AI agents, when the example ships an llms.txt: the public skills (skills\, edited in
-    # place) served under skills/, and llms-full.txt = llms.txt with every skill inlined.
+    # Files for AI agents, when the example ships an llms.txt: the public skills (skills\, copies of the
+    # DrawnUi/DrawnUi.Skills hub) served under skills/, and llms-full.txt = llms.txt with every skill inlined.
     # Refuses anything that looks internal.
     if (Test-Path "$out\llms.txt") {
+        # The skills are copies of the DrawnUi/DrawnUi.Skills hub (edited there). With the hub next to this repo,
+        # refuse to serve copies that differ from it.
+        $hub = Join-Path (Split-Path $root -Parent) "DrawnUi.Skills\dev\sync-skills.mjs"
+        if (Test-Path $hub) {
+            node $hub
+            if ($LASTEXITCODE -ne 0) { throw "skills differ from the DrawnUi/DrawnUi.Skills hub" }
+        }
         . "$PSScriptRoot\public-guard.ps1"
         $full = [IO.File]::ReadAllText("$out\llms.txt")
         Assert-Public $full llms.txt

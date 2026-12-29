@@ -1,0 +1,22 @@
+// Distance along the view of a depth buffer value; camera = near, far, 1 for a straight-on camera.
+float worldAmbientEye(float z, float3 camera) {
+    return camera.z > 0.0 ? mix(camera.x, camera.y, z) : camera.x * camera.y / (camera.y - z * (camera.y - camera.x));
+}
+
+// That distance in two 8-bit channels, in even steps of ratio: a few millimetres near by, 0.02 % far away.
+float2 worldAmbientPack(float eye, float3 camera) {
+    float share = camera.z > 0.0 ? (eye - camera.x) / (camera.y - camera.x) : log2(eye / camera.x) / log2(camera.y / camera.x);
+    float steps = floor(clamp(share, 0.0, 1.0) * 65535.0 + 0.5);
+    float high = floor(steps / 256.0);
+    return float2(high, steps - high * 256.0) / 255.0;
+}
+
+float worldAmbientUnpack(float2 pair, float3 camera) {
+    float share = (floor(pair.x * 255.0 + 0.5) * 256.0 + floor(pair.y * 255.0 + 0.5)) / 65535.0;
+    return camera.z > 0.0 ? mix(camera.x, camera.y, share) : camera.x * exp2(share * log2(camera.y / camera.x));
+}
+
+// How much two distances belong to one surface: 1 = the same, 0 = `apart` or more.
+float worldAmbientSame(float a, float b, float apart) {
+    return max(1.0 - abs(a - b) / apart, 0.0);
+}

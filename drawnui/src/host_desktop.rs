@@ -4458,6 +4458,7 @@ mod gl {
     macro_rules! display {
         ($event_loop:expr, $attributes:expr) => {
             DisplayBuilder::new()
+                .with_preference(if std::env::var_os("DRAWNUI_ANGLE").is_some() { glutin_winit::ApiPreference::PreferEgl } else { glutin_winit::ApiPreference::FallbackEgl })
                 .with_window_attributes($attributes.into())
                 .build($event_loop, ConfigTemplateBuilder::new().with_alpha_size(8).with_stencil_size(8), |configs| {
                     configs.reduce(|best, c| if c.num_samples() < best.num_samples() { c } else { best }).unwrap()
@@ -4665,6 +4666,11 @@ mod gl {
         let gles = ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(None)).build(Some(raw_handle));
         // SAFETY: the window behind `raw_handle` outlives the context (field order of `Desktop`).
         unsafe {
+            if std::env::var_os("DRAWNUI_ANGLE").is_some() {
+                if let Ok(c) = display.create_context(gl_config, &ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(Some(glutin::context::Version::new(3, 0)))).build(Some(raw_handle))) {
+                    return c;
+                }
+            }
             display
                 .create_context(gl_config, &robust)
                 .or_else(|_| display.create_context(gl_config, &plain))
@@ -4754,10 +4760,14 @@ mod gl {
         let gles = ContextAttributesBuilder::new().with_sharing(share).with_context_api(ContextApi::Gles(None)).build(None);
         // SAFETY: no window behind the context; it lives on the worker's thread.
         let context = unsafe {
+            if std::env::var_os("DRAWNUI_ANGLE").is_some() {
+                display.create_context(gl_config, &ContextAttributesBuilder::new().with_sharing(share).with_context_api(ContextApi::Gles(Some(glutin::context::Version::new(3, 0)))).build(None))
+            } else {
             display
                 .create_context(gl_config, &robust)
                 .or_else(|_| display.create_context(gl_config, &plain))
                 .or_else(|_| display.create_context(gl_config, &gles))
+            }
         }
         .map_err(|e| format!("no shared context ({e})"))?;
         let attributes = SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new().build(NonZeroU32::MIN, NonZeroU32::MIN);

@@ -250,6 +250,14 @@ names 1-64 characters, https loads up to 256 KB, 32 at a time.
 
 ## AI skills
 
+### Quick start
+
+1. You need an AI coding agent (Claude Code, Codex, Cursor) and Node.js.
+2. Add the skills: `npx skills add DrawnUi/DrawnUi.Skills`
+3. In an empty folder, ask your agent: "build me a habit tracker for desktop, phone and web"
+
+It checks your machine, builds the app in Rust (or C# or React, if you ask for it) and runs it on desktop, in the browser and on your phone.
+
 Building with an AI coding agent? Give it the DrawnUI for Rust skill and it writes DrawnUI code the
 way the engine expects: adding drawnui, fluent builders, controls and layouts, caching, the browser
 build with its link flags and web page, Android, icons, accessibility.
@@ -271,6 +279,10 @@ build with its link flags and web page, Android, icons, accessibility.
   https://hellorust.drawnui.net/skills/drawnui-localization-rust/SKILL.md: translating an app, the
   Language menu, switching while it runs, texts outside the drawn UI, and tests that keep every
   language complete.
+- **App menu bar and drawer:**
+  [`skills/drawnui-rust-menu/SKILL.md`](skills/drawnui-rust-menu/SKILL.md), also at
+  https://hellorust.drawnui.net/skills/drawnui-rust-menu/SKILL.md: menu bar when the window is wide,
+  hamburger drawer when narrow, submenus, keyboard, screen readers, and tests to copy.
 - **For any LLM:** https://hellorust.drawnui.net/llms.txt and
   https://hellorust.drawnui.net/llms-full.txt (every skill in one file).
 - **DrawnUI framework skill** (controls, layouts, caching across all DrawnUI engines):
@@ -337,6 +349,14 @@ library to it: [`solved-win.md`](solved-win.md), [`solved-wasm.md`](solved-wasm.
   Dungeon Run. `examples/popups/`: a right-click menu and a dropdown in popup windows.
 - `templates/app/`: starter app.
 - `dev/`: build, release and platform scripts.
+
+## CC0 assets
+
+- **Gallery3D and Model3D** use Chest, Animated Platformer Character, Pink Slime and [Dragon Evolved](examples/model3d/assets/dragon.glb.LICENSE.txt) by Quaternius. Gallery3D also uses Sofa 01, Mid Century Lounge Chair, Arm Chair 01, Ottoman 01, Modern Coffee Table 01, Vintage Wooden Drawer 01, Brown Leather, Poly Wool Herringbone, Velour Velvet and Rough Linen from Poly Haven. See [model and texture credits](examples/gallery3d/assets/MODELS-LICENSE.txt) for individual sources.
+
+## Spatial audio credits
+
+Binaural positioning uses [KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin, copyright 1994 MIT Media Laboratory. These measurements require separate credit for research or commercial use.
 
 ## License
 

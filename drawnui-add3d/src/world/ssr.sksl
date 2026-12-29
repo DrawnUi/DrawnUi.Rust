@@ -1,0 +1,27 @@
+// Project a filtered change in reflected direction onto horizontal mirror.
+float worldMirrorSlope(float rough) {
+    return mix(0.08, 0.20, clamp(rough, 0.0, 1.0));
+}
+// Perspective depth, standard GL projection. Difference in world units.
+float worldEyeDepth(float z, float nearZ, float farZ) {
+    return nearZ * farZ / (nearZ + (1.0 - z) * (farZ - nearZ));
+}
+float worldBlurRadius(float roughness, float path) {
+    return roughness * roughness * min(0.014, 0.002 + 0.06 * path);
+}
+float worldHitWeight(float cosine, float travel, float edge) {
+    float grazing = 1.0 - clamp(cosine, 0.0, 1.0);
+    return (0.32 + 0.68 * grazing * grazing)
+        * (1.0 - smoothstep(0.55, 1.0, travel)) * smoothstep(0.0, 0.065, edge);
+}
+
+// Fade depth discontinuities. When binary search converges on an occluder's silhouette
+// instead of an intersection, residual depth can still be many final ray intervals.
+float worldHitConfidence(float error, float interval, float thickness) {
+    float tolerance = clamp(2.0 * abs(interval), 0.06 * thickness, 0.45 * thickness);
+    return 1.0 - smoothstep(tolerance, min(thickness, 2.5 * tolerance), error);
+}
+// Normal maps encode microfacets. A single coherent ray represents a filtered footprint.
+float worldRaySlope(float strength, float mask, float flatten, float rough) {
+    return strength * (1.0 - mask * flatten) * mix(0.25, 0.10, rough);
+}

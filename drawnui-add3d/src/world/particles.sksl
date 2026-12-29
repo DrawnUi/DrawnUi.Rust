@@ -1,0 +1,45 @@
+float3 particlePosition(float3 origin,float3 velocity,float3 acceleration,float t){
+    return origin+t*(velocity+0.5*t*acceleration);
+}
+// Random 0..1 of a particle, new each time it starts again.
+float particleRandom(float id,float cycle,float salt){return fract(id*0.7548777+cycle*0.3819660+salt);}
+// Picture particles: columns and rows of this frame and the next one. grid = columns, rows, frames.
+float4 particleCells(float frame,float3 grid,bool around){
+    float a=floor(frame);
+    float b=a+1.0;
+    a=around?mod(a,grid.z):min(a,grid.z-1.0);
+    b=around?mod(b,grid.z):min(b,grid.z-1.0);
+    return float4(mod(a,grid.x),floor((a+0.5)/grid.x),mod(b,grid.x),floor((b+0.5)/grid.x));
+}
+float2 particleTurn(float2 pt,float angle){
+    float c=cos(angle);
+    float s=sin(angle);
+    return float2(c*pt.x-s*pt.y,s*pt.x+c*pt.y);
+}
+float particleEnds(float age,float2 ends){
+    return smoothstep(0.0,max(ends.x,0.0001),age)*(1.0-smoothstep(1.0-max(ends.y,0.0001),1.0,age));
+}
+// Straight alpha in, premultiplied out: no dark or light seams between two frames.
+float4 particlePicture(float4 a,float4 b,float t){
+    return mix(float4(a.rgb*a.a,a.a),float4(b.rgb*b.a,b.a),t);
+}
+// Lit particles are soft balls: n points from the ball's middle, out at the rim and to the eye in
+// the center. Light wraps around them, so the side away from it is never black.
+float particleWrap(float3 n,float3 l){return dot(n,l)*0.5+0.5;}
+float3 particleLamp(float4 source,float3 energy,float3 pos,float3 n){
+    float3 delta=source.xyz-pos;
+    float d2=dot(delta,delta);
+    float edge=max(1.0-d2*source.w,0.0);
+    return energy*(edge*edge*particleWrap(n,delta*inversesqrt(max(0.00001,d2))));
+}
+// Display color under linear light, with the tone mapping of Material3D::exposure when that is on.
+float3 particleShade(float3 ink,float3 light,float lit,float exposure){
+    float3 c=pow(max(ink,float3(0.0)),float3(2.2))*light;
+    if(exposure>0.0){
+        c=c*exposure;
+        c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14);
+    }
+    return mix(ink,pow(clamp(c,0.0,1.0),float3(1.0/2.2)),lit);
+}
+float particleFade(float age){return smoothstep(0.0,0.065,age)*(1.0-smoothstep(0.48,1.0,age));}
+float particleCoverage(float2 pt){return 1.0-smoothstep(0.04,1.0,dot(pt,pt));}
