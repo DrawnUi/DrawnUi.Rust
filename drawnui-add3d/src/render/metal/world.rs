@@ -2444,7 +2444,7 @@ mod tests {
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
             ((gpu::volume_pass::RAY.0, gpu::variant(gpu::volume_pass::RAY.1, 2, gpu::SPOTS)), Mode::Post, false),
-            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE | gpu::UV2 | gpu::SRGB | gpu::GLASS | gpu::SKY)), Mode::Alpha, false),
+            ((vertex, gpu::variant(fragment, 2, gpu::SPOTS | gpu::FADE | gpu::UV2 | gpu::SRGB | gpu::GLASS | gpu::SKY | gpu::CUTOUT)), Mode::Alpha, false),
             (gpu::finish::FINISH, Mode::Post, false),
             (gpu::finish::SHARPEN, Mode::Post, false),
             (depth_key((vertex, depth)), Mode::CameraDepth, false),

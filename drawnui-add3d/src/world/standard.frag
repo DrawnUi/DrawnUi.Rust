@@ -280,7 +280,11 @@ void main(){
 #endif
         diffuse.rgb=mix(diffuse.rgb,ink.rgb,ink.a);
     }
+#ifdef WORLD_CUTOUT
+    // Only in the program of a cutout material: a discard anywhere in a shader makes phone GPUs
+    // shade pixels that something nearer covers.
     if(diffuse.a<alphaCutoff)discard;
+#endif
     // Opaque materials cover the frame whatever their tint alpha (accepted cutout texels
     // included, with their atmospheric radiance): alpha only blends with Blend::Alpha.
     if(opaqueMask)diffuse.a=1.;

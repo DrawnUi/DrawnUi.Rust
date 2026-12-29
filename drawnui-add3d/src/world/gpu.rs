@@ -1574,12 +1574,13 @@ pub(crate) fn looks(w: &World3D) -> u16 {
 }
 
 /// How a material reads its maps: `UV2` for occlusion on the second UV set, `SRGB` for color maps
-/// to decode; `GLASS` for thin glass.
+/// to decode; `GLASS` for thin glass, `CUTOUT` for an alpha cutoff.
 fn maps(m: &Material3D) -> u16 {
     let has = |name| m.textures.contains_key(name);
     (if m.occlusion_uv2 && has("aoMap") { UV2 } else { 0 })
         | if m.srgb_maps && (has("baseMap") || has("emissiveMap")) { SRGB } else { 0 }
         | if m.thin_glass && m.blend == Blend::Alpha && m.shading == Shading::MetallicRoughness { GLASS } else { 0 }
+        | if m.alpha_cutoff > 0. { CUTOUT } else { 0 }
 }
 
 /// The fog program of a world (`RAY`, with spot shafts when the world has spots).
@@ -1609,6 +1610,8 @@ pub(crate) const AMBIENT: u16 = 256;
 pub(crate) const HDR: u16 = 512;
 /// Near shadow maps (`World3D::near_shadows`): `WORLD_NEAR_SHADOWS` in standard.frag.
 pub(crate) const NEAR: u16 = 1024;
+/// A material with an alpha cutoff: `WORLD_CUTOUT` in standard.frag.
+pub(crate) const CUTOUT: u16 = 2048;
 
 /// Taps per side of World3D's shadow filter (`shadow_samples`): 1 to 4.
 pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
@@ -1616,7 +1619,7 @@ pub(crate) fn world_shadow_grid(w: &World3D) -> u8 {
 }
 
 /// `fs` with the shadow filter `grid` (taps per side, `standard.frag`'s `WORLD_SHADOW_GRID`) and
-/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`, `HDR`, `NEAR`) built in: its own text, so each is its own program in
+/// the shader `options` (`SPOTS`, `FADE`, `UV2`, `SRGB`, `GLASS`, `SKY`, `LOOK`, `TABLE`, `AMBIENT`, `HDR`, `NEAR`, `CUTOUT`) built in: its own text, so each is its own program in
 /// every backend's cache and its loop unrolls. Only what the text uses counts; with nothing to add it is `fs` itself. With
 /// `set_dynamic_shadow_grid` the filter is a uniform instead, the same picture as the unrolled
 /// texts (2 x 2 keeps its four filtered comparisons).
@@ -1643,6 +1646,7 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
             | if fs.contains("WORLD_AMBIENT") { AMBIENT } else { 0 }
             | if fs.contains("WORLD_HDR") { HDR } else { 0 }
             | if fs.contains("WORLD_NEAR_SHADOWS") { NEAR } else { 0 }
+            | if fs.contains("WORLD_CUTOUT") { CUTOUT } else { 0 }
             | if super::look::output(fs).is_some() { LOOK | TABLE } else { 0 });
     let own = (id.0, id.1, grid, options);
     let made = MADE.with_borrow(|made| made.get(&own).copied());
@@ -1668,7 +1672,8 @@ pub(crate) fn variant(fs: &'static str, grid: u8, options: u16) -> &'static str 
         }
         let defines = [(SPOTS, "#define WORLD_SPOTS\n"), (FADE, "#define WORLD_DEPTH_FADE\n"), (UV2, "#define WORLD_UV2\n"),
             (SRGB, "#define SRGB_BASE_MAP\n#define SRGB_EMISSIVE_MAP\n"), (GLASS, "#define WORLD_GLASS\n"), (SKY, "#define WORLD_SKY\n"),
-            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n"), (HDR, "#define WORLD_HDR\n"), (NEAR, "#define WORLD_NEAR_SHADOWS\n")]
+            (TABLE, "#define WORLD_LOOK_TABLE\n"), (AMBIENT, "#define WORLD_AMBIENT\n"), (HDR, "#define WORLD_HDR\n"), (NEAR, "#define WORLD_NEAR_SHADOWS\n"),
+            (CUTOUT, "#define WORLD_CUTOUT\n")]
             .iter().filter(|(o, _)| options & o != 0).map(|(_, d)| *d).collect::<String>();
         // Right after the #version line, which must stay first.
         let at = if t.starts_with("#version") { t.find('\n').map_or(t.len(), |i| i + 1) } else { 0 };
@@ -2889,6 +2894,11 @@ mod tests {
             let list: Vec<(&str, Uniform)> = values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
             specialised(fs, &list)
         };
+        // Only a cutout material's program may discard.
+        assert!(!fs.contains("#define WORLD_CUTOUT"));
+        w.material_mut(mat).alpha_cutoff = 0.4;
+        assert!(material_key(&w, &w.materials[mat.0], false).1.contains("#define WORLD_CUTOUT"));
+        w.material_mut(mat).alpha_cutoff = 0.;
         let plain = values_of(&w, &mut stats);
         let base = spec(&plain).expect("a standard material specialises");
         // Each switch must be uploaded under the name the text reads: a renamed value turns
