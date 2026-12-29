@@ -319,6 +319,8 @@ struct Page {
     slide: Option<AnimationId>,
     /// It slides out; it stays in the stack until it is gone, as in React.
     popping: bool,
+    /// The control the keyboard was on when the page was pushed: it gets it back on Back.
+    opener: Option<ControlId>,
 }
 
 /// A popup, modal or toast.
@@ -1422,6 +1424,7 @@ fn push_page(
     arguments: ShellArguments,
     animated: bool,
 ) -> Option<(ControlId, bool)> {
+    let opener = cx.tree.accessibility_focused;
     let factory = shell(cx.tree, id)?.factory(name)?;
     let page = factory(state, &arguments);
     let s = shell(cx.tree, id)?;
@@ -1437,7 +1440,7 @@ fn push_page(
     let build = s.page_host(&title, page, nav, insets).translation_x(distance);
     let host = cx.add_child(layer, build);
     let slide = (distance > 0.0).then(|| slide(cx, id, host, distance, 0.0, speed, Done::Pushed(host)));
-    shell(cx.tree, id)?.stacks.get_mut(tab)?.as_mut()?.pages.push(Page { route, arguments, host, slide, popping: false });
+    shell(cx.tree, id)?.stacks.get_mut(tab)?.as_mut()?.pages.push(Page { route, arguments, host, slide, popping: false, opener });
     show_pages(cx.tree, id, tab);
     Some((host, slide.is_some()))
 }
@@ -1495,9 +1498,17 @@ fn pop_page(cx: &mut Cx, id: ControlId, state: &mut dyn Any, animated: bool) -> 
     let Some(stack) = s.stack() else { return true };
     // A page already sliding out is on its way: the one below it goes next.
     let Some(i) = stack.pages.iter().rposition(|p| !p.popping) else { return true };
-    let (host, (below_route, below_host)) = (stack.pages[i].host, below(stack, i));
+    let (host, opener, (below_route, below_host)) = (stack.pages[i].host, stack.pages[i].opener, below(stack, i));
     if !navigating(cx, id, state, &below_route, NavigationSource::Pop, Some(host), Some(host)) {
         return false;
+    }
+    // The keyboard was on the page (or nowhere): it goes back to the control that opened it, as a
+    // popup window returns it. A focus the app asked for wins.
+    let tree = &*cx.tree;
+    let on_page = tree.accessibility_focused.is_none_or(|f| std::iter::successors(Some(f), |c| tree.parent(*c)).any(|c| c == host));
+    if let Some(opener) = opener.filter(|_| on_page && tree.accessibility_focus_request.is_none()) {
+        cx.tree.accessibility_focus_request = Some((Some(opener), cx.tree.time_ms + 3000.0));
+        cx.tree.needs_frame = true;
     }
     let distance = if animated { width(cx.tree, id) } else { 0.0 };
     let from = cx.base(host).map_or(0.0, |b| b.p.translation_x);
