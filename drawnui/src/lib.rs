@@ -51,7 +51,7 @@ pub use types::{
     CacheType, CornerRadius, Dirty, GesturesMode, GpuBackend, GradientType, IntoProp, LayoutOptions, LockTouch, RenderingModeType, SkiaGradient, SkiaShadow,
     Thickness,
 };
-pub use ui::{SystemTheme, TooltipStyle, Ui};
+pub use ui::{SystemTheme, TooltipStyle, Ui, multi_tap_gap_ms_default, set_multi_tap_gap_ms_default};
 pub use waker::Waker;
 
 /// Everything an app needs: `use drawnui::prelude::*;`

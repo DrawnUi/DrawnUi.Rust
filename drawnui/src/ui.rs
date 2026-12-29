@@ -63,6 +63,60 @@ pub(crate) struct InputHandlers {
     pub listen_app_visibility: bool,
     /// Gets the device's turns while mounted (`Build::listen_device_rotation`).
     pub listen_device_rotation: bool,
+    /// `Build::on_taps`: handlers that run on the last tap of a quick series.
+    pub multi_taps: Vec<MultiTap>,
+}
+
+/// How far apart two taps of one series may land, points (DrawnUI MultiTapCounter).
+const MULTI_TAP_DISTANCE: f32 = 40.0;
+
+thread_local! {
+    static MULTI_TAP_GAP_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(350.0) };
+}
+
+/// The longest pause between two taps of an `on_taps` series that sets no gap of its own,
+/// milliseconds (DrawnUI TouchEffect.MultiTapGapMsDefault, 350).
+pub fn multi_tap_gap_ms_default() -> f64 {
+    MULTI_TAP_GAP_MS.with(|g| g.get())
+}
+
+/// Sets `multi_tap_gap_ms_default` for the app.
+pub fn set_multi_tap_gap_ms_default(ms: f64) {
+    MULTI_TAP_GAP_MS.with(|g| g.set(ms.max(0.0)));
+}
+
+/// One `on_taps` handler and the series it counts (DrawnUI MultiTapCounter).
+pub(crate) struct MultiTap {
+    taps: u32,
+    /// Negative: `multi_tap_gap_ms_default`.
+    max_gap_ms: f64,
+    count: u32,
+    last_ms: f64,
+    last: Point,
+    item: Option<usize>,
+    handler: crate::tree::Tapped,
+}
+
+impl MultiTap {
+    /// Adds a tap at `at` (canvas pixels, `scale` pixels per point) on `item`; true when it
+    /// completes a series, the next tap starts a new one. Keyboard and screen reader activations
+    /// come as taps with the frame time, so they count the same way. A tap without a time starts a
+    /// series.
+    fn add(&mut self, time_ms: Option<f64>, at: Point, scale: f32, item: Option<usize>) -> bool {
+        let gap = if self.max_gap_ms < 0.0 { multi_tap_gap_ms_default() } else { self.max_gap_ms };
+        let (dx, dy, distance) = (at.x - self.last.x, at.y - self.last.y, MULTI_TAP_DISTANCE * scale);
+        let follows = self.count > 0
+            && time_ms.is_some_and(|t| t - self.last_ms <= gap)
+            && dx * dx + dy * dy <= distance * distance
+            && item == self.item;
+        self.count = if follows { self.count + 1 } else { 1 };
+        (self.last_ms, self.last, self.item) = (time_ms.unwrap_or(f64::NEG_INFINITY), at, item);
+        if self.count < self.taps {
+            return false;
+        }
+        self.count = 0;
+        true
+    }
 }
 
 /// A context menu request.
@@ -2671,7 +2725,7 @@ impl<S: 'static> Ui<S> {
                 break;
             }
             let can_interact = node.base.p.accessibility_can_interact.or_else(|| node.kind.as_deref().and_then(|k| k.accessibility_can_interact()));
-            let interactive = can_interact.unwrap_or(node.handlers.tapped.is_some()) && tap_reaches(tree, id);
+            let interactive = can_interact.unwrap_or(node.handlers.taps()) && tap_reaches(tree, id);
             if interactive {
                 cursor = Cursor::Pointer;
                 break;
@@ -3259,7 +3313,7 @@ impl<S: 'static> Ui<S> {
                         label,
                         hint: p.accessibility_hint.clone(),
                         rect: Rect::new(rect.left / s, rect.top / s, rect.right / s, rect.bottom / s),
-                        can_interact: !cut_off && can_interact.unwrap_or(node.handlers.tapped.is_some()),
+                        can_interact: !cut_off && can_interact.unwrap_or(node.handlers.taps()),
                         is_pressed: p.accessibility_is_pressed.or_else(|| kind.and_then(|k| k.accessibility_is_pressed())),
                         is_expanded: p.accessibility_is_expanded,
                         value: kind.and_then(|k| k.accessibility_value()),
@@ -4010,20 +4064,31 @@ impl Router<'_> {
     /// Runs the control's tapped handler, after its `animation_tapped` feedback at `point` (the
     /// control's space, pixels), as DrawnUI SendTapped. False when it has no handler.
     fn fire_tapped(&mut self, id: ControlId, point: Point) -> bool {
-        self.fire(id, point, |raw, state, cx, handlers| match handlers.tapped.as_mut() {
-            Some(tapped) => {
-                let (p, rect, scale) = (&raw.base.p, raw.base.rect, raw.base.scale.max(0.1));
-                // Only for a finger, a pen, the left mouse button or the keyboard (no gesture): a
-                // right click that opens a context menu plays none.
-                let primary = cx.gesture().is_none_or(|g| g.is_primary());
-                if primary && p.animation_tapped == crate::controls::button::SkiaTouchAnimation::Ripple {
-                    let (x, y) = ((point.x - rect.left) / scale, (point.y - rect.top) / scale);
-                    cx.play_ripple(id, p.touch_effect_color, x, y, p.animation_tapped_speed);
-                }
-                tapped(raw, state, cx);
-                true
+        // The recycled item, read while the node is still in the tree (its parents are needed).
+        let item = std::iter::successors(Some(id), |&n| self.tree.parent(n)).find_map(|n| self.tree.base(n)?.context_index);
+        let time_ms = self.tree.gesture.as_ref().map(|g| g.time_ms);
+        self.fire(id, point, |mut raw, state, cx, handlers| {
+            let series = handlers.input.as_deref_mut().map_or(&mut [][..], |h| &mut h.multi_taps[..]);
+            if handlers.tapped.is_none() && series.is_empty() {
+                return false;
             }
-            None => false,
+            let (p, rect, scale) = (&raw.base.p, raw.base.rect, raw.base.scale.max(0.1));
+            // Only for a finger, a pen, the left mouse button or the keyboard (no gesture): a
+            // right click that opens a context menu plays none.
+            let primary = cx.gesture().is_none_or(|g| g.is_primary());
+            if primary && p.animation_tapped == crate::controls::button::SkiaTouchAnimation::Ripple {
+                let (x, y) = ((point.x - rect.left) / scale, (point.y - rect.top) / scale);
+                cx.play_ripple(id, p.touch_effect_color, x, y, p.animation_tapped_speed);
+            }
+            if let Some(tapped) = handlers.tapped.as_mut() {
+                tapped(raw.reborrow(), state, cx);
+            }
+            for tap in series {
+                if tap.add(time_ms, point, scale, item) {
+                    (tap.handler)(raw.reborrow(), state, cx);
+                }
+            }
+            true
         })
     }
 
@@ -4103,6 +4168,31 @@ impl Router<'_> {
 impl<T: Control> Build<T> {
     fn input(&mut self) -> &mut InputHandlers {
         self.handlers.input.get_or_insert_with(Default::default)
+    }
+
+    /// Runs `f` on the last of `taps` quick taps (2 = a double tap), then counting starts over:
+    /// four quick taps are two doubles (DrawnUI OnTapped(numberOfTaps, ...)). The taps follow each
+    /// other within `multi_tap_gap_ms_default` (350 ms), land within 40 points of each other and,
+    /// in a recycled cell, on the same item. An `on_tapped` on the same control still runs on every
+    /// tap. Panics when `taps` is 0.
+    pub fn on_taps<S: Any>(self, taps: u32, f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static) -> Self {
+        self.on_taps_within(taps, -1.0, f)
+    }
+
+    /// `on_taps` with its own longest pause between two taps, milliseconds (negative: the default).
+    pub fn on_taps_within<S: Any>(
+        mut self,
+        taps: u32,
+        max_gap_ms: f64,
+        mut f: impl FnMut(&mut crate::Mut<'_, T>, &mut S, &mut Cx<'_>) + 'static,
+    ) -> Self {
+        assert!(taps >= 1, "on_taps: the number of taps must be 1 or more");
+        let handler: crate::tree::Tapped = Box::new(move |raw, state, cx| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| crate::tree::wrong_state::<S>());
+            f(&mut raw.typed(), state, cx)
+        });
+        self.input().multi_taps.push(MultiTap { taps, max_gap_ms, count: 0, last_ms: 0.0, last: Point::default(), item: None, handler });
+        self
     }
 
     /// The control gets every key while it is mounted, focused or not (a game, a page's

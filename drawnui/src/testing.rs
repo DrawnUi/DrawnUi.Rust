@@ -202,6 +202,15 @@ impl<S: 'static> Headless<S> {
         self.settle();
     }
 
+    /// Pointer down and up at a pixel position, one frame after each, then `pause_ms` more: taps in
+    /// a quick series (a double tap), nothing settled in between.
+    pub fn tap_quick(&mut self, x: f32, y: f32, pause_ms: f64) {
+        self.press(PointerKind::Down, x, y);
+        self.frame();
+        self.press(PointerKind::Up, x, y);
+        self.frame_after(pause_ms);
+    }
+
     /// Pointer down, `steps` moves along the way over `duration_ms`, up one step later. A frame
     /// follows every event. Nothing is settled: a fling the release started is still running.
     pub fn pan(&mut self, from: (f32, f32), to: (f32, f32), duration_ms: f64, steps: u32) {
