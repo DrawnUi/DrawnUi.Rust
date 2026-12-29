@@ -571,7 +571,9 @@ impl Cx<'_> {
     }
 
     /// Runs `run` once, `ms` from now (a timer). No frames are drawn while it waits. It is dropped
-    /// when the control is removed; `stop_animation` cancels it.
+    /// when the control is removed; `stop_animation` cancels it. While the control (or a parent)
+    /// is hidden the timer waits too, as the control's animations do: the hidden time does not
+    /// count toward `ms`.
     pub fn after<S: Any>(
         &mut self,
         id: impl Into<ControlId>,
