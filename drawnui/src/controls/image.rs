@@ -121,10 +121,10 @@ props!(@table ImageProps, ImageBuild, ImageSet {
     add_effect / set_add_effect: SkiaImageEffect = SkiaImageEffect::None, DRAW_APPLY;
     color_tint / set_color_tint: Color = Color::TRANSPARENT, DRAW_APPLY;
     effect_blend_mode / set_effect_blend_mode: BlendMode = BlendMode::SrcIn, DRAW_APPLY;
-    /// Steps of 255 taken off every color channel.
-    darken / set_darken: f32 = 5.0, DRAW_APPLY;
-    /// Steps of 255 added to every color channel.
-    lighten / set_lighten: f32 = 5.0, DRAW_APPLY;
+    /// Darken: the share of black added, 0 = as it is, 1 = black (DrawnUi.Net).
+    darken / set_darken: f32 = 0.2, DRAW_APPLY;
+    /// Lighten: the share of white added, 0 = as it is, 1 = white (DrawnUi.Net).
+    lighten / set_lighten: f32 = 0.2, DRAW_APPLY;
     contrast / set_contrast: f32 = 1.0, DRAW_APPLY;
     brightness / set_brightness: f32 = 1.0, DRAW_APPLY;
     gamma / set_gamma: f32 = 1.0, DRAW_APPLY;
@@ -360,11 +360,9 @@ fn color_filter(p: &ImageProps, background: Option<Color>) -> Option<ColorFilter
         SkiaImageEffect::HSL if background.is_some_and(|c| c != Color::TRANSPARENT) => {
             return tinted(hsl(p.gamma, p.brightness), true);
         }
-        // The amounts of Darken and Lighten are steps of 255, as the TypeScript engine reads them.
-        // Upstream hands them to Skia as they are, where 1 is full white: its own default of 5
-        // gives a plain black or white picture.
-        SkiaImageEffect::Darken if p.darken != 0.0 => shift(-p.darken / 255.0),
-        SkiaImageEffect::Lighten if p.lighten != 0.0 => shift(p.lighten / 255.0),
+        // Darken and Lighten: shares of 1 of black or white added (DrawnUi.Net 49a4100a5).
+        SkiaImageEffect::Darken if p.darken != 0.0 => shift(-p.darken),
+        SkiaImageEffect::Lighten if p.lighten != 0.0 => shift(p.lighten),
         // 1 = unchanged, 1.2 = 20% of white added (DrawnUi.Net aa1fa5549).
         SkiaImageEffect::Brightness if p.brightness >= 1.0 => shift(p.brightness - 1.0),
         SkiaImageEffect::BlackAndWhite | SkiaImageEffect::Grayscale => {
