@@ -38,7 +38,7 @@ impl PostPass3D {
 
 /// Compiled routing for 1–16 passes. Each pass may read previous and any 1
 /// earlier named result, allowing branches and merges. Outputs expire after
-/// last consumer. No CPU readback or cross-frame feedback. GL/WebGL2 only.
+/// last consumer. No CPU readback or cross-frame feedback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostChain3D(pub(crate) Rc<Plan>);
 

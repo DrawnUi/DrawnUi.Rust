@@ -245,7 +245,7 @@ impl Default for LightShafts {
 /// Depth of field (three.js `BokehPass`): surfaces nearer or farther than the focus blur as a
 /// camera lens blurs them, so the eye goes to what is sharp. Rack focus = change `focus_distance`
 /// over time (`set_depth_of_field` each frame). Drawn from the scene's depth at half size, after the
-/// scene. Off unless set; OpenGL and WebGL2 (Vulkan and Metal draw the scene sharp).
+/// scene. Off unless set. The same on OpenGL, WebGL2, Vulkan and Metal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DepthOfField {
     /// How far from the camera the sharp plane is, in the scene's units (5 by default).
@@ -1968,10 +1968,10 @@ pub trait Model3DBuild: Sized {
     /// the glow and tone mapping. Inside: `dui_scene(uv)` (the scene anywhere), `dui_depth(uv)` (the
     /// distance from the camera along that pixel's ray, scene units; 1e30 where nothing is drawn),
     /// `dui_world(uv)` (the surface's world position), `iTime`, `iResolution` and the text's own
-    /// uniforms (`shader_uniform`). OpenGL and WebGL2; a text that does not compile is logged and
-    /// the scene draws without it.
+    /// uniforms (`shader_uniform`). The same text runs on OpenGL, WebGL2, Vulkan and Metal; one that
+    /// does not compile is logged and the scene draws without it.
     fn post_shader(self, sksl: &str) -> Self;
-    /// Replace custom post shader with ordered SkSL passes (GL/WebGL2).
+    /// Replace custom post shader with ordered SkSL passes (OpenGL, WebGL2, Vulkan and Metal).
     fn post_chain(self, chain: crate::PostChain3D) -> Self;
 
     /// The model reflected in a glossy floor under it (`None` by default): see `MirrorFloor`.
@@ -2002,8 +2002,8 @@ pub trait Model3DBuild: Sized {
     /// linear). Taps on a model a `movement_shader` moves are picked on the GPU, where the surfaces
     /// were drawn. Write portable text as `(fragCoord - iOffset) /
     /// iResolution`; no names starting with `u_`, `v_`, `a_`, `o_` or `dui_`. A text that does not
-    /// compile draws the model without its slots and is reported by `error`. OpenGL (Windows, Linux)
-    /// only so far; other backends draw the plain surface.
+    /// compile draws the model without its slots and is reported by `error`. The same text runs on
+    /// OpenGL, WebGL2, Vulkan and Metal.
     fn glow_shader(self, sksl: impl Into<String>) -> Self;
 
     /// The surface's base color from SkSL in place of the material's color and image, lit by the
@@ -2031,7 +2031,7 @@ pub trait Model3DBuild: Sized {
     /// 0 and radius 1 (a light at [1.5, 1.5, 2.0] is above, right and in front of any model, a range
     /// of 3 reaches past it), x right, y toward its front, z up. Lit: sky, diffuse and highlights;
     /// Toon: two tones from the strongest light; Flat ignores them. No lights = the look's own
-    /// light. OpenGL only so far.
+    /// light. The same on OpenGL, WebGL2, Vulkan and Metal.
     fn lights(self, lights: &[Light]) -> Self;
 
     /// Lit by the app's lights set with `Cx::set_lights` (shared with lit 2D effects), followed

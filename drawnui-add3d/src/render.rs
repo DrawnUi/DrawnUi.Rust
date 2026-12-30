@@ -499,7 +499,7 @@ pub(super) fn take_picks() -> PickReport {
 
 /// The slots of a control (each material may set its own over them) and what they read: the
 /// virtual size (`fragCoord` = uv * size, `iResolution` = size), `iTime` in seconds, the app's
-/// uniforms and the images given for `uniform shader` children. OpenGL only so far.
+/// uniforms and the images given for `uniform shader` children. Every backend reads them.
 pub(super) struct Shaders<'a> {
     pub(super) slots: &'a Slots,
     pub(super) size: [f32; 2],
