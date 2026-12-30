@@ -63,7 +63,7 @@ points the download at a mirror (`file://` works, absolute paths only).
   another key: no archive, Skia is compiled from source (see "Skia from source" below).
 - A `file://` URL works too (an offline mirror of the release assets; absolute paths only).
 - `[patch]` sections only act in the top-level project: a dependency's patches never reach yours.
-  Android needs two patched crates until their fixes are upstream (see the Android section).
+  Android needs a patched winit until its fix is upstream (see the Android section).
 - SkMesh (`drawnui::skia::Mesh`, `MeshSpecification`, `Canvas::draw_mesh`): custom vertex /
   fragment SkSL drawn as triangles, in every app through drawnui-skia-safe.
 - On Linux, rustc 1.94.1 can crash while printing the warnings of some dependencies (a compiler
@@ -101,6 +101,10 @@ list misses every entry point a newer drawnui adds, and the page then fails with
 `module._dui_... is not a function`. A build that must name its exports (a hot-reload main module, a
 custom shell) generates the list from the drawnui version it builds, every `dui_*` of the crate
 (`grep -ho 'fn dui_[a-z0-9_]*' <drawnui>/src/*.rs | sed 's/^fn /_/'`), at each build.
+
+**App in a folder with direct links** (`/app/trips/5`): the page's script, wasm and asset addresses are
+relative, so put `<base href="/app/">` (the real path, slash at the end) first in the head of
+`web/index.html`. The server answers page routes with `index.html` and missing files with 404.
 
 ### The wasm stack: never drop these two flags
 
@@ -286,6 +290,15 @@ The app is built as an emscripten side module and swapped into the running engin
 (other features) on Visual Studio 18 (2026) needs a rust-skia with VS 18 detection; without it
 bindgen fails with `'cassert' file not found`.
 
+**Shipping the exe:** Skia is built against Microsoft's dynamic C++ runtime, so the app needs
+`msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`. A PC without the Visual C++
+Redistributable cannot start it ("VCRUNTIME140.dll was not found"). Ship the three files next to
+the exe (Microsoft allows this app-local copy; take them from Visual Studio's
+`VC\Redist\MSVC\<version>\x64` or `arm64\Microsoft.VC*.CRT`), or have the installer add the
+Redistributable. Copy them in your `build.rs` next to the exe (drawnui 1.8.15's starter template copies only the assets and the icon). A static runtime
+(`+crt-static`) does not link with the prebuilt Skia. The rest of the C runtime (UCRT) is part of
+Windows 10 and 11.
+
 Runs started by scripts or test tools while someone works at the machine: set
 `DRAWNUI_NO_ACTIVATE=1` in the app's environment. The window then opens behind the one in use,
 without taking the keyboard or flashing in the taskbar, and draws as usual. Without it an app
@@ -295,6 +308,24 @@ Desktop OpenGL (Windows, Linux) runs the GPU work of a frame in the order it was
 runs Skia: some GL drivers leave stale pixels in Image caches recorded again while their size
 changes when Skia reorders it. `Ui::gpu_reorder(true)` turns Skia's reordering back on: frames that
 record many Image caches at once take about 1 ms less; check your caches on the GPUs you target.
+
+## macOS build
+
+`cargo run --release` from the app folder, Skia from the release archive (Apple silicon and Intel).
+Add chained fixups to your app's `.cargo/config.toml`, also in a copy of the starter template:
+
+```toml
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
+```
+
+macOS 27 loads Rust binaries and dylibs linked this way; with Rust's default deployment target
+Apple's linker writes the older lazy-binding layout, which macOS 27 refuses at load ("mis-aligned
+LINKEDIT string pool"). The flag acts on final links only. Keep `MACOSX_DEPLOYMENT_TARGET` unset
+for this: it also reaches build scripts and proc-macros.
 
 ## Linux build
 
@@ -371,12 +402,10 @@ fn android_main(app: drawnui::AndroidApp) {
   and a thin `main.rs`; `cargo ndk -t arm64-v8a -t x86_64 --platform 26 -o <jniLibs> rustc --lib
   --release --crate-type cdylib` builds the activity's library without a `cdylib` crate type in
   `Cargo.toml` (which would collide with the browser build's output names).
-- **android-activity 0.6.1 aborts on the first editor focus** in builds with debug assertions:
-  reading GameActivity's text state before it has one gives `slice::from_raw_parts` a null
-  pointer ("unsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be
-  aligned and non-null"); release builds have the same undefined behavior silently. Until a
-  release carries the null check, use a patched android-activity (`[patch.crates-io]`; the
-  drawnui repository has the patch in `dev/android-activity-null-text`).
+- **android-activity 0.6.2 or newer.** 0.6.1 aborts on the first editor focus in builds with
+  debug assertions ("unsafe precondition(s) violated: slice::from_raw_parts requires the pointer
+  to be aligned and non-null"); 0.6.2 fixes it and adds `AndroidApp::window_insets`. `cargo
+  update -p android-activity` takes it; no patch needed.
 - **winit 0.30 on Android does not survive a relaunched activity.** Android destroys the activity
   and starts a new one in the same process for changes `configChanges` cannot take (navigation
   mode, wallpaper colors) and for those it leaves out. winit ignores `Destroy`, so
@@ -582,6 +611,41 @@ title with a `fill_x()` divider under it is as wide as the title. A child that f
 content of its own (a divider) only adds its own size requests. Give the column a width, or make
 it fill, when it should take all the room.
 
+## Markdown text (SkiaRichLabel)
+
+For any text written in markdown (an AI answer, a chat message, a README, release notes) use
+`SkiaRichLabel::new(text)`, not a `SkiaLabel`: markdown is on by default (`markdown_enabled(false)`
+shows the text as it is). It draws headings, bold, italic, strikethrough, inline and fenced code,
+bullet and numbered lists and links, and takes every `SkiaLabel` property (`max_lines`,
+`paragraph_spacing`, `accessibility_text_selectable`...).
+
+```rust
+SkiaRichLabel::new(answer)
+    .font_size(14)
+    .text_color(theme.text)
+    .paragraph_spacing(0.45) // blocks follow each other with one line break
+    // The defaults suit a dark page: set them from the theme.
+    .heading_text_color(theme.text)
+    .code_text_color(theme.text)
+    .code_background_color(theme.code)
+    .code_block_background_color(theme.code)
+    .link_color(theme.accent)
+    .on_link_tapped(|_me, _app: &mut App, _cx, url| {
+        // Text from outside: open web addresses only.
+        if url.starts_with("https://") || url.starts_with("http://") {
+            open_url(url); // your app's own function
+        }
+    })
+```
+
+Prepare text your app did not write, outside code spans and fences:
+- A backslash hides itself before any character: double it in Windows paths (`C:\\Users`).
+- `_` marks italics inside words too: write `my\_file\_name`.
+- Every numbered list counts from 1, and a blank line starts a new list: `2\. Second` keeps the number.
+
+Long text goes in a `SkiaScroll` with a `maximum_height_request`. For a short preview, take the first
+words without the marks and show them in a plain `SkiaLabel` with `max_lines(2)`.
+
 ## A label beside a button in a row
 
 In a `SkiaRow`, a label with no `fill_x()` is as wide as its text: a long one runs past the row's
@@ -764,8 +828,8 @@ it binds and measures only that: `cx.items_inserted(list, index, count)` (a page
 `cx.items_removed(list, index, count)`, `cx.items_changed(list, index)` (one item's data),
 `cx.items_moved(list, from, to)`, and `cx.items_reset(list)` when everything changed (a new
 filter or sort). Rows of one height: `.measure_items_strategy(MeasuringStrategy::MeasureFirst)`
-measures the first and uses its height for all; rows of different heights keep the default
-`MeasureVisible`. `split(n)` on a column lays the items out in `n` columns. For the next page,
+measures the first and uses its height for all; rows of different heights in a long list set
+`MeasureVisible` (the default, `MeasureAll`, measures every row before the list shows). `split(n)` on a column lays the items out in `n` columns. For the next page,
 `on_load_more` on the scroll fires `load_more_offset` points from the end (see "Loading the next
 page of a list"). This example runs as `drawnui/tests/skill_list_and_editor.rs` in the repository.
 
@@ -875,6 +939,75 @@ for speed. In the browser the automatic budget leaves Skia's own default (256 MB
 the budget that nothing uses is freed. `drawnui::set_gpu_resource_cache_bytes(bytes)` sets another budget (0:
 Skia's own 256 MB; -1: the default); every GPU platform applies it at its next frame.
 
+## Cache plan: before any screen, panel or overlay
+
+Decide for every subtree whether it is cached, and why, before writing it. Layouts, `SkiaButton` and
+`SkiaImage` have no cache of their own. `SkiaScroll` and `SkiaDrawer` manage theirs with `auto_cache`
+(on by default, from the next drawnui release): a resting scroll draws with `Operations`, a picture of
+what shows in its viewport, and with its own `use_cache` while it scrolls; a drawer draws with
+`Operations` while it slides and with its `use_cache` at rest. `auto_cache(false)` gives the control
+its `use_cache` at all times.
+
+| What it is | Cache |
+|---|---|
+| Panel, toolbar, button row or icon over a live surface (3D, camera, video, game) | `Image` on it |
+| Rows of a scrolled settings list | `Image` on each row, `ImageComposite` on a group of rows that change one at a time |
+| The scroll | `auto_cache` on (the default): a picture at rest, its `use_cache` (`None`) while it scrolls, with `Image` rows |
+| The panel shape around a scroll | `CacheType::None` (a `SkiaShape` starts with `Operations`, made again on every scroll) |
+| A scroll that code moves every frame through its offset | `auto_cache(false)`, or move it with `Cx::scroll_by`, which counts as scrolling |
+| A scroll whose content holds a `SkiaBackdrop` (glass) outside an `Image`-cached parent | `auto_cache(false)`: recorded into the scroll's picture, the glass freezes |
+| An invisible control under your own drawing (a transparent `SkiaSlider`) | `CacheType::None` (a slider starts with a double-buffered bitmap) |
+| What changes every frame (speed, needle, FPS) | no cache, kept outside cached parents |
+
+- Over a surface that repaints every frame the whole UI is drawn every frame, so a panel without
+  caches costs its full price each time even while nothing in it changes.
+- One picture per section, not one for a long list: Chrome on many phones allows textures of 4096 px a side.
+- A control of your own that reads shared cells in `paint` marks itself (`me.mark(Dirty::DRAW)`)
+  when they change, or its cached parent keeps the old look.
+- Prove it with a headless test: open the panel, scroll down and up, note `h.cache_records(id)` of
+  each cached section, scroll again and assert that no count moved.
+
+**Group before you cache.** Caching is decided per subtree, not per control. Scattered siblings
+over a live surface are walked and drawn one by one every frame, even when each one has its own
+cache. Put them in one container (`SkiaLayout` for overlays, a stack or row where the arrangement
+needs it) and cache that container: the live surface then pays one blit per frame. Under a cached
+container the children usually need no cache of their own.
+
+**Pick the type by the group's size and how often it changes:**
+- small or medium group that changes on state changes: `Image` (on the GPU in Rust);
+- large or near full-screen group: `Operations` (draw commands, no big texture);
+- group whose children change independently of each other (a HUD with separate readouts, a long
+  hand-built list where one card changes on hover or selection): `ImageComposite`, which records
+  only the changed child again;
+- a child that repaints every frame does not belong in the group: make it a sibling with no cache,
+  so it never makes the whole group record again.
+
+**Move or fade the cached control itself, not a child.** Rotation, scale, translation and opacity
+on a cached control are applied when its cache is drawn: nothing is recorded again. The same
+change on a child records the cached parent again every frame it animates. Measured headless
+(Operations, Image and ImageComposite alike): a rotating child recorded its parent 9 times in 10
+frames, the parent's own rotation and opacity 0 times.
+
+**Every-frame redraws come from two places; only one is fixed by a cache.** When the parent surface
+repaints every frame (3D, camera, video, a game) and the subtree is stable, a cache saves the whole
+subtree each frame, even for a small overlay. When the subtree's own look changes every frame, a
+cache is recorded again every frame and only adds work: leave it uncached.
+
+**Default cache of each control** (what you get without `use_cache`):
+
+| Default | Controls |
+|---|---|
+| `Operations` | `SkiaLabel`, `SkiaRichLabel`, `SkiaShape`, `SkiaSvg`, `SkiaEditor`, `SkiaScrollBar`, `SkiaSpriteSet` |
+| `ImageDoubleBuffered` | `SkiaSlider`, `SkiaProgress` (its built-in look); `SkiaLottie` and `SkiaGif` on the desktop and phones |
+| `Image` | `SkiaRadioButton` (its built-in look), `SkiaShaderCarousel` |
+| `GPU` | the sprites a `SkiaSpriteSet` makes with `define` |
+| `None` | layouts, `SkiaButton`, `SkiaImage`, `SkiaCarousel`, `SkiaBackdrop`; in the browser `SkiaGif` (and `SkiaLottie` is `Operations` there) |
+| managed by `auto_cache` | `SkiaScroll`, `SkiaDrawer` (see above) |
+
+A `SkiaShape` used as a panel or card around other controls records all of them in its picture:
+leave it so when the panel is stable, set `CacheType::None` when what is inside it changes often
+(a scroll, a live readout).
+
 ## Cache types
 
 `use_cache`: `Operations`, `OperationsFull` (records the canvas clip, for a control that paints
@@ -944,8 +1077,9 @@ in `paint` (or in `on_props_changed` for `Dirty::APPLY`). Get the `Waker` from `
 `Ui::waker()`; it is `Send + Sync + Clone`. The marks are applied at the start of the next frame,
 a removed control is skipped, and a burst of calls before that frame wakes the loop once. Call it
 once per new piece of data: every call is a frame, and nothing is drawn while no data comes.
-In the browser there is no other thread: the page script that hands data to the app (an exported
-function) calls the `requestFrame` that `DrawnUi.start` returns, after `invalidate`.
+In the browser `invalidate` works from the app's own timer or callback and from an exported function
+a page script calls. In versions after 1.8.15 it asks for the frame by itself; with 1.8.15 and earlier
+call the `requestFrame` that `DrawnUi.start` returns right after it.
 
 Keep the UI thread free to answer the system. A worker that shares a lock with the UI thread
 holds it only to copy data, never across a system call: calls on the app's window from another
@@ -1090,7 +1224,7 @@ zoom instead. Tests: `Headless::pinch(center, from, to, duration_ms, steps)`.
 
 ## App menu: bar when wide, hamburger drawer when narrow
 
-The rules are engine-wide (drawnui skill, "An app menu"). In Rust: the drawer is `SkiaDrawer::new().direction(DrawerDirection::FromLeft).header_size(0.0)` with a width of min(320, 85% of the window) and `vertical_options(LayoutOptions::Fill)`, inside an overlay layer above the page that also holds the dim layer; open and close with `is_open` (`set_is_open` / `open()` / `close()` on its `Mut`), follow a finger closing it with `on_is_open_changed`, and hide the layer in `on_state_transition_complete(false)`. Its content is a header plus a vertical `SkiaScroll` with every menu under its name. Never open the narrow menu as one `open_popup_window` dropdown: it runs off a short window. Keep `open_popup_window` for the wide bar's dropdowns.
+The rules are engine-wide (drawnui skill, "An app menu"). In Rust: the drawer is `SkiaDrawer::new().direction(DrawerDirection::FromLeft).header_size(0.0)` with a width of min(320, 85% of the window) and `vertical_options(LayoutOptions::Fill)`, inside an overlay layer above the page that also holds the dim layer; open and close with `is_open` (`set_is_open` / `open()` / `close()` on its `Mut`), follow a finger closing it with `on_is_open_changed`, and hide the layer in `on_state_transition_complete(false)`. When something inside the drawer closes it (a "Show trips" button), keep the open flag in the app state: `.observe(|me, app: &App| me.set_is_open(app.open))` on the drawer, `on_is_open_changed` writes a swipe back to `app.open`. (why: "A control's own handler" below). Its content is a header plus a vertical `SkiaScroll` with every menu under its name. Never open the narrow menu as one `open_popup_window` dropdown: it runs off a short window. Keep `open_popup_window` for the wide bar's dropdowns.
 An empty submenu keeps its line's look and its "›", and opening it does nothing (check its lines before opening a level); only the drawer shows a dimmed placeholder line under its caption.
 
 ## Popup windows (context menus, dropdowns)
@@ -1226,6 +1360,21 @@ space as `PaintCx::rect`: pixels, untransformed, but NOT measured from the contr
 land off by that much. Keep `rect.left` / `rect.top` from `paint` (a `Cell`) and subtract them, or
 compare with positions in `rect` space.
 
+## Blurred paths that change (glow, soft shadow in your own drawing)
+
+Skia keeps the blurred picture of every path drawn with a blur mask filter on the GPU, ready to be
+drawn again. For a path built anew on each change (a glowing digit, a live gauge, a waveform) mark it
+as volatile, and memory stays level:
+
+```rust
+let mut path = builder.detach();
+path.set_is_volatile(true);
+```
+
+Measured on a seven-segment display with a glow, changing all the time (Windows, OpenGL): 97 MB for the
+whole app, level; without the mark it climbs to about 580 MB. Leave a path that
+stays the same unmarked: its kept picture makes it faster.
+
 ## Mouse cursor
 
 The engine shows the hand over anything with a tapped handler or `accessibility_can_interact`, and
@@ -1315,6 +1464,9 @@ change (the user switches it in the system settings, or the system follows the t
 `cx.system_theme()` reads the last value, `None` before a host reported one or where the host
 cannot tell. Restyle the app in the handler (its colors, a theme flag in the state); without a
 handler nothing runs and nothing is redrawn.
+One card or a small screen: `.observe(...)` on its colors and texts, it runs after every state change.
+A whole app: rebuild the content under the same root. A recycled list: `cx.items_reset(list)` after
+the switch binds every row again and keeps the scroll offset.
 - Windows and macOS: from the window. Linux: where the desktop reports it (Wayland), not on X11.
 - Browser: `prefers-color-scheme`.
 - iOS and Android: not reported yet (`None`).
@@ -1483,6 +1635,32 @@ Credit Bill Gardner and Keith Martin, MIT Media Laboratory, 1994, for
 [KEMAR responses](https://sound.media.mit.edu/resources/KEMAR.html). See `drawnui-audio/README.md`
 and Coast gulls in `drawnui-add3d/examples/coast/traffic_sound.rs`.
 
+## Rust native libraries inside other apps (.NET, C, C++)
+
+A crate built as a `staticlib` for another app (a .NET package, a C++ host) carries its own copy of Rust's std. Two
+such libraries in one binary collide: `duplicate symbol: rust_eh_personality` and the allocator shims, as Rust's own
+reference warns ("multiple Rust staticlib files are likely to conflict"). It hits every platform where the app links
+static libraries into one file: the browser (emscripten, wasm-ld) and iOS / Mac Catalyst (force-loaded
+xcframeworks). Android `.so`, Windows `.dll`, Linux `.so` and macOS `.dylib` are separate files, each with its own
+std, and coexist.
+
+- One Rust static library per app, built from a crate that depends on every Rust part the app needs (Mozilla calls
+  this the "megazord"). Packages that ship static libraries agree on which one carries the shared C API; the others
+  leave their own out when it is linked (a shared build property that the linking package sets at evaluation,
+  checked in each package's link condition).
+- Keep that C API small and stable (`#[no_mangle] extern "C"`), so either library can serve it.
+- Never ship `--allow-multiple-definition` (wasm-ld) in a package: the first copy of each symbol wins, so code
+  built with one toolchain or panic setting runs against another's std, and the crashes come at run time. Apple's
+  linker has no working equivalent for force-loaded libraries.
+- Hiding internal symbols (nightly `-Zstaticlib-hide-internal-symbols`, symbol-patching tools) lets separate libraries
+  coexist on ELF and Apple only; it does nothing for wasm, so the combined library is still needed for the browser.
+- .NET browser builds: the emscripten of .NET 11 links with the new wasm exception handling. Rust's prebuilt
+  emscripten std carries the legacy one, and the browser then refuses the module ("mix of legacy and new exception
+  handling instructions"). Build std yourself: nightly `-Zbuild-std=std,panic_abort` with `-C panic=abort -C
+  target-feature=-exception-handling`; the archive then holds no exception-handling instructions at all. .NET 10's
+  emscripten accepts the prebuilt std: stable Rust with `-C panic=abort` is enough there. .NET 10's last wasm-opt pass also needs `--enable-nontrapping-float-to-int`
+  (Rust's saturating float casts), added to `WasmOptConfigurationFlags` inside a target, not at evaluation.
+
 ## Add-on controls (controls in another crate)
 
 A control made in another crate implements `Control` and gives its builder and handler methods as
@@ -1557,6 +1735,14 @@ back. `cx.set_accessibility_focus(control)` moves the keyboard and screen-reader
 from app code, for a custom menu that moves its own highlight; a control not drawn yet gets it once
 it is.
 
+Remove a row and undo it: in the handler that removes the row, send the focus to Undo with
+`cx.set_accessibility_focus(undo)`; otherwise it lands on the next row's button and a second Enter
+removes that row too. On undo, bring the restored row into view first, then focus it: after
+`cx.items_inserted(list, i, 1)` and `cx.items_reset(list)` call
+`cx.scroll_to_index(scroll, i, RelativePositionType::Center, 0.)`, keep the row's ID in the state, let
+`bind` call `cx.set_accessibility_focus(button)` for that ID, and clear the ID in
+`cx.postpone_before_draw(..)`. Find rows by ID, never by the index a button was created with.
+
 Dialogs: `.accessibility_modal(true)` on the control that is a dialog (the shell's popups and modals
 have it already). While it is drawn on top, screen readers get only the dialog (role dialog unless
 you set one, named by its `accessibility_label`), Tab goes round inside it, the keyboard goes to its
@@ -1608,6 +1794,11 @@ app shows; there is no such global tick here. Work that must run every frame is 
 `action_on_tick` loop, a timer is `cx.after`, and app-wide pause / resume is
 `Ui::on_visibility_changed`.
 
+A timer belongs to the control passed to `cx.after(owner, ms, ..)`. While that control is hidden the
+timer waits, and it goes on when the control shows again; removing the control drops it. Give it to a
+control that stays visible, for example the scroll or the page, not to a "Try again" button that
+hides itself while it loads.
+
 ## A loop that must run under SkiaShell pages (emulators, simulations, audio)
 
 The frame loop of a hidden control pauses (`DrawnGame`, animators: C# `IsHiddenInViewTree`), and
@@ -1625,6 +1816,11 @@ skips the tapped one. Set the tapped control's own look through `me` in its hand
 tick restyle from state afterwards). When the change comes from a function that other paths call
 too (a Send button and Enter in its field both "send"), make the change in
 `cx.postpone_before_draw(move |_app, cx| ...)`: it runs after the handler, with the control back.
+
+`SkiaScroll`, `SkiaCarousel` and `SkiaDrawer` pass gestures to their children themselves, so they are
+out of the tree too while a tapped control inside them runs its handler: a "Show trips" button gets
+`None` for the drawer it stands in. `SkiaLayer`, `SkiaStack` and the other plain layouts stay in reach.
+Keep the drawer's open flag in the app state (`observe`), or change it in `postpone_before_draw`.
 
 ## Toast, popup and tab bar looks for the whole app
 

@@ -33,6 +33,22 @@ Linux, icons, assets) is in the `drawnui-rust` skill: load both.
    - Where C# has a plain bug, follow its intent and mark the row `changed`.
    - Skip code with no callers (dead branches, obsolete APIs), and say so in the row.
 5. **Follow later C# fixes.** When the .NET code gets a fix after your port, port the fix and its test.
+6. **One source per element.** Before you port a control, find the C# that builds that exact
+   control (file and line) and put that location in a comment next to the Rust code. Two controls
+   that look alike on different screens or strips are often built by different C#, with different
+   settings: one label may shrink long text to fit, while a look-alike in another strip cuts it.
+   Port each one from its own source, never from a neighbor.
+7. **Every property, and only those.** Port each property the C# sets, and leave out what it does
+   not set. For a label, check font, size, spacing, `MaxLines`, `LineBreakMode`, `AutoSize`,
+   horizontal and vertical options and text alignment, and margins.
+8. **Compare with the shipped app.** Put each ported screen next to a capture of the published app
+   (a phone screenshot) as well as next to the C#. Where they differ, the shipped app shows what users
+   see: find out why before you move on.
+9. **Answer from the line, not from memory.** When a port is questioned, open the C# line it came
+   from and quote it with its location. If you cannot point to that line, say the port is unverified.
+10. **A missing engine feature is a request, not an estimate.** When DrawnUI for Rust lacks what the
+    C# uses (for example `AutoSize = AutoSizeType.FitHorizontal`), ask for it in the engine. A
+    stand-in carries a comment naming the C# feature it replaces, and the port's notes list it.
 
 ## The app shell
 
@@ -272,6 +288,16 @@ subscription moved from the page's constructor to the `Ui`, and the unsubscribe 
   so a port that drops `UseCache` changes performance, not looks.
 - **The browser build:** every browser app needs the link flags and the 1 MB stack from
   `drawnui-rust`; a stack overflow there corrupts memory without an error message.
+- **Shader layers drawn over other content:** a `SkiaShaderEffect` on a layer with no Image cache
+  paints the layer's children onto the canvas first, then shades a snapshot of them. A second shaded
+  layer stacked over another one (a crossfade, an overlay look) therefore covers what is under it with
+  its raw children. Give it an Image cache, or draw no children and take the input with
+  `use_background(UseBackground::Once)`, which copies what is on screen once, as a C# frozen frame.
+- **One uniform set in two places:** when a uniform that changes per frame (a fade share, a
+  progress) is also in a list of uniforms set when the shader changes, set the per-frame value last.
+  Otherwise the list's value wins on the switch frame and that frame draws wrong (in a Plus blend,
+  channels sum past 1: a one-frame flash). Check a transition frame by frame with a screencast, not
+  with screenshots: a two-frame fault falls between them.
 - **Behavior differences:** check the port's `PARITY.md` (in the DrawnUI for Rust repository) for
   every control you use. It lists what is ported, partial or skipped, and how each changed row differs.
 
