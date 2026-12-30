@@ -291,6 +291,15 @@ pub(super) struct Caster {
     pub(super) bias: f32,
 }
 
+impl Caster {
+    /// A sun's map: depth is even along the light's way (a spot's is not). Its depth offset is the
+    /// same on every GPU API, 4 steps of Vulkan's 16-bit map.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(super) fn even(&self) -> bool {
+        self.view_proj.row(3).truncate() == glam::Vec3::ZERO
+    }
+}
+
 /// The shadows of objects within `bounds` (field space) lit by `lights` (field space; empty = the
 /// look's own key light, `own_light` toward it): a shadow map for the first directional light and
 /// the first spot. `soft` 0 (hard) to 1 (soft); `ground` the floor's darkness, 0 = none. `reach`:
@@ -671,9 +680,9 @@ pub(super) fn frustum(vp: Mat4) -> [glam::Vec4; 6] {
 }
 
 /// The level of detail a surface draws in a pass (0 = in full, see `lod::choose`), measured with
-/// the frame's camera (`camera`: its view-projection and size in pixels) in every pass; a shadow
-/// map takes one level simpler. `on` = the control's `lod` and no `nolod` flag.
-pub(super) fn lod_level(on: bool, item: &Item, node: usize, mesh: usize, prim: usize, camera: (Mat4, ISize), shadow: bool) -> u8 {
+/// the frame's camera (`camera`: its view-projection and size in pixels); `bias` > 0: a shadow
+/// map's pass, see `lod::choose_shadow`. `on` = the control's `lod` and no `nolod` flag.
+pub(super) fn lod_level(on: bool, item: &Item, node: usize, mesh: usize, prim: usize, camera: (Mat4, ISize), bias: f32) -> u8 {
     let levels = item.scene.lods.of(mesh, prim);
     // A shape-changing (morph) surface draws whole: its texture is read by the vertex index.
     if !on || levels.is_empty() || item.scene.nodes[node].skin.is_some() || item.morphs.contains_key(&node) {
@@ -681,19 +690,19 @@ pub(super) fn lod_level(on: bool, item: &Item, node: usize, mesh: usize, prim: u
     }
     let (vp, size) = camera;
     let pose = item.pose[node];
-    let at = vp * pose.transform_point3(item.scene.sphere(mesh, prim).0).extend(1.0);
     let scale = pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
+    if bias > 0.0 {
+        return crate::lod::choose_shadow(levels, scale, bias);
+    }
+    let at = vp * pose.transform_point3(item.scene.sphere(mesh, prim).0).extend(1.0);
     let per_unit = 0.5 * (size.width as f32 * vp.row(0).truncate().length()).max(size.height as f32 * vp.row(1).truncate().length()) / at.w.abs().max(1e-6);
     // ponytail: levels held by (scene, object key, node, primitive), never pruned: a few bytes per surface ever drawn.
     let key = (Rc::as_ptr(item.scene) as usize, item.key, node, prim);
-    let level = LOD_HELD.with_borrow_mut(|held| {
+    LOD_HELD.with_borrow_mut(|held| {
         let level = crate::lod::choose(levels, per_unit * scale, held.get(&key).copied().unwrap_or(0));
-        if !shadow {
-            held.insert(key, level);
-        }
+        held.insert(key, level);
         level
-    });
-    if shadow { (level + 1).min(levels.len() as u8) } else { level }
+    })
 }
 
 thread_local! {
@@ -1295,6 +1304,7 @@ mod gl {
         planes: &[glam::Vec4; 6],
         kept: &[bool],
         lod: (bool, Mat4, ISize),
+        bias: f32,
         lights: &mut dyn FnMut(&Item, usize, usize, usize) -> usize,
     ) -> HashMap<(usize, usize, usize), Option<(usize, usize, u8)>> {
         let mut groups: Vec<(u8, Vec<(usize, usize, usize)>)> = Vec::new();
@@ -1341,7 +1351,7 @@ mod gl {
                         lights: lights(item, i, m, pi),
                         mouse: item.mouse.map(f32::to_bits),
                         field: std::array::from_fn(|k| item.field.to_cols_array()[k].to_bits()),
-                        lod: super::lod_level(lod.0, item, i, m, pi, (lod.1, lod.2), pick == 3),
+                        lod: super::lod_level(lod.0, item, i, m, pi, (lod.1, lod.2), bias),
                     };
                     let level = key.lod;
                     // On ANGLE (Direct3D) an instanced draw of a dense mesh costs more than the same
@@ -4331,6 +4341,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                     .collect();
                 // `mirror`: the mirror floor's pass (`vp` already mirrored): the camera seen in the
                 // floor, the camera before mirrored too, the fade on.
+                // The bias of the shadow map being drawn, 0 outside a shadow map's pass.
+                let shadow_bias = std::cell::Cell::new(0.0f32);
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
                 let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else { (base, &programs) };
                 let (base_one, programs_one) = if mirror.is_some() { (base_one_mirror, &programs_one_mirror) } else { (base_one, &programs_one) };
@@ -4428,7 +4440,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                     // Equal surfaces of several objects (same model, primitive, program and material
                     // values but the color): one instanced draw, led by the first of them.
                     let batched = if instancing && !(outline_pass && style.outline_target.is_some()) && !pass_blend && (pick == 0 || pick == 3) {
-                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, camera_before, &rows, &planes, &kept, (lod_on, view_proj, size), &mut |item, i, m, pi| {
+                        batch(context, items, &models, &waiting, starts, &programs, base, pass_blend, pick, motion, vp, camera_before, &rows, &planes, &kept, (lod_on, view_proj, size), shadow_bias.get(), &mut |item, i, m, pi| {
                             (many && pick == 0).then(|| Rc::as_ptr(&picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], item.scene.sphere(m, pi))) as usize).unwrap_or(0)
                         })
                     } else {
@@ -4650,7 +4662,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                                 if new_vao { seen.vao = Some(*vao); glBindVertexArray(*vao); }
                                 let level = match lead {
                                     Some(Some((_, _, level))) => level,
-                                    _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), pick == 3),
+                                    _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), shadow_bias.get()),
                                 };
                                 let (offset, count) = level_indices(scene, m, pi, prim_gl, level);
                                 if p.colors.is_empty() && !seen.white {
@@ -4736,13 +4748,16 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                         t.shadow_key = key;
                         glColorMask(0, 0, 0, 0);
                         glEnable(POLYGON_OFFSET_FILL);
-                        glPolygonOffset(1.5, 4.0);
                         for (c, &(fbo, _)) in casters.iter().zip(&t.shadow_maps) {
                             glBindFramebuffer(FRAMEBUFFER, fbo);
                             glViewport(0, 0, map, map);
                             glClear(0x0100);
+                            // 24 bits here, 16 on Vulkan: 4 of its steps are 4 x 256 of these.
+                            glPolygonOffset(1.5, if c.even() { 1024.0 } else { 4.0 });
+                            shadow_bias.set(c.bias);
                             run(c.view_proj, 3, &mut Vec::new(), None);
                         }
+                        shadow_bias.set(0.0);
                         glDisable(POLYGON_OFFSET_FILL);
                         glColorMask(1, 1, 1, 1);
                     }

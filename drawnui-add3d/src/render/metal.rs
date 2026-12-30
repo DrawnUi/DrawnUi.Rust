@@ -2402,6 +2402,8 @@ struct Pass<'a> {
     /// More lights than a surface takes: each surface lit by the ones that light it most.
     many: bool,
     casters: &'a [super::Caster],
+    /// The bias of the shadow map being drawn and its depth offset, 0 outside a shadow map's pass.
+    shadow: std::cell::Cell<(f32, f32)>,
     picks: RefCell<super::LightPicks>,
     /// The environment's panorama and rough bands, when it lights the frame.
     env: Option<(&'a Texture, &'a Texture)>,
@@ -2414,9 +2416,9 @@ impl<'a> Pass<'a> {
 
     /// The indices surface `prim` of mesh `mesh` on `item`'s node `node` draws with at its level of
     /// detail (`lod_level`): the buffer, its first index and count.
-    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, shadow: bool) -> (&'p Buffer, usize, usize) {
+    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, bias: f32) -> (&'p Buffer, usize, usize) {
         let (on, vp, size) = self.lod;
-        let level = super::lod_level(on, item, node, mesh, prim, (vp, size), shadow) as usize;
+        let level = super::lod_level(on, item, node, mesh, prim, (vp, size), bias) as usize;
         let levels = item.scene.lods.of(mesh, prim);
         if level == 0 || level > levels.len() {
             return (&gpu_p.indices, 0, gpu_p.count);
@@ -2487,8 +2489,8 @@ impl<'a> Pass<'a> {
             encoder.setFragmentSamplerState_atIndex(Some(&context.env_sampler), ENV_SAMPLER);
         }
         if pick == 3 {
-            // A shadow map keeps the surfaces' depth a little behind (GL's glPolygonOffset(1.5, 4)).
-            encoder.setDepthBias_slopeScale_clamp(4.0, 1.5, 0.0);
+            // A shadow map keeps the surfaces' depth a little behind.
+            encoder.setDepthBias_slopeScale_clamp(self.shadow.get().1, 1.5, 0.0);
         }
         };
         setup(encoder);
@@ -2809,7 +2811,7 @@ impl<'a> Pass<'a> {
                                 (None, Some(ptr)) => encoder.setVertexBytes_length_atIndex(ptr, row_bytes.len(), ROWS),
                                 (None, None) => {}
                             }
-                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, pick == 3);
+                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, self.shadow.get().0);
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle, count, MTLIndexType::UInt32, indices, first * 4, rows.len() / ROW_FLOATS);
                         }
                     }
@@ -3045,7 +3047,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
         let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(&slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
         let lod = (style.lod && !super::debug_flag("nolod"), view_proj, size);
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, second, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, second, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, shadow: Default::default(), picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
@@ -3098,9 +3100,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 depth.setStoreAction(MTLStoreAction::Store);
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
+                // A step of a 32-bit float is 2^-26 where the sun sees the model, of Vulkan's 16 bits 2^-16.
+                pass.shadow.set((c.bias, if c.even() { 4096.0 } else { 4.0 }));
                 pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false, None);
                 encoder.endEncoding();
             }
+            pass.shadow.set((0.0, 0.0));
         }
         let velocity_pair = match (second != 0, target.as_ref().and_then(|t| t.hdr.as_ref())) {
             (true, Some(h)) => h.velocity.as_ref().map(|v| (v, h.velocity_msaa.as_ref())),
