@@ -1,6 +1,6 @@
 //! The browser: Web Audio through emscripten's OpenAL. The page's own thread mixes on a 10 ms
-//! timer and queues 43 ms buffers about 85 ms ahead (few large buffers: each queued buffer
-//! costs the page thread a Web Audio source node). The audio context is made inside the user's
+//! timer and queues 10 ms buffers about 85 ms ahead; with `web-long-buffer`, 43 ms buffers (few
+//! large buffers: each queued buffer costs the page thread a Web Audio source node). The audio context is made inside the user's
 //! first click, tap or key on the page (the autoplay rule), so it starts running at once and the
 //! console stays clean; until then the output is silent and the streams keep their samples.
 
@@ -14,10 +14,10 @@ use crate::{AudioError, Output};
 
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
-const FRAMES: usize = 2048;
-// Keep default latency for interactive audio (2 x 43 ms). Heavy scenes can opt into
-// 171 ms of queued audio to survive occasional stalls on the page thread.
-const BUFFERS: usize = if cfg!(feature = "web-long-buffer") { 4 } else { 2 };
+// 8 x 512 frames (about 85 ms in 10.7 ms steps) by default. Heavy scenes opt into 4 x 2048
+// (171 ms of queued audio) to survive occasional stalls on the page thread.
+const FRAMES: usize = if cfg!(feature = "web-long-buffer") { 2048 } else { 512 };
+const BUFFERS: usize = if cfg!(feature = "web-long-buffer") { 4 } else { 8 };
 
 // Reserve extra ids, not extra playback latency, for exceptional frames.
 const CAPACITY: usize = if cfg!(feature = "web-long-buffer") { 10 } else { BUFFERS };

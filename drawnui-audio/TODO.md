@@ -2,7 +2,6 @@
 
 One line each; found while building the first version. Nothing here blocks the main path.
 
-- Before stable 0.1.5: without `web-long-buffer` the browser output goes back to 8 buffers of 512 frames (as 0.1.4), keeping the busy-mixer fix in `refill`; the 2048-frame steps only with the feature.
 
 - Verify at runtime on macOS, iOS (Core Audio) and in real Safari (Mac off on 2026-11-20); only compile checks so far.
 - Verify at runtime on Android (AAudio, API 26+ = the examples' minSdk); compiles with cargo-ndk, no phone was attached. Needs examples/audio/android (copy of gallery3d/android).

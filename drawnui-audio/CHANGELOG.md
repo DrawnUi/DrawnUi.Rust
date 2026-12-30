@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- In the browser the sound is mixed in steps of 512 frames again; `web-long-buffer` mixes in steps of 2048.
+
 ## 0.1.5-preview.1 (crates.io, 2026-12-30)
 
 - Optional `spatial` feature adds `Audio::spatial_generator`, `SpatialGenerator` and `Spatializer` for moving mono sources.
