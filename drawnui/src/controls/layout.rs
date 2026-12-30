@@ -389,7 +389,7 @@ impl SkiaLayout {
         let (cross_auto, cross_room) = if column { (auto_w, w) } else { (auto_h, h) };
         let mut fit = None;
         if stack && cross_auto && cross_room.is_finite() {
-            let (mut largest, mut any) = (0f32, false);
+            let (mut largest, mut any, mut all) = (0f32, false, true);
             for i in 0..cx.child_count() {
                 let child = cx.child(i);
                 let cp = &cx.child_base(child).p;
@@ -398,6 +398,7 @@ impl SkiaLayout {
                 }
                 let filling = if column { fills_width(cp) } else { fills_height(cp) };
                 any |= filling;
+                all &= filling;
                 let s = match (filling, column) {
                     (true, _) => measure_kid(kids, cx, child, f32::INFINITY, f32::INFINITY),
                     (false, true) => measure_kid(kids, cx, child, w, f32::INFINITY),
@@ -415,7 +416,9 @@ impl SkiaLayout {
                 if least >= 0.0 {
                     largest = largest.max(((least - padding) * scale).min(cross_room));
                 }
-                fit = Some(largest);
+                // Only Fill children and none with content: the stack takes the room it is given
+                // (drawnui-cross 6an follow-up, C# measured).
+                fit = Some(if all && largest <= 0.0 { cross_room } else { largest });
             }
         }
 

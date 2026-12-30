@@ -41,8 +41,9 @@ fn a_short_title_and_a_divider_are_as_wide_as_the_title() {
     );
     let (stack, title, divider) = (rect(&host, host.ui.state.stack), rect(&host, host.ui.state.title), rect(&host, host.ui.state.divider));
     assert!(title.width() > 50.0 && title.width() < 200.0, "title {title:?}");
-    assert_eq!(stack.width(), title.width(), "the stack fits its title: {stack:?}");
-    assert_eq!(divider.width(), title.width(), "the divider takes the stack's width: {divider:?}");
+    // Centered with an odd free space, the stack grows by one pixel (C# RoundCenterAlignment).
+    assert!((0.0..=1.0).contains(&(stack.width() - title.width())), "the stack fits its title: {stack:?} {title:?}");
+    assert_eq!(divider.width(), title.width(), "the divider is as wide as the title: {divider:?}");
 }
 
 #[test]

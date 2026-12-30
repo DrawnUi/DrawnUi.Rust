@@ -2158,7 +2158,8 @@ impl SkiaLabel {
         // C#: every paragraph on one line, nothing cut, no line wider than the box (1 px tolerance).
         let fits = one_line_each && text_width <= prm.max_width + 1.0;
         self.block = (text_width + self.extra.0, text_height + self.extra.1);
-        let size = Size::new(self.block.0.ceil() + px, self.block.1.ceil() + py);
+        // C#: the widest line rounded to whole pixels ("Tab" 27.56 -> 28, "Left" 28.35 -> 28).
+        let size = Size::new(self.block.0.round() + px, self.block.1.ceil() + py);
         if natural {
             self.reuse = Some(Reuse { scale, key, needs: (text_width, used), size });
         }
