@@ -1314,7 +1314,7 @@ fn next_down(x: f32) -> f32 {
 
 /// C# / React `SkiaLottie.ApplyTint`: every distinct color of the JSON (a `k` array of 3 or 4
 /// numbers in 0..1, an `sc` / `fc` hex string), in document order, takes the next tint; the last
-/// tint covers the rest; alpha is kept. As upstream, animated colors (keyframe `s` values) are
+/// tint covers the rest; alpha is kept. As DrawnUI for .NET, animated colors (keyframe `s` values) are
 /// not replaced and anything else that looks like a color (an anchor `[0, 0, 0]`) is.
 pub(crate) fn apply_tint(doc: &mut Value, tints: &[Color]) {
     let key = |c: [f32; 4]| format!("{:.4},{:.4},{:.4}", c[0], c[1], c[2]);

@@ -1083,7 +1083,7 @@ impl Items {
     }
 
     /// MeasureVisible: measures rows nobody has seen yet, in index order, inside the frame's
-    /// budget (upstream measures them on a background thread).
+    /// budget (DrawnUI for .NET measures them on a background thread).
     fn measure_ahead(&mut self, cx: &mut LayoutCx) {
         if self.key.is_none_or(|k| k.2 != MeasuringStrategy::MeasureVisible) {
             return;

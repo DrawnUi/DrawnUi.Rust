@@ -69,7 +69,7 @@ pub struct SkiaSvg {
 }
 
 impl SkiaSvg {
-    /// An SVG file, loaded by the host. Cached as Operations, as upstream.
+    /// An SVG file, loaded by the host. Cached as Operations, as DrawnUI for .NET.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(source: impl IntoProp<String>) -> Build<SkiaSvg> {
         Self::build().source(source)

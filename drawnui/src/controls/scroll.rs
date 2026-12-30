@@ -23,7 +23,7 @@ use crate::types::IntoProp;
 pub const WHEEL_LINE_SIZE: f32 = 150.0;
 /// A pan slower than this along the scroll axis (points per second) does not start scrolling.
 const SCROLL_VELOCITY_THRESHOLD: f32 = 5.0;
-/// A release slower than this does not fling. Points per second times the scale, as upstream.
+/// A release slower than this does not fling. Points per second times the scale, as DrawnUI for .NET.
 const THRESHOLD_SWIPE_ON_UP: f32 = 20.0;
 const MIN_VELOCITY: f32 = 1.5;
 /// The share of each move the content follows at once; the rest is carried into the next move.
@@ -259,7 +259,7 @@ struct FlingFinish {
 #[derive(Clone, Copy)]
 struct Fling {
     curve: Deceleration,
-    /// Seconds the fling runs (upstream Speed): the whole curve, or up to `edge`.
+    /// Seconds the fling runs (DrawnUI for .NET Speed): the whole curve, or up to `edge`.
     secs: f32,
     /// The content edge the curve would pass: the fling is cut to stop there.
     edge: Option<f32>,

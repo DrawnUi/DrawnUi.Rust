@@ -38,7 +38,7 @@ pub enum TransformAspect {
     /// Covers the box with the aspect kept; what sticks out is cropped.
     #[default]
     AspectCover,
-    /// Not implemented upstream either: draws as `None`.
+    /// Not implemented DrawnUI for .NET either: draws as `None`.
     Tile,
 }
 
@@ -252,7 +252,7 @@ pub fn rescale_aspect(width: f32, height: f32, dest: Size, aspect: TransformAspe
 
 /// Where a bitmap of `size` lands in `dest` (DrawnUI CalculateDisplayRect): aspect scale,
 /// alignment, then `zoom` around the center of that and `moved` pixels (DrawnUi.React
-/// `SkiaImage.Paint`; upstream zooms before it aligns, which differs for Start and End).
+/// `SkiaImage.Paint`; DrawnUI for .NET zooms before it aligns, which differs for Start and End).
 pub(crate) fn place(
     size: ISize,
     dest: Rect,
@@ -310,7 +310,7 @@ fn hsl(hue: f32, lightness: f32) -> Color {
 }
 
 /// The color filter of `add_effect`, with the matrices of DrawnUI SkiaImageEffects (row-major
-/// 4 x 5). Where upstream's offset is on the wrong scale (Darken, Lighten, Brightness,
+/// 4 x 5). Where DrawnUI for .NET's offset is on the wrong scale (Darken, Lighten, Brightness,
 /// InvertColors, Contrast) the offset is the one of DrawnUi.React's ImageEffects.ts.
 fn color_filter(p: &ImageProps, background: Option<Color>) -> Option<ColorFilter> {
     let rows = |r: [f32; 3], g: [f32; 3], b: [f32; 3], t: f32| {

@@ -1148,7 +1148,7 @@ impl<S: 'static> Ui<S> {
     /// `wake_at` without the wakes that only keep controls at rest alive (a caret blink): what the
     /// headless host's `settle` waits for.
     /// Only layout waits, nothing to draw (a MeasureVisible list measuring rows ahead at rest, as
-    /// upstream does on a thread): the host calls `layout_tick` at its next display tick instead
+    /// DrawnUI for .NET does on a thread): the host calls `layout_tick` at its next display tick instead
     /// of drawing a frame. A hidden window or tab runs none.
     pub fn layout_due(&self) -> bool {
         self.tree.layout_due && self.fonts_pending == 0 && !self.needs_draw()

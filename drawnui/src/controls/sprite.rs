@@ -51,7 +51,7 @@ props!(@table SpriteProps, SpriteBuild, SpriteSet {
 /// Named frame sequences (C# RegisteredAnimations).
 static REGISTERED: Mutex<Option<HashMap<String, Vec<u32>>>> = Mutex::new(None);
 
-/// What the frame animator reads. A position is milliseconds into a run at speed 1 (upstream's
+/// What the frame animator reads. A position is milliseconds into a run at speed 1 (DrawnUI for .NET's
 /// animator value), a played frame indexes the sequence played.
 #[derive(Default)]
 struct Playback {
@@ -100,7 +100,7 @@ pub struct SkiaSprite {
 }
 
 impl SkiaSprite {
-    /// A sprite of the sheet `source`. No cache, as upstream: a frame is one bitmap blit.
+    /// A sprite of the sheet `source`. No cache, as DrawnUI for .NET: a frame is one bitmap blit.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(source: impl IntoProp<String>) -> Build<SkiaSprite> {
         // Every pixel of the sheet, whatever the box: frames are cut from it. Measured again when
@@ -160,7 +160,7 @@ impl SkiaSprite {
         self.image.has_error()
     }
 
-    /// Milliseconds a run takes (upstream ApplySpeed).
+    /// Milliseconds a run takes (DrawnUI for .NET ApplySpeed).
     fn run_ms(&self) -> f64 {
         let (duration, ratio) = (self.duration_ms() as f64, self.p.speed_ratio as f64);
         if ratio < 1.0 { duration * (1.0 + ratio) } else { duration / ratio }
@@ -524,7 +524,7 @@ pub struct SkiaSpriteSet {
 }
 
 impl SkiaSpriteSet {
-    /// An empty set; add sprites with `define`. Cached as Operations, as upstream.
+    /// An empty set; add sprites with `define`. Cached as Operations, as DrawnUI for .NET.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Build<SkiaSpriteSet> {
         let set = SkiaSpriteSet { layout: SkiaLayout::default(), p: SpriteSetProps::default(), sprites: Vec::new(), active: None, preloaded: false };
@@ -540,8 +540,8 @@ impl SkiaSpriteSet {
 impl Build<SkiaSpriteSet> {
     /// Adds the sprite of a state: `source` cut into `columns` x `rows` frames at
     /// `fps`, `repeat` runs after the first (-1 = forever), playing by itself when `auto_play`
-    /// (upstream defaults: 15 fps, -1, true). It fills the set's box. Not cached: its frame changes
-    /// at every step (upstream caches it as an image).
+    /// (DrawnUI for .NET defaults: 15 fps, -1, true). It fills the set's box. Not cached: its frame changes
+    /// at every step (DrawnUI for .NET caches it as an image).
     // Port: C# Define
     pub fn define(
         mut self,
@@ -604,7 +604,7 @@ impl Control for SkiaSpriteSet {
     }
 
     /// The first time: every sheet goes to the image manager (a hidden sprite is not measured,
-    /// upstream loads them all in `Define`). Another state: its sprite shows and plays from its
+    /// DrawnUI for .NET loads them all in `Define`). Another state: its sprite shows and plays from its
     /// first frame, the old one hides and stops (C# SetActive).
     fn on_props_changed(&mut self, cx: &mut Cx) {
         if !std::mem::replace(&mut self.preloaded, true) {

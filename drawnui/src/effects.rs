@@ -8,7 +8,7 @@
 //! effect's output. An effect keeps its Skia objects (compiled effect, uniform bytes, texture
 //! shaders, the shader of the last frame) in a `RefCell`, so paint, which sees the tree read-only,
 //! reuses them: a frame whose uniforms and textures did not change allocates nothing; one whose
-//! uniforms changed (an `iTime` shader) builds one shader, as upstream.
+//! uniforms changed (an `iTime` shader) builds one shader, as DrawnUI for .NET.
 //!
 //! Shader files (`shader_source`) come through the asset channel of the tree, once per url, and
 //! file textures (`primary_source`, `secondary_source`) through the image manager: paint finds
@@ -976,7 +976,7 @@ impl SkiaShaderEffect {
     }
 
     /// Draws the shader over `cx.rect` (DrawnUI Render). `extra` writes uniforms of its own after
-    /// the standard and custom ones: what a subclass does in CreateUniforms upstream. True when it drew.
+    /// the standard and custom ones: what a subclass does in CreateUniforms DrawnUI for .NET. True when it drew.
     pub fn render_with(
         &self,
         cx: &mut PaintCx<'_>,

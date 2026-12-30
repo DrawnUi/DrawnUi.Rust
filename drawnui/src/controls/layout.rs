@@ -306,7 +306,7 @@ impl SkiaLayout {
     }
 
     /// Column with `split` > 1: rows of that many equal columns, each row as tall as its tallest
-    /// child (upstream MeasureStack with Split). Keeps the slots for `arrange` like a Wrap.
+    /// child (DrawnUI for .NET MeasureStack with Split). Keeps the slots for `arrange` like a Wrap.
     // ponytail: a child that fills the height gets what is left under its row, not a share of it.
     fn measure_columns(&mut self, cx: &mut LayoutCx, kids: &mut Kids, w: f32, h: f32) -> Size {
         let scale = cx.scale;
@@ -538,7 +538,7 @@ impl SkiaLayout {
         Size::new(content_w, content_h)
     }
 
-    /// Column and Row: places the children. Upstream lays a stack out in the box it measured the
+    /// Column and Row: places the children. DrawnUI for .NET lays a stack out in the box it measured the
     /// children in and only moves the result to where the stack is drawn, so the positions do not
     /// depend on where the stack sits.
     fn arrange_stack(&self, cx: &mut LayoutCx, kids: &mut Kids, origin: (f32, f32), auto: (bool, bool)) {
@@ -640,14 +640,14 @@ fn arrange_kid(kids: &mut Kids, cx: &mut LayoutCx, child: ControlId, destination
     }
 }
 
-/// The width of one of `columns` equal columns in `width`, rounded to a pixel as upstream does
+/// The width of one of `columns` equal columns in `width`, rounded to a pixel as DrawnUI for .NET does
 /// (halves go to the even side).
 /// Rounded down (C# 57b92a235 and after): the last column never ends past the layout.
 fn column_width(width: f32, columns: usize, gap: f32) -> f32 {
     if columns > 1 { ((width - (columns - 1) as f32 * gap) / columns as f32).floor() } else { width }
 }
 
-/// The size upstream's stack gives the slot of a child (C# LayoutCell desiredWidth /
+/// The size DrawnUI for .NET's stack gives the slot of a child (C# LayoutCell desiredWidth /
 /// desiredHeight): a size request rounded up, else the measured size.
 // Upstream leaves the margins out of a requested size, and the child is squeezed by them. Here
 // the margins are in.

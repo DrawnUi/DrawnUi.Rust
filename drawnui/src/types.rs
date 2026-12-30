@@ -311,7 +311,7 @@ pub enum GradientType {
     Oval,
     /// Around the center, between the control's `value1` and `value1 + value2` degrees.
     Sweep,
-    /// Drawn as Linear, as upstream.
+    /// Drawn as Linear, as DrawnUI for .NET.
     Conical,
 }
 
@@ -431,7 +431,7 @@ impl Default for SkiaShadow {
 }
 
 impl SkiaShadow {
-    /// A shadow of this color with the upstream defaults: 2 points right and down, blur 5,
+    /// A shadow of this color with the DrawnUI for .NET defaults: 2 points right and down, blur 5,
     /// opacity 0.5.
     pub fn new(color: Color) -> Self {
         Self { color, ..Self::default() }

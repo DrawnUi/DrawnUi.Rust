@@ -10,7 +10,7 @@ use skia_safe::{Data, Font, FontMgr, FontStyle, Typeface};
 const REGULAR: i32 = 400;
 /// From this weight on a lighter face gets synthetic bold, as DrawnUi.React (C# Font.Embolden).
 const BOLD: i32 = 600;
-/// Synthetic italic, as upstream (`SKFont.SkewX`).
+/// Synthetic italic, as DrawnUI for .NET (`SKFont.SkewX`).
 const ITALIC_SKEW: f32 = -0.25;
 
 thread_local! {

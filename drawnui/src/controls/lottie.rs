@@ -455,7 +455,7 @@ enum Lookup {
     Invalid(String),
     /// In flight; `fetch`: nobody asked the host yet.
     Waiting { fetch: bool },
-    /// Not loaded and nobody is loading it (a failure is not kept, as upstream).
+    /// Not loaded and nobody is loading it (a failure is not kept, as DrawnUI for .NET).
     Failed,
 }
 

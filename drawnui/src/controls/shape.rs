@@ -62,7 +62,7 @@ impl Default for SkiaBevel {
 }
 
 impl SkiaBevel {
-    /// Edges `depth` points wide, white and black at opacity 0.5 (the upstream defaults).
+    /// Edges `depth` points wide, white and black at opacity 0.5 (the DrawnUI for .NET defaults).
     pub fn new(depth: impl IntoProp<f32>) -> Self {
         Self { depth: depth.into_prop(), ..Self::default() }
     }
@@ -208,7 +208,7 @@ impl SkiaShape {
         })
     }
 
-    /// The circle the children of a Circle are clipped to: whole pixels, as upstream.
+    /// The circle the children of a Circle are clipped to: whole pixels, as DrawnUI for .NET.
     fn inner_circle(inner: Rect) -> Rect {
         let radius = (inner.width().min(inner.height()) / 2.0).floor();
         Rect::from_xywh(inner.center_x() - radius, inner.center_y() - radius, radius * 2.0, radius * 2.0)

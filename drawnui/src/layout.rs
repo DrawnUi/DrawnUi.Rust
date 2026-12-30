@@ -31,7 +31,7 @@ fn smart_min(a: f32, b: f32) -> f32 {
     if !a.is_finite() || (b.is_finite() && b < a) { b } else { a }
 }
 
-/// C# `RoundCenterAlignment`, on as upstream: a centered control grows by one pixel when the free
+/// C# `RoundCenterAlignment`, on as DrawnUI for .NET: a centered control grows by one pixel when the free
 /// space around it is odd, so that both gaps are equal. Off: the control keeps its size and the
 /// odd pixel goes to the leading gap.
 pub(crate) const ROUND_CENTER_ALIGNMENT: bool = true;
@@ -49,7 +49,7 @@ pub(crate) fn margins(p: &ControlProps, scale: f32) -> Thickness {
 
 /// For the content measure of a control with padding, given the constraints its `measure` got:
 /// the box its children are measured in, and what the padding adds to a side that takes the size
-/// of its content. Upstream reserves the raw insets in the first (GetMeasuringRectForChildren) and
+/// of its content. DrawnUI for .NET reserves the raw insets in the first (GetMeasuringRectForChildren) and
 /// insets rounded per side in the second (GetAllMarginsInPixels).
 pub(crate) fn content_box(p: &ControlProps, width: f32, height: f32, scale: f32) -> (Size, Size) {
     let (m, pad, scale64) = (p.margin, p.padding, scale as f64);
@@ -78,7 +78,7 @@ pub(crate) fn content_rect(base: &Base, scale: f32) -> Rect {
 }
 
 /// The size the last measure came to before it was rounded to pixels, margins included. Arrange
-/// takes its ceiling, as upstream does with the measured size in points. A fraction can only come
+/// takes its ceiling, as DrawnUI for .NET does with the measured size in points. A fraction can only come
 /// from a Minimum or a Maximum request, so it is read back from those.
 // ponytail: content that happens to be exactly round(Maximum) pixels large is taken for capped,
 // which can make its box 1 px larger than upstream. Keep the raw size in `Base` if that shows.

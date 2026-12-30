@@ -175,7 +175,7 @@ fn grow(rect: Rect, margin: &Thickness) -> Rect {
 }
 
 /// Pixels a control and its descendants paint outside the control's rect, per side, on whole
-/// pixels (DrawnUI AggregatedEffectsMarginPixels). Position-agnostic as upstream: the overflow of
+/// pixels (DrawnUI AggregatedEffectsMarginPixels). Position-agnostic as DrawnUI for .NET: the overflow of
 /// a child counts on the same side of every ancestor, wherever the child sits. Kept per control
 /// until something below it changes, so an unchanged subtree is never walked again.
 fn effects_margin(cx: &mut PaintCx, id: ControlId) -> Thickness {
@@ -1260,7 +1260,7 @@ pub(crate) fn paint_background_rect(cx: &mut PaintCx) {
 // ---------------------------------------------------------------- gradients and shadows
 
 /// Paint objects a control reuses between frames: built in paint, where the rect is known, and
-/// kept in its render slot (upstream keeps them in fields of the control).
+/// kept in its render slot (DrawnUI for .NET keeps them in fields of the control).
 #[derive(Default)]
 pub(crate) struct PaintCache {
     /// The shader of `fill_gradient`.

@@ -80,7 +80,7 @@ impl DrawnGame {
     }
 
     /// `pause` was called and `resume` not yet (DrawnUI IsPaused). The loop keeps running, as
-    /// upstream: the game reads this.
+    /// DrawnUI for .NET: the game reads this.
     pub fn is_paused(&self) -> bool {
         self.paused
     }

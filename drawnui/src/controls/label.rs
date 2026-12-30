@@ -36,7 +36,7 @@ pub enum TextAlignment {
     End,
 }
 
-/// What happens to text wider than the label. As in both upstream engines only `NoWrap` differs
+/// What happens to text wider than the label. As in DrawnUI for .NET and DrawnUI for React only `NoWrap` differs
 /// from `WordWrap`; the three truncation modes wrap too and put the ellipsis at the end of the
 /// last line MaxLines or the height allows.
 /// How the font size follows the room (DrawnUI AutoSizeType).
@@ -553,7 +553,7 @@ struct Reuse {
 }
 
 impl SkiaLabel {
-    /// A label with a text, cached as Operations (as upstream).
+    /// A label with a text, cached as Operations (as DrawnUI for .NET).
     #[allow(clippy::new_ret_no_self)]
     pub fn new(text: impl Into<String>) -> Build<SkiaLabel> {
         Build::new(SkiaLabel::default()).text(text.into()).use_cache(CacheType::Operations)

@@ -145,7 +145,7 @@ pub struct Images {
     /// One timer per source whose load failed (`SkiaImage::retry_loading`), shared by its controls.
     retries: HashMap<String, Retry>,
     /// Sources waiting for a free slot. The first `normal` ones are wanted by controls, in the
-    /// order they asked; preloads follow (upstream LoadPriority Normal and Low).
+    /// order they asked; preloads follow (DrawnUI for .NET LoadPriority Normal and Low).
     queue: VecDeque<String>,
     normal: usize,
     /// Request id to source, for the loads the host has.
@@ -203,7 +203,7 @@ impl Default for Images {
 }
 
 impl Images {
-    /// Loads with the host at once (upstream: 5 on Android and in the TypeScript port).
+    /// Loads with the host at once (DrawnUI for .NET loads 5 at once on Android, DrawnUI for React 5 everywhere).
     pub const MAX_IN_FLIGHT: usize = 5;
 
     /// 128 MB of decoded pixels. A feed of 100 photos in 400 x 500 pixel cells is 80 MB, so it
@@ -738,7 +738,7 @@ impl Images {
 /// and is invalidated: measured again when it takes its size from the bitmap, else only drawn
 /// again. A control that asked for more than the host was asked for shows this one and waits for
 /// a bigger one. A failure is not remembered: the waiting controls keep `has_error`, the next
-/// control asking starts a new load (as upstream).
+/// control asking starts a new load (as DrawnUI for .NET).
 pub(crate) fn deliver(tree: &mut Tree, id: u32, decoded: Option<Decoded>) {
     let images = &mut tree.images;
     let Some(source) = images.flying.remove(&id) else { return };

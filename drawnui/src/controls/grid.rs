@@ -1,5 +1,5 @@
 //! LayoutType::Grid: columns and rows sized by their definitions, children placed in cells by
-//! their `column`, `row`, `column_span` and `row_span`. A port of upstream `SkiaGridStructure` and
+//! their `column`, `row`, `column_span` and `row_span`. A port of DrawnUI for .NET `SkiaGridStructure` and
 //! `MeasureGrid`.
 
 use skia_safe::{Rect, Size};
@@ -24,7 +24,7 @@ pub enum GridLength {
 impl GridLength {
     pub const STAR: GridLength = GridLength::Star(1.0);
 
-    /// One item of the upstream string form: `100`, `Auto`, `*`, `2*`.
+    /// One item of the DrawnUI for .NET string form: `100`, `Auto`, `*`, `2*`.
     fn parse(text: &str) -> GridLength {
         let text = text.trim();
         let number = |text: &str| text.trim().parse::<f32>().ok();
@@ -44,7 +44,7 @@ impl IntoProp<GridLength> for &str {
     }
 }
 
-/// The upstream string form: `"*, 2*, Auto, 100"`.
+/// The DrawnUI for .NET string form: `"*, 2*, Auto, 100"`.
 impl IntoProp<Vec<GridLength>> for &str {
     fn into_prop(self) -> Vec<GridLength> {
         self.split(',').map(GridLength::parse).collect()
@@ -61,7 +61,7 @@ impl<const N: usize> IntoProp<Vec<GridLength>> for [GridLength; N] {
 #[derive(Clone, Copy)]
 struct Track {
     length: GridLength,
-    /// Points, as upstream keeps its tracks: a pixel value comes out of them the same way there.
+    /// Points, as DrawnUI for .NET keeps its tracks: a pixel value comes out of them the same way there.
     size: f64,
 }
 
