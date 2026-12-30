@@ -206,12 +206,31 @@ pub(crate) fn choose(levels: &[Level], pixels: f32, held: u8) -> u8 {
     l as u8
 }
 
+/// Which level a shadow map draws: the simplest whose error stays within twice `bias`, the way a lit
+/// point moves off its surface before the shadow test (`Caster::bias`). A mesh further off stands
+/// out of the surface drawn on screen and shadows it. Twice: an error also counts normals and
+/// texture coordinates, the surface itself moves less. `scale` turns mesh units into the bias's.
+/// It does not depend on the camera, so a map kept while only the camera moves stays right.
+pub(crate) fn choose_shadow(levels: &[Level], scale: f32, bias: f32) -> u8 {
+    levels.iter().take_while(|l| l.error * scale <= bias * 2.0).count() as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn level(error: f32) -> Level {
         Level { indices: Vec::new(), error }
+    }
+
+    #[test]
+    fn a_shadow_map_draws_no_mesh_further_off_than_twice_its_bias() {
+        let levels = [level(0.01), level(0.02), level(0.08)];
+        assert_eq!(choose_shadow(&levels, 1.0, 0.004), 0);
+        assert_eq!(choose_shadow(&levels, 1.0, 0.0125), 2);
+        assert_eq!(choose_shadow(&levels, 1.0, 0.05), 3);
+        // The same mesh three times larger stands three times further off.
+        assert_eq!(choose_shadow(&levels, 3.0, 0.025), 1);
     }
 
     #[test]

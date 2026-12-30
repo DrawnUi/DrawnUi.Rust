@@ -41,15 +41,16 @@ float3 finishWorld(float2 coord){
         float z=eyeDistance(sourceDepth(coord),clip.xy,clip.z);
         float radius=lens.z*smoothstep(focus.y,focus.y*3.0,abs(z-focus.x));
         if(radius>0.35){
+            float3 own=c;
             float weight=finishWeight(c);
             c*=weight;
             float2 d=float2(1.0,0.0);
             for(int i=0;i<12;i++){
                 float2 q=coord+pixel*d*(radius*sqrt((float(i)+0.5)/12.0));
                 float depth=eyeDistance(sourceDepth(q),clip.xy,clip.z);
-                float w=(1.0-smoothstep(0.04,0.18,abs(depth-z)/max(z,0.001)))*finishInside(q,depth);
+                float w=(1.0-smoothstep(0.04,0.18,abs(depth-z)/max(z,0.001)));
                 float3 s=sourceColor(q);
-                w*=finishWeight(s);
+                w*=finishWeight(s)*finishInside(q,depth,s,own);
                 c+=s*w;
                 weight+=w;
                 d=float2(-0.737369*d.x-0.67549*d.y,0.67549*d.x-0.737369*d.y);

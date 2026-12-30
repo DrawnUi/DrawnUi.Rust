@@ -1906,7 +1906,7 @@ pub trait Model3DBuild: Sized {
 
     /// Levels of detail (on by default): far from the camera a surface draws a simpler version of
     /// itself, made when the model loads, whose difference stays under a pixel on screen; shadows
-    /// take one level simpler. Skinned meshes always draw in full. Off: every surface in full.
+    /// draw a simpler one as long as it stays clear of the surface. Skinned meshes always draw in full. Off: every surface in full.
     fn lod(self, on: bool) -> Self;
 
     /// Pixels per point the 3D frame is drawn at (`None`, the default: every pixel the control

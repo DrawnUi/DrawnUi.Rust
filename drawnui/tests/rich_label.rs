@@ -1,7 +1,6 @@
-//! SkiaRichLabel markdown: the spans it builds equal those of DrawnUi.React's parser (a node
-//! probe over its `dist` parsed the same texts with `SkiaRichLabel.Text`, FontSize 15). Tricky
-//! input on purpose: escapes, nesting, unclosed markers, links with titles, multibyte text,
-//! headings, lists and their numbering, fences, line endings.
+//! SkiaRichLabel markdown, read by the CommonMark standard: `markdown-samples.json` holds the texts
+//! every DrawnUI engine reads the same way (the copy of DrawnUi.Net's
+//! src/Net/Tests/DrawnUi.Net.Tests/markdown-samples.json, unchanged), plus the demo page's text.
 
 use drawnui::prelude::*;
 use drawnui::testing::Headless;
@@ -11,28 +10,8 @@ const FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../exam
 /// Markdown and its spans: text, flags (b bold, i italic, s strikeout, u underline, c takes
 /// taps), font size (0 = the label's), text color, background color, tag.
 type Case = (&'static str, &'static [(&'static str, &'static str, i32, &'static str, &'static str, &'static str)]);
-const REACT: &[Case] = &[
-    ("plain *it* and **bold** and __b2__ and _i2_", &[("plain ", "", 0, "", "", ""), ("it", "i", 0, "", "", ""), (" and ", "", 0, "", "", ""), ("bold", "b", 0, "", "", ""), (" and ", "", 0, "", "", ""), ("b2", "b", 0, "", "", ""), (" and ", "", 0, "", "", ""), ("i2", "i", 0, "", "", "")]),
-    ("esc \\*not\\* and \\\\ and a\\`b", &[("esc *not* and \\ and a`b", "", 0, "", "", "")]),
-    ("**bold *nested italic* bold** ~~strike **sb**~~", &[("bold ", "b", 0, "", "", ""), ("nested italic", "bi", 0, "", "", ""), (" bold", "b", 0, "", "", ""), (" ", "", 0, "", "", ""), ("strike ", "s", 0, "", "", ""), ("sb", "bs", 0, "", "", "")]),
-    ("unclosed **bold and *it and ~~st", &[("unclosed **bold and *it and ~~st", "", 0, "", "", "")]),
-    // Bold and italic as CommonMark and C# SkiaMarkdownLabel (React leaves a star: "*both" bold, then "*").
-    ("***both*** and ****", &[("both", "bi", 0, "", "", ""), (" and ****", "", 0, "", "", "")]),
-    ("\u{E9}**\u{F1}**\u{FC} *\u{E7}* \u{2192} ~~\u{DF}~~", &[("\u{E9}", "", 0, "", "", ""), ("\u{F1}", "b", 0, "", "", ""), ("\u{FC} ", "", 0, "", "", ""), ("\u{E7}", "i", 0, "", "", ""), (" \u{2192} ", "", 0, "", "", ""), ("\u{DF}", "s", 0, "", "", "")]),
-    ("[link](http://a.b \"title\") [](http://empty) [bad] (x) [x](y z) [t](u)", &[("link", "uc", 0, "#6495ED", "", "http://a.b"), (" ", "", 0, "", "", ""), ("http://empty", "uc", 0, "#6495ED", "", "http://empty"), (" [bad] (x) [x](y z) ", "", 0, "", "", ""), ("t", "uc", 0, "#6495ED", "", "u")]),
-    ("# C#\n## Trailing ##\n####### seven\n#nospace", &[("C\n", "b", 24, "#FFFFFF", "", ""), ("Trailing\n", "b", 19, "#FFFFFF", "", ""), ("####### seven\n#nospace", "", 0, "", "", "")]),
-    ("- a\n  continued\n- b\n\n1) one\n5. two\n* star\n+ plus", &[("\u{2022} ", "", 0, "", "", ""), ("a\n", "", 0, "", "", ""), ("continued\n", "", 0, "", "", ""), ("\u{2022} ", "", 0, "", "", ""), ("b\n", "", 0, "", "", ""), ("1. ", "", 0, "", "", ""), ("one\n", "", 0, "", "", ""), ("2. ", "", 0, "", "", ""), ("two\n", "", 0, "", "", ""), ("\u{2022} ", "", 0, "", "", ""), ("star\n", "", 0, "", "", ""), ("\u{2022} ", "", 0, "", "", ""), ("plus", "", 0, "", "", "")]),
-    ("```\n```\npara", &[("\n", "", 0, "", "", ""), ("para", "", 0, "", "", "")]),
-    ("``\n`code` x ` y", &[("\n", "", 0, "", "", ""), ("code", "", 0, "#FFFFFF", "#696969", ""), (" x ` y", "", 0, "", "", "")]),
-    ("line1\r\nline2\rline3", &[("line1\nline2\nline3", "", 0, "", "", "")]),
-    ("* not a list*", &[("\u{2022} ", "", 0, "", "", ""), ("not a list*", "", 0, "", "", "")]),
-    ("a * b * c _ d _", &[("a * b * c _ d _", "", 0, "", "", "")]),
-    ("  indented para\n\n\n\nnext", &[("  indented para\n", "", 0, "", "", ""), ("next", "", 0, "", "", "")]),
-    ("1. x\n- y\n2. z", &[("1. ", "", 0, "", "", ""), ("x\n", "", 0, "", "", ""), ("\u{2022} ", "", 0, "", "", ""), ("y\n", "", 0, "", "", ""), ("2. ", "", 0, "", "", ""), ("z", "", 0, "", "", "")]),
-    ("**a\\**b**", &[("a**b", "b", 0, "", "", "")]),
-];
 
-/// The spans of the React TextPage markdown.
+/// The spans of the demo's TextPage markdown.
 const PAGE: Case = ("# Heading 1\n## Heading 2\n### Heading 3\nA paragraph with **bold**, *italic*, ~~strikethrough~~, `inline code` and a [tappable link](https://drawnui.net).\nSoft line breaks stay inside the paragraph.\n\n- Bullet item with **bold**\n- Second bullet\n1. Numbered item\n2. Another one, *emphasised*\n\n```\nconst label = new SkiaRichLabel();\nlabel.Text = \"# Hello\";\n```", &[
     ("Heading 1\n", "b", 24, "#FFFFFF", "", ""),
     ("Heading 2\n", "b", 19, "#FFFFFF", "", ""),
@@ -84,12 +63,75 @@ fn spans(markdown: &str) -> Vec<(String, String, f32, String, String, String)> {
 }
 
 #[test]
-fn markdown_parses_as_the_react_engine() {
-    for (markdown, expected) in REACT.iter().chain([&PAGE]) {
-        let expected: Vec<_> =
-            expected.iter().map(|e| (e.0.to_owned(), e.1.to_owned(), e.2 as f32, e.3.to_owned(), e.4.to_owned(), e.5.to_owned())).collect();
-        assert_eq!(spans(markdown), expected, "{markdown:?}");
+fn the_demo_page_reads_as_before() {
+    let expected: Vec<_> = PAGE.1.iter().map(|e| (e.0.to_owned(), e.1.to_owned(), e.2 as f32, e.3.to_owned(), e.4.to_owned(), e.5.to_owned())).collect();
+    assert_eq!(spans(PAGE.0), expected);
+}
+
+/// A span of the shared samples: [marks, text] or [marks, text, url]; b bold, i italic,
+/// s strikethrough, c code, k code block, l link, 1 2 3 heading. Neighbours with the same marks
+/// are one span, a line break belongs to the span before it.
+fn sample_spans(markdown: &str) -> serde_json::Value {
+    let build = |rich: &mut Handle<SkiaRichLabel>| {
+        SkiaLayout::new().fill().children(SkiaRichLabel::new(markdown).font_size(16).code_background_color(Color::RED).assign(rich))
+    };
+    let mut host = Headless::new(Ui::new(Handle::default(), build).font_bytes("FontText", FONT), 400, 200, 1.0);
+    host.settle();
+    let rich: &SkiaRichLabel = host.ui.tree.find(host.ui.state).unwrap();
+    let mut all: Vec<(String, String, String)> = Vec::new();
+    for s in &rich.label().spans {
+        let heading = match s.font_size {
+            Some(25.0) => "1",
+            Some(19.0) | Some(20.0) => "2",
+            Some(18.0) => "3",
+            _ => "",
+        };
+        let mut marks = heading.to_owned();
+        for (on, mark) in [
+            (s.is_bold && heading.is_empty(), 'b'),
+            (s.is_italic, 'i'),
+            (s.strikeout, 's'),
+            (s.background_color == Some(Color::RED), 'c'),
+            (s.background_color == Some(Color::from_argb(255, 0x22, 0x22, 0x22)), 'k'),
+            (!s.tag.is_empty(), 'l'),
+        ] {
+            if on {
+                marks.push(mark);
+            }
+        }
+        match all.last_mut() {
+            Some(last) if last.0 == marks && last.2 == s.tag => last.1.push_str(&s.text),
+            _ => all.push((marks, s.text.clone(), s.tag.clone())),
+        }
     }
+    serde_json::Value::Array(
+        all.into_iter()
+            .map(|(marks, text, url)| if url.is_empty() { serde_json::json!([marks, text]) } else { serde_json::json!([marks, text, url]) })
+            .collect(),
+    )
+}
+
+#[test]
+fn every_shared_sample_reads_as_written() {
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/markdown-samples.json")).unwrap();
+    let samples: Vec<serde_json::Value> = serde_json::from_str(&file).unwrap();
+    let mut wrong = Vec::new();
+    for sample in &samples {
+        let actual = sample_spans(sample["markdown"].as_str().unwrap());
+        if actual != sample["spans"] {
+            wrong.push(format!("{}\n  expected {}\n  actual   {}", sample["name"], sample["spans"], actual));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), samples.len(), wrong.join("\n"));
+}
+
+/// HTML and images: the words stay visible, as plain text.
+#[test]
+fn html_and_images_show_as_text() {
+    let texts = |markdown: &str| spans(markdown).into_iter().map(|s| s.0).collect::<String>();
+    assert_eq!(texts("A List<int> and <b>bold</b>"), "A List<int> and <b>bold</b>");
+    assert_eq!(texts("<div>block</div>"), "<div>block</div>");
+    assert_eq!(texts("See ![a cat](cat.png) here"), "See a cat here");
 }
 
 #[test]

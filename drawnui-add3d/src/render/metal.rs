@@ -189,6 +189,9 @@ struct VOut {
     float3 ifield [[flat]];
     float3 nrm;
     float3 pos;
+    /// The point in field space for the shadow maps, taken inside the triangle where it covers a
+    /// pixel in part (MSAA), so never beside the surface, as v_shadow0 on GL.
+    float3 shadow_pos [[centroid_perspective]];
     float2 uv;
     float4 tan;
     /// glTF COLOR_0 and the maps' own texture points: normal, metal-roughness (`uv_nm`), emissive,
@@ -237,12 +240,13 @@ struct FsOut {
 /// The mean of N x N comparisons (each a hardware 2 x 2 filter) over the 4 x 4 footprint of points
 /// `step` apart, as the GL path. A template, so each N's loops unroll.
 template <int N>
-static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 step) {
+static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 step, float2 slope) {
     const float k = N == 2 ? 2.0 : 1.0;
     float sum = 0.0;
     for (int y = 0; y < N; y++) {
         for (int x = 0; x < N; x++) {
-            sum += map.sample_compare(ss, p.xy + (float2(float(x), float(y)) - 0.5 * float(N - 1)) * k * step, p.z);
+            float2 o = (float2(float(x), float(y)) - 0.5 * float(N - 1)) * k * step;
+            sum += map.sample_compare(ss, p.xy + o, p.z + dot(o, slope));
         }
     }
     return sum / float(N * N);
@@ -252,18 +256,31 @@ static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 st
 /// `shadow.w` (1 to 4) x itself points over the 4 x 4 footprint of points `shadow.z` texels apart.
 /// The count is a function constant: the compiler keeps only its filter.
 static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, int s, float3 fp, float3 fn) {
-    float4 c = f.shadow_vp[s] * float4(fp + fn * f.shadow[s], 1.0);
+    float4x4 m = f.shadow_vp[s];
+    float4 d = m * float4(fn, 0.0);
+    float4 c = m * float4(fp, 1.0) + d * f.shadow[s];
     if (c.w <= 0.0) return 1.0;
-    float3 p = c.xyz / c.w * 0.5 + 0.5;
+    float3 ndc = c.xyz / c.w;
+    float3 p = ndc * 0.5 + 0.5;
     if (p.z >= 1.0 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) return 1.0;
     // A texture's rows run down from the top of its clip space.
     p.y = 1.0 - p.y;
     float2 step = f.shadow.z / float2(map.get_width(), map.get_height());
+    // The taps lie on the lit surface, as in shaders/shadow.glsl (its y the other way round here).
+    float3 mx = float3(m[0].x, m[1].x, m[2].x), mz = float3(m[0].z, m[1].z, m[2].z), mw = float3(m[0].w, m[1].w, m[2].w);
+    float wide = length(mx), deep = length(mz);
+    float toward = d.z / deep;
+    if (dot(mw, mw) > 0.0) {
+        toward = d.w + dot(d.xy, ndc.xy) / (wide * wide);
+        deep = dot(mz, mw) - ndc.z;
+    }
+    if (abs(toward) < 1e-6) toward = 1e-6;
+    float2 slope = clamp(float2(-d.x, d.y) / (wide * toward), -6.0, 6.0) * (deep / wide);
     switch (dui_shadow_grid) {
-        case 1: return dui_shadow_taps<1>(map, ss, p, step);
-        case 2: return dui_shadow_taps<2>(map, ss, p, step);
-        case 3: return dui_shadow_taps<3>(map, ss, p, step);
-        default: return dui_shadow_taps<4>(map, ss, p, step);
+        case 1: return dui_shadow_taps<1>(map, ss, p, step, slope);
+        case 2: return dui_shadow_taps<2>(map, ss, p, step, slope);
+        case 3: return dui_shadow_taps<3>(map, ss, p, step, slope);
+        default: return dui_shadow_taps<4>(map, ss, p, step, slope);
     }
 }
 
@@ -540,7 +557,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     }
 #ifdef DUI_MOVEMENT
     // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
-    DuiCtx dui = DUI_CTX(dui_p, dui_n, float3(0.0), float3(0.0));
+    DuiCtx dui = DUI_CTX(dui_p, dui_n, float3(0.0), float3(0.0), float3(0.0));
     dui_p += dui.dui_movement(uvs[vid] * f.shader_size).xyz;
 #endif
     float4x4 skin = float4x4(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
@@ -563,6 +580,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     }
     float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
+    out.shadow_pos = (field * world).xyz;
     float4 p = f.view_proj * world;
     if (f.pick == 3) {
         // A shadow map: the point in field space, seen from the light (`view_proj` there).
@@ -645,7 +663,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float3 dui_in = normalize(f3 * n);
     float3 dui_iv = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : f3 * f.eye.xyz);
     // The normal the app lights' shadows are read along (`lightShadow`), as the GL path's.
-    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm));
+    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm), in.shadow_pos);
 #endif
 #ifdef DUI_COLOR
     // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
@@ -693,7 +711,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     if (dui_brushed) { dui_aniso = dui_aniso_dir(n, in.tan, in.pos, in.uv, o.aniso); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0), o.aniso.x); }
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
-    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
+    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, in.shadow_pos, normalize(f3 * dui_coat_n));
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
 #ifdef DUI_LIGHTS
@@ -891,10 +909,11 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
     let vs_code: String = movement.iter().map(|(slot, sksl)| msl_lines(&shaders::slot_code(*slot, sksl, &mut decls))).collect();
     let mut fs_code: String = fs_slots.iter().filter_map(|&s| text(s)).map(|(slot, sksl)| msl_lines(&shaders::slot_code(slot, sksl, &mut decls))).collect();
     if slots.1 {
-        // The library's shadow hook (1 in 2D) reads this surface's shadow maps, as on GL.
+        // The library's shadow hook (1 in 2D) reads this surface's shadow maps, as on GL. Here a slot can
+        // reach it (one struct holds both), so a point beside the surface keeps its own shadow.
         let lib = drawnui::lights::LIGHTS_SKSL.replacen(
             drawnui::lights::LIGHT_SHADOW_SKSL,
-            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, position, dui_sn); }",
+            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, dui_sp + (position - iPosition), dui_sn); }",
             1,
         );
         fs_code.push_str(&msl_lines(&shaders::library_code(&lib, &mut decls)));
@@ -941,12 +960,12 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
         insert.push_str(&format!("    texture2d<float> {child};\n"));
     }
     insert.push_str("    sampler dui_child_sampler;\n");
-    // The shadow maps the lights' `lightShadow` reads, and the normal it reads them along.
+    // The shadow maps the lights' `lightShadow` reads, the normal and the point it reads them at (below).
     insert.push_str("    depth2d<float> dui_s0;\n    depth2d<float> dui_s1;\n    sampler dui_ss;\n");
     for input in shaders::INPUTS {
         insert.push_str(&format!("    float3 {input};\n"));
     }
-    insert.push_str("    float3 dui_sn;\n");
+    insert.push_str("    float3 dui_sn;\n    float3 dui_sp;\n");
     insert.push_str(MSL_EVAL);
     insert.push_str(&vs_code);
     insert.push_str(&fs_code);
@@ -973,7 +992,7 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
     insert.push_str(&format!("#define DUI_VS_ARGS {}\n", args(VERTEX_SLOT_UNIFORMS, true)));
     insert.push_str(&format!("#define DUI_FS_ARGS {}\n", args(FRAGMENT_SLOT_UNIFORMS, false)));
     let built: String = (0..children.len()).map(|i| format!("dui_{i}, ")).collect();
-    insert.push_str(&format!("#define DUI_CTX(p, n, v, sn) DuiCtx{{u, o, f, {built}dui_smp, shadow0, shadow1, shadow_smp, p, n, v, sn}}\n"));
+    insert.push_str(&format!("#define DUI_CTX(p, n, v, sn, sp) DuiCtx{{u, o, f, {built}dui_smp, shadow0, shadow1, shadow_smp, p, n, v, sn, sp}}\n"));
     let layout = SlotLayout {
         bindings: u.bindings,
         size: u.size,
@@ -2402,6 +2421,8 @@ struct Pass<'a> {
     /// More lights than a surface takes: each surface lit by the ones that light it most.
     many: bool,
     casters: &'a [super::Caster],
+    /// The bias of the shadow map being drawn and its depth offset, 0 outside a shadow map's pass.
+    shadow: std::cell::Cell<(f32, f32)>,
     picks: RefCell<super::LightPicks>,
     /// The environment's panorama and rough bands, when it lights the frame.
     env: Option<(&'a Texture, &'a Texture)>,
@@ -2414,9 +2435,9 @@ impl<'a> Pass<'a> {
 
     /// The indices surface `prim` of mesh `mesh` on `item`'s node `node` draws with at its level of
     /// detail (`lod_level`): the buffer, its first index and count.
-    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, shadow: bool) -> (&'p Buffer, usize, usize) {
+    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, bias: f32) -> (&'p Buffer, usize, usize) {
         let (on, vp, size) = self.lod;
-        let level = super::lod_level(on, item, node, mesh, prim, (vp, size), shadow) as usize;
+        let level = super::lod_level(on, item, node, mesh, prim, (vp, size), bias) as usize;
         let levels = item.scene.lods.of(mesh, prim);
         if level == 0 || level > levels.len() {
             return (&gpu_p.indices, 0, gpu_p.count);
@@ -2487,8 +2508,8 @@ impl<'a> Pass<'a> {
             encoder.setFragmentSamplerState_atIndex(Some(&context.env_sampler), ENV_SAMPLER);
         }
         if pick == 3 {
-            // A shadow map keeps the surfaces' depth a little behind (GL's glPolygonOffset(1.5, 4)).
-            encoder.setDepthBias_slopeScale_clamp(4.0, 1.5, 0.0);
+            // A shadow map keeps the surfaces' depth a little behind.
+            encoder.setDepthBias_slopeScale_clamp(self.shadow.get().1, 1.5, 0.0);
         }
         };
         setup(encoder);
@@ -2809,7 +2830,7 @@ impl<'a> Pass<'a> {
                                 (None, Some(ptr)) => encoder.setVertexBytes_length_atIndex(ptr, row_bytes.len(), ROWS),
                                 (None, None) => {}
                             }
-                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, pick == 3);
+                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, self.shadow.get().0);
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle, count, MTLIndexType::UInt32, indices, first * 4, rows.len() / ROW_FLOATS);
                         }
                     }
@@ -3045,7 +3066,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let moving = |s: &Slots| s.get(Slot::Movement).is_some();
         let kept: Vec<bool> = items.iter().map(|i| super::debug_flag("nocull") || i.key == crate::PARTICLES || moving(&slots) || i.materials.iter().any(|m| moving(&m.shaders))).collect();
         let lod = (style.lod && !super::debug_flag("nolod"), view_proj, size);
-        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, second, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
+        let pass = Pass { context, items, models: &models, base, programs, starts, uniform_bytes, style, samples: samples.max(1), hdr, second, waiting, casting: casting as i32, kept, lod, many: super::many_lights(style.shaders.lights), casters, shadow: Default::default(), picks: Default::default(), env: env.and_then(|e| context.envs.get(&e.data.id)).map(|(l, r)| (l, r)) };
 
         let light = Vec3::from(super::OWN_LIGHT).normalize();
         let lin = |c: drawnui::skia::Color| [c.r(), c.g(), c.b()].map(|v| (v as f32 / 255.0).powf(2.2));
@@ -3098,9 +3119,12 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 depth.setStoreAction(MTLStoreAction::Store);
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
+                // A step of a 32-bit float is 2^-26 where the sun sees the model, of Vulkan's 16 bits 2^-16.
+                pass.shadow.set((c.bias, if c.even() { 4096.0 } else { 4.0 }));
                 pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false, None);
                 encoder.endEncoding();
             }
+            pass.shadow.set((0.0, 0.0));
         }
         let velocity_pair = match (second != 0, target.as_ref().and_then(|t| t.hdr.as_ref())) {
             (true, Some(h)) => h.velocity.as_ref().map(|v| (v, h.velocity_msaa.as_ref())),

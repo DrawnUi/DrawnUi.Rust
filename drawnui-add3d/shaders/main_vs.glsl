@@ -28,6 +28,15 @@ uniform highp mat4 u_field_one;
 uniform highp mat4 u_before;
 out vec3 v_nrm;
 out vec3 v_pos;
+#ifdef DUI_SHADOWS
+// Where the surface lies in each shadow map (its clip space): worked out per corner, and taken inside the triangle
+// where it covers a pixel in part (MSAA), so a map is never asked for a point beside the surface.
+uniform highp mat4 u_shadow_vp[2];
+centroid out highp vec4 v_shadow0;
+#ifdef DUI_SHADOWS_2
+centroid out highp vec4 v_shadow1;
+#endif
+#endif
 out vec2 v_uv;
 #ifdef DUI_MAP_UV
 layout(location=8) in vec4 a_uv_nm;
@@ -149,6 +158,13 @@ void main() {
 #endif
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
+#ifdef DUI_SHADOWS
+    highp vec4 dui_at = u_field * vec4(world.xyz, 1.0);
+    v_shadow0 = u_shadow_vp[0] * dui_at;
+#ifdef DUI_SHADOWS_2
+    v_shadow1 = u_shadow_vp[1] * dui_at;
+#endif
+#endif
     gl_Position = u_view_proj * world;
     v_clip = gl_Position;
     // ponytail: a skinned mesh's limbs are placed where they are now; its blur is the camera's only.

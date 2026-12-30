@@ -3083,7 +3083,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         // shadow map (a pick numbers each surface; many lights pick per surface).
                         let instanced = instancing && skin.is_none() && bits == 0 && !many && matches!(render.pick, 0 | 3);
                         // Its level of detail: the same indices for every object it is drawn with.
-                        let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.is_some());
+                        let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.map_or(0.0, |k| casters[k].bias));
                         let levels = scene.lods.of(m, pi);
                         let lod_buffer = (level > 0).then(|| {
                             gpu_p.lods.get_or_init(|| {

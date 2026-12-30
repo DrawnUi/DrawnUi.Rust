@@ -29,6 +29,10 @@ written for the version before it. Commits in parentheses.
 
 ### Changed
 
+- SkiaRichLabel reads markdown by the CommonMark standard, as DrawnUI for .NET: paths and names keep their
+  backslashes and underscores, numbered lists start at their own number and count up, reference links,
+  autolinks, block quotes, indented code and entities work. HTML and image descriptions show as text.
+  New dependency: pulldown-cmark.
 - Accessibility as in DrawnUI for .NET: reading order (a container before what it holds, rows by
   their top or middle), text fields named by their label or placeholder with the typed text as
   value, Tab goes on from a control that disabled itself, a sheet is modal once it slides in.
@@ -49,6 +53,25 @@ written for the version before it. Commits in parentheses.
   of the scroll.
 - A scroll over a recycled list reports the current item right after a jump (`scroll_to`,
   `scroll_to_index`), also when the list binds new rows for it.
+
+## 1.8.17-preview.1 (crates.io, 2026-12-30)
+
+The engine for drawnui-add3d 1.1.0-preview.1.
+
+### Added
+
+- `Cx::shader_time`: one time origin for every shader of the app.
+- `drawnui::lights`: the app's lights in one registry, `Control::on_lights_changed` for controls that follow them.
+- `Cx::queue_gpu_task`: GPU work after a frame that belongs to no control.
+- Web: a static pre-render of every shell route for search engines (`DRAWNUI_PRERENDER`), with per-page titles,
+  descriptions and link previews (`SkiaShell::page_meta`).
+
+### Changed
+
+- Soft keyboard: the focused field stays in view under the keyboard, also when the phone turns.
+- iOS: landscape gets its own safe area.
+- Android Vulkan: landscape frames reach the screen without an extra copy.
+- Web: local time follows the page's time zone.
 
 ## 1.8.16 (crates.io, 2026-12-27)
 
