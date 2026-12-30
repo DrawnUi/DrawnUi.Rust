@@ -189,8 +189,8 @@ struct VOut {
     float3 ifield [[flat]];
     float3 nrm;
     float3 pos;
-    /// `pos` for the shadow maps, taken inside the triangle where it covers a pixel in part (MSAA),
-    /// so never beside the surface, as v_shadow_pos on GL.
+    /// The point in field space for the shadow maps, taken inside the triangle where it covers a
+    /// pixel in part (MSAA), so never beside the surface, as v_shadow0 on GL.
     float3 shadow_pos [[centroid_perspective]];
     float2 uv;
     float4 tan;
@@ -256,7 +256,9 @@ static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 st
 /// `shadow.w` (1 to 4) x itself points over the 4 x 4 footprint of points `shadow.z` texels apart.
 /// The count is a function constant: the compiler keeps only its filter.
 static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, int s, float3 fp, float3 fn) {
-    float4 c = f.shadow_vp[s] * float4(fp + fn * f.shadow[s], 1.0);
+    float4x4 m = f.shadow_vp[s];
+    float4 d = m * float4(fn, 0.0);
+    float4 c = m * float4(fp, 1.0) + d * f.shadow[s];
     if (c.w <= 0.0) return 1.0;
     float3 ndc = c.xyz / c.w;
     float3 p = ndc * 0.5 + 0.5;
@@ -265,14 +267,15 @@ static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, i
     p.y = 1.0 - p.y;
     float2 step = f.shadow.z / float2(map.get_width(), map.get_height());
     // The taps lie on the lit surface, as in shaders/shadow.glsl (its y the other way round here).
-    float4x4 m = f.shadow_vp[s];
-    float3 mw = float3(m[0].w, m[1].w, m[2].w);
-    float3 mx = float3(m[0].x, m[1].x, m[2].x) - ndc.x * mw;
-    float3 my = float3(m[0].y, m[1].y, m[2].y) - ndc.y * mw;
-    float3 mz = float3(m[0].z, m[1].z, m[2].z) - ndc.z * mw;
-    float over = dot(cross(mx, my), fn);
-    float most = 6.0 * sqrt(dot(mz, mz) / dot(mx, mx));
-    float2 slope = clamp(float2(-dot(cross(my, mz), fn), dot(cross(mz, mx), fn)) / (abs(over) < 1e-12 ? 1e-12 : over), -most, most);
+    float3 mx = float3(m[0].x, m[1].x, m[2].x), mz = float3(m[0].z, m[1].z, m[2].z), mw = float3(m[0].w, m[1].w, m[2].w);
+    float wide = length(mx), deep = length(mz);
+    float toward = d.z / deep;
+    if (dot(mw, mw) > 0.0) {
+        toward = d.w + dot(d.xy, ndc.xy) / (wide * wide);
+        deep = dot(mz, mw) - ndc.z;
+    }
+    if (abs(toward) < 1e-6) toward = 1e-6;
+    float2 slope = clamp(float2(-d.x, d.y) / (wide * toward), -6.0, 6.0) * (deep / wide);
     switch (dui_shadow_grid) {
         case 1: return dui_shadow_taps<1>(map, ss, p, step, slope);
         case 2: return dui_shadow_taps<2>(map, ss, p, step, slope);
@@ -577,7 +580,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     }
     float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
-    out.shadow_pos = world.xyz;
+    out.shadow_pos = (field * world).xyz;
     float4 p = f.view_proj * world;
     if (f.pick == 3) {
         // A shadow map: the point in field space, seen from the light (`view_proj` there).
@@ -660,7 +663,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float3 dui_in = normalize(f3 * n);
     float3 dui_iv = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : f3 * f.eye.xyz);
     // The normal the app lights' shadows are read along (`lightShadow`), as the GL path's.
-    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm), (field * float4(in.shadow_pos, 1.0)).xyz);
+    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm), in.shadow_pos);
 #endif
 #ifdef DUI_COLOR
     // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
@@ -708,7 +711,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     if (dui_brushed) { dui_aniso = dui_aniso_dir(n, in.tan, in.pos, in.uv, o.aniso); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0), o.aniso.x); }
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
-    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.shadow_pos, 1.0)).xyz, normalize(f3 * dui_coat_n));
+    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, in.shadow_pos, normalize(f3 * dui_coat_n));
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
 #ifdef DUI_LIGHTS
