@@ -1804,7 +1804,8 @@ void main() {
         let mut own = Vec::new();
         let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own)).collect();
         if lights {
-            // The library's shadow hook (1 in 2D) reads this surface's shadow maps.
+            // The library's shadow hook (1 in 2D) reads this surface's shadow maps, at the surface: only the program's
+            // own lighting calls it, a slot has its own copy of the library.
             let lib = drawnui::lights::LIGHTS_SKSL.replacen(drawnui::lights::LIGHT_SHADOW_SKSL, "float lightShadow(int i, float3 position) { return dui_light_shadow(i, normalize(mat3(u_field) * v_nrm)); }", 1);
             code.push_str(&shaders::library_code(&lib, &mut own));
         }

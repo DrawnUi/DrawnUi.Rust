@@ -909,10 +909,11 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
     let vs_code: String = movement.iter().map(|(slot, sksl)| msl_lines(&shaders::slot_code(*slot, sksl, &mut decls))).collect();
     let mut fs_code: String = fs_slots.iter().filter_map(|&s| text(s)).map(|(slot, sksl)| msl_lines(&shaders::slot_code(slot, sksl, &mut decls))).collect();
     if slots.1 {
-        // The library's shadow hook (1 in 2D) reads this surface's shadow maps, as on GL.
+        // The library's shadow hook (1 in 2D) reads this surface's shadow maps, as on GL. Here a slot can
+        // reach it (one struct holds both), so a point beside the surface keeps its own shadow.
         let lib = drawnui::lights::LIGHTS_SKSL.replacen(
             drawnui::lights::LIGHT_SHADOW_SKSL,
-            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, dui_sp, dui_sn); }",
+            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, dui_sp + (position - iPosition), dui_sn); }",
             1,
         );
         fs_code.push_str(&msl_lines(&shaders::library_code(&lib, &mut decls)));
