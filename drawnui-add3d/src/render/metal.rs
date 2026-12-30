@@ -189,6 +189,9 @@ struct VOut {
     float3 ifield [[flat]];
     float3 nrm;
     float3 pos;
+    /// `pos` for the shadow maps, taken inside the triangle where it covers a pixel in part (MSAA),
+    /// so never beside the surface, as v_shadow_pos on GL.
+    float3 shadow_pos [[centroid_perspective]];
     float2 uv;
     float4 tan;
     /// glTF COLOR_0 and the maps' own texture points: normal, metal-roughness (`uv_nm`), emissive,
@@ -237,12 +240,13 @@ struct FsOut {
 /// The mean of N x N comparisons (each a hardware 2 x 2 filter) over the 4 x 4 footprint of points
 /// `step` apart, as the GL path. A template, so each N's loops unroll.
 template <int N>
-static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 step) {
+static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 step, float2 slope) {
     const float k = N == 2 ? 2.0 : 1.0;
     float sum = 0.0;
     for (int y = 0; y < N; y++) {
         for (int x = 0; x < N; x++) {
-            sum += map.sample_compare(ss, p.xy + (float2(float(x), float(y)) - 0.5 * float(N - 1)) * k * step, p.z);
+            float2 o = (float2(float(x), float(y)) - 0.5 * float(N - 1)) * k * step;
+            sum += map.sample_compare(ss, p.xy + o, p.z + dot(o, slope));
         }
     }
     return sum / float(N * N);
@@ -254,16 +258,26 @@ static float dui_shadow_taps(depth2d<float> map, sampler ss, float3 p, float2 st
 static float dui_shadow_map(constant Frame& f, depth2d<float> map, sampler ss, int s, float3 fp, float3 fn) {
     float4 c = f.shadow_vp[s] * float4(fp + fn * f.shadow[s], 1.0);
     if (c.w <= 0.0) return 1.0;
-    float3 p = c.xyz / c.w * 0.5 + 0.5;
+    float3 ndc = c.xyz / c.w;
+    float3 p = ndc * 0.5 + 0.5;
     if (p.z >= 1.0 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) return 1.0;
     // A texture's rows run down from the top of its clip space.
     p.y = 1.0 - p.y;
     float2 step = f.shadow.z / float2(map.get_width(), map.get_height());
+    // The taps lie on the lit surface, as in shaders/shadow.glsl (its y the other way round here).
+    float4x4 m = f.shadow_vp[s];
+    float3 mw = float3(m[0].w, m[1].w, m[2].w);
+    float3 mx = float3(m[0].x, m[1].x, m[2].x) - ndc.x * mw;
+    float3 my = float3(m[0].y, m[1].y, m[2].y) - ndc.y * mw;
+    float3 mz = float3(m[0].z, m[1].z, m[2].z) - ndc.z * mw;
+    float over = dot(cross(mx, my), fn);
+    float most = 6.0 * sqrt(dot(mz, mz) / dot(mx, mx));
+    float2 slope = clamp(float2(-dot(cross(my, mz), fn), dot(cross(mz, mx), fn)) / (abs(over) < 1e-12 ? 1e-12 : over), -most, most);
     switch (dui_shadow_grid) {
-        case 1: return dui_shadow_taps<1>(map, ss, p, step);
-        case 2: return dui_shadow_taps<2>(map, ss, p, step);
-        case 3: return dui_shadow_taps<3>(map, ss, p, step);
-        default: return dui_shadow_taps<4>(map, ss, p, step);
+        case 1: return dui_shadow_taps<1>(map, ss, p, step, slope);
+        case 2: return dui_shadow_taps<2>(map, ss, p, step, slope);
+        case 3: return dui_shadow_taps<3>(map, ss, p, step, slope);
+        default: return dui_shadow_taps<4>(map, ss, p, step, slope);
     }
 }
 
@@ -540,7 +554,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     }
 #ifdef DUI_MOVEMENT
     // A movement slot's 3D inputs: the vertex in the model's own units, before skinning.
-    DuiCtx dui = DUI_CTX(dui_p, dui_n, float3(0.0), float3(0.0));
+    DuiCtx dui = DUI_CTX(dui_p, dui_n, float3(0.0), float3(0.0), float3(0.0));
     dui_p += dui.dui_movement(uvs[vid] * f.shader_size).xyz;
 #endif
     float4x4 skin = float4x4(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
@@ -563,6 +577,7 @@ vertex VOut vs(uint vid [[vertex_id]],
     }
     float4 world = m * float4(dui_p, 1.0);
     out.pos = world.xyz;
+    out.shadow_pos = world.xyz;
     float4 p = f.view_proj * world;
     if (f.pick == 3) {
         // A shadow map: the point in field space, seen from the light (`view_proj` there).
@@ -645,7 +660,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     float3 dui_in = normalize(f3 * n);
     float3 dui_iv = normalize(f.eye.w > 0.5 ? (field * float4(f.eye.xyz, 1.0)).xyz - dui_ip : f3 * f.eye.xyz);
     // The normal the app lights' shadows are read along (`lightShadow`), as the GL path's.
-    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm));
+    DuiCtx dui = DUI_CTX(dui_ip, dui_in, dui_iv, normalize(f3 * in.nrm), (field * float4(in.shadow_pos, 1.0)).xyz);
 #endif
 #ifdef DUI_COLOR
     // The slot's color (premultiplied sRGB, as Skia's) in place of the material's.
@@ -693,7 +708,7 @@ fragment FsOut fs(VOut in [[stage_in]],
     if (dui_brushed) { dui_aniso = dui_aniso_dir(n, in.tan, in.pos, in.uv, o.aniso); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0), o.aniso.x); }
     float3 light = f.light.xyz;
     float sun = max(dot(n, light), 0.0);
-    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.pos, 1.0)).xyz, normalize(f3 * n));
+    if (f.shadow_light.z > 0 && !dui_unlit) sun *= dui_light_shadow(f, shadow0, shadow1, shadow_smp, -1, (field * float4(in.shadow_pos, 1.0)).xyz, normalize(f3 * dui_coat_n));
     float sky = 0.5 + 0.5 * n.y;
     float3 lit;
 #ifdef DUI_LIGHTS
@@ -894,7 +909,7 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
         // The library's shadow hook (1 in 2D) reads this surface's shadow maps, as on GL.
         let lib = drawnui::lights::LIGHTS_SKSL.replacen(
             drawnui::lights::LIGHT_SHADOW_SKSL,
-            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, position, dui_sn); }",
+            "float lightShadow(int i, float3 position) { return dui_light_shadow(dui_f, dui_s0, dui_s1, dui_ss, i, dui_sp, dui_sn); }",
             1,
         );
         fs_code.push_str(&msl_lines(&shaders::library_code(&lib, &mut decls)));
@@ -941,12 +956,12 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
         insert.push_str(&format!("    texture2d<float> {child};\n"));
     }
     insert.push_str("    sampler dui_child_sampler;\n");
-    // The shadow maps the lights' `lightShadow` reads, and the normal it reads them along.
+    // The shadow maps the lights' `lightShadow` reads, the normal and the point it reads them at (below).
     insert.push_str("    depth2d<float> dui_s0;\n    depth2d<float> dui_s1;\n    sampler dui_ss;\n");
     for input in shaders::INPUTS {
         insert.push_str(&format!("    float3 {input};\n"));
     }
-    insert.push_str("    float3 dui_sn;\n");
+    insert.push_str("    float3 dui_sn;\n    float3 dui_sp;\n");
     insert.push_str(MSL_EVAL);
     insert.push_str(&vs_code);
     insert.push_str(&fs_code);
@@ -973,7 +988,7 @@ fn slot_sources(slots: &Slots) -> (String, SlotLayout) {
     insert.push_str(&format!("#define DUI_VS_ARGS {}\n", args(VERTEX_SLOT_UNIFORMS, true)));
     insert.push_str(&format!("#define DUI_FS_ARGS {}\n", args(FRAGMENT_SLOT_UNIFORMS, false)));
     let built: String = (0..children.len()).map(|i| format!("dui_{i}, ")).collect();
-    insert.push_str(&format!("#define DUI_CTX(p, n, v, sn) DuiCtx{{u, o, f, {built}dui_smp, shadow0, shadow1, shadow_smp, p, n, v, sn}}\n"));
+    insert.push_str(&format!("#define DUI_CTX(p, n, v, sn, sp) DuiCtx{{u, o, f, {built}dui_smp, shadow0, shadow1, shadow_smp, p, n, v, sn, sp}}\n"));
     let layout = SlotLayout {
         bindings: u.bindings,
         size: u.size,

@@ -538,9 +538,9 @@ fn varyings(vs: &str, fs: &str) -> BTreeMap<String, u32> {
     all.into_iter().enumerate().map(|(i, n)| (n, i as u32)).collect()
 }
 
-/// A declaration without its `flat` qualifier (kept in the text, read past here).
+/// A declaration without its `flat` or `centroid` qualifier (kept in the text, read past here).
 fn unflat(t: &str) -> &str {
-    t.strip_prefix("flat ").unwrap_or(t)
+    t.strip_prefix("flat ").or_else(|| t.strip_prefix("centroid ")).unwrap_or(t)
 }
 
 /// `line` with whole words replaced by `map`.

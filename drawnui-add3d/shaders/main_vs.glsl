@@ -28,6 +28,11 @@ uniform highp mat4 u_field_one;
 uniform highp mat4 u_before;
 out vec3 v_nrm;
 out vec3 v_pos;
+#ifdef DUI_SHADOWS
+// The point a shadow map is asked for: taken inside the triangle where it covers a pixel in part (MSAA), so never
+// beside the surface. v_pos stays as it is: its screen derivatives build the bumps.
+centroid out vec3 v_shadow_pos;
+#endif
 out vec2 v_uv;
 #ifdef DUI_MAP_UV
 layout(location=8) in vec4 a_uv_nm;
@@ -149,6 +154,9 @@ void main() {
 #endif
     vec4 world = m * vec4(dui_p, 1.0);
     v_pos = world.xyz;
+#ifdef DUI_SHADOWS
+    v_shadow_pos = world.xyz;
+#endif
     gl_Position = u_view_proj * world;
     v_clip = gl_Position;
     // ponytail: a skinned mesh's limbs are placed where they are now; its blur is the camera's only.

@@ -2,6 +2,12 @@
 precision mediump float;
 in vec3 v_nrm;
 in vec3 v_pos;
+#ifdef DUI_SHADOWS
+centroid in vec3 v_shadow_pos;
+#define DUI_SHADOW_AT v_shadow_pos
+#else
+#define DUI_SHADOW_AT v_pos
+#endif
 in vec2 v_uv;
 in vec4 v_tan;
 in vec4 v_color;
@@ -272,7 +278,7 @@ void dui_surface() {
     vec3 ns = n;
     if (u_anisotropy.x > 0.0) { dui_aniso = dui_aniso_dir(n); ns = dui_aniso_bent(n, dui_view, dui_aniso, clamp(rough, 0.0, 1.0)); }
     float sun = max(dot(n, u_light), 0.0);
-    if (u_shadow_count > 0 && !dui_unlit) sun *= dui_light_shadow(-1, (u_field * vec4(v_pos, 1.0)).xyz, normalize(mat3(u_field) * n));
+    if (u_shadow_count > 0 && !dui_unlit) sun *= dui_light_shadow(-1, (u_field * vec4(DUI_SHADOW_AT, 1.0)).xyz, normalize(mat3(u_field) * dui_coat_n));
     float sky = 0.5 + 0.5 * n.y;
     vec3 lit;
 #ifdef DUI_LIGHTS

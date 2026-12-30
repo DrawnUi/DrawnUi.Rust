@@ -1805,7 +1805,7 @@ void main() {
         let mut code: String = slots.iter().map(|(slot, sksl)| shaders::slot_code(*slot, sksl, &mut own)).collect();
         if lights {
             // The library's shadow hook (1 in 2D) reads this surface's shadow maps.
-            let lib = drawnui::lights::LIGHTS_SKSL.replacen(drawnui::lights::LIGHT_SHADOW_SKSL, "float lightShadow(int i, float3 position) { return dui_light_shadow(i, position, normalize(mat3(u_field) * v_nrm)); }", 1);
+            let lib = drawnui::lights::LIGHTS_SKSL.replacen(drawnui::lights::LIGHT_SHADOW_SKSL, "float lightShadow(int i, float3 position) { return dui_light_shadow(i, (u_field * vec4(DUI_SHADOW_AT, 1.0)).xyz, normalize(mat3(u_field) * v_nrm)); }", 1);
             code.push_str(&shaders::library_code(&lib, &mut own));
         }
         let mut insert: String = slots.iter().map(|(slot, _)| format!("#define DUI_{}\n", slot.name().to_uppercase())).collect();
@@ -2982,11 +2982,12 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let fs = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::SHADOW_GRID_BITS) {
-            0 => fs,
+        let (vs, fs) = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::SHADOW_GRID_BITS) {
+            0 => (vs, fs),
             n => {
                 let grid = ((slots.4 & super::SHADOW_GRID_BITS) >> 4) + 1;
-                fs.replacen("#version 300 es\n", &format!("#version 300 es\n#define DUI_SHADOWS {n}\n{}", super::shadow_grid_defines(grid)), 1)
+                let define = format!("#version 300 es\n#define DUI_SHADOWS {n}\n");
+                (vs.replacen("#version 300 es\n", &define, 1), fs.replacen("#version 300 es\n", &(define + &super::shadow_grid_defines(grid)), 1))
             }
         };
         (vs, fs, decls)
@@ -5231,7 +5232,9 @@ mod shadow_tests {
     fn each_shadow_filter_is_built_into_its_programs() {
         for g in 1..=4u8 {
             let slots = crate::shaders::Slots::default().variant(false, shadow_variant(2, g));
-            let (_, fs, _) = super::gl::slot_texts(&slots);
+            let (vs, fs, _) = super::gl::slot_texts(&slots);
+            // Both stages: the vertex stage gives the point the maps are asked for (`v_shadow_pos`).
+            assert!(vs.contains("#define DUI_SHADOWS 2\n") && vs.contains("centroid out vec3 v_shadow_pos;"));
             assert!(fs.contains("#define DUI_SHADOWS 2\n") && fs.contains(&format!("#define DUI_SHADOW_GRID_{g}\n")), "grid {g}");
             assert!(super::gl::ground_fs(g).contains(&format!("#define DUI_SHADOW_GRID_{g}\n")));
         }
