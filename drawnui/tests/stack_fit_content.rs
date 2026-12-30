@@ -41,9 +41,32 @@ fn a_short_title_and_a_divider_are_as_wide_as_the_title() {
     );
     let (stack, title, divider) = (rect(&host, host.ui.state.stack), rect(&host, host.ui.state.title), rect(&host, host.ui.state.divider));
     assert!(title.width() > 50.0 && title.width() < 200.0, "title {title:?}");
-    // Centered with an odd free space, the stack grows by one pixel (C# RoundCenterAlignment).
-    assert!((0.0..=1.0).contains(&(stack.width() - title.width())), "the stack fits its title: {stack:?} {title:?}");
-    assert_eq!(divider.width(), title.width(), "the divider is as wide as the title: {divider:?}");
+    // Centered with an odd free space, the drawn stack grows by one pixel (C# RoundCenterAlignment);
+    // its title and divider keep the measured width. DrawnUI for .NET harness, same tree.
+    let edges = |r: Rect| (r.left, r.right);
+    assert_eq!((edges(stack), edges(title), edges(divider)), ((254.0, 346.0), (254.0, 345.0), (254.0, 345.0)));
+}
+
+/// The same tree in 601, Start and End: DrawnUI for .NET draws all three 91 px wide.
+#[test]
+fn a_short_title_stack_matches_dotnet_edges() {
+    for (options, width, left) in [(LayoutOptions::Center, 601, 255.0), (LayoutOptions::Start, 600, 0.0), (LayoutOptions::End, 600, 509.0)] {
+        let host = host(
+            move |app| {
+                SkiaLayout::new().fill().children((SkiaLayout::column().horizontal_options(options).spacing(4).assign(&mut app.stack).children((
+                    SkiaLabel::new("Short title").font_size(20).assign(&mut app.title),
+                    SkiaShape::new().fill_x().height_request(1).background_color(Color::WHITE).assign(&mut app.divider),
+                )),))
+            },
+            width,
+            1.0,
+        );
+        let ids: [ControlId; 3] = [host.ui.state.stack.into(), host.ui.state.title.into(), host.ui.state.divider.into()];
+        for id in ids {
+            let r = rect(&host, id);
+            assert_eq!((r.left, r.right), (left, left + 91.0), "{options:?} in {width}");
+        }
+    }
 }
 
 #[test]
