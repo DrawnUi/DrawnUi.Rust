@@ -4,6 +4,15 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Changed
+
+- SkiaRichLabel reads markdown by the CommonMark standard, as DrawnUI for .NET: paths and names keep their
+  backslashes and underscores, numbered lists start at their own number and count up, reference links,
+  autolinks, block quotes, indented code and entities work. HTML and image descriptions show as text.
+  New dependency: pulldown-cmark.
+
 ## 1.8.17-preview.1 (crates.io, 2026-12-30)
 
 The engine for drawnui-add3d 1.1.0-preview.1.

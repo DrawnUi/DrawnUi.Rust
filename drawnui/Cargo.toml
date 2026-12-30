@@ -45,6 +45,7 @@ unicode-bidi = "0.3.18"
 unicode-segmentation = "1.13"
 # Feature hot-reload: the app state is handed to the new code as JSON.
 serde = { version = "1", optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,7 +1,6 @@
-//! SkiaRichLabel: a SkiaLabel whose text is markdown, rendered as spans. The parser is the small
-//! one of DrawnUi.React (headings, paragraphs, bullet and numbered lists, fenced code blocks,
-//! inline code, bold, italic, strikethrough, links, backslash escapes); the C# engine uses
-//! CommonMark.NET.
+//! SkiaRichLabel: a SkiaLabel whose text is markdown, rendered as spans. The markdown is read by
+//! the CommonMark standard (pulldown-cmark, plus `~~strikethrough~~`), as the C# engine reads it
+//! with CommonMark.NET.
 
 use std::any::{Any, type_name};
 
@@ -87,7 +86,21 @@ impl SkiaRichLabel {
         if self.parsed.as_ref().is_some_and(|(t, s, p)| t == text && *s == font_size && *p == self.p) {
             return;
         }
-        let mut parser = Parser { p: &self.p, font_size, spans: Vec::new(), had_block: false };
+        let mut parser = Parser {
+            p: &self.p,
+            font_size,
+            spans: Vec::new(),
+            had_block: false,
+            state: Inline::default(),
+            in_paragraph: false,
+            prefix: None,
+            lists: Vec::new(),
+            code: None,
+            link: None,
+            strikes: Vec::new(),
+            headings: 0,
+            joins: None,
+        };
         if !text.is_empty() {
             if self.p.markdown_enabled {
                 parser.document(text);
@@ -156,43 +169,32 @@ struct Inline {
     heading: u8,
 }
 
+/// Spans from markdown read by the CommonMark standard (pulldown-cmark), the way C#
+/// SkiaMarkdownLabel.CommonMark renders its CommonMark.NET tree: blocks one line break apart,
+/// list items with their prefix, nested lists without indent, HTML and images as plain text.
 struct Parser<'a> {
     p: &'a RichLabelProps,
     font_size: f32,
     spans: Vec<TextSpan>,
-    /// Blocks are separated by one line break once something was emitted.
+    /// Blocks are separated by one line break once something was emitted (C# hadParagraph).
     had_block: bool,
-}
-
-fn item(line: &str) -> Option<(Option<u32>, &str)> {
-    let t = line.trim_start();
-    let mut chars = t.chars();
-    match chars.next()? {
-        '-' | '*' | '+' if chars.next().is_some_and(char::is_whitespace) => Some((None, t[1..].trim_start())),
-        c if c.is_ascii_digit() => {
-            let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            let rest = &t[digits..];
-            let mut chars = rest.chars();
-            if !matches!(chars.next(), Some('.' | ')')) || !chars.next().is_some_and(char::is_whitespace) {
-                return None;
-            }
-            Some((t[..digits].parse().ok(), rest[1..].trim_start()))
-        }
-        _ => None,
-    }
-}
-
-fn heading(line: &str) -> Option<(u8, &str)> {
-    let hashes = line.len() - line.trim_start_matches('#').len();
-    if hashes == 0 || hashes > 6 || !line[hashes..].starts_with(char::is_whitespace) {
-        return None;
-    }
-    let content = line[hashes..].trim().trim_end_matches('#').trim_end();
-    Some((hashes.min(3) as u8, content))
-}
-
-fn fence(line: &str) -> bool {
-    line.trim_start().starts_with("```")
+    state: Inline,
+    /// Inside a paragraph (written, or the text of a tight list item).
+    in_paragraph: bool,
+    /// The prefix of the list item whose first paragraph or code block has not started yet.
+    prefix: Option<String>,
+    /// The next number of each open list, `None` for bullets.
+    lists: Vec<Option<u64>>,
+    /// The text of a code block being read.
+    code: Option<String>,
+    /// A link being read: its url and the words of its label.
+    link: Option<(String, String)>,
+    /// Open strikethroughs: true where the source has `~~` (single tildes do not strike, as in C#).
+    strikes: Vec<bool>,
+    headings: u8,
+    /// The last span is words of this style in the current block: more words of it join it (the
+    /// reader hands text over in pieces).
+    joins: Option<(bool, bool, bool, u8)>,
 }
 
 impl Parser<'_> {
@@ -218,6 +220,7 @@ impl Parser<'_> {
         }
         modify(&mut span);
         self.spans.push(span);
+        self.joins = None;
     }
 
     /// A `\n` appended to the last span (or a span of its own).
@@ -233,208 +236,176 @@ impl Parser<'_> {
             self.line_break();
         }
         self.had_block = true;
+        self.joins = None;
+    }
+
+    /// A paragraph starts: the line break before it, then the prefix of its list item.
+    fn begin_paragraph(&mut self) {
+        self.begin_block();
+        self.in_paragraph = true;
+        if let Some(prefix) = self.prefix.take() {
+            self.span(&prefix, Inline::default(), |_| {});
+        }
+    }
+
+    /// Words of the text: into the link being read, or a span (a tight list item's text starts its paragraph).
+    fn text(&mut self, text: &str) {
+        if let Some((_, label)) = self.link.as_mut() {
+            label.push_str(text);
+            return;
+        }
+        if let Some(code) = self.code.as_mut() {
+            code.push_str(text);
+            return;
+        }
+        if !self.in_paragraph && self.headings == 0 {
+            self.begin_paragraph();
+        }
+        let style = (self.state.bold, self.state.italic, self.state.strike, self.state.heading);
+        match self.spans.last_mut() {
+            Some(last) if self.joins == Some(style) => last.text.push_str(text),
+            _ => self.span(text, self.state, |_| {}),
+        }
+        self.joins = Some(style);
+    }
+
+    fn soft_break(&mut self) {
+        if let Some((_, label)) = self.link.as_mut() {
+            label.push('\n');
+        } else {
+            self.line_break();
+        }
     }
 
     fn document(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<&str> = text.split('\n').collect();
-        let mut paragraph: Vec<&str> = Vec::new();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i];
-            if fence(line) {
-                self.flush(&mut paragraph);
-                i += 1;
-                self.begin_block();
-                let mut n = 0;
-                while i < lines.len() && !fence(lines[i]) {
-                    if n > 0 {
-                        self.line_break();
+        use pulldown_cmark::{Event, Options, Tag, TagEnd};
+        self.headings = 0;
+        for (event, range) in pulldown_cmark::Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Paragraph) => self.begin_paragraph(),
+                Event::End(TagEnd::Paragraph) => self.in_paragraph = false,
+                Event::Start(Tag::Heading { level, .. }) => {
+                    self.prefix = None;
+                    self.begin_block();
+                    self.headings += 1;
+                    self.state.heading = (level as u8).min(3);
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    self.headings -= 1;
+                    self.state.heading = 0;
+                }
+                Event::Start(Tag::CodeBlock(_)) => {
+                    self.in_paragraph = false;
+                    self.code = Some(String::new());
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let code = self.code.take().unwrap_or_default();
+                    let code = code.strip_suffix('\n').unwrap_or(&code);
+                    self.begin_block();
+                    if let Some(prefix) = self.prefix.take() {
+                        self.span(&prefix, Inline::default(), |_| {});
                     }
                     let (color, background) = (self.p.code_text_color, self.p.code_block_background_color);
-                    self.span(lines[i], Inline::default(), |s| {
+                    for (n, line) in code.split('\n').enumerate() {
+                        if n > 0 {
+                            self.line_break();
+                        }
+                        self.span(line, Inline::default(), |s| {
+                            s.text_color = Some(color);
+                            s.background_color = Some(background);
+                        });
+                    }
+                }
+                Event::Start(Tag::List(start)) => {
+                    self.prefix = None;
+                    self.in_paragraph = false;
+                    self.lists.push(start);
+                }
+                Event::End(TagEnd::List(_)) => {
+                    self.lists.pop();
+                    self.in_paragraph = false;
+                }
+                Event::Start(Tag::Item) => {
+                    self.in_paragraph = false;
+                    self.prefix = Some(match self.lists.last_mut() {
+                        Some(Some(number)) => {
+                            *number += 1;
+                            self.p.prefix_numbered.replace("{0}", &(*number - 1).to_string())
+                        }
+                        _ => self.p.prefix_bullet.clone(),
+                    });
+                }
+                Event::End(TagEnd::Item) => {
+                    self.in_paragraph = false;
+                    self.prefix = None;
+                }
+                Event::Start(Tag::BlockQuote(_)) | Event::End(TagEnd::BlockQuote(_)) => self.in_paragraph = false,
+                Event::Start(Tag::HtmlBlock) => {
+                    self.prefix = None;
+                    self.in_paragraph = false;
+                }
+                Event::Html(html) => {
+                    // Shown as written, as text (C# CommonMark.NET keeps no HTML spans either).
+                    let html = html.strip_suffix('\n').unwrap_or(&html).to_owned();
+                    self.text(&html);
+                }
+                Event::End(TagEnd::HtmlBlock) => self.in_paragraph = false,
+                Event::InlineHtml(html) => self.text(&html),
+                Event::Start(Tag::Strong) => self.state.bold = true,
+                Event::End(TagEnd::Strong) => self.state.bold = false,
+                Event::Start(Tag::Emphasis) => self.state.italic = true,
+                Event::End(TagEnd::Emphasis) => self.state.italic = false,
+                Event::Start(Tag::Strikethrough) => {
+                    let double = text[range].starts_with("~~");
+                    self.strikes.push(double);
+                    if double {
+                        self.state.strike = true;
+                    } else {
+                        self.text("~");
+                    }
+                }
+                Event::End(TagEnd::Strikethrough) => {
+                    if self.strikes.pop() == Some(false) {
+                        self.text("~");
+                    }
+                    self.state.strike = self.strikes.contains(&true);
+                }
+                Event::Start(Tag::Link { dest_url, .. }) => self.link = Some((dest_url.into_string(), String::new())),
+                Event::End(TagEnd::Link) => {
+                    let Some((url, label)) = self.link.take() else { continue };
+                    if !self.in_paragraph && self.headings == 0 {
+                        self.begin_paragraph();
+                    }
+                    let shown = if label.is_empty() { url.clone() } else { label };
+                    let (color, underline, width) = (self.p.link_color, self.p.underline_link, self.p.underline_width);
+                    self.span(&shown, self.state, |s| {
+                        s.tag = url;
+                        s.text_color = Some(color);
+                        s.underline = underline;
+                        s.underline_width = width;
+                        s.force_capture_input = true;
+                    });
+                }
+                // An image shows its description as text.
+                Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => {}
+                Event::Text(words) => self.text(&words),
+                Event::Code(code) => {
+                    if let Some((_, label)) = self.link.as_mut() {
+                        label.push_str(&code);
+                        continue;
+                    }
+                    if !self.in_paragraph && self.headings == 0 {
+                        self.begin_paragraph();
+                    }
+                    let (color, background) = (self.p.code_text_color, self.p.code_background_color);
+                    self.span(&code, self.state, |s| {
                         s.text_color = Some(color);
                         s.background_color = Some(background);
                     });
-                    n += 1;
-                    i += 1;
                 }
-                i += 1; // closing fence
-                continue;
+                Event::SoftBreak | Event::HardBreak => self.soft_break(),
+                _ => {}
             }
-            if let Some((level, content)) = heading(line) {
-                self.flush(&mut paragraph);
-                self.begin_block();
-                self.inlines(content, Inline { heading: level, ..Inline::default() });
-                i += 1;
-                continue;
-            }
-            if item(line).is_some() {
-                self.flush(&mut paragraph);
-                let mut number = 1;
-                while i < lines.len() && let Some((numbered, content)) = item(lines[i]) {
-                    self.begin_block();
-                    let prefix = match numbered {
-                        Some(_) => {
-                            number += 1;
-                            self.p.prefix_numbered.replace("{0}", &(number - 1).to_string())
-                        }
-                        None => self.p.prefix_bullet.clone(),
-                    };
-                    self.span(&prefix, Inline::default(), |_| {});
-                    self.inlines(content, Inline::default());
-                    i += 1;
-                    // Continuation lines of the same item: indented, not blank, not a new item.
-                    while i < lines.len() && lines[i].starts_with(char::is_whitespace) && !lines[i].trim().is_empty() && item(lines[i]).is_none() {
-                        self.line_break();
-                        self.inlines(lines[i].trim(), Inline::default());
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            if line.trim().is_empty() {
-                self.flush(&mut paragraph);
-                i += 1;
-                continue;
-            }
-            paragraph.push(line);
-            i += 1;
-        }
-        self.flush(&mut paragraph);
-    }
-
-    /// The collected paragraph as one block; soft line breaks stay inside it.
-    fn flush(&mut self, paragraph: &mut Vec<&str>) {
-        if paragraph.is_empty() {
-            return;
-        }
-        self.begin_block();
-        let text = paragraph.join("\n");
-        self.inlines(&text, Inline::default());
-        paragraph.clear();
-    }
-
-    /// Inline markdown: `code`, **bold**, __bold__, *italic*, _italic_, ~~strike~~, [text](url),
-    /// backslash escapes.
-    fn inlines(&mut self, text: &str, state: Inline) {
-        let bytes = text.as_bytes();
-        let n = bytes.len();
-        let mut literal = String::new();
-        let closes = |marker: &str, from: usize| -> Option<usize> {
-            let mut k = text[from..].find(marker).map(|k| k + from)?;
-            while k > 0 && bytes[k - 1] == b'\\' {
-                k = text[k + 1..].find(marker).map(|j| j + k + 1)?;
-            }
-            Some(k)
-        };
-        let ws = |i: usize| bytes[i].is_ascii_whitespace();
-        let mut i = 0;
-        while i < n {
-            let ch = text[i..].chars().next().expect("inside the text");
-            if ch == '\\' && i + 1 < n {
-                let next = text[i + 1..].chars().next().expect("inside the text");
-                literal.push(next);
-                i += 1 + next.len_utf8();
-                continue;
-            }
-            if ch == '`' && let Some(end) = text[i + 1..].find('`').map(|e| e + i + 1) {
-                self.flush_literal(&mut literal, state);
-                let (color, background) = (self.p.code_text_color, self.p.code_background_color);
-                self.span(&text[i + 1..end], state, |s| {
-                    s.text_color = Some(color);
-                    s.background_color = Some(background);
-                });
-                i = end + 1;
-                continue;
-            }
-            if ch == '[' && let Some((label, url, len)) = link(&text[i..]) {
-                self.flush_literal(&mut literal, state);
-                let (color, underline, width) = (self.p.link_color, self.p.underline_link, self.p.underline_width);
-                let shown = if label.is_empty() { url } else { label };
-                self.span(shown, state, |s| {
-                    s.tag = url.to_owned();
-                    s.text_color = Some(color);
-                    s.underline = underline;
-                    s.underline_width = width;
-                    s.force_capture_input = true;
-                });
-                i += len;
-                continue;
-            }
-            // `***bold italic***` / `___bold italic___` (CommonMark, C# SkiaMarkdownLabel): both at once.
-            if let Some(three) = text.get(i..i + 3)
-                && matches!(three, "***" | "___")
-                && let Some(end) = closes(three, i + 3)
-                && end > i + 3
-            {
-                self.flush_literal(&mut literal, state);
-                self.inlines(&text[i + 3..end], Inline { bold: true, italic: true, ..state });
-                i = end + 3;
-                continue;
-            }
-            if let Some(two) = text.get(i..i + 2)
-                && matches!(two, "**" | "__" | "~~")
-                && let Some(end) = closes(two, i + 2)
-                && end > i + 2
-            {
-                self.flush_literal(&mut literal, state);
-                let inner = if two == "~~" { Inline { strike: true, ..state } } else { Inline { bold: true, ..state } };
-                self.inlines(&text[i + 2..end], inner);
-                i = end + 2;
-                continue;
-            }
-            if (ch == '*' || ch == '_') && i + 1 < n && !ws(i + 1) {
-                let marker = &text[i..i + 1];
-                if let Some(end) = closes(marker, i + 1)
-                    && end > i + 1
-                    && !ws(end - 1)
-                {
-                    self.flush_literal(&mut literal, state);
-                    self.inlines(&text[i + 1..end], Inline { italic: true, ..state });
-                    i = end + 1;
-                    continue;
-                }
-            }
-            literal.push(ch);
-            i += ch.len_utf8();
-        }
-        self.flush_literal(&mut literal, state);
-    }
-
-    fn flush_literal(&mut self, literal: &mut String, state: Inline) {
-        if !literal.is_empty() {
-            self.span(literal, state, |_| {});
-            literal.clear();
         }
     }
-}
-
-/// `[text](url "title")` at the start of `text`: the label, the url and the bytes consumed.
-fn link(text: &str) -> Option<(&str, &str, usize)> {
-    let close = text.find(']')?;
-    let label = &text[1..close];
-    let rest = &text[close + 1..];
-    if !rest.starts_with('(') {
-        return None;
-    }
-    let url_end = rest[1..].find(|c: char| c == ')' || c.is_whitespace()).map(|e| e + 1)?;
-    let url = &rest[1..url_end];
-    if url.is_empty() {
-        return None;
-    }
-    let after = &rest[url_end..];
-    let title = after.trim_start();
-    let end = if title.starts_with('"') && after.len() > title.len() {
-        let quote = title[1..].find('"')? + 2;
-        if !title[quote..].starts_with(')') {
-            return None;
-        }
-        rest.len() - title.len() + quote + 1
-    } else if after.starts_with(')') {
-        url_end + 1
-    } else {
-        return None;
-    };
-    Some((label, url, close + 1 + end))
 }
