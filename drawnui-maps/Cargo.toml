@@ -11,4 +11,4 @@ categories = ["gui", "graphics"]
 include = ["src/**/*", "README.md"]
 
 [dependencies]
-drawnui = { path = "../drawnui", version = "1.8.17-preview.1", features = ["http"] }
+drawnui = { path = "../drawnui", version = "1.8.17-preview.2", features = ["http"] }

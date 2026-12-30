@@ -14,8 +14,8 @@ buttons, text and lists.
 
 ```toml
 [dependencies]
-drawnui = "1.8.17-preview.1"
-drawnui-add3d = "1.1.0-preview.1"
+drawnui = "1.8.17-preview.2"
+drawnui-add3d = "1.1.0-preview.2"
 ```
 
 ```rust

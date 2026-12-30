@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.5-preview.1 (crates.io, 2026-12-30)
 
 - Optional `spatial` feature adds `Audio::spatial_generator`, `SpatialGenerator` and `Spatializer` for moving mono sources.
 - Optional `web-long-buffer` feature increases browser scheduling headroom for render-heavy games.
+- `Audio::prepare_frame(reserve_ms)`: refills the browser output before a heavy frame; other platforms ignore it.
+- In the browser the sound is mixed in steps of 2048 frames.
 
 ## 0.1.4 (crates.io, 2026-12-21)
 
