@@ -5106,7 +5106,7 @@ impl<S: 'static> App for Ui<S> {
             self.warm = if frame.gpu.backend().is_some() { Warm::Due } else { Warm::Done };
             return self.warm == Warm::Due;
         }
-        more
+        more || self.layout_due()
     }
 
     fn popup_window_placed(&mut self, id: u32, width: f32, height: f32, scale: f32, offset: Point) {

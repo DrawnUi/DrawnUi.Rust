@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Changed
+
+- A MeasureVisible list at rest measures its rows off screen without drawing frames: the host lays out
+  at its display ticks and draws only when something on screen changes (`Ui::layout_due`,
+  `Ui::layout_tick`, `Headless::layout_tick_after`).
+
 ## 1.8.17-preview.2 (crates.io, 2026-12-30)
 
 ### Added

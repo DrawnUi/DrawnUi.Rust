@@ -112,7 +112,7 @@ fn the_budget_bounds_every_frame_and_the_content_size_converges() {
 
     let mut frames = 0;
     while layout(&host, list).measured_items() < ROWS {
-        assert!(host.ui.needs_frame(), "the list asks for frames while rows are left to measure");
+        assert!(host.ui.needs_frame() || host.ui.layout_due(), "the list asks for frames or layout ticks while rows are left to measure");
         let binds = host.ui.state.counters.binds.get();
         host.frame();
         frames += 1;
@@ -215,7 +215,7 @@ fn the_time_budget_measures_until_the_time_is_up_and_at_least_one_row() {
     let list = usual.ui.state.list;
     let mut frames = 0;
     usual.frame();
-    while usual.ui.needs_frame() {
+    while usual.ui.needs_frame() || usual.ui.layout_due() {
         usual.frame();
         frames += 1;
         assert!(frames < ROWS, "more frames than rows");

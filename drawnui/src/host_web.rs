@@ -182,6 +182,11 @@ fn state<'a>(state: *mut WebState) -> &'a mut WebState {
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_frame(s: *mut WebState, time_ms: f64) -> i32 {
     let s = state(s);
+    // Only layout waits (a list measuring rows ahead at rest): laid out, the canvas left as it is
+    // (the page keeps showing the last frame), unless what it changed shows.
+    if s.app.layout_due() && !s.app.layout_tick(s.width as f32, s.height as f32, s.scale, time_ms) {
+        return 1;
+    }
     let mut frame = Frame {
         surface: &mut s.surface,
         gpu: &mut s.gpu,

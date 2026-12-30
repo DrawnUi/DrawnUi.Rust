@@ -1015,6 +1015,16 @@ impl Desktop {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         self.report_safe_area();
         let (size, clock) = (self.surface_size(), self.start);
+        // Only layout waits (a list measuring rows ahead at rest): laid out at this tick, nothing
+        // drawn or presented, unless what it changed shows.
+        if self.app.layout_due() {
+            let time_ms = clock.elapsed().as_secs_f64() * 1000.0;
+            let scale = self.window.scale_factor() as f32;
+            if !self.app.layout_tick(size.width as f32, size.height as f32, scale, time_ms) {
+                self.redraw();
+                return;
+            }
+        }
         // Metal: taking the next drawable waits for the compositor (about a vsync when frames run
         // back to back), so what needs no drawable runs first, or the wait adds to the frame and
         // it is shown a vsync late (drawnui-cross 6k, C# 416af16e). The wait is not frame work.
