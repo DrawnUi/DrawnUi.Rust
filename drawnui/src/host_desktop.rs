@@ -1021,7 +1021,16 @@ impl Desktop {
             let time_ms = clock.elapsed().as_secs_f64() * 1000.0;
             let scale = self.window.scale_factor() as f32;
             if !self.app.layout_tick(size.width as f32, size.height as f32, scale, time_ms) {
+                // macOS, iOS and Android ask for the next tick from the display (display link,
+                // Choreographer). Elsewhere a redraw that presents nothing comes back at once: the
+                // next tick waits one display refresh.
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
                 self.redraw();
+                #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+                {
+                    let period = Duration::from_secs_f64(1.0 / crate::display_refresh_rate().max(1.0) as f64);
+                    self.wake = Some(Instant::now() + period);
+                }
                 return;
             }
         }

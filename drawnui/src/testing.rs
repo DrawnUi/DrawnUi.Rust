@@ -127,13 +127,14 @@ impl<S: 'static> Headless<S> {
     pub fn settle(&mut self) {
         self.frame();
         for _ in 0..600 {
+            if self.ui.layout_due() {
+                if self.layout_tick_after(16.0) {
+                    self.frame();
+                }
+                continue;
+            }
             match (self.ui.needs_frame(), self.ui.busy_wake_at()) {
                 (true, _) => self.frame_after(16.0),
-                (false, _) if self.ui.layout_due() => {
-                    if self.layout_tick_after(16.0) {
-                        self.frame();
-                    }
-                }
                 (false, Some(wake)) => self.frame_after(wake - self.time_ms),
                 (false, None) => return,
             }

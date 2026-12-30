@@ -1111,8 +1111,15 @@ impl<S: 'static> Ui<S> {
         self.state_dirty = true;
     }
 
-    /// True when something changed since the last draw, or an animator is running.
+    /// True when something changed since the last draw, an animator is running, or layout waits
+    /// (`layout_due`): a host that knows `layout_due` runs a layout tick for that instead of a
+    /// frame; a host that does not draws a frame, which does the same layout.
     pub fn needs_frame(&self) -> bool {
+        self.needs_draw() || (self.tree.layout_due && self.fonts_pending == 0)
+    }
+
+    /// Something to draw: changed since the last draw, an animator running, input waiting.
+    fn needs_draw(&self) -> bool {
         // Nothing is laid out, animated or routed before the fonts arrived: no frames while they
         // load (the host would draw empty frames back to back); the last one asks for the frame.
         if self.fonts_pending > 0 {
@@ -1144,14 +1151,14 @@ impl<S: 'static> Ui<S> {
     /// upstream does on a thread): the host calls `layout_tick` at its next display tick instead
     /// of drawing a frame. A hidden window or tab runs none.
     pub fn layout_due(&self) -> bool {
-        self.tree.layout_due && !self.needs_frame()
+        self.tree.layout_due && self.fonts_pending == 0 && !self.needs_draw()
     }
 
     /// Lays out at `time_ms` without drawing, inside the frame's budget. True when it changed
     /// something on screen: the host draws a frame then, which takes this layout.
     pub fn layout_tick(&mut self, width: f32, height: f32, scale: f32, time_ms: f64) -> bool {
         self.prepare(width, height, scale, time_ms);
-        self.reuse_prepared = self.needs_frame();
+        self.reuse_prepared = self.needs_draw();
         self.reuse_prepared
     }
 
@@ -3223,7 +3230,7 @@ impl<S: 'static> Ui<S> {
         }
         self.hover_after_frame(time_ms);
         idle_gpu(&mut self.tree, gpu, height, started.elapsed().as_secs_f32() * 1000.0);
-        self.fps.chained = self.needs_frame();
+        self.fps.chained = self.needs_draw();
         // The focused control may have moved: the host's keyboard follows it.
         self.update_text_input();
         if self.accessibility_on {
@@ -5106,7 +5113,7 @@ impl<S: 'static> App for Ui<S> {
             self.warm = if frame.gpu.backend().is_some() { Warm::Due } else { Warm::Done };
             return self.warm == Warm::Due;
         }
-        more || self.layout_due()
+        more
     }
 
     fn popup_window_placed(&mut self, id: u32, width: f32, height: f32, scale: f32, offset: Point) {

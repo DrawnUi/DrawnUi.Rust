@@ -36,15 +36,15 @@ fn host(rows: usize) -> Headless<App> {
 fn run(host: &mut Headless<App>, limit: usize) -> (usize, usize) {
     let (mut frames, mut ticks) = (0, 0);
     for _ in 0..limit {
-        if host.ui.needs_frame() {
-            host.frame_after(16.0);
-            frames += 1;
-        } else if host.ui.layout_due() {
+        if host.ui.layout_due() {
             ticks += 1;
             if host.layout_tick_after(16.0) {
                 host.frame();
                 frames += 1;
             }
+        } else if host.ui.needs_frame() {
+            host.frame_after(16.0);
+            frames += 1;
         } else {
             break;
         }
@@ -81,4 +81,18 @@ fn a_scroll_while_rows_are_measured_still_draws() {
     let scroll = h.ui.state.scroll;
     assert!(h.ui.tree.find::<SkiaScroll>(scroll).is_some_and(|s| s.viewport_offset_y() != 0.0), "content moved");
     assert!(!h.ui.layout_due() && !h.ui.needs_frame());
+}
+
+/// A host that knows only `needs_frame` (an older one, or a wrapper that does not forward
+/// `layout_due`): it draws frames while one is asked for, and every row still gets measured.
+#[test]
+fn a_host_without_layout_ticks_still_measures_every_row() {
+    let mut h = host(3_000);
+    let mut frames = 0;
+    while h.ui.needs_frame() {
+        h.frame_after(16.0);
+        frames += 1;
+        assert!(frames < 5_000, "never settles");
+    }
+    assert!(!h.ui.layout_due(), "every row measured");
 }
