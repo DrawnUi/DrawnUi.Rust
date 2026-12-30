@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0-preview.1 (crates.io, 2026-12-30)
+
+Needs `drawnui` 1.8.17-preview.1. Projects set `drawnui-add3d = "1.1.0-preview.1"`.
+
+### Added
+
+- World3D: full 3D worlds with sun, shadows, fog, water, weather and reflections
+- Animated models, thin glass, clear coat and compressed textures (feature `ktx2`)
+- Snow, rain, fire, smoke and confetti
+- Shadow quality you choose: 1, 4, 9 or 16 samples, also while the app runs (`set_shadow_samples`)
+- Smooth soft shadows on fabric and curved surfaces
+- SMAA edge smoothing
+
 ## 1.0.1 (crates.io, 2026-11-16)
 
 The first stable release, with `drawnui` 1.0.1: real 3D models in a DrawnUI screen on every platform, the same as

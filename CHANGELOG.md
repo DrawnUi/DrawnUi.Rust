@@ -4,6 +4,25 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.17-preview.1 (crates.io, 2026-12-30)
+
+The engine for drawnui-add3d 1.1.0-preview.1.
+
+### Added
+
+- `Cx::shader_time`: one time origin for every shader of the app.
+- `drawnui::lights`: the app's lights in one registry, `Control::on_lights_changed` for controls that follow them.
+- `Cx::queue_gpu_task`: GPU work after a frame that belongs to no control.
+- Web: a static pre-render of every shell route for search engines (`DRAWNUI_PRERENDER`), with per-page titles,
+  descriptions and link previews (`SkiaShell::page_meta`).
+
+### Changed
+
+- Soft keyboard: the focused field stays in view under the keyboard, also when the phone turns.
+- iOS: landscape gets its own safe area.
+- Android Vulkan: landscape frames reach the screen without an extra copy.
+- Web: local time follows the page's time zone.
+
 ## 1.8.16 (crates.io, 2026-12-27)
 
 ### Added
