@@ -6,6 +6,10 @@ written for the version before it. Commits in parentheses.
 
 ## Unreleased
 
+### Added
+
+- `Ui::add_symbols()` and `Ui::add_emojis()`: symbol and color emoji fonts (Noto subsets) for labels to fall back on, built into the app only when it calls them.
+
 ### Changed
 
 - A MeasureVisible list at rest measures its rows off screen without drawing frames: the host lays out
