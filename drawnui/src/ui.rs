@@ -809,6 +809,29 @@ impl<S: 'static> Ui<S> {
         self
     }
 
+    /// Registers text-symbol fonts that fill what most text fonts lack: arrows, math operators,
+    /// geometric shapes, letterlike and technical symbols (Noto Sans Math subset, alias
+    /// `FontSymbols`), misc symbols and dingbats (Noto Sans Symbols 2 subset, alias `FontSymbols2`);
+    /// about 285 KB, built into the app only when it calls this. Name them in a label's
+    /// `font_family_fallback("FontSymbols, FontSymbols2")` (DrawnUI `fonts.AddSymbols()`). The
+    /// browser has no system fonts, so there they are the way to show such characters.
+    pub fn add_symbols(self) -> Self {
+        self.font_bytes("FontSymbols", include_bytes!("../fonts/NotoSansMathSymbols-Subset.ttf"))
+            .font_bytes("FontSymbols2", include_bytes!("../fonts/NotoSansSymbols2-Subset.ttf"))
+    }
+
+    /// Registers a color emoji font (Noto Color Emoji subset: faces, hands and common symbols),
+    /// alias `FontEmoji`, built into the app only when it calls this: about 990 KB in the browser
+    /// (COLRv1), 185 KB elsewhere (COLRv0). Name it in a label's `font_family_fallback("FontEmoji")`
+    /// (DrawnUI `fonts.AddEmojis()`).
+    pub fn add_emojis(self) -> Self {
+        #[cfg(target_os = "emscripten")]
+        let bytes = include_bytes!("../fonts/NotoColorEmoji-Subset.ttf").as_slice();
+        #[cfg(not(target_os = "emscripten"))]
+        let bytes = include_bytes!("../fonts/NotoColorEmoji-Subset-COLRv0.ttf").as_slice();
+        self.font_bytes("FontEmoji", bytes)
+    }
+
     /// Loads image sources from the start, ahead of the page that shows them, so it opens with its
     /// pictures (DrawnUI `PreloadImages` at app start). They go to the host after everything a
     /// control waits for, and stay cached like any loaded picture.
