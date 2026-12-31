@@ -96,6 +96,8 @@ thread_local! {
 /// Builds the programs of `sets` after the next frames, off the UI thread where the GPU allows it
 /// (see the 3D skill). Opt-in: call it while the loading screen shows, then wait for
 /// `is_done` (or go on: a surface whose program is not built yet shows once it is).
+/// Covers models without shadows and without a skeleton; with either of them the first frame
+/// still builds its programs.
 pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
     let slots: Vec<Slots> = sets.iter().map(|s| s.0.clone()).filter(|s| !s.is_empty()).collect();
     let bloom = sets.iter().any(|s| s.1);
