@@ -971,7 +971,7 @@ pub unsafe extern "C" fn dui_world_map_v1(
     })
 }
 
-/// dui_world_map_v1 from an image file: PNG, JPEG, WebP or KTX2.
+/// dui_world_map_v1 from an image file: PNG, JPEG or KTX2.
 ///
 /// # Safety
 /// `file` points at `length` bytes.
@@ -1575,7 +1575,7 @@ pub extern "C" fn dui_world_glass_v1(id: u64, index: u32, on: u32) -> u32 {
     })
 }
 
-/// A picture for particle sheets from an image file (PNG, JPEG, WebP, KTX2). Its number from 1, 0
+/// A picture for particle sheets from an image file (PNG, JPEG, KTX2). Its number from 1, 0
 /// when it cannot be read.
 ///
 /// # Safety

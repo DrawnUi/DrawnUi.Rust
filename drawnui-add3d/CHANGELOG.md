@@ -18,6 +18,7 @@ Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3
 ### Fixed
 
 - Vulkan: spot light shadows start right at the feet of a model.
+- Transparent PNG pictures keep the colors of the file up to their edges.
 - Web: 3D runs on pages whose Content Security Policy allows no `eval`.
 - Vulkan and Metal: shader text with a `//` comment after a declaration (`uniform vec4 drops; // how strong`) compiles as on OpenGL and WebGL.
 

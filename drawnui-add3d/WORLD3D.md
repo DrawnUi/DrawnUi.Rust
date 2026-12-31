@@ -638,7 +638,7 @@ let smoke = world.add_particles(None, wheel, ParticleSystem3D {
 
 - `color` multiplies the picture: a white or gray sheet with alpha becomes smoke, dust or, with `additive`, fire. Emitters can share one image.
 - `frames` (0 = every cell), `loops` (times through the frames in one life), `random_start` (each particle begins at its own frame), `rotation` and `spin` (random, either way, radians), `fade` (shares of the life for fading in and out).
-- Images with straight alpha: PNG, WebP or KTX2. Leave a few empty pixels around each frame.
+- Images with straight alpha: PNG or KTX2. Leave a few empty pixels around each frame.
 - Cost follows the pixels covered, not the count: keep particles small near the camera.
 - `depth_fade` softens the line where a picture meets the ground. It reads a copy of the depth, which screen reflections and object blur make anyway; without them the copy is an extra step for the whole picture. Leave it at 0 on phones.
 

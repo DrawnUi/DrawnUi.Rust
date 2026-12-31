@@ -45,7 +45,7 @@ impl MaterialOverride {
     }
 }
 
-/// An image to put on a material (`set_material_image`): a PNG / JPEG / WebP file, or any Skia
+/// An image to put on a material (`set_material_image`): a PNG or JPEG file, or any Skia
 /// image (a photo, a pattern drawn in code). Cheap to clone: the GPU keeps one copy of it however
 /// many materials and controls show it. It wraps by the surface's texture coordinates (glTF's, or
 /// those of the shapes made in code) and is multiplied by the material's color.
@@ -53,7 +53,7 @@ impl MaterialOverride {
 pub struct Texture3D(pub(super) Rc<(Vec<u8>, u32, u32)>, pub(super) u8);
 
 impl Texture3D {
-    /// From encoded bytes (PNG, JPEG, WebP); `None` when they are not an image.
+    /// From encoded bytes (PNG, JPEG); `None` when they are not an image.
     pub fn decode(encoded: &[u8]) -> Option<Texture3D> {
         decode_image(encoded).map(|i| {
             let low = min_alpha(&i.0);
@@ -1128,11 +1128,30 @@ pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 #[cfg(not(all(target_os = "emscripten", feature = "net-world")))]
-/// PNG / JPEG / WebP through Skia's codecs, as unpremultiplied RGBA.
+/// PNG and JPEG through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     #[cfg(feature="ktx2")]
     if encoded.starts_with(b"\xabKTX 20\xbb") { return super::basis::decode(encoded); }
-    pixels(&drawnui::skia::images::deferred_from_encoded_data(Data::new_copy(encoded), None)?)
+    let data = Data::new_copy(encoded);
+    straight_pixels(data.clone()).or_else(|| pixels(&drawnui::skia::images::deferred_from_encoded_data(data, None)?))
+}
+
+/// A picture with transparency, its colors as the file holds them: read through an image, a fully
+/// transparent pixel turns black and darkens the edge next to it. `None` for one without
+/// transparency, or turned by its camera orientation, which only the image applies.
+#[cfg(not(all(target_os = "emscripten", feature = "net-world")))]
+fn straight_pixels(data: Data) -> Option<(Vec<u8>, u32, u32)> {
+    use drawnui::skia::{AlphaType, Codec, ColorType, EncodedOrigin, ImageInfo, codec::Result};
+    let mut codec = Codec::from_data(data)?;
+    if codec.info().alpha_type() == AlphaType::Opaque || codec.origin() != EncodedOrigin::TopLeft {
+        return None;
+    }
+    let size = codec.dimensions();
+    let info = ImageInfo::new(size, ColorType::RGBA8888, AlphaType::Unpremul, None);
+    let mut pixels = vec![0u8; info.compute_min_byte_size()];
+    // A cut-off file shows what it has, as the image does.
+    matches!(codec.get_pixels_with_options(&info, &mut pixels, info.min_row_bytes(), None), Result::Success | Result::IncompleteInput | Result::ErrorInInput)
+        .then_some((pixels, size.width as u32, size.height as u32))
 }
 
 /// An image's pixels as unpremultiplied RGBA.
@@ -1147,6 +1166,49 @@ fn pixels(image: &drawnui::skia::Image) -> Option<(Vec<u8>, u32, u32)> {
 mod tests {
     use super::{Channel, Path};
     use glam::Quat;
+
+    /// Yellow in every pixel: transparent, almost transparent, half and solid.
+    const YELLOW: [u8; 16] = [255, 217, 26, 0, 255, 217, 26, 3, 255, 217, 26, 128, 255, 217, 26, 255];
+
+    fn yellow_png() -> Vec<u8> {
+        use drawnui::skia::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
+        let info = ImageInfo::new((4, 1), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let image = images::raster_from_data(&info, Data::new_copy(&YELLOW), 16).unwrap();
+        image.encode(None, EncodedImageFormat::PNG, 100).unwrap().as_bytes().to_vec()
+    }
+
+    #[test]
+    fn transparent_pixels_keep_the_color_the_file_gives_them() {
+        let (pixels, w, h) = super::decode_image(&yellow_png()).unwrap();
+        assert_eq!((w, h), (4, 1));
+        assert_eq!(pixels, YELLOW);
+    }
+
+    #[test]
+    fn a_picture_inside_a_glb_keeps_the_color_of_its_transparent_pixels() {
+        let mut bin: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let png = yellow_png();
+        bin.extend(&png);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let mut json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"materials":[{{"alphaMode":"BLEND","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}]}}"#,
+            bin.len(),
+            png.len()
+        )
+        .into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        for n in [2, 28 + json.len() + bin.len(), json.len()] {
+            glb.extend((n as u32).to_le_bytes());
+        }
+        glb.extend(b"JSON");
+        glb.extend(&json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(&bin);
+        let scene = super::Scene::load(&glb).expect("loads");
+        assert_eq!(scene.images[0].0, YELLOW);
+    }
 
     #[test]
     fn vertex_colors_come_as_linear_rgba() {

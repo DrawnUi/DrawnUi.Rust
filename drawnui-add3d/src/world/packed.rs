@@ -227,7 +227,7 @@ impl Packed {
 }
 
 impl Texture {
-    /// A map from an image file: PNG, JPEG, WebP, or KTX2 / Basis (feature `ktx2`), which stays
+    /// A map from an image file: PNG, JPEG, or KTX2 / Basis (feature `ktx2`), which stays
     /// compressed on the GPU with the levels it brings. Give KTX2 files their mipmaps: one without them
     /// is unpacked, and so is a cutout (`with_alpha_coverage`). A texture may be read on any
     /// thread and moved to the world's.
