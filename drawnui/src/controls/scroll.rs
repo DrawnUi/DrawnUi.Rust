@@ -1200,6 +1200,20 @@ impl SkiaScroll {
                     axis.start_ms = Some(self.tick_ms);
                 }
             }
+            // A bounce whose edge moved returns to the new one, or ends where the content now
+            // reaches past the offset (DrawnUI AimBounceAtBounds).
+            let min = if horizontal { self.min.x } else { self.min.y };
+            let axis = if horizontal { &mut self.x } else { &mut self.y };
+            if let Some(Motion::Bounce(bounce)) = &axis.motion
+                && (bounce.origin - min).abs() > 0.5
+                && bounce.origin.abs() > 0.5
+            {
+                axis.motion = None;
+                let at = *self.along(horizontal);
+                let to = at.clamp(min, 0.0);
+                self.bounce(horizontal, to, 0.0);
+                self.axis(horizontal).start_ms = Some(self.tick_ms);
+            }
         }
     }
 
