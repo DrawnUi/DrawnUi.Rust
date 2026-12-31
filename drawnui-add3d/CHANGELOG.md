@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Web: 3D runs on pages whose Content Security Policy allows no `eval`.
+
 ## 1.1.0-preview.2 (crates.io, 2026-12-30)
 
 Works with `drawnui` 1.8.17-preview.2 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1.0-preview.2"`.

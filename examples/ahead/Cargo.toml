@@ -9,3 +9,6 @@ publish = false
 drawnui = { path = "../../drawnui" }
 drawnui-add3d = { path = "../../drawnui-add3d" }
 glam = "0.30"
+
+[build-dependencies]
+cc = "1.2"

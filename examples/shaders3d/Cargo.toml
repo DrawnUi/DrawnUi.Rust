@@ -10,3 +10,4 @@ drawnui-add3d = { path = "../../drawnui-add3d" }
 
 [build-dependencies]
 embed-resource = "3"
+cc = "1.2"

@@ -51,9 +51,10 @@ fn surface(gpu: &mut Gpu, cpu: bool, width: i32, height: i32) -> skia::Surface {
 /// on this app's own module; missing (the page still starts) the first frame comes anyway.
 fn wake_page(host: &mut Host) {
     unsafe extern "C" {
-        fn emscripten_run_script(script: *const c_char);
+        // src/web.c
+        fn dui_web_request_frame();
     }
-    host.on_frame_requested(|| unsafe { emscripten_run_script(c"Module.duiRequestFrame?.()".as_ptr()) });
+    host.on_frame_requested(|| unsafe { dui_web_request_frame() });
 }
 
 /// Makes the app; nothing is drawn before `dui_attach`. JS asks `dui_accelerated` first and

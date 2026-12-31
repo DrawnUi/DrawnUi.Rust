@@ -32,17 +32,6 @@ const CALLING_THREAD: usize = 2;
 
 type KeyOrMouse = extern "C" fn(i32, *const c_void, *mut c_void) -> bool;
 
-/// The page's AudioContext under emscripten's OpenAL, read in its module scope.
-const CONTEXT_RUNNING: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;return c&&c.state==='running'?1:0})()";
-/// Its context resumed without a gesture: Safari allows it once an interruption ended.
-const CONTEXT_RESUME: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{})})()";
-/// Inside a user gesture: its context resumed and a one-sample silent buffer started on it. iOS
-/// Safari keeps a context's output muted, even while it reports "running", until a sound is
-/// started inside a gesture; the output's own buffers start later, on the pump's timer.
-const CONTEXT_UNLOCK: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(!c||c.state==='closed')return;if(c.state!=='running')c.resume().catch(()=>{});var s=c.createBufferSource();s.buffer=c.createBuffer(1,1,c.sampleRate);s.connect(c.destination);s.start(0)})()";
-/// Its context closed: emscripten's alcDestroyContext leaves it open, and iOS allows a page only
-/// a few.
-const CONTEXT_CLOSE: &std::ffi::CStr = c"(()=>{var c=AL.currentCtx&&AL.currentCtx.audioCtx;if(c&&c.state!=='closed')c.close().catch(()=>{})})()";
 
 unsafe extern "C" {
     fn alcOpenDevice(name: *const i8) -> *mut c_void;
@@ -69,8 +58,12 @@ unsafe extern "C" {
     fn emscripten_set_mousedown_callback_on_thread(target: *const i8, user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
     fn emscripten_set_touchend_callback_on_thread(target: *const i8, user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
     fn emscripten_set_visibilitychange_callback_on_thread(user: *mut c_void, capture: bool, cb: Option<KeyOrMouse>, thread: usize) -> i32;
-    fn emscripten_run_script(script: *const i8);
-    fn emscripten_run_script_int(script: *const i8) -> i32;
+    // src/web.c: emscripten OpenAL's Web Audio context.
+    fn dui_audio_running() -> i32;
+    fn dui_audio_resume();
+    fn dui_audio_unlock();
+    fn dui_audio_close();
+    fn dui_audio_lookahead(seconds: f64);
 }
 
 struct Web {
@@ -134,14 +127,14 @@ extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> 
                     return;
                 }
                 if std::mem::take(&mut w.unlock_next) {
-                    emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
+                    dui_audio_unlock();
                 }
                 if emscripten_get_now() - w.played_at <= STALLED_MS {
                     return;
                 }
-                if emscripten_run_script_int(CONTEXT_RUNNING.as_ptr()) == 1 {
+                if dui_audio_running() == 1 {
                     // Running, only behind (a throttled timer): its clock moves on by itself.
-                    emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
+                    dui_audio_unlock();
                     w.played_at = emscripten_get_now();
                     return;
                 }
@@ -150,7 +143,7 @@ extern "C" fn gesture(_kind: i32, _event: *const c_void, _user: *mut c_void) -> 
             w.start();
             if !w.device.is_null() {
                 // A sound and the output's first buffers start inside this gesture.
-                emscripten_run_script(CONTEXT_UNLOCK.as_ptr());
+                dui_audio_unlock();
                 w.queue(0);
             }
         }
@@ -169,7 +162,7 @@ extern "C" fn visible(_kind: i32, event: *const c_void, _user: *mut c_void) -> b
         if !hidden && !w.device.is_null() && !w.output.paused.load(Ordering::Acquire) {
             // SAFETY: a script and the clock on the page's thread.
             unsafe {
-                emscripten_run_script(CONTEXT_RESUME.as_ptr());
+                dui_audio_resume();
                 w.played_at = emscripten_get_now();
                 w.unlock_next = true;
             }
@@ -217,7 +210,7 @@ impl Web {
         unsafe {
             // Set scheduling horizon to capacity. Only explicitly queued samples play.
             #[cfg(feature = "web-long-buffer")]
-            emscripten_run_script(c"AL.QUEUE_LOOKAHEAD=0.41".as_ptr());
+            dui_audio_lookahead(0.41);
             let device = alcOpenDevice(std::ptr::null());
             if device.is_null() {
                 return;
@@ -248,7 +241,7 @@ impl Web {
             alSourceStop(self.source);
             alDeleteSources(1, &self.source);
             alDeleteBuffers(self.all.len() as i32, self.all.as_ptr());
-            emscripten_run_script(CONTEXT_CLOSE.as_ptr());
+            dui_audio_close();
             alcMakeContextCurrent(std::ptr::null_mut());
             alcDestroyContext(self.context);
             alcCloseDevice(self.device);

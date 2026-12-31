@@ -269,6 +269,11 @@ window.DrawnUi = {
     let decodeImage = drawnUiDecodeImage;
     // The way to stop each image load in flight, by request id (`dui_poll_image_cancel`).
     const dropLoad = new Map();
+    const decodeHere = (url, width, height, frames, id) => {
+      const abort = new AbortController();
+      dropLoad.set(id, () => abort.abort());
+      return drawnUiDecodeImage(url, width, height, frames, abort.signal);
+    };
     if (imageWorker && window.Worker && window.OffscreenCanvas) {
       // A load no control waits for anymore is aborted ([key] alone): its download stops.
       const source = `const drawnUiReferrer = ${JSON.stringify(location.href)};
@@ -286,6 +291,13 @@ ${drawnUiDecodeImage}
       const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
       const waiting = new Map();
       let keys = 0;
+      // A page whose Content Security Policy refuses blob: workers: the worker never starts, and
+      // every load (those waiting too) is decoded here instead.
+      worker.onerror = () => {
+        decodeImage = decodeHere;
+        for (const [, [resolve, reject, request]] of waiting) decodeHere(...request).then(resolve, reject);
+        waiting.clear();
+      };
       worker.onmessage = ({ data: [key, image, error] }) => {
         const [resolve, reject] = waiting.get(key);
         waiting.delete(key);
@@ -295,16 +307,12 @@ ${drawnUiDecodeImage}
       decodeImage = (url, width, height, frames, id) =>
         new Promise((resolve, reject) => {
           const key = ++keys;
-          waiting.set(key, [resolve, reject]);
+          waiting.set(key, [resolve, reject, [url, width, height, frames, id]]);
           dropLoad.set(id, () => worker.postMessage([key]));
           worker.postMessage([key, url, width, height, frames]);
         });
     } else {
-      decodeImage = (url, width, height, frames, id) => {
-        const abort = new AbortController();
-        dropLoad.set(id, () => abort.abort());
-        return drawnUiDecodeImage(url, width, height, frames, abort.signal);
-      };
+      decodeImage = decodeHere;
     }
 
     // Where a file the app named is loaded from: the page's own answer, else the url with its stamp.

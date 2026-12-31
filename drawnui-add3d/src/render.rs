@@ -2636,12 +2636,10 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 #[cfg(target_os = "emscripten")]
                 {
                     unsafe extern "C" {
-                        fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+                        // src/web.c
+                        fn dui_add3d_angle_d3d() -> i32;
                     }
-                    let js = c"(()=>{try{const g=document.createElement('canvas').getContext('webgl2'),e=g&&g.getExtension('WEBGL_debug_renderer_info'),r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';g&&g.getExtension('WEBGL_lose_context')?.loseContext();return r||''}catch(_){return ''}})()";
-                    // SAFETY: a NUL-terminated script; the answer is a NUL-terminated string emscripten keeps.
-                    let r = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) };
-                    return r.to_string_lossy().contains("Direct3D");
+                    return unsafe { dui_add3d_angle_d3d() } != 0;
                 }
                 // SAFETY: GL_RENDERER is a NUL-terminated string the GL keeps.
                 #[allow(unreachable_code)]

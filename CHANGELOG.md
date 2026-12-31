@@ -9,6 +9,7 @@ written for the version before it. Commits in parentheses.
 ### Fixed
 
 - Web: after Safari takes a finger for its page swipe without reporting it lifted, the next one-finger pan is a pan again, not a pinch, also when another finger stays down: touch input follows the touch events' list of fingers on the canvas. Apps ship the new `drawnui_host.js`.
+- Web: apps run on pages whose Content Security Policy allows no `eval` (`script-src 'self' 'wasm-unsafe-eval'`): the engine's calls into the page are compiled into the emscripten glue. Pictures decode on the page when the policy refuses `blob:` workers.
 
 ## 1.8.17-preview.3 (crates.io, 2026-12-31)
 

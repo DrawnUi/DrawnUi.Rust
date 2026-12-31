@@ -603,11 +603,11 @@ impl Default for Quality3D {
         #[cfg(target_os = "emscripten")]
         {
             unsafe extern "C" {
-                fn emscripten_run_script_int(code: *const std::ffi::c_char) -> i32;
+                // src/web.c: Android, or a coarse pointer on a dense screen.
+                fn dui_add3d_mobile() -> i32;
             }
-            // Static query runs once per world, on browser thread.
-            let query = c"/Android/i.test(navigator.userAgent) || (matchMedia('(pointer: coarse)').matches && devicePixelRatio >= 2) ? 1 : 0";
-            if unsafe { emscripten_run_script_int(query.as_ptr()) } != 0 {
+            // Runs once per world, on the browser thread.
+            if unsafe { dui_add3d_mobile() } != 0 {
                 return Self::Mobile;
             }
         }
