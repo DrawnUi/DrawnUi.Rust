@@ -523,7 +523,10 @@ ${drawnUiDecodeImage}
       }
       if (changed) requestFrame();
     };
+    // Touch comes from the touch events' lists where the browser has them (below).
+    const touchLists = "ontouchstart" in window;
     const pointer = (kind) => (e) => {
+      if (touchLists && e.pointerType === "touch" && e.isTrusted) return;
       // First finger on the glass: whoever is still counted is long gone.
       if (kind === 0 && e.pointerType === "touch" && e.isPrimary) drop(e.pointerId, e.timeStamp);
       const [x, y] = toCanvas(e);
@@ -533,7 +536,7 @@ ${drawnUiDecodeImage}
       if (finger) {
         if (kind === 0) {
           fingers.set(e.pointerId, at);
-          canvas.setPointerCapture(e.pointerId);
+          if (e.isTrusted) canvas.setPointerCapture(e.pointerId);
         } else if (kind >= 2) {
           fingers.delete(e.pointerId);
         } else {
@@ -546,7 +549,7 @@ ${drawnUiDecodeImage}
       if (kind === 0) {
         if (press) return;
         press = { id: e.pointerId, button, touch: e.pointerType === "touch", at };
-        canvas.setPointerCapture(e.pointerId);
+        if (e.isTrusted) canvas.setPointerCapture(e.pointerId);
       } else if (!press || press.id !== e.pointerId) {
         if (kind === 1 && !press && e.pointerType === "mouse") {
           module._dui_pointer(app, 4, 0, x, y, e.timeStamp);
@@ -569,24 +572,40 @@ ${drawnUiDecodeImage}
     canvas.addEventListener("pointerup", pointer(2));
     // The browser took the touch (to scroll the page, for a system gesture): not a release.
     canvas.addEventListener("pointercancel", pointer(3));
-    // One finger on the glass while two are counted: the one still moving starts anew as the press.
-    canvas.addEventListener(
-      "touchstart",
-      (e) => {
-        if (e.touches.length !== 1 || (press?.touch ? 1 : 0) + fingers.size < 2) return;
-        const [id, at] = [...fingers].at(-1);
-        drop(undefined, e.timeStamp);
-        press = { id, button: 0, touch: true, at };
-        const [x, y] = toCanvas(at);
-        module._dui_pointer(app, 0, 16, x, y, e.timeStamp);
-        requestFrame();
-      },
-      { capture: true, passive: true },
-    );
-    for (const name of ["touchend", "touchcancel"]) {
-      canvas.addEventListener(name, (e) => {
-        if (e.touches.length === 0) drop(undefined, e.timeStamp);
-      });
+    // Safari may never report a touch pointer lifted, or cancel one, for a gesture of its own, also
+    // while another finger stays down; that finger then counts for good. Touch events carry the
+    // whole list of fingers on the canvas every time: touch input follows that list. Safari numbers
+    // touches with any 32 bits, so each finger gets a small id of our own.
+    if (touchLists) {
+      const touches = new Map();
+      let nextTouch = 100000;
+      const send = (kind, t, id, timeStamp) =>
+        pointer(kind)({ pointerId: id, pointerType: "touch", button: 0, isPrimary: touches.size === 1 && kind === 0, clientX: t.clientX, clientY: t.clientY, timeStamp });
+      const hear = (e) => {
+        const lifted = new Set([...e.changedTouches].map((t) => t.identifier));
+        const on = new Map([...e.touches].filter((t) => t.target === canvas).map((t) => [t.identifier, t]));
+        for (const [identifier, was] of [...touches]) {
+          if (on.has(identifier)) continue;
+          touches.delete(identifier);
+          const last = [...e.changedTouches].find((t) => t.identifier === identifier) ?? was.at;
+          send(e.type === "touchend" && lifted.has(identifier) ? 2 : 3, last, was.id, e.timeStamp);
+        }
+        for (const [identifier, t] of on) {
+          const was = touches.get(identifier);
+          if (was && was.at.clientX === t.clientX && was.at.clientY === t.clientY) continue;
+          const at = { clientX: t.clientX, clientY: t.clientY };
+          if (was) {
+            was.at = at;
+            send(1, at, was.id, e.timeStamp);
+          } else {
+            touches.set(identifier, { id: nextTouch++, at });
+            send(0, at, touches.get(identifier).id, e.timeStamp);
+          }
+        }
+      };
+      for (const name of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+        canvas.addEventListener(name, hear, { capture: true, passive: true });
+      }
     }
     window.addEventListener("pagehide", () => drop());
     canvas.addEventListener("pointerleave", (e) => {
