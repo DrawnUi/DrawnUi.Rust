@@ -3794,6 +3794,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "webinput"
+version = "0.0.0"
+dependencies = [
+ "drawnui",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
