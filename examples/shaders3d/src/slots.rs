@@ -218,6 +218,9 @@ fn image_2d(app: &mut App) -> Build<SkiaLayout> {
     let built = SkiaLayout::new()
         .background_color(PICTURE_BACK)
         .children(PICTURE.iter().map(|&(x, y, w, h, color)| SkiaShape::new().width_request(w).height_request(h).margin((x, y, 0.0, 0.0)).background_color(color)).collect::<Vec<_>>())
+        // Image cache: iImage1 is the tile's own content. Without a cache it is the canvas, which
+        // the scroll's picture at rest (auto_cache) freezes.
+        .use_cache(CacheType::Image)
         .visual_effect(SkiaShaderEffect::new().shader_code(IMAGE))
         .assign(&mut handle);
     app.effects.push(handle);

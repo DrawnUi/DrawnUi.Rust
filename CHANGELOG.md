@@ -4,10 +4,29 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## Unreleased
+## 1.8.17 (crates.io, 2026-12-31)
+
+Stable release of everything in 1.8.17-preview.1 to preview.3 below, plus the fixes here.
+
+### What's New since 1.8.16
+
+- Web: apps run on pages with a strict Content Security Policy (no `unsafe-eval`); pictures load there too.
+- Web: on iPhone and iPad touch stays reliable after Safari's own page swipe: one finger pans, two fingers pinch.
+- Web: local time follows the page's time zone, and every shell route can be pre-rendered for search engines with its own title, description and link preview.
+- Double, triple and longer taps (`on_taps`), keyboard and screen readers included.
+- Accessibility as in DrawnUI for .NET: reading order, named text fields, focus that returns to the control that opened a page, carousels and sliders read and driven from the keyboard.
+- Scrolls and drawers cache their content while they rest or slide, scroll bars show while the mouse is over them, pull to refresh works in horizontal scrolls.
+- Lists measure their rows ahead at rest without drawing frames, land on the row asked for after a change, and bounce back to the right edge when rows change size.
+- SkiaRichLabel reads markdown by the CommonMark standard.
+- Symbol and color emoji fonts on demand: `Ui::add_symbols` and `Ui::add_emojis`.
+- Layout sizes match DrawnUI for .NET to the pixel.
+- The soft keyboard keeps the focused field in view, iOS has its own landscape safe area, Android Vulkan draws landscape frames straight to the screen.
+- Builds with stable Rust 1.94 and newer.
 
 ### Fixed
 
+- A scroll bounce whose edge moved while the list was measured again returns to the new edge.
+- A shader effect on a control without a cache that reads the canvas inside a parent's picture cache (also a SkiaScroll's AutoCache at rest) names the fix once in the log: `use_cache(CacheType::Image)` on the control makes `iImage1` its own content.
 - Web: after Safari takes a finger for its page swipe without reporting it lifted, the next one-finger pan is a pan again, not a pinch, also when another finger stays down: touch input follows the touch events' list of fingers on the canvas. Apps ship the new `drawnui_host.js`.
 - Web: apps run on pages whose Content Security Policy allows no `eval` (`script-src 'self' 'wasm-unsafe-eval'`): the engine's calls into the page are compiled into the emscripten glue. Pictures decode on the page when the policy refuses `blob:` workers.
 
@@ -81,7 +100,7 @@ The engine for drawnui-add3d 1.1.0-preview.1.
 
 ### Added
 
-- `Cx::shader_time`: one time origin for every shader of the app.
+- `Cx::shader_time`: one time origin for every shader of the app (for add-ons; hidden from the docs in 1.8.17).
 - `drawnui::lights`: the app's lights in one registry, `Control::on_lights_changed` for controls that follow them.
 - `Cx::queue_gpu_task`: GPU work after a frame that belongs to no control.
 - Web: a static pre-render of every shell route for search engines (`DRAWNUI_PRERENDER`), with per-page titles,

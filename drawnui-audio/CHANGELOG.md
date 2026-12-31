@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 (crates.io, 2026-12-31)
 
-### Fixed
+Stable release of 0.1.5-preview.1 and preview.2 below, plus:
 
 - Web: sound plays on pages whose Content Security Policy allows no `eval`.
+
+What's New since 0.1.4:
+
+- Web: sound plays on pages with a strict Content Security Policy.
+- Spatial sound for moving mono sources (`spatial` feature).
+- More scheduling headroom in the browser for heavy games (`web-long-buffer` feature), and `Audio::prepare_frame` to fill the output before a heavy frame.
 
 ## 0.1.5-preview.2 (crates.io, 2026-12-31)
 

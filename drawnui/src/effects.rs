@@ -156,6 +156,10 @@ impl Cx<'_> {
 
     /// The shader time of the app now, seconds: since its first shader frame (one start for every
     /// shader, 2D effects and add-ons alike, so they run in step). The difference is taken in f64.
+    // For add-ons, may change until drawnui-add3d 1.1 is stable.
+    #[doc(hidden)]
+    // For add-ons, may change until drawnui-add3d 1.1 is stable.
+    #[doc(hidden)]
     pub fn shader_time(&mut self, time_ms: f64) -> f32 {
         let origin = *self.tree.shader_time_origin_ms.get_or_insert(time_ms);
         ((time_ms - origin) / 1000.0) as f32
@@ -469,6 +473,8 @@ type TextureKey = (u32, FilterMode, MipmapMode, TileMode);
 /// What the effect keeps between frames: everything bound to the compiled shader.
 #[derive(Default)]
 struct Runtime {
+    /// The "canvas copy inside a picture" warning was given.
+    warned_picture: bool,
     compiled: Option<RuntimeEffect>,
     /// The `revision` the code was compiled (or failed) for; `None` = not yet.
     compiled_for: Option<u32>,
@@ -993,6 +999,14 @@ impl SkiaShaderEffect {
         }
         let mut texture = self.primary_texture(cx, rt, cached, destination);
         if self.use_background != UseBackground::Never && texture.is_none() {
+            // The copy of the canvas freezes in a parent's picture (as in C#): said once, the cache
+            // types are the app's to change.
+            if self.auto_create_input_texture && recording_picture(cx) && !rt.warned_picture {
+                rt.warned_picture = true;
+                eprintln!(
+                    "drawnui: a shader effect on a control without a cache reads the canvas while a parent's picture cache records (Operations / OperationsFull, or the AutoCache of a SkiaScroll at rest or a SkiaDrawer moving): what it reads freezes there. Give the control use_cache(CacheType::Image) so iImage1 is its own content, or set use_cache(CacheType::None) / auto_cache(false) on those parents."
+                );
+            }
             if self.auto_create_input_texture {
                 texture = snapshot(cx, destination);
             }
