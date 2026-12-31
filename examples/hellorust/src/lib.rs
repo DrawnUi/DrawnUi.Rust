@@ -194,6 +194,7 @@ fn configure(ui: Ui<App>) -> Ui<App> {
         })
         // The window lost the keyboard: the menus page's bar lets go of it.
         .on_window_focus(|app: &mut App, focused, cx| {
+            app_menu::window_active(app, focused);
             if !focused && app.route == Some("menus") {
                 pages::menus::window_unfocused(app, cx);
             }
