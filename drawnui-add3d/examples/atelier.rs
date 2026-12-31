@@ -1,7 +1,7 @@
 //! Atelier 01. Run with cargo run --release -p drawnui-add3d --example atelier
 use drawnui::{FrameTick, downcast_state, prelude::*};
 use drawnui_add3d::prelude::*;
-use std::any::Any;
+use std::{any::Any, f32::consts::FRAC_PI_2};
 #[path = "atelier/movement.rs"]
 mod movement;
 #[cfg(any(windows, test))]
@@ -10,6 +10,7 @@ mod timing;
 #[path = "atelier/watch.rs"]
 mod watch;
 const GOLD: Color = Color::from_rgb(232, 180, 122);
+const STEEL: Color = Color::from_rgb(179, 194, 209);
 const INK: Color = Color::from_rgb(19, 39, 49);
 const SLATE: Color = Color::from_rgb(93, 106, 114);
 const BLACK: Color = Color::from_rgb(9, 15, 21);
@@ -35,13 +36,13 @@ enum Part {
 impl Part {
     fn target(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
-            Self::Bezel => ("case", "rim", "Bezel", "Turned metal"),
-            Self::Dial => ("case", "face", "Dial", "Raised indices"),
+            Self::Bezel => ("case", "rim", "Bezel", "Polished dome"),
+            Self::Dial => ("case", "face", "Dial", "Sunburst, raised print"),
             Self::Case => ("case", "body", "Case", "42 mm"),
             Self::Movement => ("movement", "barrel", "Movement", "5 wheels"),
             Self::Crown => ("hardware", "crown1", "Crown", "30 flutes"),
             Self::Hour => ("case", "hour-blade", "Hour hand", "Inlaid lume"),
-            Self::Seconds => ("case", "second-blade", "Seconds", "60 s per turn"),
+            Self::Seconds => ("case", "second", "Seconds", "60 s per turn"),
             Self::Upper => ("hardware", "crown2", "Upper pusher", "Polished cap"),
             Self::Lower => ("hardware", "crown0", "Lower pusher", "Polished cap"),
             Self::Hand => ("case", "minute-blade", "Minute hand", "Inlaid lume"),
@@ -163,9 +164,9 @@ fn frame(id: ControlId, ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> FrameT
     let follow = if fixed { 1. } else { follow };
     app.zoom += ((app.detail as u8 as f32) - app.zoom) * follow;
     app.separation += ((app.exploded as u8 as f32) - app.separation) * follow;
-    let aspect = cx
-        .base(id)
-        .map_or(1., |b| b.rect.width() / b.rect.height().max(1.));
+    let (aspect, diagonal) = cx.base(id).map_or((1., 1000.), |b| {
+        (b.rect.width() / b.rect.height().max(1.), b.rect.width().hypot(b.rect.height()).max(1.))
+    });
     let Some(mut m) = cx.get_mut(app.watch) else {
         return FrameTick::default();
     };
@@ -249,6 +250,20 @@ fn frame(id: ControlId, ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> FrameT
         }
     }
     m.set_camera(Some(Camera3D::new(eye, aim, 36., 0.05, 60.)));
+    // A lamp from the upper left, its cone kept on the case: hands and markers throw fine shadows on
+    // the dial. Lights count x right, y toward the viewer, z up.
+    let lamp = [-2.3, 3.2, 2.6];
+    m.set_lights(&[Light::Spot {
+        position: [lamp[0] + if app.wide { 0.4 } else { 0. } - slide, lamp[1], lamp[2]],
+        direction: lamp.map(|v| -v),
+        color: Color::from_rgb(255, 247, 234),
+        intensity: 1.7,
+        range: 0.,
+        inner: 8.,
+        outer: 17.,
+    }]);
+    // Contact shade reaches 0.09 of a case radius; the setting counts in parts of the control's diagonal.
+    m.set_ambient_occlusion(Some(AmbientOcclusion { radius: 0.09 / diagonal, intensity: 1.3 }));
     if app.inspect != app.drawn_part {
         if app.inspect == Some(Part::Strap) {
             app.manual_flex = false;
@@ -327,23 +342,22 @@ fn frame(id: ControlId, ms: f64, state: &mut dyn Any, cx: &mut Cx<'_>) -> FrameT
     }
 }
 
+/// Brushed case, lugs and outer links; polished bezel and center links: the contrast real watches live from.
 fn brushed(m: &mut impl Scene3DSet, on: bool) {
-    let finish = on.then_some((0.8, 0.0));
-    for name in ["rim", "body", "crown0", "crown1", "crown2", "face"] {
-        m.set_material_anisotropy(
-            if name.starts_with("crown") {
-                "hardware"
-            } else {
-                "case"
-            },
-            name,
-            finish,
-        );
-    }
+    let around = on.then_some((0.8, 0.));
+    m.set_material_anisotropy("case", "body", around);
+    m.set_material_anisotropy("case", "skirt", around);
+    let scratches = on.then_some(include_str!("atelier/brushed.sksl"));
+    let along = on.then_some((0.7, FRAC_PI_2));
     for side in [-1., 1.] {
+        for x in [-0.535, 0.535] {
+            m.set_material_anisotropy("hardware", &format!("lug{x}/{side}"), along);
+        }
         for j in 0..7 {
-            for k in -2..=2 {
-                m.set_material_anisotropy("bracelet", &format!("link{side}/{j}/{k}"), finish);
+            for k in [-2, 2] {
+                let link = format!("link{side}/{j}/{k}");
+                m.set_material_anisotropy("bracelet", &link, along);
+                m.set_material_normal_shader("bracelet", &link, scratches);
             }
         }
     }
@@ -391,21 +405,16 @@ fn option(title: &'static str, i: u8) -> Build<SkiaButton> {
             0 | 1 => {
                 app.steel = i == 1;
                 if let Some(mut m) = cx.get_mut(app.watch) {
-                    let color = if app.steel {
-                        Color::from_rgb(198, 210, 220)
-                    } else {
-                        GOLD
-                    };
-                    for s in ["rim", "body", "crown0", "crown1", "crown2"] {
-                        m.set_material_color(
-                            if s.starts_with("crown") {
-                                "hardware"
-                            } else {
-                                "case"
-                            },
-                            s,
-                            Some(color),
-                        );
+                    let color = if app.steel { STEEL } else { GOLD };
+                    for s in ["crown0", "crown1", "crown2"] {
+                        m.set_material_color("hardware", s, Some(color));
+                    }
+                    // The markers are one group named after its first, "index0".
+                    for s in [
+                        "body", "rim", "skirt", "chamfer", "index0", "ring-left", "ring-right", "ring-low", "hub0",
+                        "hub1", "hub2", "hour-blade", "hour-hub", "minute-blade", "minute-hub", "second-hub",
+                    ] {
+                        m.set_material_color("case", s, Some(color));
                     }
                     for side in [-1., 1.] {
                         for x in [-0.535, 0.535] {
@@ -491,6 +500,7 @@ fn option(title: &'static str, i: u8) -> Build<SkiaButton> {
         })
 }
 fn build(app: &mut App) -> Build<SkiaLayout> {
+    app.brushed = true;
     #[cfg(windows)]
     {
         app.proof = std::env::var_os("ATELIER_CAPTURE").map(std::path::PathBuf::from);
@@ -506,7 +516,8 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
         app.flex_loop = app.timing.is_some() && std::env::var_os("ATELIER_FLEX_LOOP").is_some();
         let scripted = app.proof.is_some() || app.timing.is_some();
         app.scan = scripted && std::env::var_os("ATELIER_SCAN").is_some();
-        app.brushed = scripted && std::env::var_os("ATELIER_BRUSHED").is_some();
+        app.brushed = !scripted || std::env::var_os("ATELIER_POLISHED").is_none();
+        app.detail = scripted && std::env::var_os("ATELIER_MACRO").is_some();
         app.leather = scripted && std::env::var_os("ATELIER_LEATHER").is_some();
         app.exploded = scripted && std::env::var_os("ATELIER_EXPLODE").is_some();
         if app.exploded {
@@ -560,7 +571,7 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             ],
         ),
         rotation: 25.,
-        intensity: 1.,
+        intensity: 0.85,
         background: false,
     };
     app.env = Some(env.clone());
@@ -602,7 +613,9 @@ fn build(app: &mut App) -> Build<SkiaLayout> {
             .camera(Camera3D::new([1.5, 1., 5.], [0., 0., 0.], 36., 0.05, 60.))
             .shadows(true)
             .shadow_quality(ShadowQuality3D::Maps)
+            .shadow_softness(0.45)
             .ground_shadow(0.)
+            .bloom(Bloom { strength: 0.07, radius: 0.3, threshold: 2.2 })
             .on_tapped_3d(|m, app: &mut App, _, hit| {
                 if app.exploded && app.leather && matches!(hit.object.as_str(), "grain" | "leather")
                 {
@@ -720,7 +733,12 @@ fn main() {
             let mut cx = ui.tree.cx();
             let mut scene = cx.get_mut(handle).expect("mounted scene");
             assert!(scene.add_xyz("case", "watch", [0.; 3]));
-            assert!(scene.set_material_image("case", "face", Some(watch::dial())));
+            // Brushed from the center out, the dial shows a sunburst; its registers are turned in rings.
+            assert!(scene.set_material_anisotropy("case", "face", Some((0.86, FRAC_PI_2))));
+            assert!(scene.set_material_normal_shader("case", "face", Some(include_str!("atelier/sunburst.sksl"))));
+            for (name, ..) in watch::REGISTERS {
+                assert!(scene.set_material_anisotropy("case", &format!("register-{name}"), Some((0.7, 0.))));
+            }
             for (name, model) in [
                 ("hardware", "hardware"),
                 ("movement", "movement"),

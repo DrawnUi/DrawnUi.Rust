@@ -1,98 +1,146 @@
 //! All dimensions are relative to case radius. +Z points out through dial.
 use super::*;
-use drawnui::skia::{self, Data, Font, FontMgr, Paint};
-use std::f32::consts::TAU;
+use drawnui::skia::{Data, Font, FontMgr, PathBuilder, utils::text_utils::get_path};
+use std::f32::consts::{PI, TAU};
 
-pub fn dial() -> Texture3D {
-    let mut surface = skia::surfaces::raster_n32_premul((1536, 1536)).unwrap();
-    let c = surface.canvas();
-    c.clear(INK);
-    // Print over full circular face. Keep register positions in original design units.
-    c.translate((768., 768.));
-    let scale = 1536. * 1.18 / (1024. * 1.714);
-    c.scale((scale, scale));
-    c.translate((-512., -512.));
-    let mut line = Paint::default();
-    line.set_anti_alias(true);
-    for i in 0..240 {
-        let (x, y) = (i as f32 * TAU / 240.).sin_cos();
-        let major = i % 4 == 0;
-        line.set_color(if major { IVORY } else { SLATE })
-            .set_stroke_width(if major { 2.6 } else { 1.5 });
-        let r = if major { 713. } else { 722. };
-        c.draw_line(
-            (512. + x * r, 512. + y * r),
-            (512. + x * 731., 512. + y * 731.),
-            &line,
-        );
-    }
-    let face = FontMgr::new()
-        .new_from_data(Data::new_copy(BOLD), None)
-        .unwrap();
-    let text = |s: &str, x: f32, y: f32, size: f32, col: Color| {
-        let font = Font::from_typeface(face.clone(), size);
-        let w = font.measure_str(s, None).0;
-        c.draw_str(
-            s,
-            (x - w / 2., y),
-            &font,
-            Paint::default().set_color(col).set_anti_alias(true),
-        );
+/// Dial artwork is drawn in design units: 1024 across, center 512, y down. Paths hold thousandths
+/// of a case radius.
+const UNIT: f32 = 1.18 / 1.024;
+/// Name, center in design units, full turn, resting angle of the pointer.
+pub const REGISTERS: [(&str, f32, f32, i32, f32); 3] = [
+    ("left", 225., 512., 30, 36.),
+    ("right", 799., 512., 12, -65.),
+    ("low", 512., 792.4, 60, 160.),
+];
+const DIAL: Color = Color::from_rgb(22, 50, 74);
+const REGISTER: Color = Color::from_rgb(18, 40, 58);
+
+/// A bar cut from solid metal: straight walls, then a facet all around, then a flat top. The
+/// outline is convex and counter-clockwise; every face keeps its own flat normal, so each catches
+/// the light at its own moment.
+fn facet(walls: f32, rise: f32, inset: f32, outline: &[[f32; 2]]) -> Mesh3D {
+    let n = outline.len();
+    let normal = |a: [f32; 2], b: [f32; 2]| {
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let l = x.hypot(y);
+        [-y / l, x / l]
     };
-    text("A T E L I E R", 512., 146., 51., IVORY);
-    text("AUTOMATIC", 512., 196., 25., GOLD);
-    for (x, y, n) in [(225., 510., 30), (799., 510., 12), (512., 792., 60)] {
-        let mut p = Paint::default();
-        p.set_anti_alias(true);
-        for (r, color) in [(180., GOLD), (176., BLACK), (164., SLATE), (161., INK)] {
-            c.draw_circle((x, y), r, p.set_color(color));
+    let top: Vec<[f32; 2]> = (0..n)
+        .map(|i| {
+            let a = normal(outline[(i + n - 1) % n], outline[i]);
+            let b = normal(outline[i], outline[(i + 1) % n]);
+            let k = inset / (1. + a[0] * b[0] + a[1] * b[1]);
+            [outline[i][0] + (a[0] + b[0]) * k, outline[i][1] + (a[1] + b[1]) * k]
+        })
+        .collect();
+    let (mut points, mut normals, mut indices) = (vec![], vec![], vec![]);
+    let mut face = |p: &[[f32; 3]]| {
+        let d = |k: usize| [p[k][0] - p[0][0], p[k][1] - p[0][1], p[k][2] - p[0][2]];
+        let (a, b) = (d(1), d(2));
+        let c = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let at = points.len() as u32;
+        points.extend_from_slice(p);
+        normals.extend(p.iter().map(|_| [c[0] / l, c[1] / l, c[2] / l]));
+        for i in 2..p.len() as u32 {
+            indices.extend([at, at + i - 1, at + i]);
         }
-        for j in 0..24 {
-            p.set_style(skia::PaintStyle::Stroke)
-                .set_color(Color::from_rgb(39, 59, 68))
-                .set_stroke_width(1.6);
-            c.draw_circle((x, y), 7. + j as f32 * 5., &p);
-        }
-        for i in 0..60 {
-            let (sn, cs) = (i as f32 * TAU / 60.).sin_cos();
-            let r = if i % 5 == 0 { 135. } else { 148. };
-            c.draw_line(
-                (x + sn * r, y + cs * r),
-                (x + sn * 156., y + cs * 156.),
-                p.set_stroke_width(if i % 5 == 0 { 4. } else { 2. })
-                    .set_color(IVORY),
-            );
-        }
-        for i in 1..=4 {
-            let (sn, cs) = (i as f32 * TAU / 4.).sin_cos();
-            text(
-                &(i * n / 4).to_string(),
-                x + sn * 99.,
-                y - cs * 99. + 13.,
-                34.,
-                IVORY,
-            );
-        }
+    };
+    let at = |p: [f32; 2], z: f32| [p[0], p[1], z];
+    for i in 0..n {
+        let k = (i + 1) % n;
+        let (a, b) = (outline[i], outline[k]);
+        face(&[at(a, 0.), at(b, 0.), at(b, walls), at(a, walls)]);
+        face(&[at(a, walls), at(b, walls), at(top[k], walls + rise), at(top[i], walls + rise)]);
     }
-    Texture3D::from_image(&surface.image_snapshot()).unwrap()
+    face(&top.iter().map(|&p| at(p, walls + rise)).collect::<Vec<_>>());
+    let uvs = vec![[0.; 2]; points.len()];
+    Mesh3D::from_indexed(points, normals, uvs, indices).expect("facet mesh")
 }
 
-fn face_plate() -> Mesh3D {
-    let mut path = skia::PathBuilder::new();
-    for i in 0..160 {
-        let (x, y) = (i as f32 * TAU / 160.).sin_cos();
-        let pt = (x * 857., y * 857.);
-        if i == 0 {
-            path.move_to(pt);
-        } else {
-            path.line_to(pt);
+fn square(w: f32, h: f32) -> [[f32; 2]; 4] {
+    let (w, h) = (w / 2., h / 2.);
+    [[-w, -h], [w, -h], [w, h], [-w, h]]
+}
+
+fn cap(r: f32, h: f32) -> Mesh3D {
+    Mesh3D::lathe_smooth(
+        &[
+            (r, 0.),
+            (r, h * 0.55),
+            (r * 0.94, h * 0.8),
+            (r * 0.78, h * 0.95),
+            (r * 0.5, h),
+            (0., h),
+        ],
+        48,
+    )
+}
+
+/// The print stands on the dial as pad-printed ink does: real relief, sharp at any distance.
+fn print(mut m: Model3D) -> Model3D {
+    let face = FontMgr::new().new_from_data(Data::new_copy(BOLD), None).unwrap();
+    let text = |to: &mut PathBuilder, s: &str, x: f32, y: f32, size: f32| {
+        let font = Font::from_typeface(face.clone(), size * UNIT);
+        let left = (x - 512.) * UNIT - font.measure_str(s, None).0 / 2.;
+        to.add_path(&get_path(s, (left, (y - 512.) * UNIT), &font), None);
+    };
+    let marks = |to: &mut PathBuilder, x: f32, y: f32, count: i32, skip: i32, inner: f32, outer: f32, width: f32| {
+        for i in (0..count).filter(|i| skip == 0 || i % skip != 0) {
+            let (sn, cs) = (i as f32 * TAU / count as f32).sin_cos();
+            let p = |r: f32, side: f32| {
+                ((x - 512. + sn * r + cs * side) * UNIT, (y - 512. - cs * r + sn * side) * UNIT)
+            };
+            to.move_to(p(inner, -width / 2.))
+                .line_to(p(outer, -width / 2.))
+                .line_to(p(outer, width / 2.))
+                .line_to(p(inner, width / 2.))
+                .close();
+        }
+    };
+    let (mut white, mut gold) = (PathBuilder::new(), PathBuilder::new());
+    let (mut fine, mut small) = (PathBuilder::new(), PathBuilder::new());
+    text(&mut white, "A T E L I E R", 512., 184., 51.);
+    text(&mut gold, "AUTOMATIC", 512., 234., 25.);
+    marks(&mut fine, 512., 512., 240, 4, 712., 730., 2.2);
+    for (_, x, y, n, _) in REGISTERS {
+        marks(&mut small, x, y, 12, 0, 136., 155., 4.2);
+        marks(&mut small, x, y, 60, 5, 146., 155., 2.);
+        for i in 1..=4 {
+            let (sn, cs) = (i as f32 * TAU / 4.).sin_cos();
+            text(&mut small, &(i * n / 4).to_string(), x + sn * 103., y - cs * 103. + 12., 33.);
         }
     }
-    path.close();
-    Mesh3D::extrude(&path.detach(), 5.)
+    for (name, mut path, z, height, color, metal, rough) in [
+        ("print", white, 0.1534, 1.6, IVORY, 0., 0.55),
+        ("print-gold", gold, 0.1534, 1.6, GOLD, 0., 0.5),
+        ("print-fine", fine, 0.1532, 1.2, SLATE, 0., 0.6),
+        ("print-small", small, 0.1562, 1.2, IVORY, 0., 0.55),
+    ] {
+        let path = path.detach();
+        let b = *path.bounds();
+        m = m
+            .part(name, Mesh3D::extrude(&path, height), color)
+            .scaled(0.001, 0.001, 0.001)
+            .at(b.center_x() * 0.001, -b.center_y() * 0.001, z)
+            .surface(metal, rough);
+    }
+    m
 }
 
 pub fn model() -> Model3D {
+    // A polished dome that rolls light over its whole width, and a crisp inner chamfer down to the crystal.
+    // Skirt and chamfer run on a little under the dome: no light shows through the seams.
+    let dome: Vec<_> = (0..19)
+        .map(|i| {
+            let (sn, cs) = (i as f32 / 18. * PI / 2.).sin_cos();
+            (0.886 + 0.106 * cs, 0.034 + 0.07 * sn)
+        })
+        .collect();
     let mut m = Model3D::new()
         .part(
             "body",
@@ -114,117 +162,171 @@ pub fn model() -> Model3D {
             GOLD,
         )
         .turned(90., 0., 0.)
-        .surface(1., 0.26);
-    // Keep attachment transforms in dial coordinates rather than lathe space.
-    m = m
-        .part(
-            "rim",
-            Mesh3D::lathe(
-                &[
-                    (0.86, 0.),
-                    (0.97, 0.),
-                    (0.99, 0.02),
-                    (0.99, 0.07),
-                    (0.95, 0.1),
-                    (0.87, 0.1),
-                    (0.85, 0.08),
-                    (0.85, 0.),
-                    (0.86, 0.),
-                ],
-                160,
-            ),
-            GOLD,
-        )
-        .surface(1., 0.18)
+        .surface(1., 0.26)
+        .part("rim", Mesh3D::lathe_smooth(&dome, 192), GOLD)
         .turned(90., 0., 0.)
         .at(0., 0., 0.11)
-        .part("chapter", Mesh3D::cylinder(0.855, 0.035), INK)
+        .surface(1., 0.09)
+        .part(
+            "skirt",
+            Mesh3D::lathe(&[(0.86, 0.), (0.978, 0.), (0.992, 0.012), (0.992, 0.034), (0.985, 0.045)], 192),
+            GOLD,
+        )
+        .inside("rim")
+        .surface(1., 0.24)
+        .part(
+            "chamfer",
+            Mesh3D::lathe(&[(0.9, 0.1025), (0.886, 0.104), (0.868, 0.092), (0.868, 0.)], 192),
+            GOLD,
+        )
+        .inside("rim")
+        .surface(1., 0.12)
+        .part(
+            "chapter",
+            Mesh3D::lathe(&[(0.857, 0.024), (0.857, 0.05), (0.838, 0.026), (0.838, 0.02)], 192),
+            INK,
+        )
         .turned(90., 0., 0.)
         .at(0., 0., 0.13)
-        .surface(0., 0.52)
-        .part("face", face_plate(), Color::WHITE)
-        .scaled(0.001, 0.001, 0.001)
-        .at(0., 0., 0.15)
-        .surface(0., 0.52);
-    for i in 0..60 {
-        let major = i % 5 == 0;
-        let (w, h, r) = if major {
-            (0.041, 0.134, 0.747)
-        } else {
-            (0.009, 0.045, 0.795)
-        };
-        let a = i as f32 * 6.;
-        let (sn, cs) = a.to_radians().sin_cos();
-        m = m
-            .part(
-                format!("index{i}"),
-                Mesh3D::cuboid(w, h, 0.018),
-                if major { GOLD } else { IVORY },
-            )
-            .at(sn * r, cs * r, 0.157)
-            .turned(0., 0., -a)
-            .surface(if major { 0.87 } else { 0. }, 0.24);
-        if major {
-            m = m
-                .part(
-                    format!("lume{i}"),
-                    Mesh3D::cuboid(0.023, 0.094, 0.004),
-                    IVORY,
-                )
-                .at(sn * r, cs * r, 0.169)
-                .turned(0., 0., -a)
-                .emissive(IVORY, 0.23);
+        .surface(0.4, 0.36)
+        // The plate is turned metal under clear lacquer: brushed from the center out it shows a sunburst.
+        .part(
+            "face",
+            Mesh3D::lathe(&[(0.857, 0.02), (0.3, 0.0225), (0., 0.0226)], 192),
+            DIAL,
+        )
+        .turned(90., 0., 0.)
+        .at(0., 0., 0.13)
+        .surface(0.62, 0.34);
+    for (i, (name, x, y, _, angle)) in REGISTERS.into_iter().enumerate() {
+        let (x, y) = ((x - 512.) * UNIT * 0.001, (512. - y) * UNIT * 0.001);
+        // Fine turned rings, as a register is cut on a lathe.
+        let mut rings = vec![(0.186, 0.), (0.186, 0.0024)];
+        for j in 0..9 {
+            let r = 0.118 * (1. - j as f32 / 9.);
+            rings.extend([(r, 0.0024), (r - 0.0012, 0.0018), (r - 0.0024, 0.0024)]);
         }
-    }
-    for (i, (x, y, a)) in [(-0.331, 0., 36.), (0.331, 0., -65.), (0., -0.323, 160.)]
-        .into_iter()
-        .enumerate()
-    {
+        rings.push((0., 0.0024));
+        let ring: Vec<_> = (0..9)
+            .map(|j| {
+                let (sn, cs) = (j as f32 / 8. * PI).sin_cos();
+                (0.194 + 0.0085 * cs, 0.0062 * sn)
+            })
+            .collect();
         m = m
-            .part(format!("sub{i}"), Mesh3D::cylinder(0.019, 0.012), GOLD)
+            .part(format!("register-{name}"), Mesh3D::lathe(&rings, 96), REGISTER)
             .turned(90., 0., 0.)
-            .at(x, y, 0.163)
+            .at(x, y, 0.1524)
+            .surface(0.66, 0.36)
+            .part(format!("ring-{name}"), Mesh3D::lathe_smooth(&ring, 128), GOLD)
+            .turned(90., 0., 0.)
+            .at(x, y, 0.152)
+            .surface(1., 0.12)
             .part(
-                format!("pointer{i}"),
-                Mesh3D::cuboid(0.011, 0.15, 0.009),
+                format!("pivot{i}"),
+                facet(
+                    0.002,
+                    0.003,
+                    0.0022,
+                    &[[-0.0045, -0.034], [0.0045, -0.034], [0.0062, 0.03], [0., 0.137], [-0.0062, 0.03]],
+                ),
                 ORANGE,
             )
-            .at(0., 0.055, 0.)
+            .at(x, y, 0.158)
+            .turned(0., 0., angle)
+            .surface(0., 0.3)
+            .part(format!("hub{i}"), cap(0.0165, 0.0085), GOLD)
+            .turned(90., 0., 0.)
             .inside(format!("pivot{i}"))
-            .part(format!("pivot{i}"), Mesh3D::sphere(0.009), GOLD)
-            .at(x, y, 0.171)
-            .turned(0., 0., a);
+            .surface(1., 0.12);
     }
-    for (name, len, w, z, a, col) in [
-        ("hour", 0.44, 0.063, 0.18, 55., GOLD),
-        ("minute", 0.645, 0.045, 0.198, -60., GOLD),
-        ("second", 0.74, 0.012, 0.218, -155., ORANGE),
-    ] {
+    m = print(m);
+    for i in 0..60 {
+        let major = i % 5 == 0;
+        let a = i as f32 * 6.;
+        let (sn, cs) = a.to_radians().sin_cos();
+        if !major {
+            m = m
+                .part(format!("index{i}"), facet(0.004, 0.004, 0.002, &square(0.0085, 0.042)), IVORY)
+                .at(sn * 0.795, cs * 0.795, 0.152)
+                .turned(0., 0., -a)
+                .surface(0., 0.4);
+            continue;
+        }
+        let w = if i == 0 { 0.074 } else { 0.047 };
         m = m
-            .part(name, Mesh3D::sphere(0.032), col)
+            .part(format!("index{i}"), facet(0.014, 0.011, 0.0095, &square(w, 0.142)), GOLD)
+            .at(sn * 0.742, cs * 0.742, 0.152)
+            .turned(0., 0., -a)
+            .surface(1., 0.11)
+            .part(format!("lume{i}"), facet(0.0012, 0.0016, 0.0015, &square(w - 0.0205, 0.121)), IVORY)
+            .at(sn * 0.742, cs * 0.742, 0.1768)
+            .turned(0., 0., -a)
+            .surface(0., 0.62)
+            .emissive(IVORY, 0.1);
+    }
+    for (name, len, w, z, a) in [("hour", 0.44, 0.063, 0.18, 55.), ("minute", 0.645, 0.045, 0.198, -60.)] {
+        // Sword shape: slim at the hub, widest near the end, polished facets on both sides of the lume.
+        let sword = |cut: f32, tail: f32, tip: f32| {
+            [
+                [-w * 0.33 + cut, -tail],
+                [w * 0.33 - cut, -tail],
+                [w * 0.52 - cut, len * 0.8],
+                [0., len - tip],
+                [-w * 0.52 + cut, len * 0.8],
+            ]
+        };
+        m = m
+            .part(name, facet(0.0015, 0.0012, 0.0012, &sword(w * 0.17, -0.12, 0.05)), IVORY)
             .at(0., 0., z)
             .turned(0., 0., a)
-            .part(
-                format!("{name}-blade"),
-                Mesh3D::cuboid(w, len + 0.13, 0.012),
-                col,
-            )
-            .at(0., len / 2. - 0.065, 0.)
+            .surface(0., 0.62)
+            .emissive(IVORY, 0.1)
+            .part(format!("{name}-blade"), facet(0.005, 0.0085, w * 0.16, &sword(0., 0.13, 0.)), GOLD)
+            .at(0., 0., -0.0132)
             .inside(name)
-            .surface(0.6, 0.24);
-        if name != "second" {
-            m = m
-                .part(
-                    format!("{name}-inlay"),
-                    Mesh3D::cuboid(w * 0.53, len - 0.13, 0.004),
-                    IVORY,
-                )
-                .at(0., len / 2. + 0.035, 0.009)
-                .inside(name)
-                .emissive(IVORY, 0.28);
-        }
+            .surface(1., 0.1)
+            .part(format!("{name}-hub"), cap(0.046, 0.013), GOLD)
+            .turned(90., 0., 0.)
+            .at(0., 0., -0.0102)
+            .inside(name)
+            .surface(1., 0.1);
     }
-    m
+    // Seconds: a needle with a counterweight, lacquered.
+    m.part(
+        "second",
+        facet(0.0035, 0.0045, 0.0042, &[[-0.0062, -0.2], [0.0062, -0.2], [0.0024, 0.74], [-0.0024, 0.74]]),
+        ORANGE,
+    )
+    .at(0., 0., 0.218)
+    .turned(0., 0., -155.)
+    .surface(0., 0.25)
+        .part("second-hub", cap(0.034, 0.017), GOLD)
+        .turned(90., 0., 0.)
+        .at(0., 0., -0.004)
+        .inside("second")
+        .surface(1., 0.1)
+        .part(
+            "second-weight",
+            Mesh3D::lathe_smooth(
+                &[
+                    (0.017, 0.),
+                    (0.029, 0.),
+                    (0.0305, 0.004),
+                    (0.029, 0.008),
+                    (0.0245, 0.0095),
+                    (0.018, 0.008),
+                    (0.017, 0.004),
+                    (0.017, 0.),
+                ],
+                64,
+            ),
+            ORANGE,
+        )
+        .turned(90., 0., 0.)
+        .at(0., -0.226, 0.)
+        .inside("second")
+        .surface(0., 0.25)
 }
 
 pub fn hardware() -> Model3D {
@@ -253,11 +355,12 @@ pub fn hardware() -> Model3D {
                         (r * 0.72, -0.11),
                         (r * 0.72, -0.02),
                         (r, -0.01),
-                        (r, 0.076),
+                        (r, 0.07),
+                        (r * 0.965, 0.082),
                         (r * 0.85, 0.09),
-                        (0., 0.09),
+                        (0., 0.092),
                     ],
-                    48,
+                    64,
                 ),
                 GOLD,
             )
@@ -377,11 +480,11 @@ pub fn crystal() -> Model3D {
         192,
     );
     Model3D::new()
-        .part("underside", dome(false), Color::WHITE)
+        .part("underside", dome(false), Color::from_argb(7, 255, 255, 255))
         .surface(0., 0.025)
-        .part("sapphire", dome(true), Color::WHITE)
+        .part("sapphire", dome(true), Color::from_argb(22, 255, 255, 255))
         .surface(0., 0.025)
-        .part("edge", edge, Color::from_rgb(224, 235, 240))
+        .part("edge", edge, Color::from_argb(115, 224, 235, 240))
         .surface(0., 0.085)
 }
 

@@ -4,13 +4,23 @@ An interactive chronograph in a DrawnUI product page. Run from workspace root wi
 
 ## Learn from one working assembly
 
-1. Open `watch.rs`. Case assembly, crown and lug hardware, convex crystal, metal bracelet and stitched leather band are independent procedural models. Dial printing is drawn once to a Skia texture. Markers and hands are real geometry. Dimensions use case radius as unit. Positive Z points out through dial.
+1. Open `watch.rs`. Case assembly, crown and lug hardware, convex crystal, metal bracelet and stitched leather band are independent procedural models. Dial print, markers and hands are real geometry. Dimensions use case radius as unit. Positive Z points out through dial.
 2. Open `../atelier.rs`. Register models once on `SkiaScene3D`, mount, then add objects with `add_xyz`. Use `set_transform` for XYZ position, Euler degrees and scale. Local origin follows original mesh. This differs from `add`, which places feet on a 2D field.
 3. Tap strap to switch bands. Both attach to named case node via `attach`. Lathe uses Y axis, so band transform cancels body's 90-degree turn. Explode moves body and bands together. Tap face to inspect in Macro mode. Hands use elapsed time starting at 10:10 for photography.
 4. Switch Champagne to Steel. Trim and case change without reloading meshes. Brushed controls directional reflections, with rotation measured in radians. Lacquer adds scalar clear coat over existing surface finish. Neither option requires app shader code.
 5. Inspect picking and visibility in `src/layer.rs`. Hit testing uses same perspective camera as drawing. Hiding parent hides attached children. Removing parent preserves each child's world transform.
 
 6. Toggle Crystal. Mesh3D::lathe_smooth keeps reflections continuous across curved profile bands, while lathe preserves corners on bezel. Crystal now has 2 matching domes, 0.76 mm axial thickness and beveled sidewall with slightly cooler edge tint. Underside clears tallest seconds hub. Refraction still samples screen color and does not trace rays through multiple interfaces. Glass attaches to case origin, so Explode can lift it independently. Transmission tuple sets amount, index of refraction and optical thickness. Windows GL samples resolved scene behind glass. It cannot recover offscreen objects or simulate multiple glass layers.
+
+## What makes it look like a photo
+
+- **Light strips.** `EnvironmentImage::from_hdr_with_panels` paints long soft boxes into the studio panorama while it is read. Polished edges mirror them; they cost nothing while drawing.
+- **One lamp.** With an environment and no lights, the environment alone lights the scene and nothing casts a shadow. A spot light whose cone just covers the case adds the shadows of hands and markers. A narrow cone spends the whole shadow map on the part that matters: a sun light covers the bracelet too, and thin hands get lost in it.
+- **Two finishes side by side.** Brushed case, lugs and outer links next to a polished bezel and center links. On the links `brushed.sksl` adds fine scratches as a normal shader on top of anisotropy.
+- **Sunburst dial.** The plate is a metal lathe disc with anisotropy turned 90 degrees, so its highlight runs from the center out and moves with the view. `sunburst.sksl` adds hair lines. Registers are cut with fine turned rings.
+- **Raised print.** Text and scales are extruded paths a thousandth of a radius high: sharp at any zoom.
+- **Facets.** Hands and markers are small meshes with sloped sides and one flat normal per face (`facet` in watch.rs), so each side catches the light at its own moment.
+- **Contact shade and a touch of bloom** settle parts on each other and let only the brightest reflections glow.
 
 ## External glTF product parts
 
@@ -24,7 +34,7 @@ From examples/atelier, run `python strap.py` then `cargo run --manifest-path pac
 
 ## Windows comparison
 
-Set `ATELIER_CAPTURE` to an output JPEG path for fixed camera capture after 3 seconds. Flags are enabled by presence. Compare a plain run with runs using `ATELIER_BRUSHED`, `ATELIER_LEATHER`, `ATELIER_EXPLODE` `ATELIER_COAT` or `ATELIER_BARE` (remove crystal). Use separate paths. Capture mode closes window after saving. Interactive use has no screenshot readback.
+Set `ATELIER_CAPTURE` to an output JPEG path for fixed camera capture after 3 seconds. Flags are enabled by presence. Compare a plain run with runs using `ATELIER_MACRO`, `ATELIER_POLISHED` (brushing off), `ATELIER_LEATHER`, `ATELIER_EXPLODE` `ATELIER_COAT` or `ATELIER_BARE` (remove crystal). Use separate paths. Capture mode closes window after saving. Interactive use has no screenshot readback.
 
 For timing, unset ATELIER_CAPTURE and set ATELIER_TIMING to output text path. Compare with and without ATELIER_BARE at same window size. Motion remains enabled. After 3 seconds of warmup, sample frame callbacks for 10 seconds and exit. These intervals include host scheduling and presentation limits. They do not isolate GPU cost.
 
