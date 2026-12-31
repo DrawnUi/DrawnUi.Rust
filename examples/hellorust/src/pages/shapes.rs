@@ -26,9 +26,9 @@ const STAR: [(f32, f32); 10] = [
 /// Builds the page.
 pub fn build(_app: &mut App) -> Build<SkiaLayout> {
     scrolling(
-        // Nothing here changes: the scroll content is one bitmap, blitted at the scroll offset.
-        // It also keeps the blurs of the shadows, which would run again on every paint.
-        SkiaStack::new().spacing(20).padding(16).use_cache(CacheType::Image).children((
+        // Nothing here changes: the scroll content is one picture, replayed at the scroll offset. A
+        // bitmap would be taller than the GPU's 8192 px texture limit on a phone.
+        SkiaStack::new().spacing(20).padding(16).use_cache(CacheType::Operations).children((
             title("SkiaShape", 24),
             caption("Stroke is drawn inside the bounds; children are clipped to the shape."),
             // A tuple of children holds twelve at most: the ContextMenu section is one.
