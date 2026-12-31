@@ -140,6 +140,8 @@ to an app: a program links one Skia.
 **Fastest way:** copy [`templates/app`](templates/app), rename `myapp`, build. It is an empty
 app with an icon, assets, a web page and build scripts for the desktop, the browser and Android.
 
+Tested with Rust 1.94.1 and newer.
+
 Or by hand, in a new project (`cargo new myapp`): `cargo add drawnui`, or in `Cargo.toml`:
 
 ```toml
