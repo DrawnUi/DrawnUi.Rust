@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Web: sound plays on pages whose Content Security Policy allows no `eval`.
+
 ## 0.1.5-preview.2 (crates.io, 2026-12-31)
 
 - In the browser the sound is mixed in steps of 512 frames again; `web-long-buffer` mixes in steps of 2048.

@@ -10,11 +10,15 @@ mod color {
 fn main() {
     #[cfg(target_os = "emscripten")]
     let check = {
+        // examples/ahead/src/web.c
         unsafe extern "C" {
-            fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+            fn ahead_param(key: *const std::ffi::c_char, buf: *mut u8, cap: i32) -> i32;
         }
-        let js = c"new URLSearchParams(location.search).get('CHECK')||''";
-        unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned()
+        let name = std::ffi::CString::new("CHECK").ok().unwrap();
+        let mut buf = [0u8; 256];
+        // SAFETY: a NUL-terminated key; the call writes at most `cap` bytes into the buffer.
+        let n = unsafe { ahead_param(name.as_ptr(), buf.as_mut_ptr(), buf.len() as i32) }.clamp(0, buf.len() as i32 - 1) as usize;
+        String::from_utf8_lossy(&buf[..n]).into_owned()
     };
     #[cfg(not(target_os = "emscripten"))]
     let check = std::env::var("CHECK").unwrap_or_default();

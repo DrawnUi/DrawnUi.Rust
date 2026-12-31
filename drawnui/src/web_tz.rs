@@ -66,10 +66,13 @@ fn when(s: &Switch) -> String {
 #[cfg(target_os = "emscripten")]
 pub(crate) fn set_from_page() {
     unsafe extern "C" {
-        fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+        // src/web.c: the answer as UTF-8 into the buffer, NUL-terminated; its whole length.
+        fn dui_web_tz_probe(buf: *mut u8, cap: i32) -> i32;
     }
-    const PROBE: &std::ffi::CStr = c"(()=>{var y=new Date().getFullYear(),o=t=>-new Date(t).getTimezoneOffset(),a=Date.UTC(y,0,1),b=Date.UTC(y+1,0,1),D=864e5,r=[o(Date.UTC(y,0,1))+' '+o(Date.UTC(y,6,1))];for(var t=a;t<b;t+=D){if(o(t)==o(t+D))continue;var l=t,h=t+D;while(h-l>6e4){var m=Math.floor((l+h)/2);if(o(m)==o(t))l=m;else h=m}var p=o(l),w=new Date(h+p*6e4),dim=new Date(Date.UTC(w.getUTCFullYear(),w.getUTCMonth()+1,0)).getUTCDate();r.push([w.getUTCMonth()+1,w.getUTCDate(),w.getUTCDay(),dim,w.getUTCHours()*60+w.getUTCMinutes(),p,o(h)].join(' '))}return r.join(';')})()";
-    let answer = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(PROBE.as_ptr())) }.to_string_lossy().into_owned();
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: the buffer outlives the call; the probe writes at most `cap` bytes.
+    let n = unsafe { dui_web_tz_probe(buf.as_mut_ptr(), buf.len() as i32) }.clamp(0, buf.len() as i32 - 1) as usize;
+    let answer = String::from_utf8_lossy(&buf[..n]).into_owned();
     if let Some(rule) = parse(&answer) {
         // SAFETY: at startup, before the app runs; the browser build has one thread here.
         unsafe { std::env::set_var("TZ", rule) };

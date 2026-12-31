@@ -58,6 +58,8 @@ libc = "0.2"
 image = { version = "0.25.10", default-features = false, features = ["png","jpeg"], optional = true }
 
 [build-dependencies]
+# The browser build compiles src/web.c (EM_JS) with emcc.
+cc = "1.2"
 # spv-out as well: the included translator carries the Vulkan path too, and splitting the file to
 # avoid that would mean two copies of the preprocessing.
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out", "msl-out"] }

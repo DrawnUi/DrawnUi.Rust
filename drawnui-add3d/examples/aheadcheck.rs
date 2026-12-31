@@ -59,12 +59,15 @@ fn texture(seed: u32, kind: u8) -> Texture {
 fn param(key: &str) -> Option<String> {
     #[cfg(target_os = "emscripten")]
     {
+        // examples/ahead/src/web.c
         unsafe extern "C" {
-            fn emscripten_run_script_string(script: *const std::ffi::c_char) -> *const std::ffi::c_char;
+            fn ahead_param(key: *const std::ffi::c_char, buf: *mut u8, cap: i32) -> i32;
         }
-        let js = std::ffi::CString::new(format!("new URLSearchParams(location.search).get('{key}')||''")).ok()?;
-        let v = unsafe { std::ffi::CStr::from_ptr(emscripten_run_script_string(js.as_ptr())) }.to_string_lossy().into_owned();
-        (!v.is_empty()).then_some(v)
+        let name = std::ffi::CString::new(key).ok()?;
+        let mut buf = [0u8; 256];
+        // SAFETY: a NUL-terminated key; the call writes at most `cap` bytes into the buffer.
+        let n = unsafe { ahead_param(name.as_ptr(), buf.as_mut_ptr(), buf.len() as i32) }.clamp(0, buf.len() as i32 - 1) as usize;
+        (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
     }
     #[cfg(not(target_os = "emscripten"))]
     std::env::var(key).ok()

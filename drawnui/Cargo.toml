@@ -10,7 +10,7 @@ readme = "../README.md"
 keywords = ["gui", "ui", "skia", "cross-platform", "mobile"]
 categories = ["gui", "rendering", "graphics", "wasm"]
 # The crate is its code and the browser page script; tests and examples read files of the repository.
-include = ["Cargo.toml", "src/**", "web/**", "fonts/**"]
+include = ["Cargo.toml", "build.rs", "src/**", "web/**", "fonts/**"]
 
 [features]
 default = ["svg"]
@@ -110,3 +110,7 @@ objc2-core-motion = { version = "0.3.2", default-features = false, features = ["
 [[example]]
 name = "gl_worker"
 required-features = ["designer"]
+
+[build-dependencies]
+# The browser build compiles src/web.c (EM_JS) with emcc.
+cc = "1.2"

@@ -25,3 +25,7 @@ symphonia = { version = "0.6.1", default-features = false, features = ["wav", "p
 # Desktop and phones: the system's audio through cpal (WASAPI, Core Audio, ALSA, AAudio).
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 cpal = "0.18"
+
+[build-dependencies]
+# The browser build compiles src/web.c (EM_JS) with emcc.
+cc = "1.2"

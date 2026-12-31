@@ -128,8 +128,9 @@ pub(crate) fn start(cx: &mut Cx, crowd: Handle<SkiaScene3D>, asked: Rc<Crowd>) {
                     let line = format!("[rsbench] {:.2} fps, median {med:.3} ms ({:.2} Hz), over 1.5x {missed} of 300, max {:.1} ms | <12 {} | ~16.7 {} | ~33 {} | ~50 {} | >58 {}\n", 300.0 * 1000.0 / total, 1000.0 / med, s[299], b(0.0, 12.0), b(12.0, 25.0), b(25.0, 41.7), b(41.7, 58.3), b(58.3, 1e9));
                     #[cfg(target_os = "emscripten")]
                     {
-                        unsafe extern "C" { fn emscripten_run_script(script: *const std::ffi::c_char); }
-                        if let Ok(js) = std::ffi::CString::new(format!("console.log({0:?});fetch('/rsbench?'+encodeURIComponent({0:?})).catch(()=>{{}}).finally(()=>{{if(new URLSearchParams(location.search).get('S3D_EXIT'))location.replace('about:blank')}})", line.trim())) { unsafe { emscripten_run_script(js.as_ptr()) }; }
+                        // src/web.c
+                        unsafe extern "C" { fn s3d_report(line: *const std::ffi::c_char); }
+                        if let Ok(text) = std::ffi::CString::new(line.trim()) { unsafe { s3d_report(text.as_ptr()) }; }
                     }
                     if let Some(p) = std::env::var_os("RSBENCH_LOG") { use std::io::Write; if let Ok(mut fl) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = fl.write_all(line.as_bytes()); } }
                     iv.clear();
