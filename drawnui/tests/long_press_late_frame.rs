@@ -79,3 +79,15 @@ fn a_frame_on_time_fires_the_long_press_at_once() {
     host.frame_after(740.0);
     assert_eq!(host.ui.state.long_presses, 1);
 }
+
+#[test]
+fn a_release_far_from_the_press_behind_a_late_frame_is_no_long_press() {
+    // The moves never came (a batch the platform dropped): only the release, 40 points away,
+    // tells that the finger moved. That cancels the long press that waited behind the late frame.
+    let mut host = host();
+    let t = pressed_then_late_frame(&mut host);
+    host.ui.pointer_touch(PointerKind::Up, 100.0, 60.0, t + 780.0);
+    host.frame_after(16.0);
+    host.settle();
+    assert_eq!((host.ui.state.taps, host.ui.state.long_presses), (0, 0));
+}

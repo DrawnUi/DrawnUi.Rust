@@ -414,6 +414,18 @@ impl Recognizer {
         self.long_press_when(time_ms, false)
     }
 
+    /// The press ends at `location`: a release past the move threshold from the press point
+    /// cancels a long press still pending, as a move there would have (moves that never came).
+    pub(crate) fn release_at(&mut self, location: Point, scale: f32) {
+        let threshold = TAPPED_CANCEL_MOVE_THRESHOLD_POINTS * scale.max(0.1);
+        if let Some(pressed) = self.down.as_mut() {
+            let total = location - pressed.start;
+            if total.x.abs() >= threshold || total.y.abs() >= threshold {
+                pressed.long_press_done = true;
+            }
+        }
+    }
+
     /// The long press that waited behind a late frame, when the release that arrives after it
     /// happened past the long press time: the finger was held long enough.
     pub fn long_press_before_release(&mut self, time_ms: f64) -> Option<Gesture> {

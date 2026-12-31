@@ -2564,6 +2564,9 @@ impl<S: 'static> Ui<S> {
                         _ => None,
                     };
                     let touches = self.fingers.count().max(1) as u32;
+                    if kind == PointerKind::Up {
+                        self.recognizer.release_at(location, scale);
+                    }
                     if kind == PointerKind::Up
                         && let Some(gesture) = self.recognizer.long_press_before_release(time_ms)
                     {
