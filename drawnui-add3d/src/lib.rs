@@ -250,19 +250,19 @@ impl Default for LightShafts {
 pub struct DepthOfField {
     /// How far from the camera the sharp plane is, in the scene's units (5 by default).
     pub focus_distance: f32,
-    /// The depth around the focus that stays fully sharp, its whole width, in the scene's units (0 by
+    /// The depth around the focus that stays fully sharp, its whole width, in the scene's units (0.36 by
     /// default).
     pub focus_range: f32,
     /// The lens: the blur's width, as a part of the control's height, of a point infinitely far
-    /// (0.02 by default; a thin lens: aperture x distance from the focus / distance).
+    /// (0.087 by default; a thin lens: aperture x distance from the focus / distance).
     pub aperture: f32,
-    /// The widest blur, as a part of the control's height (0.025 by default).
+    /// The widest blur, as a part of the control's height (0.035 by default).
     pub max_blur: f32,
 }
 
 impl Default for DepthOfField {
     fn default() -> Self {
-        Self { focus_distance: 5.0, focus_range: 0.0, aperture: 0.02, max_blur: 0.025 }
+        Self { focus_distance: 5.0, focus_range: 0.36, aperture: 0.087, max_blur: 0.035 }
     }
 }
 
@@ -464,7 +464,7 @@ pub fn shadow_samples() -> Option<u32> {
 
 /// Sets the taps of the soft shadow filter of every 3D view that does not set its own: 1 (hard
 /// edge), 4 (fast), 9 (smoother edge at more GPU cost) or 16 (softest); other numbers take the
-/// nearest; `None` = the views' defaults again. The views redraw; the same value again does
+/// nearest; `None` = the views' defaults again (4 on Android, iPhone, iPad and Mac, 16 elsewhere). The views redraw; the same value again does
 /// nothing, so a slider can call it every frame. The 4 and 9 shaders are built ahead with the
 /// default ones, so switching between them never builds a shader in a frame.
 pub fn set_shadow_samples(samples: Option<u32>) {

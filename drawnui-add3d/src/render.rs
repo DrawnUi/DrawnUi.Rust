@@ -379,14 +379,14 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
 }
 
 /// Compared taps per side of the shadow filter for `samples` (`shadow_samples`), `None` = the
-/// app-wide value (`set_shadow_samples`), else the platform's: 2 x 2 on Android, as phone engines
-/// do (City on a Mali-G57: +27%), 4 x 4 elsewhere; the `taps16` / `taps4` debug flags pick one
+/// app-wide value (`set_shadow_samples`), else the platform's: 2 x 2 on Android and Apple (iPhone, iPad,
+/// Mac), as DrawnUI for .NET and phone engines do (City on a Mali-G57: +27%), 4 x 4 elsewhere; the `taps16` / `taps4` debug flags pick one
 /// (measurement).
 pub(super) fn shadow_grid(samples: Option<u8>) -> u8 {
     match samples.or_else(|| super::shadow_samples().map(|n| n as u8)) {
         Some(n) => (super::shadow_samples_of(n) as f32).sqrt() as u8,
         None if debug_flag("taps4") => 2,
-        None if cfg!(target_os = "android") && !debug_flag("taps16") => 2,
+        None if cfg!(any(target_os = "android", target_vendor = "apple")) && !debug_flag("taps16") => 2,
         None => 4,
     }
 }

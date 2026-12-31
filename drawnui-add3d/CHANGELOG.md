@@ -2,7 +2,18 @@
 
 ## 1.1.0 alpha (crates.io, 2027-01-01)
 
-Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1"`. Alpha: the API may still change before 1.2.
+Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1"`. Alpha: ready to build with today, names in the API can still change.
+
+### What's New since 1.0.1
+
+- Full 3D worlds with World3D: sun, shadows, fog, water, weather and reflections
+- Animated models, thin glass, clear coat and compressed textures (feature `ktx2`)
+- Snow, rain, fire, smoke and confetti
+- Smooth soft shadows, with 1, 4, 9 or 16 samples of your choice
+- SMAA edge smoothing
+- Runs on websites with strict security rules
+- Crisp spot light shadows on Android
+- Starts with the same settings as DrawnUI for .NET: 4 shadow samples on Android, iPhone, iPad and Mac (16 elsewhere), lens blur focus range 0.36, aperture 0.087, max blur 0.035
 
 ### Fixed
 
