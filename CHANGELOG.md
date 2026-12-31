@@ -4,7 +4,7 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
-## Unreleased
+## 1.8.17-preview.3 (crates.io, 2026-12-31)
 
 ### Added
 
@@ -15,6 +15,8 @@ written for the version before it. Commits in parentheses.
 - A MeasureVisible list at rest measures its rows off screen without drawing frames: the host lays out
   at its display ticks and draws only when something on screen changes (`Ui::layout_due`,
   `Ui::layout_tick`, `Headless::layout_tick_after`).
+- Layout sizes match DrawnUI for .NET to the pixel: a label is as wide as its widest line rounded
+  to a whole pixel, and an auto-sized stack whose children are all empty Fill controls takes its room.
 
 ## 1.8.17-preview.2 (crates.io, 2026-12-30)
 
