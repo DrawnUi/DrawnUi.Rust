@@ -206,10 +206,11 @@ fn bounces_snaps_on_a_spring_and_pulls_past_the_ends() {
     // Pulled to the right at the first slide: the rubber band, then the spring home.
     let mut host = scene(1.0, |c| c.bounces(true));
     host.pan((100.0, 100.0), (200.0, 100.0), 60.0, 6);
-    assert!(close(state(&host).0, 14.458), "{:?}", state(&host));
+    // The whole 100 points reach the band (drags carry the move since the press): 1200 x (1 - 1 / (100 x 0.15 / 1200 + 1)).
+    assert!(close(state(&host).0, 14.815), "{:?}", state(&host));
     let trace = run(&mut host);
     assert_eq!(trace.len(), 19);
-    for (frame, value) in [(0, 16.864), (1, 16.992), (5, 10.13), (10, 3.276), (17, 0.44)] {
+    for (frame, value) in [(0, 17.207), (1, 17.303), (5, 10.284), (10, 3.322), (17, 0.446)] {
         assert!(close(trace[frame].0, value), "frame {frame}: {:?}", trace[frame]);
     }
     assert_eq!(*trace.last().unwrap(), (0.0, 0, false));
