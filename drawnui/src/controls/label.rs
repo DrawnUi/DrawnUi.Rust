@@ -1539,7 +1539,7 @@ impl Layout {
         for run in &self.word_runs {
             for c in self.source[run.text.clone()].chars() {
                 if k > 0 && can_break_between(before, c) {
-                    if x - spacing > max_width {
+                    if x - spacing - max_width > 1.0 {
                         return best;
                     }
                     best = Some(k);
@@ -1593,7 +1593,11 @@ impl Layout {
                 // Spaces at a paragraph's start stay (C#); at a wrapped line's start they go.
                 let space = (has_runs || new_paragraph) && (token.space_before > 0 || token.carried.is_some());
                 let space_width = if space { Self::spaces_before(token).map(|st| self.styles[st].space + sp).sum() } else { 0.0 };
-                let fits = |width: f32| width - sp <= prm.max_width;
+                // C#: a word gets 1 px of room (SkiaLabel `width - limitWidth > 1`), the character fit
+                // rounds (`Math.Round(width) > limitWidth`): the width a label reports is rounded, so
+                // a label given its own width back keeps its text on one line.
+                let fits = |width: f32| width - sp - prm.max_width <= 1.0;
+                let chars_fit = |width: f32| (width - sp).round() <= prm.max_width;
                 if !prm.wrap || fits(open.width + space_width + word_width - hang) || (!has_runs && fits(word_width - hang)) {
                     if space {
                         self.append_spaces(&mut open, token, sp);
@@ -1634,7 +1638,7 @@ impl Layout {
                 let count = self.word_widths.len();
                 for k in 0..count {
                     let width = self.word_widths[k];
-                    if self.runs.len() > open.runs && !fits(open.width + width) {
+                    if self.runs.len() > open.runs && !chars_fit(open.width + width) {
                         self.close(&mut open, new_paragraph, sp, last_style);
                         new_paragraph = false;
                     }

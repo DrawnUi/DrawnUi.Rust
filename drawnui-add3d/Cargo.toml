@@ -17,7 +17,7 @@ include = ["build.rs", "shaders/**/*", "src/**/*", "README.md", "CHANGELOG.md"]
 basisu = { version = "=0.1.1", optional = true }
 # The add-on API (Cx::start_frame_loop, Cx::with_control, downcast_state) and the engine.
 # On release: the drawnui version that has it.
-drawnui = { path = "../drawnui", version = "1.8.17" }
+drawnui = { path = "../drawnui", version = "1.8.18" }
 # The glTF reader without its image decoders (Skia decodes), and the vector math for poses and cameras.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength", "KHR_materials_unlit", "extensions"] }
 glam = "0.30"

@@ -4,6 +4,12 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.18 (2027-01-01)
+
+### What's New
+
+- Labels that size to their own text keep it on one line and whole, at every font size and screen scale.
+
 ## 1.8.17 (crates.io, 2026-12-31)
 
 Stable release of everything in 1.8.17-preview.1 to preview.3 below, plus the fixes here.
