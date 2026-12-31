@@ -241,3 +241,31 @@ fn a_slide_whose_cache_holds_a_shadow_fills_the_carousel_to_its_edges() {
         assert!(near(host.pixel(x, y), blend, 3), "({x}, {y}): {:?} vs {blend:?}", host.pixel(x, y));
     }
 }
+
+#[test]
+fn a_resting_slide_with_a_shadowed_child_fills_every_edge() {
+    // A label's drop shadow grows the slide's cache by an effects margin, and the carousel sits off
+    // the pixel grid: at rest the cube still shows the slide up to its last row and column.
+    register_shader_source("cube.sksl", include_str!("shaders/transitions/cube.sksl"));
+    let slides: Vec<_> = COLORS
+        .iter()
+        .map(|c| {
+            SkiaLayer::new().fill().background_color(*c).use_cache(CacheType::Image).children(
+                SkiaLabel::new("Slide").font_size(20).text_color(Color::WHITE).center().drop_shadow_color(Color::BLACK).drop_shadow_size(4),
+            )
+        })
+        .collect();
+    let built = SkiaShaderCarousel::new()
+        .horizontal_options(LayoutOptions::Start)
+        .width_request(100)
+        .height_request(60)
+        .margin(Thickness::new(40.4, 20.6, 0.0, 0.0))
+        .transition_shader("cube.sksl")
+        .children(slides);
+    let ui = Ui::new((), |_| SkiaLayout::new().fill().children(built)).background(Color::BLACK);
+    let mut host = Headless::new(ui, 200, 100, 1.0);
+    host.settle();
+    for (x, y) in [(41, 22), (139, 22), (41, 79), (139, 79), (90, 79), (139, 50)] {
+        assert!(near(host.pixel(x, y), Color::RED, 8), "({x}, {y}) {:?}", host.pixel(x, y));
+    }
+}

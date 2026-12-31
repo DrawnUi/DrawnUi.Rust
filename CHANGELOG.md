@@ -26,6 +26,7 @@ Stable release of everything in 1.8.17-preview.1 to preview.3 below, plus the fi
 ### Fixed
 
 - A scroll bounce whose edge moved while the list was measured again returns to the new edge.
+- SkiaShaderCarousel shows a resting slide to its last row and column, also when a child's shadow grows the slide's cache and the carousel sits between pixels.
 - A shader effect on a control without a cache that reads the canvas inside a parent's picture cache (also a SkiaScroll's AutoCache at rest) names the fix once in the log: `use_cache(CacheType::Image)` on the control makes `iImage1` its own content.
 - Web: after Safari takes a finger for its page swipe without reporting it lifted, the next one-finger pan is a pan again, not a pinch, also when another finger stays down: touch input follows the touch events' list of fingers on the canvas. Apps ship the new `drawnui_host.js`.
 - Web: apps run on pages whose Content Security Policy allows no `eval` (`script-src 'self' 'wasm-unsafe-eval'`): the engine's calls into the page are compiled into the emscripten glue. Pictures decode on the page when the policy refuses `blob:` workers.

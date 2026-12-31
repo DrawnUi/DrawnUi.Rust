@@ -468,7 +468,8 @@ enum Child {
 }
 
 /// What a texture shader was made from: image, filter, mipmap, tile.
-type TextureKey = (u32, FilterMode, MipmapMode, TileMode);
+/// The image, its sampling and where it is sampled from (`shift` as f32 bits).
+type TextureKey = (u32, FilterMode, MipmapMode, TileMode, (u32, u32));
 
 /// What the effect keeps between frames: everything bound to the compiled shader.
 #[derive(Default)]
@@ -489,7 +490,7 @@ struct Runtime {
     uniforms: Vec<u8>,
     children: Vec<ChildPtr>,
     primary: Option<(TextureKey, Shader)>,
-    secondary: Option<(u32, Shader)>,
+    secondary: Option<((u32, (u32, u32)), Shader)>,
     /// A file texture drawn into the control's box (DrawnUI Resize*LoadedBitmap): (source image, w, h, image).
     resized: [Option<(u32, i32, i32, Image)>; 2],
     /// The texture of `UseBackground::Once`, its bounds relative to the destination it was taken at.
@@ -888,15 +889,15 @@ impl SkiaShaderEffect {
 
     /// DrawnUI CreateTextureShader: the image as a shader with the effect's sampling, kept while
     /// the image and the sampling are the same. Texel (0,0) is at (0,0).
-    fn texture_shader(&self, rt: &mut Runtime, image: &Image) -> Option<(TextureKey, Shader)> {
-        let key = (image.unique_id(), self.filter_mode, self.mipmap_mode, self.tile_mode);
+    fn texture_shader(&self, rt: &mut Runtime, image: &Image, shift: Point) -> Option<(TextureKey, Shader)> {
+        let key = (image.unique_id(), self.filter_mode, self.mipmap_mode, self.tile_mode, shift_bits(shift));
         if let Some((k, shader)) = &rt.primary
             && *k == key
         {
             return Some((key, shader.clone()));
         }
         let sampling = SamplingOptions::new(self.filter_mode, self.mipmap_mode);
-        let shader = image.to_shader((self.tile_mode, self.tile_mode), sampling, None)?;
+        let shader = image.to_shader((self.tile_mode, self.tile_mode), sampling, shift_matrix(shift).as_ref())?;
         rt.primary = Some((key, shader.clone()));
         Some((key, shader))
     }
@@ -969,16 +970,17 @@ impl SkiaShaderEffect {
     }
 
     /// `iImage2` as a clamped, linear shader, kept while the image is the same.
-    fn secondary_shader(rt: &mut Runtime, image: &Image) -> Option<(u32, Shader)> {
-        if let Some((id, shader)) = &rt.secondary
-            && *id == image.unique_id()
+    fn secondary_shader(rt: &mut Runtime, image: &Image, shift: Point) -> Option<(u32, Shader)> {
+        let key = (image.unique_id(), shift_bits(shift));
+        if let Some((k, shader)) = &rt.secondary
+            && *k == key
         {
-            return Some((*id, shader.clone()));
+            return Some((key.0, shader.clone()));
         }
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-        let shader = image.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, None)?;
-        rt.secondary = Some((image.unique_id(), shader.clone()));
-        Some((image.unique_id(), shader))
+        let shader = image.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, shift_matrix(shift).as_ref())?;
+        rt.secondary = Some((key, shader.clone()));
+        Some((key.0, shader))
     }
 
     /// Draws the shader over `cx.rect` (DrawnUI Render). `extra` writes uniforms of its own after
@@ -1015,7 +1017,7 @@ impl SkiaShaderEffect {
             }
         }
         let secondary = self.secondary_texture(cx, rt, destination);
-        self.draw(cx, rt, texture, secondary, extra)
+        self.draw(cx, rt, texture, secondary, [Point::default(); 2], extra)
     }
 
     /// Draws the shader over `cx.rect` with the textures given (a control that picks them itself,
@@ -1028,11 +1030,26 @@ impl SkiaShaderEffect {
         secondary: Option<Image>,
         extra: &mut dyn FnMut(&mut Uniforms<'_>),
     ) -> bool {
+        self.render_textures_shifted(cx, primary, secondary, [Point::default(); 2], extra)
+    }
+
+    /// `render_textures` with the textures sampled `shift` pixels further in (`[iImage1, iImage2]`):
+    /// `primary.bounds` is where the content starts (`iOffset`, the origin of the shader's 0..1
+    /// coordinates), each image holds its shift more on its left and top (an effects margin, a
+    /// whole-pixel start).
+    pub(crate) fn render_textures_shifted(
+        &self,
+        cx: &mut PaintCx<'_>,
+        primary: Option<CachedTexture>,
+        secondary: Option<Image>,
+        shift: [Point; 2],
+        extra: &mut dyn FnMut(&mut Uniforms<'_>),
+    ) -> bool {
         let rt = &mut *self.runtime.borrow_mut();
         if !self.ensure_compiled(rt, cx.id) || cx.rect.width() <= 0.0 || cx.rect.height() <= 0.0 {
             return false;
         }
-        self.draw(cx, rt, primary, secondary, extra)
+        self.draw(cx, rt, primary, secondary, shift, extra)
     }
 
     /// Writes the uniforms and draws the compiled shader over `cx.rect`.
@@ -1042,11 +1059,12 @@ impl SkiaShaderEffect {
         rt: &mut Runtime,
         texture: Option<CachedTexture>,
         secondary: Option<Image>,
+        shift: [Point; 2],
         extra: &mut dyn FnMut(&mut Uniforms<'_>),
     ) -> bool {
         let destination = cx.rect;
-        let primary = texture.as_ref().and_then(|t| self.texture_shader(rt, &t.image));
-        let secondary = secondary.as_ref().and_then(|image| Self::secondary_shader(rt, image));
+        let primary = texture.as_ref().and_then(|t| self.texture_shader(rt, &t.image, shift[0]));
+        let secondary = secondary.as_ref().and_then(|image| Self::secondary_shader(rt, image, shift[1]));
         let bounds = texture.as_ref().map_or(destination, |t| t.bounds);
 
         let mut u = Uniforms { slots: &rt.slots, bytes: &mut rt.uniforms };
@@ -1173,6 +1191,16 @@ pub(crate) fn snapshot_surface(cx: &mut PaintCx<'_>, rect: Rect) -> Option<(Imag
 /// The matrix that draws pixels of the surface under `cx` (`snapshot_surface`) onto the canvas of
 /// `cx`: identity on a window or an Image cache; the inverse of the target's matrix while a picture
 /// records. Set it after the clip, which stays where the control's own matrix put it.
+/// The f32 bits of a sampling shift, for texture keys.
+fn shift_bits(shift: Point) -> (u32, u32) {
+    (shift.x.to_bits(), shift.y.to_bits())
+}
+
+/// A texture sampled `shift` pixels further in: `eval(p)` reads the image at `p + shift`.
+fn shift_matrix(shift: Point) -> Option<Matrix> {
+    (shift != Point::default()).then(|| Matrix::translate((-shift.x, -shift.y)))
+}
+
 pub(crate) fn surface_to_canvas(cx: &mut PaintCx<'_>) -> Option<Matrix> {
     let local = cx.canvas.local_to_device_as_3x3();
     let (_, matrix) = surface_under(cx)?;

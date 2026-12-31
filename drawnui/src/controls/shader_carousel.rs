@@ -274,18 +274,21 @@ impl SkiaEffect for CarouselTransition {
         let shift = (cx.rect.left - node.base.rect.left, cx.rect.top - node.base.rect.top);
         let inner = crate::layout::content_rect(&node.base, cx.scale).with_offset(shift);
         let slides: Vec<Option<ControlId>> = node.children.iter().map(|&c| cx.node(c).map(|s| s.id)).collect();
-        let texture = |cx: &mut PaintCx<'_>, index: usize| -> Option<(Image, Rect)> {
+        // An image starts on the whole pixel left and above the slide's effects margin; the shader's
+        // 0..1 coordinates start at the content (as in DrawnUI), so the image is sampled that much in.
+        let texture = |cx: &mut PaintCx<'_>, index: usize| -> Option<(Image, Point)> {
             let slide = (*slides.get(index)?)?;
             let cache = cx.render[slide.index as usize].cache.as_mut()?;
             let m = cache.margin();
             let image = cache.image(cx.gpu)?.0;
-            let (left, top) = ((inner.left - m.left).floor(), (inner.top - m.top).floor());
-            Some((image.clone(), Rect::from_xywh(left, top, image.width() as f32, image.height() as f32)))
+            let shift = Point::new(inner.left - (inner.left - m.left).floor(), inner.top - (inner.top - m.top).floor());
+            Some((image, shift))
         };
         // No texture of the slide it comes from yet: the plain carousel shows.
-        let Some((image, bounds)) = texture(cx, from) else { return false };
-        let to = texture(cx, to).map(|t| t.0);
-        self.shader.render_textures(cx, Some(CachedTexture { image, bounds }), to, &mut |u| u.set("progress", &[progress]))
+        let Some((image, shift)) = texture(cx, from) else { return false };
+        let (to, to_shift) = texture(cx, to).map_or((None, Point::default()), |(i, s)| (Some(i), s));
+        let bounds = Rect::from_xywh(inner.left, inner.top, image.width() as f32 - shift.x, image.height() as f32 - shift.y);
+        self.shader.render_textures_shifted(cx, Some(CachedTexture { image, bounds }), to, [shift, to_shift], &mut |u| u.set("progress", &[progress]))
     }
 
     fn shader_mut(&mut self) -> Option<&mut SkiaShaderEffect> {
