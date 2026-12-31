@@ -709,3 +709,16 @@ impl Control for SkiaImageTiles {
         }
     }
 }
+
+impl crate::tree::Mut<'_, SkiaImage> {
+    /// The source to show. Set again after a failed load (a Retry button), also to the same
+    /// address, it is asked for again; a source loading or loaded is never asked twice.
+    pub fn set_source(&mut self, source: impl crate::IntoProp<String>) {
+        ImageSet::set_source(self, source);
+        let it = self.control_mut();
+        if it.error && it.resolved == it.p.source {
+            it.resolved.clear();
+            self.mark(Dirty::MEASURE);
+        }
+    }
+}
