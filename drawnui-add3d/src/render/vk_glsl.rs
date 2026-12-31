@@ -422,7 +422,8 @@ fn spv((module, info): &(naga::Module, naga::valid::ModuleInfo), kind: &str) -> 
 }
 
 /// `#ifdef` / `#ifndef` / `#else` / `#endif` of names defined without a value resolved; `#version`
-/// and `precision` lines dropped. Other lines (valued macros included) stay.
+/// and `precision` lines dropped; `//` comments removed, so every later pass reads a declaration as
+/// it ends (`uniform vec4 drops; // how strong`). Other lines (valued macros included) stay.
 fn preprocess(src: &str) -> String {
     // Defined names and their values ("" for a flag).
     let mut defined: HashMap<&str, &str> = HashMap::new();
@@ -430,6 +431,8 @@ fn preprocess(src: &str) -> String {
     let mut stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut out = String::new();
     for line in src.lines() {
+        // GLSL has no string literals: the first `//` starts the comment.
+        let line = line.split_once("//").map_or(line, |(code, _)| code).trim_end();
         let t = line.trim();
         let on = stack.last().is_none_or(|s| s.0 && s.1);
         let opened = if let Some(n) = t.strip_prefix("#ifdef ") {
@@ -966,6 +969,16 @@ mod tests {
         assert!(!vk.textures[0].shadow);
         #[cfg(not(target_os = "android"))]
         assert!(translate_msl(vs, fs).unwrap().fs.contains("texturecube"));
+    }
+
+    #[test]
+    fn uniforms_with_a_comment_go_in_the_block() {
+        let vs = "layout(location=0) in vec3 p;\nuniform mat4 vp; // camera\nvoid main(){gl_Position=vp*vec4(p,1.);}";
+        let fs = "uniform vec4 drops; // how strong\nuniform float a, b; // two\nout vec4 color;\nvoid main(){color=drops*a*b;}";
+        let vk = translate(vs, fs).expect("compiles for Vulkan");
+        assert!(vk.blocks.iter().any(|b| b.get("drops").is_some()));
+        #[cfg(not(target_os = "android"))]
+        translate_msl(vs, fs).expect("compiles for Metal");
     }
 
     #[test]

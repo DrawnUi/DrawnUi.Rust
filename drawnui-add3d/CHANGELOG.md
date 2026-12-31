@@ -5,6 +5,7 @@
 ### Fixed
 
 - Web: 3D runs on pages whose Content Security Policy allows no `eval`.
+- Vulkan and Metal: shader text with a `//` comment after a declaration (`uniform vec4 drops; // how strong`) compiles as on OpenGL and WebGL.
 
 ## 1.1.0-preview.2 (crates.io, 2026-12-30)
 
