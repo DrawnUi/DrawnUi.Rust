@@ -1555,23 +1555,8 @@ fn make_ahead(device: &Retained<Device>, max: usize) {
         return;
     }
     let device = device.clone();
-    let work = move || {
-        objc2::rc::autoreleasepool(|_| {
-            let program = Program::of(device, |d| {
-                // The one long step (0.2 s on an iPhone 16 Pro, 0.7 s at low priority): a model
-                // that comes during it could not hurry it. The pipelines are many short ones.
-                let library = Pipelines::library(d, SHADERS)?;
-                low_priority(true);
-                Pipelines::of(d, library)
-            })?;
-            if max > 1 {
-                program.pipelines.make(&program.device, max, false, 0, super::shadow_grid(None), 0);
-            }
-            Some(program)
-        })
-    };
     // Without a thread the first model starts it, as in an app without a World3D.
-    match std::thread::Builder::new().name("model-metal".into()).spawn(work) {
+    match std::thread::Builder::new().name("model-metal".into()).spawn(move || ahead(device, max)) {
         Ok(job) => {
             if let Ok(mut slot) = STARTED.lock() {
                 *slot = Some(job);
@@ -1579,6 +1564,24 @@ fn make_ahead(device: &Retained<Device>, max: usize) {
         }
         Err(_) => BEGUN.store(false, Ordering::Relaxed),
     }
+}
+
+/// What `make_ahead`'s thread makes: the program at low priority, and with `max` samples the
+/// pipelines of a multisampled first frame.
+fn ahead(device: Retained<Device>, max: usize) -> Option<Program> {
+    objc2::rc::autoreleasepool(|_| {
+        let program = Program::of(device, |d| {
+            // The one long step (0.2 s on an iPhone 16 Pro, 0.7 s at low priority): a model
+            // that comes during it could not hurry it. The pipelines are many short ones.
+            let library = Pipelines::library(d, SHADERS)?;
+            low_priority(true);
+            Pipelines::of(d, library)
+        })?;
+        if max > 1 {
+            program.pipelines.make(&program.device, max, false, 0, super::shadow_grid(None), 0);
+        }
+        Some(program)
+    })
 }
 
 /// The thread of `start_program` or `make_ahead` still works.
@@ -3396,16 +3399,13 @@ mod tests {
 
     /// One library, a pipeline per sample count: the app can change the level while it runs, and
     /// the count it asks for next is made then and kept.
+    // The work itself, not through `make_ahead`: its thread starts once per process, and the
+    // tests running beside this one (any 3D control) may have started it already.
     #[test]
     fn a_world_makes_the_model_shaders_ahead() {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
-        make_ahead(&device, max);
-        // A second world, then a model: still the one thread.
-        make_ahead(&device, max);
-        start_program();
-        let made = program(&device).expect("the plain shaders compile");
-        assert!(STARTED.lock().unwrap().is_none(), "taken once");
+        let made = ahead(device, max).expect("the plain shaders compile");
         assert!(made.pipelines.sets.borrow().contains_key(&(max, false, 0, crate::render::shadow_grid(None), 0)), "a multisampled first frame makes nothing");
     }
 
