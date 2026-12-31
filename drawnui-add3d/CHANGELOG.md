@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Spot light shadows start at the feet of models and small parts with a 16-bit shadow map (Vulkan on Android).
+
 ## 1.1.0-preview.2 (crates.io, 2026-12-30)
 
 Works with `drawnui` 1.8.17-preview.2 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1.0-preview.2"`.
