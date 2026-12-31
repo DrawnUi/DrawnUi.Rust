@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.1.0-preview.3 (crates.io, 2026-12-31)
+## 1.1.0 alpha (crates.io, 2027-01-01)
 
-Works with `drawnui` 1.8.17 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1.0-preview.3"`.
+Works with `drawnui` 1.8.17 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1"`. Alpha: the API may still change before 1.2.
 
 ### Fixed
 

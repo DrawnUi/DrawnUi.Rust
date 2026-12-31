@@ -3,6 +3,8 @@
 An add-on for [DrawnUI for Rust](https://crates.io/crates/drawnui): real 3D inside a DrawnUI screen, next to its
 buttons, text and lists.
 
+Alpha: the add-on works on every platform DrawnUI for Rust runs on; its API may still change before 1.2.
+
 - `SkiaModel3D`: one glTF / GLB scene with its skeleton animations; play, play once and back, hold, cross-fade;
   nodes and materials by name; taps that tell what was hit; drag to turn.
 - `SkiaScene3D`: one 3D layer over a 2D game field: many objects placed in points like sprites, each with its own
@@ -15,7 +17,7 @@ buttons, text and lists.
 ```toml
 [dependencies]
 drawnui = "1.8.17"
-drawnui-add3d = "1.1.0-preview.3"
+drawnui-add3d = "1.1"
 ```
 
 ```rust
