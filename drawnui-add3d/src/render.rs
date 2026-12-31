@@ -336,7 +336,11 @@ pub(super) fn shadows(lights: &[drawnui::lights::Light], own_light: glam::Vec3, 
         let d = direction.normalize_or(-Vec3::Z);
         let distance = (center - position).length();
         let far = if range > 0.0 { range } else { distance + radius * 8.0 };
-        let near = (far * 0.002).max(radius * 0.01);
+        // Near the model, not at the light: a 16-bit map (Vulkan) keeps its depth steps where the
+        // casters are. Not up to the model itself: these are its bounds at rest, animated and moved
+        // parts reach out of them.
+        let gap = (center - position).dot(d) - radius;
+        let near = (radius * 0.01).max(gap * 0.25).clamp(far * 0.002, far * 0.1);
         let fov = (outer * 2.0 + 4.0).clamp(10.0, 160.0).to_radians();
         let view = Mat4::look_at_rh(position, position + d, up(d));
         Caster { light, view_proj: Mat4::perspective_rh_gl(fov, 1.0, near, far) * view, bias: bias(2.0 * distance.max(radius) * (fov * 0.5).tan()) }
@@ -5105,6 +5109,36 @@ mod shadow_tests {
 
     fn bounds() -> (Vec3, Vec3) {
         (Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 2.0))
+    }
+
+    fn spot_casting(height: f32, range: f32) -> Mat4 {
+        let spot = Light::Spot { position: [0.0, 0.0, height], direction: [0.0, 0.0, -1.0], color: Color::WHITE, intensity: 1.0, range, inner: 10.0, outer: 20.0 };
+        shadows(&[spot], Vec3::Z, (Vec3::splat(-1.0), Vec3::ONE), 0.0, None, 0.0, Mat4::IDENTITY, ISize::new(400, 300), None).casters[0].view_proj
+    }
+
+    // A 16-bit map (Vulkan) has its depth steps where the model is, not all in front of the light.
+    #[test]
+    fn a_spots_map_has_its_near_end_well_before_its_far_end() {
+        let cases = [(5.0, 0.0), (5.0, 10.0), (5.0, 3.0), (5.0, 1.0), (5.0, 0.001), (200.0, 10.0), (0.2, 0.0), (0.2, 1.0)];
+        for (height, range) in cases {
+            let m = spot_casting(height, range);
+            let depth = |along: f32| {
+                let p = m * Vec3::new(0.0, 0.0, height - along).extend(1.0);
+                p.z / p.w
+            };
+            let far = if range > 0.0 { range } else { height + 3f32.sqrt() * 8.0 };
+            assert!((depth(far) - 1.0).abs() < 0.01, "{height} {range}: far {}", depth(far));
+            let d = depth(far * 0.101);
+            assert!((-1.0..=0.999).contains(&d), "{height} {range}: {d}");
+            assert!(depth(far * 0.2) < depth(far * 0.4) && depth(far * 0.4) < depth(far), "{height} {range}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_leaves_the_model_toward_the_spot_still_casts() {
+        // Two thirds of the way from the model to the light.
+        let p = spot_casting(9.0, 0.0) * Vec3::new(0.0, 0.0, 6.5).extend(1.0);
+        assert!((-1.0..=1.0).contains(&(p.z / p.w)), "{}", p.z / p.w);
     }
 
     #[test]

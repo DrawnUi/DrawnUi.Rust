@@ -6,6 +6,7 @@ Works with `drawnui` 1.8.17 and later 1.8.x versions. Projects set `drawnui-add3
 
 ### Fixed
 
+- Vulkan: spot light shadows start right at the feet of a model.
 - Web: 3D runs on pages whose Content Security Policy allows no `eval`.
 - Vulkan and Metal: shader text with a `//` comment after a declaration (`uniform vec4 drops; // how strong`) compiles as on OpenGL and WebGL.
 
