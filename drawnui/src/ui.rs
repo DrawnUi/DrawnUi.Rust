@@ -2094,10 +2094,16 @@ impl<S: 'static> Ui<S> {
         self.keyboard.reset();
     }
 
-    /// The system's Back (Android): the innermost shown SkiaShell that can go back does (its top
+    /// The system's Back (Android): the top popup window closes (a context menu, a dropdown;
+    /// tooltips do not count), else the innermost shown SkiaShell that can go back does (its top
     /// popup, else modal, else page). False when none can: the system has it.
     pub fn system_back(&mut self) -> bool {
         use crate::controls::shell::SkiaShell;
+        if let Some(id) = self.tree.popups.iter().rev().find(|p| !p.options.passive).map(|p| p.id) {
+            self.tree.close_popup(id);
+            self.tree.needs_frame = true;
+            return true;
+        }
         let tree = &self.tree;
         let depth = |id: ControlId| std::iter::successors(tree.parent(id), |p| tree.parent(*p)).count();
         let shell = tree
