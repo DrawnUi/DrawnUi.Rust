@@ -4,6 +4,12 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## Unreleased
+
+### Fixed
+
+- Web: after Safari takes a finger for its page swipe without reporting it lifted, the next one-finger pan is a pan again, not a pinch (the browser's own count of fingers decides who is down). Apps ship the new `drawnui_host.js`.
+
 ## 1.8.17-preview.3 (crates.io, 2026-12-31)
 
 ### Added

@@ -502,17 +502,42 @@ ${drawnUiDecodeImage}
     // fingers go to dui_pointer_finger (pinch and turn); a mouse with no button down hovers, a
     // touch never does.
     let press = null;
-    const fingers = new Set();
+    // Touch fingers other than the press, with their last place (to cancel them there).
+    const fingers = new Map();
+    // Safari can keep a touch for its page swipe and never report it lifted. The browser's own
+    // count of fingers decides who is down: whoever it no longer counts is cancelled (no tap).
+    const drop = (keep, timeStamp = performance.now()) => {
+      let changed = false;
+      if (press?.touch && press.id !== keep) {
+        const [x, y] = toCanvas(press.at);
+        module._dui_pointer(app, 3, press.button | 16, x, y, timeStamp);
+        press = null;
+        changed = true;
+      }
+      for (const [id, at] of [...fingers]) {
+        if (id === keep) continue;
+        fingers.delete(id);
+        const [x, y] = toCanvas(at);
+        module._dui_pointer_finger(app, id, 3, x, y, timeStamp);
+        changed = true;
+      }
+      if (changed) requestFrame();
+    };
     const pointer = (kind) => (e) => {
+      // First finger on the glass: whoever is still counted is long gone.
+      if (kind === 0 && e.pointerType === "touch" && e.isPrimary) drop(e.pointerId, e.timeStamp);
       const [x, y] = toCanvas(e);
+      const at = { clientX: e.clientX, clientY: e.clientY };
       let button = Math.max(0, e.button);
       const finger = e.pointerType === "touch" && e.pointerId !== press?.id && (kind === 0 ? press?.touch : fingers.has(e.pointerId));
       if (finger) {
         if (kind === 0) {
-          fingers.add(e.pointerId);
+          fingers.set(e.pointerId, at);
           canvas.setPointerCapture(e.pointerId);
         } else if (kind >= 2) {
           fingers.delete(e.pointerId);
+        } else {
+          fingers.set(e.pointerId, at);
         }
         module._dui_pointer_finger(app, e.pointerId, kind, x, y, e.timeStamp);
         requestFrame();
@@ -520,7 +545,7 @@ ${drawnUiDecodeImage}
       }
       if (kind === 0) {
         if (press) return;
-        press = { id: e.pointerId, button, touch: e.pointerType === "touch" };
+        press = { id: e.pointerId, button, touch: e.pointerType === "touch", at };
         canvas.setPointerCapture(e.pointerId);
       } else if (!press || press.id !== e.pointerId) {
         if (kind === 1 && !press && e.pointerType === "mouse") {
@@ -530,6 +555,7 @@ ${drawnUiDecodeImage}
         return;
       } else if (kind === 1) {
         button = press.button;
+        press.at = at;
       } else if (kind === 3 || button === press.button) {
         press = null;
       }
@@ -543,6 +569,26 @@ ${drawnUiDecodeImage}
     canvas.addEventListener("pointerup", pointer(2));
     // The browser took the touch (to scroll the page, for a system gesture): not a release.
     canvas.addEventListener("pointercancel", pointer(3));
+    // One finger on the glass while two are counted: the one still moving starts anew as the press.
+    canvas.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1 || (press?.touch ? 1 : 0) + fingers.size < 2) return;
+        const [id, at] = [...fingers].at(-1);
+        drop(undefined, e.timeStamp);
+        press = { id, button: 0, touch: true, at };
+        const [x, y] = toCanvas(at);
+        module._dui_pointer(app, 0, 16, x, y, e.timeStamp);
+        requestFrame();
+      },
+      { capture: true, passive: true },
+    );
+    for (const name of ["touchend", "touchcancel"]) {
+      canvas.addEventListener(name, (e) => {
+        if (e.touches.length === 0) drop(undefined, e.timeStamp);
+      });
+    }
+    window.addEventListener("pagehide", () => drop());
     canvas.addEventListener("pointerleave", (e) => {
       if (press || e.pointerType !== "mouse") return;
       const [x, y] = toCanvas(e);
@@ -709,6 +755,7 @@ ${drawnUiDecodeImage}
     });
     // A background tab (React Pong pauses on it).
     document.addEventListener("visibilitychange", () => {
+      if (document.hidden) drop();
       module._dui_visibility(app, document.hidden ? 0 : 1);
       requestFrame();
       // Hidden: no animation frames come, so the timer loop takes over at once (due timers and a
