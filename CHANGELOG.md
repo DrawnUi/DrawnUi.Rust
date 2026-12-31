@@ -26,6 +26,7 @@ Stable release of everything in 1.8.17-preview.1 to preview.3 below, plus the fi
 ### Fixed
 
 - A scroll bounce whose edge moved while the list was measured again returns to the new edge.
+- SkiaImage loads a source that failed again when it is set again, also the same address: a Retry button just sets it once more.
 - A touch released far from where it went down is no long press, also after a busy frame.
 - Android: the system's Back closes an open context menu or dropdown first; the page goes back on the next Back.
 - SkiaShaderCarousel shows a resting slide to its last row and column, also when a child's shadow grows the slide's cache and the carousel sits between pixels.
