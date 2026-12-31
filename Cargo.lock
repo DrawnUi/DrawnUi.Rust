@@ -882,7 +882,7 @@ source = "git+https://github.com/DrawnUi/winit?branch=drawnui-android#9e6a405466
 
 [[package]]
 name = "drawnui"
-version = "1.8.17-preview.2"
+version = "1.8.17-preview.3"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-audio"
-version = "0.1.5-preview.1"
+version = "0.1.5-preview.2"
 dependencies = [
  "cpal",
  "symphonia",

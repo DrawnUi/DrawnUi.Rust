@@ -1687,15 +1687,15 @@ impl<S: 'static> Ui<S> {
         // from its place in the page (C# TabStart from).
         let place = |c: ControlId| self.tree.accessibility.iter().position(|n| n.control == c);
         let from = focused.filter(|_| current.is_none()).and_then(place);
-        let next = match (current, back) {
-            (None, false) if let Some(at) = from => stops.iter().position(|s| place(*s).is_some_and(|p| p > at)).or_else(|| round.then_some(0)),
-            (None, true) if let Some(at) = from => stops.iter().rposition(|s| place(*s).is_some_and(|p| p < at)).or_else(|| if round { stops.len().checked_sub(1) } else { None }),
-            (None, false) => (!stops.is_empty()).then_some(0),
-            (None, true) => stops.len().checked_sub(1),
-            (Some(i), false) if round => Some((i + 1) % stops.len()),
-            (Some(i), true) if round => Some((i + stops.len() - 1) % stops.len()),
-            (Some(i), false) => (i + 1 < stops.len()).then_some(i + 1),
-            (Some(i), true) => i.checked_sub(1),
+        let next = match (current, back, from) {
+            (None, false, Some(at)) => stops.iter().position(|s| place(*s).is_some_and(|p| p > at)).or_else(|| round.then_some(0)),
+            (None, true, Some(at)) => stops.iter().rposition(|s| place(*s).is_some_and(|p| p < at)).or_else(|| if round { stops.len().checked_sub(1) } else { None }),
+            (None, false, None) => (!stops.is_empty()).then_some(0),
+            (None, true, None) => stops.len().checked_sub(1),
+            (Some(i), false, _) if round => Some((i + 1) % stops.len()),
+            (Some(i), true, _) if round => Some((i + stops.len() - 1) % stops.len()),
+            (Some(i), false, _) => (i + 1 < stops.len()).then_some(i + 1),
+            (Some(i), true, _) => i.checked_sub(1),
         };
         // Leaving a recycled layout while it has items on that side that are not made yet: the
         // scroll brings the next one in, then it gets the keyboard (DrawnUi.Net ac70a1d9).
