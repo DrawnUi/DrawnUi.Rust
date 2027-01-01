@@ -454,7 +454,7 @@ static SHADOW_SAMPLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 
 /// Taps of the soft shadow filter per pixel of every 3D view that does not set its own
 /// (`shadow_samples(n)`, `World3D::shadow_samples`); `None` until the app sets one: the views'
-/// defaults (SkiaModel3D / SkiaScene3D 16, 4 on Android; World3D 4).
+/// defaults (SkiaModel3D / SkiaScene3D 16, 4 on Android, iPhone, iPad and Mac; World3D 4).
 pub fn shadow_samples() -> Option<u32> {
     match SHADOW_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
@@ -1926,7 +1926,7 @@ pub trait Model3DBuild: Sized {
     fn shadow_softness(self, softness: f32) -> Self;
 
     /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other numbers
-    /// take the nearest. By default the platform's: 4 on Android, 16 elsewhere.
+    /// take the nearest. By default the platform's: 4 on Android, iPhone, iPad and Mac, 16 elsewhere.
     fn shadow_samples(self, samples: u8) -> Self;
 
     /// How far from the camera the sun's shadows go, in the model's units (0, the default = the
@@ -3188,10 +3188,10 @@ mod shadow_samples_tests {
         let got: Vec<u8> = [0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 16, 255].map(super::shadow_samples_of).to_vec();
         assert_eq!(got, [1, 1, 1, 4, 4, 4, 9, 9, 9, 16, 16, 16]);
         assert_eq!([1, 4, 9, 16].map(|n| super::render::shadow_grid(Some(n))), [1, 2, 3, 4]);
-        // None set: the released defaults (Model / Scene 16, 4 on Android). Views without their own
+        // None set: the released defaults (Model / Scene 16, 4 on Android, iPhone, iPad and Mac). Views without their own
         // follow `set_shadow_samples`; the same value again changes nothing (one test: the value is
         // app-wide).
-        let platform = if cfg!(target_os = "android") { 2 } else { 4 };
+        let platform = if cfg!(any(target_os = "android", target_vendor = "apple")) { 2 } else { 4 };
         assert_eq!((super::shadow_samples(), super::render::shadow_grid(None)), (None, platform));
         super::set_shadow_samples(Some(9));
         super::set_shadow_samples(Some(9));

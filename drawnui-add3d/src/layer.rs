@@ -1015,7 +1015,7 @@ pub trait Scene3DBuild: Sized {
     fn shadow_softness(self, softness: f32) -> Self;
 
     /// Taps of the soft shadow filter per pixel: 1 (hard edge), 4, 9 or 16 (softest); other numbers
-    /// take the nearest. By default the platform's: 4 on Android, 16 elsewhere.
+    /// take the nearest. By default the platform's: 4 on Android, iPhone, iPad and Mac, 16 elsewhere.
     fn shadow_samples(self, samples: u8) -> Self;
 
     /// How far from the camera the sun's shadows go, in points (0, the default = every object):
