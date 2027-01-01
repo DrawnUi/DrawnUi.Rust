@@ -296,6 +296,11 @@ impl Drop for Desktop {
 
 pub fn run(title: &str, size: (f64, f64), make: fn() -> Box<dyn App>) {
     let mut builder = EventLoop::<Arrived>::with_user_event();
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        builder.with_msg_hook(surrogates::hook);
+    }
     #[cfg(target_os = "android")]
     {
         use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -2875,6 +2880,15 @@ impl ApplicationHandler<Arrived> for Desktop {
                 if let Some(text) = event.text.as_deref().filter(|t| down && plain && !t.chars().any(char::is_control)) {
                     self.key(KeyKind::Char, "", text, event.repeat);
                 }
+                // A character outside the BMP sent as Unicode key input (text expanders, scripted
+                // typing) comes as two key presses, one UTF-16 half each, and winit drops both
+                // halves: the message hook joined them.
+                #[cfg(windows)]
+                if event.text.is_none() && down && plain {
+                    if let Some(joined) = surrogates::take() {
+                        self.key(KeyKind::Char, "", joined.encode_utf8(&mut [0; 4]), false);
+                    }
+                }
                 // The Menu key or Shift+F10 with no control in keyboard focus: a context menu where
                 // the mouse is.
                 let shift_f10 = key == "F10" && m.shift && !(m.ctrl || m.alt || m.meta);
@@ -5434,5 +5448,89 @@ mod image_source_tests {
         #[cfg(feature = "http")]
         assert!(web.is_err(), "no such host");
         assert!(read_image_source("no-such-file.png", &|| false).is_err());
+    }
+}
+
+/// Joins the two UTF-16 halves of a character that arrive as separate WM_CHAR messages (one
+/// VK_PACKET key press each): winit turns each half into a key press without text.
+#[cfg(windows)]
+mod surrogates {
+    use std::cell::Cell;
+
+    const WM_CHAR: u32 = 0x0102;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Joiner {
+        high: Option<u16>,
+    }
+
+    impl Joiner {
+        /// Takes one UTF-16 unit of a WM_CHAR: the whole character once its low half follows its
+        /// high half; a lone half gives nothing.
+        pub(super) fn push(&mut self, unit: u16) -> Option<char> {
+            let high = self.high.take();
+            match unit {
+                0xD800..=0xDBFF => {
+                    self.high = Some(unit);
+                    None
+                }
+                0xDC00..=0xDFFF => char::decode_utf16([high?, unit]).next()?.ok(),
+                _ => None,
+            }
+        }
+    }
+
+    thread_local! {
+        static JOINER: Cell<Joiner> = Cell::new(Joiner::default());
+        static JOINED: Cell<Option<char>> = const { Cell::new(None) };
+    }
+
+    /// winit's message hook: looks at each WM_CHAR, never takes one (winit still handles it).
+    pub(super) fn hook(msg: *const std::ffi::c_void) -> bool {
+        let msg = unsafe { &*(msg as *const Msg) };
+        if msg.message == WM_CHAR {
+            let mut joiner = JOINER.take();
+            let joined = joiner.push(msg.wparam as u16);
+            JOINER.set(joiner);
+            JOINED.set(joined);
+        }
+        false
+    }
+
+    /// The character the last WM_CHAR completed, once.
+    pub(super) fn take() -> Option<char> {
+        JOINED.take()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Joiner;
+
+        fn units(text: &str) -> Vec<u16> {
+            text.encode_utf16().collect()
+        }
+
+        #[test]
+        fn the_two_halves_make_one_character_and_a_lone_half_nothing() {
+            let mut joiner = Joiner::default();
+            let [high, low] = units("\u{1F642}")[..] else { panic!() };
+            assert_eq!(joiner.push(high), None);
+            assert_eq!(joiner.push(low), Some('\u{1F642}'));
+            // A low half with no high half before it, a high half followed by a plain unit.
+            assert_eq!(joiner.push(low), None);
+            assert_eq!(joiner.push(high), None);
+            assert_eq!(joiner.push(u16::from(b'a')), None);
+            assert_eq!(joiner.push(low), None);
+            // Plain characters are winit's: nothing here.
+            assert_eq!(units("п").into_iter().map(|u| joiner.push(u)).collect::<Vec<_>>(), [None]);
+        }
     }
 }
