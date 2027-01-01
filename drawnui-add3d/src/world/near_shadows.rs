@@ -12,7 +12,7 @@ pub(crate) const NOWHERE: Vec3 = Vec3::new(0., -1., -1.);
 impl World3D {
     /// The spans in use, the smaller first, 0 = no map; `None` = off, nothing is drawn or built.
     pub(crate) fn active_near_shadows(&self) -> Option<[f32; 2]> {
-        if !features::DESKTOP || !self.feature_enabled(WorldFeatures3D::NEAR_SHADOWS) {
+        if !self.feature_enabled(WorldFeatures3D::NEAR_SHADOWS) {
             return None;
         }
         let far = self.shadow?.span;

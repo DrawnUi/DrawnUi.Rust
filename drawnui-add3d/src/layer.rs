@@ -871,11 +871,12 @@ impl SkiaScene3D {
         let moved = before.as_ref().is_some_and(|(vp, _)| *vp != view_proj) || items.iter().any(|i| i.before.is_some_and(|b| b != i.pose));
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let pick = self.picks.next((size.width as f32, size.height as f32));
+        let shown = self.last.shown.borrow();
         let shadows = self.shadows_of(&visible, size, view_proj);
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
         let (outline_target, width, color) = self.outline_style();
-        let mut style = render::Style { fragment: None, look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline_target, outline: width * scale, outline_color: super::outline_color(color), samples: super::antialias(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
+        let mut style = render::Style { shown: &shown, fragment: None, look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline_target, outline: width * scale, outline_color: super::outline_color(color), samples: super::antialias(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -929,15 +930,15 @@ impl SkiaScene3D {
         } else {
             self.before.borrow_mut().take();
         }
-        let Some(image) = image else {
+        if image.is_none() && !render::kept() {
             if render::pending()
                 && let Some(waker) = &self.waker
             {
                 waker.invalidate(self.id, Dirty::DRAW);
             }
             return None;
-        };
-        self.left_out.set(render::waiting());
+        }
+        self.left_out.set(render::waiting() || render::kept());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until
         // the programs are in.
@@ -948,8 +949,10 @@ impl SkiaScene3D {
             self.last.stale();
             waker.invalidate(self.id, Dirty::DRAW);
         }
-        self.gpu_ready.set(true);
-        Some(image)
+        if image.is_some() {
+            self.gpu_ready.set(true);
+        }
+        image
     }
 }
 

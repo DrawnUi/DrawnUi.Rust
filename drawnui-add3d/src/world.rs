@@ -1,8 +1,7 @@
 //! World coordinates and retained GPU resources for Apple Metal, Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
 pub(crate) mod gpu;
-/// Perspective screen-space reflections on GL and WebGL2. Other backends retain
-/// original shading. Choose distance and allowable depth error in world units.
+/// Perspective screen-space reflections. Choose distance and allowable depth error in world units.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenReflections {
     /// Ray samples before refinement, clamped to 4..=64.
@@ -28,6 +27,9 @@ pub use ambient::AmbientOcclusion3D;
 pub(crate) mod look;
 pub use look::ColorLook3D;
 mod features;
+mod sksl;
+pub use sksl::{FixedValue, MaterialShader3D};
+mod refused;
 pub use features::WorldFeatures3D;
 mod lights;
 pub use lights::{PointLight3D,SpotLight3D,Glow3D};
@@ -143,7 +145,9 @@ pub enum Shading {
     Phong,
     MetallicRoughness,
 }
+/// A value of a shader. More kinds may come: a `match` needs a `_`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Uniform {
     Int(i32),
     Float(f32),
@@ -151,6 +155,8 @@ pub enum Uniform {
     Vec3(Vec3),
     Vec4(Vec4),
     Matrix(Mat4),
+    /// An array, `uniform float4 lamps[16];` in SkSL.
+    Vectors(Vec<Vec4>),
 }
 #[derive(Clone, Debug)]
 pub struct Material3D {
@@ -213,6 +219,8 @@ pub struct Material3D {
     /// Include opaque geometry in horizontal reflection pass.
     pub reflected: bool,
     pub billboard: bool,
+    /// A look of its own in SkSL, on every GPU API: see [MaterialShader3D].
+    pub shader: Option<MaterialShader3D>,
     /// Full GLSL 330 stages. None selects built-in stage.
     pub vertex: Option<&'static str>,
     pub fragment: Option<&'static str>,
@@ -221,6 +229,11 @@ pub struct Material3D {
     pub textures: BTreeMap<String, TextureId>,
 }
 impl Material3D {
+    /// A vertex stage that is not the built-in one: where its points go is not known here.
+    pub(crate) fn own_vertex(&self) -> bool {
+        self.vertex.is_some() || self.shader.as_ref().is_some_and(|s| s.moves())
+    }
+
     /// Replace linear RGB emission, multiplied by emissiveMap when present.
     /// Zero strength turns emission off. Invalid inputs preserve previous value.
     pub fn set_emissive(&mut self, color: Vec3, strength: f32) -> Result<(), &'static str> {
@@ -291,6 +304,7 @@ impl Default for Material3D {
             scenery: false,
             reflected: false,
             billboard: false,
+            shader: None,
             vertex: None,
             fragment: None,
             uniforms: BTreeMap::new(),
@@ -925,7 +939,8 @@ fn fullscreen_preserves_adaptive_budget_and_recovers() {
     m.resize(2100000., 8000000.);
     assert_eq!(m.scale, 0.65);
 }
-/// Local screen refraction along a world-space segment. Radius in metres at source.
+/// Hot air along a world-space segment: what is behind it bends, what stands in front of it does
+/// not. Radius in metres at source.
 #[derive(Clone, Copy, Debug)]
 pub struct HeatHaze {
     pub start: Vec3,
@@ -1019,6 +1034,7 @@ impl World3D {
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;
+        copy.refused = self.refused.clone();
         // A copy is listed the way warm-up lists: every program its frame would ask for, for
         // every visible node, in view or not.
         copy.list_all = true;
@@ -1162,6 +1178,8 @@ pub(crate) enum PreparedStage {
 
 pub struct World3D {
     disabled_features: WorldFeatures3D,
+    /// What the GPU driver would not take (`refused.rs`).
+    pub(crate) refused: std::rc::Rc<refused::Refused>,
     pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     /// Optional view-depth cap in world units for main camera and sea mirror.
@@ -1192,14 +1210,14 @@ pub struct World3D {
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
     pub scene_uniforms: BTreeMap<String, Uniform>,
-    /// Soft shade in corners and under objects, on the fill light only (OpenGL, WebGL2). `None`
+    /// Soft shade in corners and under objects, on the fill light only. `None`
     /// (default): nothing is drawn or built for it. Set it before the shaders warm up.
     pub ambient_occlusion: Option<AmbientOcclusion3D>,
-    /// Keeps light above white until the end of the frame (OpenGL, WebGL2): bloom, lens blur and
+    /// Keeps light above white until the end of the frame: bloom, lens blur and
     /// exposure then tell a lamp from a white wall. Without them the picture stays the same. Off by
     /// default. Set it before the shaders warm up.
     pub hdr: bool,
-    /// One or two sharper shadow maps near the camera (OpenGL, WebGL2): the width of each in world
+    /// One or two sharper shadow maps near the camera: the width of each in world
     /// units, 0 = none (default). They follow the camera inside `shadow`, share its resolution and
     /// blend into it without a line. About a quarter of the next one each: `[12., 50.]` in a
     /// `shadow` of 200. Set them before the shaders warm up.
@@ -1325,6 +1343,7 @@ impl World3D {
         Self {
             camera,
             disabled_features: WorldFeatures3D::NONE,
+            refused: Default::default(),
             visibility_distance: None,
             sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
             sun_color: Vec3::splat(1.),
@@ -1753,5 +1772,7 @@ pub use import::{GlbFile3D, GlbReading3D, ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;
+#[cfg(all(test, any(windows, target_os = "android", world_metal)))]
+pub(crate) mod effect_scenes;
 #[cfg(test)]
 mod skin_tests;

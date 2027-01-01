@@ -104,10 +104,7 @@ impl Resources {
         // The lens blur made the copy of the depth; without it nothing is read.
         let depth = target.scene_copy.as_ref().map_or(input.0, |c| c.depth);
         unsafe {
-            let p = match self.programs.entry(SHARPEN.into()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, SHARPEN)?),
-            };
+            let p = built(g, w, &mut self.programs, SHARPEN, false)?;
             g.disable(gl::DEPTH_TEST);
             g.disable(gl::CULL_FACE);
             g.disable(gl::BLEND);
@@ -170,10 +167,7 @@ impl Resources {
             }
             let table = w.look_table().map(|id| self.maps[id.0]);
             let key = key(w);
-            let p = match self.programs.entry(key.into()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-            };
+            let p = built(g, w, &mut self.programs, key, false)?;
             let t = &mut target.finish;
             let small = ((x + 3) / 4, (y + 3) / 4);
             g.disable(gl::DEPTH_TEST);

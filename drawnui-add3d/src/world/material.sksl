@@ -1,0 +1,73 @@
+// Put in front of an app's material texts (`MaterialShader3D`): what the hooks hand over.
+struct Surface3D {
+    // Linear color and alpha, before light.
+    float3 color;
+    float alpha;
+    // Tint times base picture, before detail, wear and decal.
+    float3 base;
+    // World space, facing the viewer, and the smooth one the clear coat uses.
+    float3 normal;
+    float3 coat;
+    float metallic;
+    float roughness;
+    float wet;
+    // True drops the pixel.
+    bool cut;
+    // Free: handed from hook to hook.
+    float4 own;
+};
+struct Light3D {
+    // Light from the surroundings, and the share of the sun that arrives.
+    float3 fill;
+    float sun;
+    // The light field the library is about to apply.
+    float4 place;
+    // Joins the highlights, under the clear coat.
+    float3 extra;
+    // The share of light clear coat and glass let through to the body.
+    float through;
+    float4 own;
+};
+struct Mirror3D {
+    float3 ray;
+    float roughness;
+    float3 fresnel;
+    // What the ray sees; the library applies reflection and fresnel.
+    float3 color;
+    // Joins the highlights as it is.
+    float3 added;
+    // The clear coat's look, not the base's.
+    bool coat;
+};
+struct Vertex3D {
+    float3 position;
+    float3 normal;
+    float2 uv;
+    float4 color;
+    float4 data;
+    float4 attribute0;
+    // To the surface, as iCustom.
+    float4 custom;
+};
+// Stand-ins for Skia's check of a text; the stage has the real ones.
+float2 atLevel(float2 uv, float level) { return uv; }
+float2 withSteps(float2 uv, float2 dx, float2 dy) { return uv; }
+float2 moving(float2 uv, float2 flow) { return uv; }
+float changeX(float v) { return v; }
+float2 changeX(float2 v) { return v; }
+float3 changeX(float3 v) { return v; }
+float4 changeX(float4 v) { return v; }
+float changeY(float v) { return v; }
+float2 changeY(float2 v) { return v; }
+float3 changeY(float3 v) { return v; }
+float4 changeY(float4 v) { return v; }
+float pixelWidth(float v) { return v; }
+float2 pixelWidth(float2 v) { return v; }
+float3 pixelWidth(float3 v) { return v; }
+float4 pixelWidth(float4 v) { return v; }
+float sunShadow(float3 normal) { return 1.; }
+float sunShadowOnce(float3 normal) { return 1.; }
+float4 lightField(float3 position) { return float4(.5, .5, .5, 1.); }
+float3 skyRadiance(float3 ray, float level) { return float3(0.); }
+float3 hazeTo(float3 rgb, float3 position) { return rgb; }
+float3 haze(float3 rgb) { return rgb; }

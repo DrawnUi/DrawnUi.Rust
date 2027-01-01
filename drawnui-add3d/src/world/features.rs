@@ -50,9 +50,11 @@ impl std::ops::BitOr for WorldFeatures3D {
         Self(self.0 | rhs.0)
     }
 }
-/// Ambient occlusion, HDR frames and near shadows are drawn on computers and in the browser. Phones
-/// and tablets go without them, whatever the app sets.
-pub(crate) const DESKTOP: bool = !cfg!(any(target_os = "android", all(target_os = "ios", not(target_abi = "macabi"))));
+// Two more bits a refused shader can switch off; apps have settings of their own for them.
+/// The camera's motion blur and heat haze.
+pub(super) const CAMERA_BLUR: WorldFeatures3D = WorldFeatures3D(1 << 22);
+/// `World3D::sharpen`.
+pub(super) const SHARPEN: WorldFeatures3D = WorldFeatures3D(1 << 23);
 
 impl World3D {
     /// Replace excluded effects without changing materials, camera, LOD or authored state.
@@ -63,7 +65,7 @@ impl World3D {
         self.disabled_features
     }
     pub fn feature_enabled(&self, mask: WorldFeatures3D) -> bool {
-        !self.disabled_features.intersects(mask)
+        !self.disabled_features.intersects(mask) && !self.refused.features().intersects(mask)
     }
     /// Effective legacy mirror plane. Configured height survives temporary occlusion.
     pub fn active_mirror(&self) -> Option<f32> {
@@ -106,7 +108,7 @@ impl World3D {
     }
     /// The frame keeps light above white.
     pub(crate) fn active_hdr(&self) -> bool {
-        DESKTOP && self.hdr && self.feature_enabled(WorldFeatures3D::HDR)
+        self.hdr && self.feature_enabled(WorldFeatures3D::HDR)
     }
 
     /// What the finishing pass does besides fog, `None` when nothing asks for it. An HDR frame
@@ -117,7 +119,17 @@ impl World3D {
 
     /// How much the last pass sharpens, `None` when there is no such pass.
     pub(crate) fn sharpening(&self) -> Option<f32> {
-        (self.sharpen.is_finite() && self.sharpen > 0.).then(|| self.sharpen.min(1.))
+        (self.sharpen.is_finite() && self.sharpen > 0. && self.feature_enabled(SHARPEN)).then(|| self.sharpen.min(1.))
+    }
+
+    /// The camera's motion blur or heat haze asks for its pass.
+    pub(crate) fn blurs_camera(&self) -> bool {
+        (self.shutter > 0. || self.heat_haze.iter().any(Option::is_some)) && self.feature_enabled(CAMERA_BLUR)
+    }
+
+    /// Hot air is drawn: its pass reads how far the scene is.
+    pub(crate) fn hazes(&self) -> bool {
+        self.heat_haze.iter().flatten().any(|h| h.strength > 0.) && self.blurs_camera() && self.camera.ortho_height.is_none()
     }
 
     pub(crate) fn active_wetness(&self, m: &Material3D) -> Vec4 {

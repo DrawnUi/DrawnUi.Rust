@@ -1,0 +1,69 @@
+// Hot air bends what lies behind it. hazeScene(uv) is the picture there, hazeDistance(uv) how far
+// its surface is along the view, both given by the stage that includes this.
+// jet = where it starts, its radius, its strength; flow = to its end, then how far it smears;
+// ends = the distance of its start and its end.
+float2 hazeShift(float2 p, float4 jet, float2 axis, float clock, out float mask) {
+    mask = 0.0;
+    if (jet.w <= 0.0 || jet.z <= 0.0) return float2(0.0);
+    float2 delta = p - jet.xy;
+    float t = dot(delta, axis) / max(dot(axis, axis), 1e-7);
+    if (t <= 0.0 || t >= 1.0) return float2(0.0);
+    float x = dot(delta, float2(-axis.y, axis.x)) / (length(axis) * jet.z * (1.0 + 1.45 * t));
+    if (abs(x) >= 1.0) return float2(0.0);
+    // Leave metal rim undistorted, including at shallow viewing angles.
+    mask = smoothstep(1.0, 2.1, t * length(axis) / jet.z) * (1.0 - smoothstep(0.35, 1.0, t)) * (1.0 - x * x);
+    float phase = t * 24.0 - clock * 19.0 + jet.x * 17.0;
+    float swirl = sin(phase * 0.61 + x * 4.0) + sin(phase * 1.32 - x * 3.0);
+    return float2(sin(phase + swirl * 1.7), cos(x * 7.0 + phase * 0.82 + swirl)) * mask * jet.w * min(jet.z * 0.135, 0.003);
+}
+
+// How far the air is where its middle passes p.
+float hazeAir(float2 p, float4 jet, float2 axis, float2 ends) {
+    float t = clamp(dot(p - jet.xy, axis) / max(dot(axis, axis), 1e-7), 0.0, 1.0);
+    return 1.0 / mix(1.0 / ends.x, 1.0 / ends.y, t);
+}
+
+// 1 = the surface at uv is behind air that far away, 0 = it is in front of it.
+float hazeBehind(float2 uv, float air) {
+    return smoothstep(1.0, 1.03, hazeDistance(uv) / air);
+}
+
+// The picture at uv through both jets. at = where it was read.
+float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 flowA, float4 jetB, float4 flowB, float4 ends, float clock, out float2 at) {
+    float2 p = uv * scale;
+    float left;
+    float right;
+    float2 a = hazeShift(p, jetA, flowA.xy, clock, left);
+    float2 b = hazeShift(p, jetB, flowB.xy, clock, right);
+    at = uv;
+    if (left + right <= 0.0) return hazeScene(uv);
+    float airA = hazeAir(p, jetA, flowA.xy, ends.xy);
+    float airB = hazeAir(p, jetB, flowB.xy, ends.zw);
+    float behindA = left > 0.0 ? hazeBehind(uv, airA) : 0.0;
+    float behindB = right > 0.0 ? hazeBehind(uv, airB) : 0.0;
+    left *= behindA;
+    right *= behindB;
+    if (left + right <= 0.0) return hazeScene(uv);
+    bool first = left > right;
+    float air = first ? airA : airB;
+    // What stands in front of the air gives it no color.
+    float2 bent = uv + (a * behindA + b * behindB) / scale;
+    if (hazeBehind(bent, air) > 0.5) at = bent;
+    float4 c = hazeScene(at);
+    float4 jet = first ? jetA : jetB;
+    float4 flow = first ? flowA : flowB;
+    // Integrate refracted samples along projected flow only within hot air.
+    float2 span = flow.xy * flow.z * max(left, right);
+    float pixels = length(span) * height;
+    if (pixels <= 0.75) return c;
+    float2 stride = span * (min(1.0, 16.0 / pixels) / 6.0);
+    float3 sum = c.rgb * 4.0;
+    for (int i = -3; i <= 3; i++) {
+        if (i == 0) continue;
+        float ignored;
+        float2 q = p + float(i) * stride;
+        float2 ray = (q + hazeShift(q, jet, flow.xy, clock, ignored)) / scale;
+        sum += (hazeBehind(ray, air) > 0.5 ? hazeScene(ray).rgb : c.rgb) * (4.0 - abs(float(i)));
+    }
+    return float4(sum / 16.0, c.a);
+}

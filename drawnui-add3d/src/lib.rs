@@ -68,7 +68,16 @@ pub(crate) fn log_failure(line: &str) {
     }
 }
 
+/// The .NET library: its lines go to the app's own log (`dui_world_log_v1`), at every level.
+#[cfg(feature = "net-world")]
+pub(crate) static APP_LOG: std::sync::OnceLock<unsafe extern "C" fn(text: *const u8, length: u32)> = std::sync::OnceLock::new();
+
 pub(crate) fn log_line(line: &str) {
+    #[cfg(feature = "net-world")]
+    if let Some(log) = APP_LOG.get() {
+        // SAFETY: the text lives through the call.
+        return unsafe { log(line.as_ptr(), line.len() as u32) };
+    }
     #[cfg(target_os = "android")]
     {
         #[link(name = "log")]
@@ -1464,6 +1473,8 @@ struct LastImage {
     changed: Cell<bool>,
     /// The image and what it was made for: pixels, scale, the GPU context's epoch, the smoothing.
     kept: RefCell<Option<((ISize, u32, u32, u32), drawnui::skia::Image)>>,
+    /// The objects in it (`render::Item::key`), for `render::keeps`.
+    shown: RefCell<Vec<u32>>,
 }
 
 impl LastImage {
@@ -1481,9 +1492,19 @@ impl LastImage {
             return Some(image.clone());
         }
         // Dropped first: a snapshot still held would make the next draw copy the target.
-        self.kept.take();
+        let before = self.kept.take().filter(|(at, _)| *at == made);
+        if before.is_none() {
+            self.shown.borrow_mut().clear();
+        }
         self.changed.set(false);
-        let image = render(gpu)?;
+        let image = match render(gpu) {
+            Some(image) => {
+                render::take_shown(&mut self.shown.borrow_mut());
+                image
+            }
+            None if render::kept() => before?.1,
+            None => return None,
+        };
         *self.kept.borrow_mut() = Some((made, image.clone()));
         Some(image)
     }
@@ -1520,6 +1541,7 @@ impl SkiaModel3D {
         // Taps and the pointer on moved surfaces: picked on the GPU after this frame, where they were drawn.
         let (w, h) = (size.width as f32, size.height as f32);
         let pick = self.picks.next((w, h));
+        let shown = self.last.shown.borrow();
         // The lights' space, also what the slots' 3D inputs (iPosition, ...) are in, lit or not.
         let field = self.light_space();
         let shadows = (self.shadows.on && !render::debug_flag("noshadow")).then(|| {
@@ -1528,7 +1550,7 @@ impl SkiaModel3D {
         });
         let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
         self.env_waiting.set(self.environment.is_some() && environment.is_none());
-        let mut style = render::Style { fragment: self.fragment.map(|source| (source, self.params)), look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline_target: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
+        let mut style = render::Style { shown: &shown, fragment: self.fragment.map(|source| (source, self.params)), look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline_target: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));
         if let Some((uniforms, lights)) = &sky_off {
@@ -1574,15 +1596,15 @@ impl SkiaModel3D {
         } else {
             self.before.borrow_mut().take();
         }
-        let Some(image) = image else {
+        if image.is_none() && !render::kept() {
             if render::pending()
                 && let Some(waker) = &self.waker
             {
                 waker.invalidate(self.id, Dirty::DRAW);
             }
             return None;
-        };
-        self.left_out.set(render::waiting());
+        }
+        self.left_out.set(render::waiting() || render::kept());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until
         // the programs are in.
@@ -1593,8 +1615,10 @@ impl SkiaModel3D {
             self.last.stale();
             waker.invalidate(self.id, Dirty::DRAW);
         }
-        self.gpu_ready.set(true);
-        Some(image)
+        if image.is_some() {
+            self.gpu_ready.set(true);
+        }
+        image
     }
 }
 

@@ -109,7 +109,7 @@ impl Job {
     }
 
     /// Takes in what is linked (at most 4 programs per frame); `Ok(true)` once everything is in.
-    unsafe fn poll(&mut self, g: &Context, r: &mut Resources) -> Result<bool, String> {
+    unsafe fn poll(&mut self, g: &Context, r: &mut Resources, w: &World3D) -> Result<bool, String> {
         unsafe {
             match self {
                 Job::Parallel { todo, pending } => {
@@ -128,7 +128,7 @@ impl Job {
                             continue;
                         }
                         let (v, p) = pending.swap_remove(i);
-                        keep(g, r, v, p)?;
+                        keep(g, r, v, p).or_else(|e| refuse(g, w, v, e))?;
                         budget -= 1;
                     }
                     Ok(pending.is_empty())
@@ -137,7 +137,7 @@ impl Job {
                     if let Some(v) = todo.pop() {
                         let t = std::time::Instant::now();
                         let p = submit_program(g, v.0, v.1)?;
-                        keep(g, r, v, p)?;
+                        keep(g, r, v, p).or_else(|e| refuse(g, w, v, e))?;
                         log!("Add3D World3D GL: a program built in {:.0} ms (one per frame)", t.elapsed().as_secs_f32() * 1000.);
                     }
                     Ok(todo.is_empty())
@@ -165,6 +165,16 @@ unsafe fn keep(g: &Context, r: &mut Resources, (key, probe): Variant, p: gl::Pro
         cache.insert(key.into(), program);
         Ok(())
     }
+}
+
+/// A program of a prepared state the driver does not take: noted (`refused.rs`), the others go on.
+/// A fitted program has the general one to fall back on: its job fails.
+unsafe fn refuse(g: &Context, w: &World3D, (key, probe): Variant, reason: String) -> Result<(), String> {
+    if key.1.contains("#define WORLD_SPEC\n") || unsafe { g.get_error() } == super::CONTEXT_LOST {
+        return Err(reason);
+    }
+    let _ = w.refused.add(key, probe, &reason);
+    Ok(())
 }
 
 impl Renderer {
@@ -231,7 +241,7 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch
                 todo.retain(|(k, _)| ProgramId::from(*k) != ProgramId::from(MOTION));
             }
             let total = todo.len();
-            todo.retain(|(k, probe)| !(if *probe { &r.probe_programs } else { &r.programs }).contains_key(&ProgramId::from(*k)));
+            todo.retain(|(k, probe)| !(if *probe { &r.probe_programs } else { &r.programs }).contains_key(&ProgramId::from(*k)) && !w.refused.has(*k, *probe));
             log!("Add3D World3D GL: state {} lists {} programs, {} to build ({:.2} ms)", p.id, total, todo.len(), started.elapsed().as_secs_f32() * 1000.);
             p.key = Some(key);
             p.stage = PreparedStage::Building;
@@ -239,7 +249,7 @@ unsafe fn prepare(g: &Context, r: &mut Resources, w: &World3D, mode: Mode, epoch
             return;
         }
         let Some((id, mut job)) = r.ahead.building.take() else { return };
-        let result = job.poll(g, r);
+        let result = job.poll(g, r, w);
         let mut list = w.prepared.borrow_mut();
         let entry = list.iter_mut().find(|p| p.id == id);
         match result {
@@ -267,7 +277,7 @@ unsafe fn specialise(g: &Context, r: &mut Resources, w: &World3D) {
             return;
         }
         if let Some((sid, mut job, started)) = r.ahead.spec.pending.take() {
-            match job.poll(g, r) {
+            match job.poll(g, r, w) {
                 Ok(false) => r.ahead.spec.pending = Some((sid, job, started)),
                 Ok(true) => {
                     let s = &mut r.ahead.spec;

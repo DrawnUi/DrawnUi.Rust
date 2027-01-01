@@ -1,0 +1,164 @@
+//! The scenes the OpenGL, Metal and Vulkan renderers are tested with, and what has to be seen in them.
+//! Pictures are 960 x 640 RGBA rows, top row first.
+use super::*;
+
+/// How many values of `a` are at least `by` above those of `b`.
+pub(crate) fn above(a: &[u8], b: &[u8], by: i32) -> usize {
+    a.iter().zip(b).filter(|(a, b)| **a as i32 - **b as i32 >= by).count()
+}
+
+fn lit(v: f32) -> Material3D {
+    Material3D { shading: Shading::MetallicRoughness, color: Vec4::new(v, v, v, 1.), roughness: 0.8, exposure: 1., ..Default::default() }
+}
+
+fn start(samples: u32) -> World3D {
+    let mut world = World3D::new(Camera3D::perspective(50., 0.1, 400.));
+    world.camera.eye = Vec3::new(1., 2.2, 7.);
+    world.camera.target = Vec3::new(0., 0.8, 0.);
+    world.sun_direction = Vec3::new(0.5, 0.8, 0.35).normalize();
+    world.sun_color = Vec3::splat(1.2);
+    world.sky_light = Vec3::splat(0.5);
+    world.ground_light = Vec3::splat(0.4);
+    world.clear = Vec3::new(0.1, 0.2, 0.4);
+    world.msaa = samples > 1;
+    world.msaa_samples = samples as _;
+    world.shutter = 0.;
+    world
+}
+
+/// A box in a corner, a lamp and a row of thin posts: for ambient occlusion, HDR and near shadows.
+pub(crate) fn corner(samples: u32) -> World3D {
+    let mut world = start(samples);
+    world.shadow = Some(ShadowMap3D { resolution: 1024, span: 150., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.2 });
+    world.screen_reflections = Some(Default::default());
+    world.post_processing = Some(PostProcessing3D { bloom: 0.5, blur_pixels: 0.5, focus_distance: 7., focus_range: 40., ..Default::default() });
+    let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+    let ground = world.material(Material3D { roughness: 0.15, screen_reflection: 0.8, ..lit(0.35) });
+    let wall = world.material(lit(0.9));
+    let lamp = world.material(Material3D { emissive: Vec3::new(12., 3., 1.), ..lit(0.1) });
+    let mut put = |m, size: [f32; 3], at: [f32; 3]| world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at.into()));
+    put(ground, [120., 0.2, 120.], [0., -0.1, 0.]);
+    put(wall, [8., 3., 0.3], [0., 1.5, -2.]);
+    put(wall, [1.2, 1.2, 1.2], [-1.6, 0.6, -1.]);
+    put(lamp, [0.3, 0.3, 0.3], [1.8, 1.6, -1.6]);
+    for i in 0..12 {
+        put(wall, [0.05, 1., 0.05], [-1. + i as f32 * 0.3, 0.5, 2.]);
+    }
+    world
+}
+
+/// Draws `corner` plain, with each effect alone and with all; `shoot` gives the picture of a world.
+pub(crate) fn check_corner(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let mut world = corner(samples);
+    let mut shoot = |name: &str, ao: bool, hdr: bool, near: [f32; 2]| {
+        world.ambient_occlusion = ao.then_some(AmbientOcclusion3D { radius: 0.6, intensity: 2. });
+        world.hdr = hdr;
+        world.near_shadows = near;
+        shoot(&mut world, name)
+    };
+    let plain = shoot("plain", false, false, [0.; 2]);
+    let ao = shoot("ambient", true, false, [0.; 2]);
+    assert!(above(&plain, &ao, 15) > 1500, "corners are darker: {}", above(&plain, &ao, 15));
+    assert!(above(&ao, &plain, 15) < 200, "nothing gets brighter: {}", above(&ao, &plain, 15));
+    let hdr = shoot("hdr", false, true, [0.; 2]);
+    assert!(above(&hdr, &plain, 15) > 1500 || above(&plain, &hdr, 15) > 1500, "the lamp glows on its own");
+    let near = shoot("near", false, false, [12., 45.]);
+    assert!(above(&plain, &near, 25) > 500, "thin shadows are darker: {}", above(&plain, &near, 25));
+    shoot("all", true, true, [12., 45.]);
+}
+
+/// Hot air over a striped wall, with a red box in front of half of it.
+pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let mut world = start(samples);
+    world.shutter = 0.012;
+    let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+    let flat = |r, g, b| Material3D { shading: Shading::Unlit, color: Vec4::new(r, g, b, 1.), ..Default::default() };
+    let (dark, light, red) = (world.material(flat(0., 0.05, 0.1)), world.material(flat(0., 0.8, 0.9)), world.material(flat(0.9, 0., 0.)));
+    let mut put = |m, size: [f32; 3], at: [f32; 3]| world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at.into()));
+    put(dark, [12., 8., 0.2], [0., 1., -2.2]);
+    for i in 0..50 {
+        put(light, [0.06, 8., 0.1], [-3. + i as f32 * 0.12, 1., -2.]);
+    }
+    put(red, [0.5, 0.9, 0.3], [0.4, 1.3, 2.]);
+    world.time = 0.4;
+    let plain = shoot(&mut world, "haze-off");
+    world.heat_haze[0] = Some(HeatHaze { start: Vec3::new(-1.2, 1., 0.), end: Vec3::new(1.6, 1., 0.), radius: 0.35, strength: 12., flow_speed: 12. });
+    let hazed = shoot(&mut world, "haze-on");
+    let is_red = |p: &[u8]| p[0] > 60;
+    let (mut bent, mut changed, mut boxed) = (0, 0, 0);
+    for (a, b) in plain.chunks_exact(4).zip(hazed.chunks_exact(4)) {
+        boxed += is_red(a) as usize;
+        if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 8) {
+            bent += 1;
+            changed += (is_red(a) || is_red(b)) as usize;
+        }
+    }
+    assert!(bent > 4000, "the stripes behind the air bend: {bent} pixels");
+    assert!(boxed > 3000, "the box is in the picture: {boxed} pixels");
+    // Edges smoothed by MSAA mix box and wall in one pixel.
+    assert!(changed * 50 < boxed, "the box in front of the air stays as it is: {changed} of {boxed} pixels changed");
+}
+
+/// Objects with a look of their own in SkSL (`MaterialShader3D`) beside the library's material
+/// that gives the same picture: every hook, a picture, an array, a moved point and its shadow.
+pub(crate) fn check_hooks(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let scene = |hooks: bool| {
+        let mut world = start(samples);
+        world.shadow = Some(ShadowMap3D { resolution: 1024, span: 24., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.05 });
+        world.set_local_environment(Some(LocalEnvironment::new(Vec3::ZERO, Vec3::splat(30.), 1., Vec3::new(0.1, 0.05, 0.), Vec3::new(0.3, 0.6, 1.)).unwrap()));
+        let pixels = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, if (i / 8 + i / 512) % 2 == 0 { 220 } else { 30 }, 255]).collect();
+        let art = world.texture(Texture::rgba(64, 64, pixels, true));
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mut put = |plain: Material3D, own: Material3D, sksl: &'static str, rise: f32, size: [f32; 3], at: [f32; 3]| {
+            let mut m = plain;
+            let mut at = Vec3::from(at);
+            if hooks {
+                m = own;
+                let shader = MaterialShader3D::new([sksl]);
+                m.shader = Some(if sksl.contains("RAW") { shader.raw() } else { shader });
+                m.shader.as_ref().unwrap().check().unwrap();
+            } else {
+                at.y += rise;
+            }
+            let m = world.material(m);
+            world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at));
+        };
+        let unlit = |r, g, b| Material3D { shading: Shading::Unlit, color: Vec4::new(r, g, b, 1.), ..Default::default() };
+        let glow = Vec3::new(0.3, 0.1, 0.02);
+        let vectors = Uniform::Vectors(vec![Vec4::ZERO, glow.extend(0.), glow.extend(0.) * 0.5]);
+        let pictured = |name: &str| Material3D { textures: [(name.to_string(), art)].into(), ..unlit(1., 1., 1.) };
+        // The ground: `surface`.
+        put(lit(0.35), lit(0.7), "void surface(inout Surface3D s) { s.color *= .5; }", 0., [40., 0.2, 40.], [0., -0.1, 0.]);
+        // Light of its own in `added`, from an array read in a loop.
+        put(
+            Material3D { emissive: glow, ..lit(0.5) },
+            Material3D { uniforms: [("glows".to_string(), vectors.clone())].into(), ..lit(0.5) },
+            "uniform float4 glows[3]; void added(inout Surface3D s, inout Light3D l, inout float3 rgb) { for (int i = 1; i < 2; i++) rgb += glows[i].rgb; }",
+            0., [0.9, 0.9, 0.9], [-2.4, 0.45, 0.],
+        );
+        // The same light through `light`, and half the mirror through `mirror`.
+        let shiny = |reflectivity| Material3D { metallic: 0.5, roughness: 0.3, reflectivity, ..lit(0.5) };
+        put(
+            Material3D { emissive: glow, ..shiny(0.4) },
+            Material3D { uniforms: [("glows".to_string(), vectors)].into(), ..shiny(0.8) },
+            "uniform float4 glows[3]; void light(inout Surface3D s, inout Light3D l) { l.extra = glows[2].rgb * 2.; } void mirror(inout Surface3D s, inout Light3D l, inout Mirror3D m) { m.color *= .5; }",
+            0., [0.9, 0.9, 0.9], [-1.1, 0.45, 0.],
+        );
+        // Raised by its points, with its shadow; the surface gets a value from them.
+        put(
+            lit(0.6), lit(1.),
+            "uniform float4 iCustom; void vertex(inout Vertex3D v) { v.position.y += .8; v.custom.x = .6; } void surface(inout Surface3D s) { s.color *= iCustom.x; }",
+            0.72, [0.9, 0.9, 0.9], [0.2, 0.45, 0.],
+        );
+        // A picture on an unlit wall, `finish` after it, and a glow as it is written.
+        put(pictured("baseMap"), pictured("art"), "uniform shader art; uniform float2 iUV; void surface(inout Surface3D s) { s.color = art.eval(iUV).rgb; }", 0., [2., 2., 0.2], [-1.5, 1.6, -2.]);
+        put(unlit(0.1, 0.3, 0.2), unlit(0.2, 0.6, 0.4), "void finish(inout Surface3D s, inout Light3D l, inout float3 rgb) { rgb *= .5; }", 0., [1.2, 2., 0.2], [0.6, 1.6, -2.]);
+        let light = |r, g, b| Material3D { blend: Blend::Additive, ..unlit(r, g, b) };
+        put(light(0.2, 0.1, 0.05), light(1., 1., 1.), "/* RAW */ void surface(inout Surface3D s) { s.color = pow(float3(.2, .1, .05), float3(1. / 2.2)); s.alpha = 1.; }", 0., [0.8, 0.8, 0.8], [1.8, 1.2, 0.5]);
+        world
+    };
+    let (plain, own) = (shoot(&mut scene(false), "hooks-library"), shoot(&mut scene(true), "hooks-sksl"));
+    let apart = plain.iter().zip(&own).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+    // A moved corner can land one pixel beside on an edge.
+    assert!(apart < 400, "the hooks draw what the library draws: {apart} values differ");
+}

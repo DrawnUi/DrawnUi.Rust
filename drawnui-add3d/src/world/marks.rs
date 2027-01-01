@@ -175,7 +175,7 @@ impl Marks {
                 continue;
             };
             let m = &world.materials[material.0];
-            if m.blend != Blend::Opaque || m.vertex.is_some() || m.billboard {
+            if m.blend != Blend::Opaque || m.own_vertex() || m.billboard {
                 continue;
             }
             let matrix = world.world_transform(NodeId(i));

@@ -109,10 +109,7 @@ impl Resources {
                 (BLUR, shade_map, half_fb, [1., 0.]),
                 (BLUR, half, fb, [0., 1.]),
             ] {
-                let p = match self.programs.entry(key.into()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-                };
+                let p = built(g, w, &mut self.programs, key, false)?;
                 g.use_program(Some(p.0));
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(into));
                 g.bind_texture(gl::TEXTURE_2D, Some(from));

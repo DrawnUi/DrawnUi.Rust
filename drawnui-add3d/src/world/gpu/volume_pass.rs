@@ -71,10 +71,7 @@ pub(super) unsafe fn draw(
 ) -> Result<(), String> {
     unsafe {
         let key = super::ray_key(w);
-        let p = match programs.entry(key.into()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-        };
+        let p = built(g, w, programs, key, false)?;
         let t = target.finish.fog.as_ref().unwrap();
         g.bind_framebuffer(gl::FRAMEBUFFER, Some(t.surface.fbo));
         g.viewport(0, 0, t.dims.0, t.dims.1);

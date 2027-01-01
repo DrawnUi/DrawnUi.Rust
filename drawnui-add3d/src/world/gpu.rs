@@ -107,6 +107,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/sky.sksl", &body).into();
     }
+    if out.contains("//!include world/haze.sksl") {
+        let body = include_str!("haze.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
+        out = out.replace("//!include world/haze.sksl", &body).into();
+    }
     if out.contains("//!include world/range.sksl") {
         out = out.replace("//!include world/range.sksl", &include_str!("range.sksl").replace("float3", "vec3")).into();
     }
@@ -182,6 +186,7 @@ fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
         (Uniform::Vec2(a), Uniform::Vec2(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
         (Uniform::Vec3(a), Uniform::Vec3(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
         (Uniform::Vec4(a), Uniform::Vec4(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
+        (Uniform::Vectors(a), Uniform::Vectors(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)),
         (Uniform::Matrix(a), Uniform::Matrix(b)) => a.to_cols_array().map(f32::to_bits) == b.to_cols_array().map(f32::to_bits),
         _ => false,
     }
@@ -609,13 +614,33 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
             Uniform::Vec3(x) => g.uniform_3_f32_slice(l, &x.to_array()),
             Uniform::Vec4(x) => g.uniform_4_f32_slice(l, &x.to_array()),
             Uniform::Matrix(x) => g.uniform_matrix_4_f32_slice(l, false, &x.to_cols_array()),
+            Uniform::Vectors(x) => g.uniform_4_f32_slice(l, &x.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>()),
         }
     }
 }
 #[cfg(not(world_metal))]
-unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
-    unsafe { program_variant(g, key, false) }
+/// The program of `key`, built now when it is missing. `Err` once the driver refused it: the
+/// reason is logged the first time (`refused.rs`), and it is not tried again.
+#[cfg(not(world_metal))]
+unsafe fn built<'a>(g: &Context, w: &World3D, programs: &'a mut HashMap<ProgramId, Program>, key: Key, receive: bool) -> Result<&'a mut Program, String> {
+    use std::collections::hash_map::Entry;
+    match programs.entry(key.into()) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(_) if w.refused.has(key, receive) => Err("a refused shader".into()),
+        Entry::Vacant(e) => match unsafe { program_variant(g, key, receive) } {
+            Ok(p) => Ok(e.insert(p)),
+            // A lost context refuses everything, its successor does not.
+            Err(reason) if unsafe { g.get_error() } == CONTEXT_LOST => Err(reason),
+            Err(reason) => {
+                let _ = w.refused.add(key, receive, &reason);
+                Err(reason)
+            }
+        },
+    }
 }
+/// `GL_CONTEXT_LOST_WEBGL`.
+#[cfg(not(world_metal))]
+const CONTEXT_LOST: u32 = 0x9242;
 #[cfg(not(world_metal))]
 unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
     unsafe {
@@ -692,7 +717,8 @@ unsafe fn finish_program(g:&Context,p:gl::Program,key:Key,receive:bool)->Result<
         for i in 0..g.get_active_uniforms(p) {
             if let Some(a) = g.get_active_uniform(p, i) {
                 if let Some(l) = g.get_uniform_location(p, &a.name) {
-                    u.insert(a.name, (l, None));
+                    // An array is listed by its first element.
+                    u.insert(a.name.trim_end_matches("[0]").to_string(), (l, None));
                 }
             }
         }
@@ -1271,10 +1297,13 @@ pub(crate) fn collect_scene(
     let mut reflected = Vec::new();
     let extra = w.active_mirror()
         .map(|h| ExtraView::Mirror(mirror_projection(vp, h), &mut reflected));
-    let (main, shadow) = match probe {
+    let (mut main, mut shadow) = match probe {
         Some((selection, p)) => selection.gather(w, p, vp, light, stats, extra),
         None => collect_with(w, vp, light, stats, extra, |_, _, _, _| true),
     };
+    for draws in [&mut main, &mut shadow, &mut reflected] {
+        w.leave_out_refused(draws);
+    }
     sort_view(w, &mut reflected);
     (main, shadow, reflected)
 }
@@ -1290,7 +1319,7 @@ pub(crate) fn sun_shadow_key(w: &World3D, light: Mat4, casters: &[Draw], changed
     for v in light.to_cols_array() { v.to_bits().hash(&mut h) }
     for d in casters {
         let m = &w.materials[d.mat.0];
-        if m.vertex.is_some() || m.billboard || changed(d.mesh.0) { return None; }
+        if m.own_vertex() || m.billboard || changed(d.mesh.0) { return None; }
         (d.mesh.0, d.mat.0, d.opacity).hash(&mut h);
         if d.skin > 0 { w.pose_version(d.node).hash(&mut h); }
         for v in d.instance { v.to_bits().hash(&mut h) }
@@ -1395,7 +1424,7 @@ fn collect_with(
             if !cull { return true; }
             if !inside(planes, center, radius) { return false; }
             let material = &world.materials[mat.0];
-            if material.vertex.is_some() || material.billboard { return true; }
+            if material.own_vertex() || material.billboard { return true; }
             box_visible(planes, center, matrix, half)
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
@@ -1561,14 +1590,40 @@ fn skinned_vs(motion: bool) -> &'static str {
     }))[motion as usize]
 }
 
+/// The built-in stages (`sksl.rs` writes an app's hooks into them), the skinned vertex stage, and
+/// the motion filter of a picture.
+pub(crate) fn standard() -> &'static str {
+    FS
+}
+
+pub(crate) fn standard_vertex() -> &'static str {
+    VS
+}
+
+pub(crate) fn skinned_vertex(motion: bool) -> &'static str {
+    skinned_vs(motion)
+}
+
+pub(crate) fn moving_sample() -> String {
+    let start = FS.find("vec4 movingSample(").expect("standard.frag");
+    let end = FS[start..].find("\n}").expect("standard.frag") + start + 2;
+    FS[start..end].replace("\r\n", "\n")
+}
+
 /// `key` for skinned draws when `on`; keys with a vertex stage of their own stay.
 pub(crate) fn skinned(key: Key, on: bool) -> Key {
-    if on && key.0 == VS { (skinned_vs(key.1 == object_motion::KEY.1), key.1) } else { key }
+    let motion = key.1 == object_motion::KEY.1;
+    match on.then(|| super::sksl::skinned_vertex(key.0, motion)).flatten() {
+        Some(vs) => (vs, key.1),
+        None if on && key.0 == VS => (skinned_vs(motion), key.1),
+        None => key,
+    }
 }
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | if w.active_hdr() { 0 } else { looks(w) }) })
+    let (vs,fs)=m.shader.as_ref().and_then(|s| s.stages(m,fs)).unwrap_or((VS,fs));
+    (m.vertex.unwrap_or(vs), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | if w.active_hdr() { 0 } else { looks(w) }) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1860,6 +1915,7 @@ pub(crate) fn batches_at(
                     && m.scenery
                     && m.blend == Blend::Opaque
                     && w.shutter > 0.
+                    && w.feature_enabled(features::CAMERA_BLUR)
                     && w.camera.ortho_height.is_none()) as i32,
             );
             int!("planarMap", 8);
@@ -1955,7 +2011,14 @@ pub(crate) fn batches_at(
                 zone.uniforms(|name, value| set(name, Uniform::Vec4(value)));
             }
         }
-        if !depth {
+        let hooks = m.shader.as_ref().is_some_and(|s| s.moves());
+        if depth && hooks {
+            // `vertex` and `place` move the shadow as the surface: they read the same values.
+            set("sun", Uniform::Vec3(w.sun_direction.normalize()));
+            set("sunColor", Uniform::Vec3(w.sun_color));
+            set("skyLight", Uniform::Vec3(w.sky_light));
+        }
+        if !depth || hooks {
             for (k, v) in &w.scene_uniforms {
                 set(k, v.clone());
             }
@@ -1994,6 +2057,7 @@ pub(crate) fn batches_at(
 #[cfg(any(not(world_metal), test))]
 fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bool {
     if w.camera.ortho_height.is_some() { return false; }
+    if !w.blurs_camera() { return false; }
     if w.heat_haze.iter().any(Option::is_some) { return true; }
     w.shutter > 0. && (previous.is_none_or(|(last, _, _)| last != vp)
         || (w.volume_settings().is_none() && w.finishing().is_none()))
@@ -2017,6 +2081,7 @@ pub(crate) fn motion(
     set("reproject", &Uniform::Matrix(last * vp.inverse()));
     // Pack two projected segments as column pairs, in viewport heights.
     let mut jets = [Vec4::ZERO; 4];
+    let mut ends = Vec4::ONE;
     let scale = Vec3::new(aspect, 1., 0.) * 0.5;
     for (i, jet) in w.heat_haze.iter().enumerate() {
         let Some(jet) = jet else { continue };
@@ -2032,6 +2097,7 @@ pub(crate) fn motion(
         let length = jet.start.distance(jet.end).max(0.001);
         let span = (jet.flow_speed * w.shutter / length).clamp(0., 0.24);
         jets[2 * i + 1] = Vec4::new(to.x - from.x, to.y - from.y, span, 0.);
+        (ends[2 * i], ends[2 * i + 1]) = (a.w, b.w);
     }
     // Longest streak is 19 texels. Phones keep three taps a side: their streaks are a few points long.
     // ponytail: by platform, a phone's browser counts as a computer; needs the quality level if one turns shutter on there.
@@ -2040,6 +2106,8 @@ pub(crate) fn motion(
         "jets",
         &Uniform::Matrix(Mat4::from_cols(jets[0], jets[1], jets[2], jets[3])),
     );
+    set("jetEnds", &Uniform::Vec4(ends));
+    set("jetCamera", &Uniform::Vec3(Vec3::new(cam.near, cam.far, 0.)));
     set("clockTime", &Uniform::Float(w.time));
     let z = cam.far - cam.near;
     set(
@@ -2111,10 +2179,8 @@ impl Resources {
                         }
                     }
                     let programs = if receiver.is_some() { &mut self.probe_programs } else { &mut self.programs };
-                    let p = match programs.entry(key.into()) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(program_variant(g, key, receiver.is_some())?),
-                    };
+                    // Refused by the driver: this material's objects are left out.
+                    let Ok(p) = built(g, w, programs, key, receiver.is_some()) else { return Ok(()) };
                     if bound_program != Some(p.0) {
                         g.use_program(Some(p.0));
                         bound_program = Some(p.0);
@@ -2273,7 +2339,20 @@ fn supports_two(g: &Context) -> bool {
 
 #[cfg(not(world_metal))]
 impl Renderer {
-    unsafe fn frame(
+    /// A frame; when the driver refuses an effect's shader, drawn again without that effect.
+    unsafe fn frame(&mut self, w: &World3D, size: ISize, aspect: f32, s: &mut Stats) -> Result<u32, String> {
+        let fresh = *s;
+        loop {
+            let refused = w.refused.features();
+            let result = unsafe { self.frame_once(w, size, aspect, s) };
+            if result.is_ok() || w.refused.features() == refused {
+                return result;
+            }
+            unsafe { reset_after_frame(&self.ctx) };
+            *s = fresh;
+        }
+    }
+    unsafe fn frame_once(
         &mut self,
         w: &World3D,
         size: ISize,
@@ -2394,7 +2473,7 @@ impl Renderer {
             }
             let fade = draws.iter().any(|d| { let m = &w.materials[d.mat.0]; m.depth_fade > 0. && m.blend != Blend::Opaque });
             if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled() || fade
-                || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
+                || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.) || w.hazes()) {
                 target.scene_copy = Some(ssr::SceneCopy::new(g, x, y, format)?);
             }
             let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
@@ -2519,7 +2598,7 @@ impl Renderer {
                 }
                 end
             } else {
-                if !w.finishing().is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
+                if !w.finishing().is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() && !w.hazes() {
                     if let Some(copy) = r.target.as_mut().unwrap().scene_copy.take() { copy.free(g); }
                 }
                 0
@@ -2539,11 +2618,23 @@ impl Renderer {
             let original = (target.color, target.fbo);
             let (output, read) = if needs_motion {
                 let key = MOTION;
-                let p = match r.programs.entry(key.into()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-                };
+                let p = built(g, w, &mut r.programs, key, false)?;
                 let target = r.target.as_mut().unwrap();
+                // Hot air bends only what is behind it: the opaque depth, copied here unless the
+                // reflections did.
+                let depth = match target.scene_copy.as_ref().filter(|_| w.hazes()) {
+                    Some(copy) => {
+                        if ssr_settings.is_none() {
+                            g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(target.ms.map_or(target.fbo, |m| m.0)));
+                            g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(copy.fb));
+                            g.blit_framebuffer(0, 0, x, y, 0, 0, x, y, gl::DEPTH_BUFFER_BIT, gl::NEAREST);
+                        }
+                        copy.depth
+                    }
+                    None => target.color,
+                };
+                g.active_texture(gl::TEXTURE1);
+                g.bind_texture(gl::TEXTURE_2D, Some(depth));
                 g.active_texture(gl::TEXTURE0);
                 let post = target.post.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(post.fbo));
@@ -2553,6 +2644,7 @@ impl Renderer {
                 g.bind_vertex_array(Some(post.vao));
                 g.use_program(Some(p.0));
                 g.bind_texture(gl::TEXTURE_2D, Some(target.color));
+                uniform(g, p, "sceneDepth", &Uniform::Int(1));
                 motion(w, r.previous, vp, aspect, |k, v| uniform(g, p, k, v));
                 g.draw_arrays(gl::TRIANGLES, 0, 3);
                 (post.texture, post.fbo)
@@ -2563,12 +2655,14 @@ impl Renderer {
             // SMAA runs on the finished image, after post-processing.
             let (output,read)=if let Some(aa)=r.target.as_ref().unwrap().smaa.as_ref(){
                 let depth=r.target.as_ref().unwrap().depth.ok().filter(|_|!crate::render::debug_flag("smaaluma"));
-                aa.draw(g,&mut r.programs,output,depth,&w.camera,x,y,s)?
+                aa.draw(g,&mut r.programs,output,depth,w,x,y,s)?
             }else{(output,read)};
             // Sharpening is the last pass, so it never brings back the steps SMAA smoothed.
             let (output, read) = r.sharpen_scene(g, w, (output, read), s)?;
             r.previous = Some((vp, w.camera.eye, w.time));
-            #[cfg(not(all(feature="net-world",target_os="emscripten")))]
+            #[cfg(feature = "net-world")]
+            let _ = read;
+            #[cfg(not(feature = "net-world"))]
             if let Some(path) = w.capture.take() {
                 g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(read));
                 g.bind_buffer(gl::PIXEL_PACK_BUFFER, None);
@@ -2682,6 +2776,7 @@ impl World3D {
                 unsafe { ctx.get_parameter_string(gl::VERSION) }
             );
             let samples = unsafe { ctx.get_parameter_i32(gl::MAX_SAMPLES) }.clamp(1, 4);
+            self.refused.clear();
             *slot = Some(Renderer {
                 ctx,
                 #[cfg(all(windows,feature="net-world"))]
@@ -2749,6 +2844,8 @@ impl World3D {
     }
 }
 
+#[cfg(all(test, windows))]
+mod gl_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
