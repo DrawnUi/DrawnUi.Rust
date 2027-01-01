@@ -11,6 +11,7 @@ written for the version before it. Commits in parentheses.
 - Submenus open beside the item that opened them (`PopupWindowOptions::beside`), in popup windows and on the canvas, on the side with room.
 - `scroll_to_index` with Center or End places the row exactly in scrolls with a header: plain, sticky or drawn behind.
 - Windows: emoji and every other character reach text fields whole when typed by text expanders and typing tools.
+- Windows: accents typed with a dead key join the next letter from the first key press, in every keyboard layout.
 
 ## 1.8.18 (2027-01-01)
 

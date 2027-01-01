@@ -5493,9 +5493,11 @@ mod surrogates {
         static JOINED: Cell<Option<char>> = const { Cell::new(None) };
     }
 
-    /// winit's message hook: looks at each WM_CHAR, never takes one (winit still handles it).
+    /// winit's message hook: looks at each WM_CHAR and key press, never takes one (winit still
+    /// handles it).
     pub(super) fn hook(msg: *const std::ffi::c_void) -> bool {
         let msg = unsafe { &*(msg as *const Msg) };
+        dead_key::watch(msg.message, msg.wparam, msg.lparam);
         if msg.message == WM_CHAR {
             let mut joiner = JOINER.take();
             let joined = joiner.push(msg.wparam as u16);
@@ -5503,6 +5505,123 @@ mod surrogates {
             JOINED.set(joined);
         }
         false
+    }
+
+    /// The first key press under a keyboard layout makes winit read the whole layout with
+    /// `ToUnicodeEx`, which clears the dead key Windows has just stored for that press: the accent
+    /// of the first dead key after a start or a layout switch never joins the next letter. At the
+    /// message after a dead key's press the hook asks Windows whether the dead key is still
+    /// stored, and stores it again only when it is gone.
+    pub(super) mod dead_key {
+        use std::cell::Cell;
+
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_SYSKEYDOWN: u32 = 0x0104;
+        const VK_SPACE: u32 = 0x20;
+        /// ToUnicodeEx: leave the keyboard state as it is (Windows 10 1607).
+        const NO_STATE_CHANGE: u32 = 4;
+
+        unsafe extern "system" {
+            fn GetKeyboardLayout(thread: u32) -> isize;
+            fn GetKeyboardState(state: *mut u8) -> i32;
+            fn ToUnicodeEx(key: u32, scan: u32, state: *const u8, out: *mut u16, len: i32, flags: u32, layout: isize) -> i32;
+        }
+
+        struct Pending {
+            key: u32,
+            scan: u32,
+            state: [u8; 256],
+            layout: isize,
+        }
+
+        thread_local! {
+            static PENDING: Cell<Option<Box<Pending>>> = const { Cell::new(None) };
+        }
+
+        /// What Space would type now, without changing anything: the accent alone while a dead
+        /// key is stored, a plain space when none is.
+        fn stored(layout: isize) -> bool {
+            let (state, mut out) = ([0u8; 256], [0u16; 8]);
+            let n = unsafe { ToUnicodeEx(VK_SPACE, 0x39, state.as_ptr(), out.as_mut_ptr(), 8, NO_STATE_CHANGE, layout) };
+            !(n == 1 && out[0] == b' ' as u16)
+        }
+
+        pub(in super::super) fn watch(message: u32, wparam: usize, lparam: isize) {
+            let mut out = [0u16; 8];
+            // The message after a dead key's press: winit is done with it.
+            if let Some(p) = PENDING.take() {
+                if !stored(p.layout) {
+                    unsafe { ToUnicodeEx(p.key, p.scan, p.state.as_ptr(), out.as_mut_ptr(), 8, 0, p.layout) };
+                }
+            }
+            if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
+                return;
+            }
+            let mut state = [0u8; 256];
+            if unsafe { GetKeyboardState(state.as_mut_ptr()) } == 0 {
+                return;
+            }
+            let layout = unsafe { GetKeyboardLayout(0) };
+            let (key, scan) = (wparam as u32, ((lparam >> 16) & 0xff) as u32);
+            // A press that leaves a dead key stored (asked without storing it).
+            if unsafe { ToUnicodeEx(key, scan, state.as_ptr(), out.as_mut_ptr(), 8, NO_STATE_CHANGE, layout) } < 0 {
+                PENDING.set(Some(Box::new(Pending { key, scan, state, layout })));
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            unsafe extern "system" {
+                fn LoadKeyboardLayoutW(id: *const u16, flags: u32) -> isize;
+                fn ActivateKeyboardLayout(layout: isize, flags: u32) -> isize;
+                fn UnloadKeyboardLayout(layout: isize) -> i32;
+            }
+
+            const VK_OEM_7: usize = 0xDE;
+
+            fn type_key(key: u32, scan: u32, layout: isize) -> String {
+                let (state, mut out) = ([0u8; 256], [0u16; 8]);
+                let n = unsafe { ToUnicodeEx(key, scan, state.as_ptr(), out.as_mut_ptr(), 8, 0, layout) };
+                String::from_utf16_lossy(&out[..n.max(0) as usize])
+            }
+
+            /// The dead key ' then e under US-International, with winit clearing the stored dead key
+            /// between the press and the next message (it reads a new layout) and without (the
+            /// layout was read before): both give "é".
+            #[test]
+            fn a_dead_key_joins_the_next_letter_whether_winit_cleared_it_or_not() {
+                std::thread::spawn(|| {
+                    let id: Vec<u16> = "00020409\0".encode_utf16().collect();
+                    let layout = unsafe { LoadKeyboardLayoutW(id.as_ptr(), 0) };
+                    assert_ne!(layout, 0);
+                    let before = unsafe { ActivateKeyboardLayout(layout, 0) };
+                    let mut results = Vec::new();
+                    for cleared in [true, false] {
+                        // The press, seen by the hook before TranslateMessage.
+                        watch(WM_KEYDOWN, VK_OEM_7, 0x0028_0001);
+                        // TranslateMessage stores the dead key.
+                        assert_eq!(type_key(VK_OEM_7 as u32, 0x28, layout), "");
+                        if cleared {
+                            // winit reads the layout: ToUnicodeEx over keys clears the dead key.
+                            type_key(0x41, 0x1E, layout);
+                            assert!(!stored(layout));
+                        }
+                        // The next message (the key's release).
+                        watch(0x0101, VK_OEM_7, 0xC028_0001);
+                        results.push(type_key(0x45, 0x12, layout));
+                    }
+                    unsafe {
+                        ActivateKeyboardLayout(before, 0);
+                        UnloadKeyboardLayout(layout);
+                    }
+                    assert_eq!(results, ["é", "é"]);
+                })
+                .join()
+                .unwrap();
+            }
+        }
     }
 
     /// The character the last WM_CHAR completed, once.
