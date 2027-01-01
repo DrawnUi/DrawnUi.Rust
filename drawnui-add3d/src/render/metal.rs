@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
@@ -1100,30 +1100,72 @@ type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 
+/// Things made once per key and kept, here or on the worker: a frame asks for them (`soon`) and
+/// does without until they are there.
+struct Made<K, V> {
+    made: Mutex<HashMap<K, V>>,
+    asked: Mutex<std::collections::HashSet<K>>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash + Send + 'static, V: Clone + Send + 'static> Made<K, V> {
+    fn new() -> Arc<Self> {
+        Arc::new(Made { made: Mutex::new(HashMap::new()), asked: Mutex::default() })
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    fn put(&self, key: K, value: V) {
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).insert(key, value);
+    }
+
+    /// It is there; if not, the worker makes it (asked once).
+    fn soon(self: &Arc<Self>, key: K, make: impl FnOnce() -> V + Send + 'static) -> bool {
+        if self.made.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return true;
+        }
+        if self.asked.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            let me = self.clone();
+            on_worker(move || {
+                let value = make();
+                me.put(key, value);
+            });
+        }
+        false
+    }
+}
+
 /// The compiled shaders: the library, and the pipelines made from it as each sample count is
 /// first asked for.
 struct Program {
     device: Retained<Device>,
     pipelines: Pipelines,
-    /// The shadow floor's and the blob shadows' pipelines (blended, no depth writes) per sample count, frame format, second target and shadow filter.
-    ground: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
-    blob: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
-    env: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
-    env_under: RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>,
+    /// The shadow floor's, the blob shadows' and the environment's pipelines (blended, no depth writes).
+    floors: Arc<Made<Floor, Option<Pipeline>>>,
 }
+
+/// A pipeline that draws on the ground or behind everything: its functions' name (`{name}_vs`,
+/// `{name}_fs`), the samples, the frame's format, the second target, drawn under what is there, and
+/// the shadow filter.
+type Floor = (&'static str, usize, bool, u8, bool, u8);
+/// The pipelines of a surface: samples, half-float frame, second target, shadow filter, finish.
+type SetKey = (usize, bool, u8, u8, u8);
 
 /// The pipelines of one shader source, by the samples a pixel they draw: 1 is single sampled and
 /// carries the one a pick reads too, 2 and 4 are made the first time the app asks for them.
+/// A clone shares what is made.
+#[derive(Clone)]
 struct Pipelines {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// The vertex function without variants, and its variants by `finish` bits 4 (`dui_morph`) and
     /// 8 (`dui_extra`), made once a surface needs one.
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
-    vs_variants: RefCell<HashMap<u8, Retained<ProtocolObject<dyn MTLFunction>>>>,
+    vs_variants: Arc<Made<u8, Retained<ProtocolObject<dyn MTLFunction>>>>,
     /// Per sample count, half-float frame, second target (`second_format`) and shadow filter
     /// (`render::shadow_grid`) and finish (`dui_finish`): [opaque, blended, pick, shadow map]; a
     /// finish set has only the first two, made the first time a surface with a finish draws.
-    sets: RefCell<HashMap<(usize, bool, u8, u8, u8), [Option<Pipeline>; 4]>>,
+    sets: Arc<Made<SetKey, [Option<Pipeline>; 4]>>,
 }
 
 fn pipeline_index(blend: bool) -> usize {
@@ -1221,7 +1263,7 @@ impl Pipelines {
         let Some(vs) = vertex(&library, 0) else {
             return Err("the shaders have no vs".to_string());
         };
-        let me = Pipelines { library, vs, vs_variants: RefCell::new(HashMap::new()), sets: RefCell::new(HashMap::new()) };
+        let me = Pipelines { library, vs, vs_variants: Made::new(), sets: Made::new() };
         match me.make(device, 1, false, 0, super::shadow_grid(None), 0) {
             // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
             Some(set) if set[0].is_some() => {
@@ -1236,8 +1278,8 @@ impl Pipelines {
 
     /// The pipelines at this sample count, made and kept the first time it is asked for.
     fn make(&self, device: &Device, samples: usize, hdr: bool, second: u8, grid: u8, finish: u8) -> Option<[Option<Pipeline>; 4]> {
-        if let Some(set) = self.sets.borrow().get(&(samples, hdr, second, grid, finish)) {
-            return Some(set.clone());
+        if let Some(set) = self.sets.get(&(samples, hdr, second, grid, finish)) {
+            return Some(set);
         }
         // `dui_velocity` decides whether the fragment declares its second output at all and
         // `dui_blend` whether it writes it, so the function is specialised rather than the source
@@ -1249,13 +1291,14 @@ impl Pipelines {
         let vs = match bits {
             0 => self.vs.clone(),
             _ => {
-                let made = self.vs_variants.borrow().get(&bits).cloned();
-                let vs = match made {
+                match self.vs_variants.get(&bits) {
                     Some(vs) => vs,
-                    None => vertex(&self.library, bits)?,
-                };
-                self.vs_variants.borrow_mut().insert(bits, vs.clone());
-                vs
+                    None => {
+                        let vs = vertex(&self.library, bits)?;
+                        self.vs_variants.put(bits, vs.clone());
+                        vs
+                    }
+                }
             }
         };
         let one = |blend: bool, pick: bool, shadow: bool| -> Option<Pipeline> {
@@ -1301,8 +1344,16 @@ impl Pipelines {
         // A pick always writes one float pixel, so its pipeline lives with the single-sampled set.
         let plain = samples == 1 && finish & 3 == 0;
         let set = [one(false, false, false), one(true, false, false), plain.then(|| one(false, true, false)).flatten(), plain.then(|| one(false, false, true)).flatten()];
-        self.sets.borrow_mut().insert((samples, hdr, second, grid, finish), set.clone());
+        self.sets.put((samples, hdr, second, grid, finish), set.clone());
         Some(set)
+    }
+
+    /// The pipelines of this key are there; if not, the worker makes them.
+    fn soon(&self, device: &Retained<Device>, key: SetKey) -> bool {
+        let (me, device) = (self.clone(), device.clone());
+        let (samples, hdr, second, grid, finish) = key;
+        // One that cannot be made is kept as none: it is said once and its surfaces are not drawn.
+        self.sets.soon(key, move || me.make(&device, samples, hdr, second, grid, finish).unwrap_or_default())
     }
 
     /// The pipeline for this pass, at this sample count.
@@ -1327,36 +1378,46 @@ impl Program {
 
     fn of(device: Retained<Device>, pipelines: impl FnOnce(&Device) -> Result<Pipelines, String>) -> Option<Self> {
         let pipelines = pipelines(&device).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
-        Some(Self { device, pipelines, ground: RefCell::new(HashMap::new()), blob: RefCell::new(HashMap::new()), env: RefCell::new(HashMap::new()), env_under: RefCell::new(HashMap::new()) })
+        Some(Self { device, pipelines, floors: Made::new() })
     }
 
     /// The shadow floor's pipeline at this sample count, made the first time it is asked for.
     fn ground(&self, samples: usize, hdr: bool, second: u8, grid: u8) -> Option<Pipeline> {
-        self.floor(&self.ground, "ground", samples, hdr, second, false, grid)
+        self.floor(("ground", samples, hdr, second, false, grid))
     }
 
     /// The blob shadows' pipeline, as the floor's.
     fn blob(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.blob, "blob", samples, hdr, second, false, 4)
+        self.floor(("blob", samples, hdr, second, false, 4))
     }
 
     /// The environment behind the scene, as the floor's (it covers what is there).
     fn env(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.env, "env", samples, hdr, second, false, 4)
+        self.floor(("env", samples, hdr, second, false, 4))
     }
 
     /// The environment under a mirror floor's reflection: only what it leaves uncovered.
     fn env_under(&self, samples: usize, hdr: bool, second: u8) -> Option<Pipeline> {
-        self.floor(&self.env_under, "env", samples, hdr, second, true, 4)
+        self.floor(("env", samples, hdr, second, true, 4))
     }
 
     /// A pipeline drawing on the ground, blended over the scene: functions `{name}_vs` / `{name}_fs`.
-    fn floor(&self, made_ones: &RefCell<HashMap<(usize, bool, u8, u8), Option<Pipeline>>>, name: &str, samples: usize, hdr: bool, second: u8, under: bool, grid: u8) -> Option<Pipeline> {
-        if let Some(p) = made_ones.borrow().get(&(samples, hdr, second, grid)) {
-            return p.clone();
+    fn floor(&self, key: Floor) -> Option<Pipeline> {
+        if let Some(p) = self.floors.get(&key) {
+            return p;
         }
-        let library = &self.pipelines.library;
-        let made = (|| {
+        let made = Self::make_floor(&self.device, &self.pipelines.library, key);
+        self.floors.put(key, made.clone());
+        made
+    }
+
+    /// The floor's pipeline is there; if not, the worker makes it.
+    fn floor_soon(&self, key: Floor) -> bool {
+        let (device, library) = (self.device.clone(), self.pipelines.library.clone());
+        self.floors.soon(key, move || Self::make_floor(&device, &library, key))
+    }
+
+    fn make_floor(device: &Device, library: &ProtocolObject<dyn MTLLibrary>, (name, samples, hdr, second, under, grid): Floor) -> Option<Pipeline> {
             let vs = library.newFunctionWithName(&NSString::from_str(&format!("{name}_vs")))?;
             let fs = specialised(library, &format!("{name}_fs"), second != 0, true, grid, 0)?;
             let d = MTLRenderPipelineDescriptor::new();
@@ -1374,10 +1435,7 @@ impl Program {
             blend(&color, under);
             d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
             d.setRasterSampleCount(samples);
-            self.device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| fail!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
-        })();
-        made_ones.borrow_mut().insert((samples, hdr, second, grid), made.clone());
-        made
+            device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| fail!("SkiaModel3D {name}: {}", e.localizedDescription())).ok()
     }
 }
 
@@ -1459,12 +1517,30 @@ struct Worker {
 /// A program the worker finished, by the number its job was given.
 type Built = (u64, Result<SlotProgram, String>);
 
-/// One program to compile: its number, the device, its MSL and where its uniforms go.
-struct Job {
-    id: u64,
-    device: Retained<Device>,
-    source: String,
-    layout: SlotLayout,
+/// One thing to compile.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Does `job` on the worker, or here when there is none (it stopped).
+fn on_worker(job: impl FnOnce() + Send + 'static) {
+    if let Err(job) = worker().jobs.send(Box::new(job)) {
+        (job.0)();
+    }
+}
+
+/// Compiles the program of slots on the worker: its number, the device, its MSL and where its uniforms go.
+fn compile(id: u64, device: Retained<Device>, source: String, layout: SlotLayout) {
+    on_worker(move || {
+        let built = match Pipelines::new(&device, &source) {
+            Ok(pipelines) => Ok(SlotProgram { pipelines, layout }),
+            Err(log) => {
+                fail!("SkiaModel3D SkSL: {log}");
+                Err(log)
+            }
+        };
+        if let Ok(mut done) = worker().done.lock() {
+            done.push((id, built));
+        }
+    });
 }
 
 static WORKER: std::sync::OnceLock<Worker> = std::sync::OnceLock::new();
@@ -1473,18 +1549,9 @@ fn worker() -> &'static Worker {
     WORKER.get_or_init(|| {
         let (jobs, take) = std::sync::mpsc::channel::<Job>();
         let done: std::sync::Arc<Mutex<Vec<Built>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let out = done.clone();
         std::thread::spawn(move || {
             while let Ok(job) = take.recv() {
-                let built = match Pipelines::new(&job.device, &job.source) {
-                    Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
-                    Err(log) => {
-                        fail!("SkiaModel3D SkSL: {log}");
-                        Err(log)
-                    }
-                };
-                let Ok(mut out) = out.lock() else { break };
-                out.push((job.id, built));
+                objc2::rc::autoreleasepool(|_| job());
             }
         });
         Worker { jobs, done }
@@ -1687,9 +1754,9 @@ struct Context {
     /// The environment panoramas a control lights with, by `EnvData::id`: the levels as one
     /// mipmapped half-float texture, and the rough bands beside it.
     envs: HashMap<u64, (Texture, Texture)>,
-    /// The post passes, built the first frame that draws with bloom; `None` = one of them would
+    /// The post passes, asked for by the first frame that draws with bloom; `None` = one of them would
     /// not compile, and the control then draws without glow rather than not at all.
-    post: std::cell::OnceCell<Option<Post>>,
+    post: Arc<Made<(), Option<Arc<Post>>>>,
     /// The app's post shaders by text and stage (true = intermediate); `None` = did not build.
     // ponytail: kept until the context goes, one per text; evict when apps swap post texts while animating.
     post_custom: RefCell<HashMap<(String, bool), Option<Rc<PostProgram>>>>,
@@ -1946,7 +2013,7 @@ impl Context {
             shadow_sampler,
             blank_depth,
             envs: HashMap::new(),
-            post: std::cell::OnceCell::new(),
+            post: Made::new(),
             post_custom: RefCell::new(HashMap::new()),
             post_sampler,
             env_sampler,
@@ -1984,21 +2051,8 @@ impl Context {
         let (source, layout) = slot_sources(slots);
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job { id, device: self.device.clone(), source, layout };
-        match worker().jobs.send(job) {
-            Ok(()) => {
-                self.building.insert(slots.clone(), id);
-            }
-            // No worker (it stopped): compile here rather than never draw the slots.
-            Err(job) => {
-                let job = job.0;
-                let built = match Pipelines::new(&job.device, &job.source) {
-                    Ok(pipelines) => Ok(SlotProgram { pipelines, layout: job.layout }),
-                    Err(log) => Err(log),
-                };
-                self.slotted.insert(slots.clone(), built);
-            }
-        }
+        self.building.insert(slots.clone(), id);
+        compile(id, self.device.clone(), source, layout);
     }
 
     /// Programs the worker finished become the context's, with the compiler's text for any that
@@ -2431,6 +2485,58 @@ struct Pass<'a> {
     env: Option<(&'a Texture, &'a Texture)>,
 }
 
+/// A surface's clear coat, brushing and glass: the app's change, else the file's.
+fn looks(changed: Option<&super::MaterialOverride>, material: Option<&super::super::scene::Material>) -> ([f32; 2], [f32; 2], [f32; 3]) {
+    let maps = material.map(|m| &m.maps);
+    (
+        changed.and_then(|c| c.clearcoat).unwrap_or(maps.map_or([0.0; 2], |m| m.clearcoat)),
+        changed.and_then(|c| c.anisotropy).unwrap_or(maps.map_or([0.0; 2], |m| m.anisotropy)),
+        changed.and_then(|c| c.transmission).unwrap_or(maps.map_or([0.0, 1.5, 0.0], |m| m.transmission)),
+    )
+}
+
+/// Every pipeline this object draws through is there, as `Pass::run` picks them; what is not, the
+/// worker makes. `frame`: the frame's samples, format and second target; `depth`: a shadow map or a
+/// pick draws it too; `mirror`: the mirror floor's pass shows its glass as a usual surface.
+/// `last`: the surface asked for before, so a crowd asks once.
+fn surfaces_soon(device: &Retained<Device>, item: &Item, model: &Model, of: &dyn Fn(Option<usize>) -> *const Pipelines, (samples, hdr, second, grid): (usize, bool, u8, u8), (depth, mirror): (bool, bool), last: &mut Option<(*const Pipelines, u8)>) -> bool {
+    let mut all = true;
+    for (i, node) in item.scene.nodes.iter().enumerate() {
+        let (Some(m), Some(primitives)) = (node.mesh, node.mesh.and_then(|m| model.meshes.get(m))) else { continue };
+        if item.hidden.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for (pi, (p, gpu_p)) in item.scene.meshes[m].iter().zip(primitives).enumerate() {
+            let Some(gpu_p) = gpu_p else { continue };
+            let changed = p.material.and_then(|i| item.materials.get(i));
+            if changed.is_some_and(|c| c.hidden) {
+                continue;
+            }
+            let (coat, aniso, trans) = looks(changed, p.material.and_then(|i| item.scene.materials.get(i)));
+            let morph = item.morphs.contains_key(&i) && model.morphs.contains_key(&(m, pi));
+            let finish = (coat[0] > 0.0 || aniso[0] > 0.0) as u8 | ((trans[0] > 0.0) as u8) << 1 | (morph as u8) << 2 | (gpu_p.extra.is_some() as u8) << 3;
+            let set = of(p.material);
+            if *last == Some((set, finish)) {
+                continue;
+            }
+            // SAFETY: the sets live in the context, which is borrowed through the whole draw.
+            let pipelines = unsafe { &*set };
+            let mut there = pipelines.soon(device, (samples, hdr, second, grid, finish));
+            if mirror && finish & 2 != 0 {
+                there &= pipelines.soon(device, (samples, hdr, second, grid, finish & !2));
+            }
+            if depth {
+                there &= pipelines.soon(device, (1, false, 0, grid, finish & 12));
+            }
+            match there {
+                true => *last = Some((set, finish)),
+                false => all = false,
+            }
+        }
+    }
+    all
+}
+
 impl<'a> Pass<'a> {
     fn uniforms_of(&self, program: &SlotProgram) -> &[u8] {
         self.uniform_bytes.iter().find(|(at, _)| std::ptr::eq(*at, program)).map_or(&[][..], |(_, v)| v.as_slice())
@@ -2689,12 +2795,9 @@ impl<'a> Pass<'a> {
                         let at = program.map(|p| p as *const SlotProgram);
                         // Clear coat and brushed metal, as GL: the app's change, else the file's. Only
                         // surfaces with one draw through the finish pipelines.
-                        let finish_maps = material.map(|m| (m.maps.clearcoat, m.maps.anisotropy));
-                        let coat = changed.and_then(|c| c.clearcoat).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.0));
-                        let aniso = changed.and_then(|c| c.anisotropy).unwrap_or(finish_maps.map_or([0.0; 2], |m| m.1));
+                        let (coat, aniso, mut trans) = looks(changed, material);
                         // Glass, as GL: only in the frame's blended pass once the frame behind is copied;
                         // the mirror floor's pass and picks draw it as clear as its alpha says.
-                        let mut trans = changed.and_then(|c| c.transmission).unwrap_or(material.map_or([0.0, 1.5, 0.0], |m| m.maps.transmission));
                         if pick != 0 || mirrored || !pass_blend || !behind_bound {
                             trans[0] = 0.0;
                         }
@@ -2964,22 +3067,46 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         // surface is never drawn plain for a frame or two and then with its slots.
         let building = |s: &Slots| !context.building.is_empty() && context.building.contains_key(s);
         let all_wait = building(&slots);
-        let waiting: Vec<bool> = items
+        let mut waiting: Vec<bool> = items
             .iter()
             .enumerate()
             .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
             .collect();
-        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
-            return None;
-        }
         let env = style.environment.as_ref().filter(|_| env_ready);
         let samples = super::msaa_level(style.samples.0, context.max as i32) as usize;
+        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some() || style.post_shader.is_some() || style.post_chain.is_some();
+        let motion_on = style.motion_blur.is_some() && style.before.is_some();
+        // The pipelines this frame draws through, before anything is drawn: the worker makes what is
+        // missing (130 ms an object on a phone), its object waits; what the whole frame needs, the frame.
+        let depth_read = style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some() || style.post_shader.is_some() || style.post_chain.is_some();
+        let asked_second = super::second_format(motion_on, depth_read, 1u8, 2u8);
+        let asked_grid = style.shadows.as_ref().filter(|s| !s.casters.is_empty()).map_or(4, |s| s.grid);
+        let casting = style.shadows.as_ref().is_some_and(|s| !s.casters.is_empty());
+        let frame_key = (samples.max(1), wants_hdr, asked_second, asked_grid);
+        let floor = |name: &'static str, under: bool, grid: u8| program.floor_soon((name, samples.max(1), wants_hdr, asked_second, under, grid));
+        let mut all = program.pipelines.soon(&context.device, (samples.max(1), wants_hdr, asked_second, asked_grid, 0));
+        all &= !wants_hdr || context.post_soon();
+        all &= style.shadows.as_ref().is_none_or(|s| s.casters.is_empty() || s.ground <= 0.0) || floor("ground", false, asked_grid);
+        all &= style.blobs.as_ref().is_none_or(|b| b.strip.is_empty()) || floor("blob", false, 4);
+        all &= !env.is_some_and(|e| e.background) || floor("env", style.mirror.is_some(), 4);
+        let pipelines_of = |slots: &Slots| context.slotted.get(slots).and_then(|p| p.as_ref().ok()).map_or(&program.pipelines, |p| &p.pipelines) as *const Pipelines;
+        let plain = pipelines_of(&slots);
+        let mut last = None;
+        for (n, (item, model)) in items.iter().zip(&models).enumerate() {
+            let of = |material: Option<usize>| match (&own, material) {
+                (Some((keys, starts)), Some(at)) => pipelines_of(&keys[starts[n] + at].0),
+                _ => plain,
+            };
+            let depth = item.casts && casting || style.pick.is_some();
+            waiting[n] = waiting[n] || !surfaces_soon(&context.device, item, model, &of, frame_key, (depth, style.mirror.is_some()), &mut last);
+        }
+        if super::keeps(style.shown, style.pick.is_some(), !all, items, &waiting) {
+            return None;
+        }
         let glass = super::has_glass(items);
         context.target(target, size, samples, glass)?;
         // Bloom draws the scene into the half-float frame and tone maps it in a last pass. If the
         // frame cannot be made the control still draws, without the glow.
-        let wants_hdr = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some() || style.post_shader.is_some() || style.post_chain.is_some();
-        let motion_on = style.motion_blur.is_some() && style.before.is_some();
         // The app's post shader or chain: its last pass replaces the plain one, its other passes run
         // before it into the chain's levels. One that does not build drops the whole chain (GL's).
         let last_text = style.post_chain.map(|c| c.0.passes.last().expect("a chain has passes").source.as_str()).or(style.post_shader);
@@ -3409,7 +3536,7 @@ mod tests {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let made = ahead(device, max).expect("the plain shaders compile");
-        assert!(made.pipelines.sets.borrow().contains_key(&(max, false, 0, crate::render::shadow_grid(None), 0)), "a multisampled first frame makes nothing");
+        assert!(made.pipelines.sets.get(&(max, false, 0, crate::render::shadow_grid(None), 0)).is_some(), "a multisampled first frame makes nothing");
     }
 
     #[test]
@@ -3417,10 +3544,11 @@ mod tests {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
+        let sets = || pipelines.sets.made.lock().unwrap().len();
         // The single-sampled set of the default filter and of the 4 and 9 taps built ahead.
         let grid = crate::render::shadow_grid(None);
         let ahead = 1 + crate::render::SHADOW_GRIDS_AHEAD.iter().filter(|g| **g != grid).count();
-        assert_eq!(pipelines.sets.borrow().len(), ahead, "only the single-sampled sets until another is asked for");
+        assert_eq!(sets(), ahead, "only the single-sampled sets until another is asked for");
         assert!(pipelines.pick(&device, grid, 0).is_some(), "a pick draws through the single-sampled set");
         for samples in [2, 4] {
             if samples > max {
@@ -3431,16 +3559,32 @@ mod tests {
             }
         }
         // Each count once: asking again hands back what was made.
-        let made = pipelines.sets.borrow().len();
+        let made = sets();
         assert_eq!(made, ahead + [2, 4].iter().filter(|n| **n <= max).count());
         pipelines.get(&device, false, 2, false, 0, grid, 0);
-        assert_eq!(pipelines.sets.borrow().len(), made);
+        assert_eq!(sets(), made);
         // The half-float frame draws through its own pipelines: the same count again, side by side.
         assert!(pipelines.get(&device, false, 1, true, 0, grid, 0).is_some(), "a half-float pipeline");
-        assert_eq!(pipelines.sets.borrow().len(), made + 1, "the half-float set is kept apart from the 8-bit one");
+        assert_eq!(sets(), made + 1, "the half-float set is kept apart from the 8-bit one");
         // Motion blur's variant declares a second output, so it is a set of its own again.
         assert!(pipelines.get(&device, false, 1, true, 1, grid, 0).is_some(), "a velocity pipeline");
-        assert_eq!(pipelines.sets.borrow().len(), made + 2, "the velocity set is kept apart too");
+        assert_eq!(sets(), made + 2, "the velocity set is kept apart too");
+    }
+
+    /// A frame asks for a pipeline once and does without; the worker makes it.
+    #[test]
+    fn a_frame_asks_for_its_pipelines_and_does_not_make_them() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
+        let key = (1, true, 1, crate::render::shadow_grid(None), 3);
+        assert!(!pipelines.soon(&device, key) && !pipelines.soon(&device, key), "asked for, not there yet");
+        let waited = std::time::Instant::now();
+        while !pipelines.soon(&device, key) {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(30), "the worker did not make it");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let set = pipelines.sets.get(&key).expect("made");
+        assert!(set[0].is_some() && set[1].is_some(), "opaque and blended");
     }
 
     /// The worker compiles a program off the thread that draws and hands it back by its number.
@@ -3449,7 +3593,7 @@ mod tests {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let (source, layout) = slot_sources(&demo_slots());
         let children = layout.children.clone();
-        worker().jobs.send(Job { id: 7, device, source, layout }).expect("the worker takes the job");
+        compile(7, device, source, layout);
         let waited = std::time::Instant::now();
         let built = loop {
             // One lock, dropped before the next turn: the worker needs it to answer.
@@ -3514,7 +3658,7 @@ struct PostTexture {
 struct PostProgram {
     vs: Retained<ProtocolObject<dyn MTLFunction>>,
     fs: Retained<ProtocolObject<dyn MTLFunction>>,
-    pipelines: RefCell<HashMap<usize, Option<Pipeline>>>,
+    pipelines: Arc<Made<usize, Option<Pipeline>>>,
     uniforms: Cow<'static, [PostUniform]>,
     textures: Cow<'static, [PostTexture]>,
     /// The fragment block's size in bytes, rounded up as MSL wants it.
@@ -3550,7 +3694,7 @@ impl Post {
                 )
             };
         }
-        Some(Post {
+        let post = Post {
             down: program!("post_down_fs")?,
             up: program!("post_up_fs")?,
             last: program!("post_last_fs")?,
@@ -3561,7 +3705,16 @@ impl Post {
             ao_blur: program!("post_ao_blur_fs")?,
             shafts: program!("post_shafts_fs")?,
             dof: program!("post_dof_fs")?,
-        })
+        };
+        // Each with the pipeline its pass draws through (`bloom`).
+        for p in [&post.down, &post.up, &post.blur, &post.ao, &post.ao_blur, &post.shafts, &post.dof] {
+            p.pipeline(device, HDR_FORMAT);
+        }
+        for p in [&post.tiles, &post.near] {
+            p.pipeline(device, VELOCITY_FORMAT);
+        }
+        post.last.pipeline(device, COLOR_FORMAT);
+        Some(post)
     }
 }
 
@@ -3594,15 +3747,15 @@ impl PostProgram {
         let (vs, fs) = (vs_lib.newFunctionWithName(&NSString::from_str(vs_entry))?, fs_lib.newFunctionWithName(&NSString::from_str(fs_entry))?);
         // The block is the fragment one (index 1 of the three the translator keeps).
         let block = uniforms.iter().filter(|u| u.block == 1).map(|u| u.offset as usize + 4 * (u.rows * u.columns * u.count.max(1)) as usize).max().unwrap_or(0);
-        Some(PostProgram { vs, fs, pipelines: RefCell::new(HashMap::new()), uniforms, textures, block: block.div_ceil(16) * 16 })
+        Some(PostProgram { vs, fs, pipelines: Made::new(), uniforms, textures, block: block.div_ceil(16) * 16 })
     }
 
     /// The pipeline writing into `format`, made the first time it is asked for. A post pass never
     /// blends, never writes depth and never multisamples: it covers the target once.
     fn pipeline(&self, device: &Device, format: MTLPixelFormat) -> Option<Pipeline> {
         let key = format.0 as usize;
-        if let Some(p) = self.pipelines.borrow().get(&key) {
-            return p.clone();
+        if let Some(p) = self.pipelines.get(&key) {
+            return p;
         }
         let made = (|| {
             let d = MTLRenderPipelineDescriptor::new();
@@ -3613,7 +3766,7 @@ impl PostProgram {
             d.setRasterSampleCount(1);
             device.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| fail!("SkiaModel3D post pipeline: {}", e.localizedDescription())).ok()
         })();
-        self.pipelines.borrow_mut().insert(key, made.clone());
+        self.pipelines.put(key, made.clone());
         made
     }
 
@@ -3645,9 +3798,25 @@ struct Custom<'a> {
 }
 
 impl Context {
+    /// The post passes, made here if no frame asked for them ahead.
+    fn post(&self) -> Option<Arc<Post>> {
+        if let Some(post) = self.post.get(&()) {
+            return post;
+        }
+        let post = Post::new(self.device()).map(Arc::new);
+        self.post.put((), post.clone());
+        post
+    }
+
+    /// The post passes are there; if not, the worker makes them.
+    fn post_soon(&self) -> bool {
+        let device = self.device.clone();
+        self.post.soon((), move || Post::new(&device).map(Arc::new))
+    }
+
     /// The app's post shader `text` as an intermediate pass or the last pass, built the first time.
     fn post_custom(&self, text: &str, intermediate: bool) -> Option<Rc<PostProgram>> {
-        self.post.get_or_init(|| Post::new(self.device())).as_ref()?;
+        self.post()?;
         self.post_custom
             .borrow_mut()
             .entry((text.to_owned(), intermediate))
@@ -3675,7 +3844,7 @@ impl Context {
         tone: (crate::ToneMapping, f32),
         aa: bool,
     ) -> Option<()> {
-        let post = self.post.get_or_init(|| Post::new(self.device())).as_ref()?;
+        let post = self.post()?;
         let device = self.device();
         // Without bloom the chain is skipped and the last pass adds no glow: motion blur rides on
         // the same half-float frame.

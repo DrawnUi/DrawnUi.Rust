@@ -2782,7 +2782,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                     || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
             })
             .collect();
-        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
+        if super::keeps(style.shown, style.pick.is_some(), false, items, &waiting) {
             return None;
         }
         // The environment's panorama, uploaded the first time a control draws with it.

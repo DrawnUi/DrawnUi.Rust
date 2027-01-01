@@ -949,7 +949,9 @@ impl SkiaScene3D {
             self.last.stale();
             waker.invalidate(self.id, Dirty::DRAW);
         }
-        self.gpu_ready.set(true);
+        if image.is_some() {
+            self.gpu_ready.set(true);
+        }
         image
     }
 }

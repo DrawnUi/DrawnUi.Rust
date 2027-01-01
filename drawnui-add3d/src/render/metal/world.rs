@@ -11,6 +11,7 @@ use crate::world::{
 };
 #[cfg(test)]
 use crate::world::Vertex;
+#[cfg(not(feature = "net-world"))]
 use drawnui::skia;
 use glam::Vec4;
 use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};

@@ -652,8 +652,9 @@ pub(super) fn kept() -> bool {
 
 /// An object on screen whose look changed to programs still being built (`waiting`): the control's
 /// last picture stays as it is until they are. An object not shown yet is left out instead.
-fn keeps(shown: &[u32], pick: bool, items: &[Item], waiting: &[bool]) -> bool {
-    let keep = items.iter().zip(waiting).any(|(i, wait)| *wait && i.key != crate::PARTICLES && shown.binary_search(&i.key).is_ok());
+/// `all`: what the whole frame needs (its post passes, its floor) is still being built.
+fn keeps(shown: &[u32], pick: bool, all: bool, items: &[Item], waiting: &[bool]) -> bool {
+    let keep = all || items.iter().zip(waiting).any(|(i, wait)| *wait && i.key != crate::PARTICLES && shown.binary_search(&i.key).is_ok());
     KEPT.set(keep);
     if keep {
         if pick {
@@ -4251,7 +4252,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 })
                 .collect()
         });
-        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
+        if super::keeps(style.shown, style.pick.is_some(), false, items, &waiting) {
             // Images and models may have gone to the GPU above.
             gpu.reset_gl_state();
             return None;
@@ -5211,17 +5212,18 @@ mod shadow_tests {
         let scene = Rc::new(crate::shapes::Model3D::new().part("ball", crate::shapes::Mesh3D::cylinder(0.3, 1.0), Color::WHITE).to_scene());
         let items: Vec<Item> = [7, 3].map(|key| Item { scene: &scene, pose: &[], before: None, hidden: &[], materials: &[], field: Mat4::IDENTITY, mouse: [0.0; 4], key, casts: true, morphs: Default::default(), skinned: Default::default() }).into();
         let mut shown = Vec::new();
-        let mut frame = |waiting: [bool; 2]| {
-            let keep = super::keeps(&shown, false, &items, &waiting);
+        let mut frame = |waiting: [bool; 2], all: bool| {
+            let keep = super::keeps(&shown, false, all, &items, &waiting);
             if !keep {
                 super::take_shown(&mut shown);
             }
             (keep, super::kept(), shown.clone())
         };
-        assert_eq!(frame([false, true]), (false, false, vec![7]), "the new one is left out, the other drawn");
-        assert_eq!(frame([false, false]), (false, false, vec![3, 7]));
-        assert_eq!(frame([true, false]), (true, true, vec![3, 7]), "on screen: the picture stays");
-        assert_eq!(frame([false, false]), (false, false, vec![3, 7]), "its new look");
+        assert_eq!(frame([false, true], false), (false, false, vec![7]), "the new one is left out, the other drawn");
+        assert_eq!(frame([false, false], false), (false, false, vec![3, 7]));
+        assert_eq!(frame([true, false], false), (true, true, vec![3, 7]), "on screen: the picture stays");
+        assert_eq!(frame([false, false], false), (false, false, vec![3, 7]), "its new look");
+        assert_eq!(frame([false, false], true), (true, true, vec![3, 7]), "an effect on its way");
     }
 
     /// Culling may only drop what its pass draws nowhere: for the scene pass (the camera, `vp *
