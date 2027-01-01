@@ -800,3 +800,37 @@ fn insert_at_both_ends_then_scroll_to_the_new_end_arrives_on_a_still_list() {
     assert_eq!(row(&host, 115), (115, 360.0, 40.0));
     assert!(!scroll(&host).has_pending_scroll_order());
 }
+
+/// ScrollToIndexHeaderTests of `DrawnUi.Net.Tests`: Center and End count what stands before the
+/// content (a header, the gap under a sticky or behind one); Start leaves it, row 0 shows the header.
+#[test]
+fn scroll_to_index_counts_the_header_for_center_and_end() {
+    for (sticky, behind, gap) in [(false, false, 0.0), (true, false, 10.0), (false, true, 10.0)] {
+        let mut host = headless(vec![40.0; 200], (300.0, 400.0, 1.0), move |app| {
+            let list = list(app, MeasuringStrategy::MeasureFirst, 2.0);
+            SkiaScroll::new()
+                .fill()
+                .bounces(false)
+                .header(SkiaShape::new().fill_x().height_request(60.0))
+                .header_sticky(sticky)
+                .header_behind(behind)
+                .content_offset(gap)
+                .assign(&mut app.scroll)
+                .content(list)
+        });
+        let case = (sticky, behind);
+        scroll_to_index(&mut host, 100, RelativePositionType::Center, 0.0);
+        host.settle();
+        assert_eq!(row(&host, 100), (100, 180.0, 40.0), "{case:?}");
+        scroll_to_index(&mut host, 50, RelativePositionType::End, 0.0);
+        host.settle();
+        assert_eq!(row(&host, 50), (50, 360.0, 40.0), "{case:?}");
+        // Back up: the same from the other direction, and Start at row 0 shows the header again.
+        scroll_to_index(&mut host, 20, RelativePositionType::Center, 0.0);
+        host.settle();
+        assert_eq!(row(&host, 20), (20, 180.0, 40.0), "{case:?}");
+        scroll_to_index(&mut host, 0, RelativePositionType::Start, 0.0);
+        host.settle();
+        assert_eq!(scrolled(&host), 0.0, "{case:?}");
+    }
+}

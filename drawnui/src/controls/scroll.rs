@@ -1569,9 +1569,12 @@ fn aim(tree: &Tree, id: ControlId, order: Order) -> Option<(f32, bool)> {
     // From the top of the content: the list may sit below other things in a stack.
     let row = tree.base(list)?.rect.top - tree.base(content)?.rect.top + layout.item_offset_pixels(order.index);
     let room = scroll.viewport.height - layout.item_height_pixels(order.index);
+    // What comes before the content in the viewport: a header, and the gap under a sticky or
+    // behind one (DrawnUI SpaceBeforeContent). Start leaves it out, so row 0 still shows the header.
+    let before = tree.base(content)?.rect.top - scroll.viewport_origin.y;
     let pixels = match order.position {
-        RelativePositionType::End => row - room,
-        RelativePositionType::Center => row - room / 2.0,
+        RelativePositionType::End => before + row - room,
+        RelativePositionType::Center => before + row - room / 2.0,
         _ => row,
     };
     Some((-pixels / scroll.scale, layout.is_item_measured(order.index)))
