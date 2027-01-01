@@ -877,7 +877,7 @@ source = "git+https://github.com/DrawnUi/winit?branch=drawnui-android#9e6a405466
 
 [[package]]
 name = "drawnui"
-version = "1.8.18"
+version = "1.8.19"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "drawnui-add3d"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ash",
  "basisu",

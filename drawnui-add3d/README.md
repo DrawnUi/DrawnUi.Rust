@@ -16,7 +16,7 @@ Alpha: the add-on works on every platform DrawnUI for Rust runs on; its API may 
 
 ```toml
 [dependencies]
-drawnui = "1.8.17"
+drawnui = "1.8.19"
 drawnui-add3d = "1.1"
 ```
 

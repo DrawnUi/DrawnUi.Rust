@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 alpha (2027-01-01)
+
+Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1"`.
+
+### What's New
 
 - World3D materials in SkSL (`MaterialShader3D`): one text for a surface's look, its light, its reflections and the movement of its points, on OpenGL, WebGL2, Vulkan and Metal. See [WORLD3D.md](WORLD3D.md#materials-in-sksl-development-branch).
 

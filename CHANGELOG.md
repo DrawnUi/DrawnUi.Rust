@@ -4,6 +4,14 @@ Versions follow semver from 1.0.1, tagged `v<version>`; before it they were `0.1
 `v0.1.0-preview.N`. Each release lists what was added, what behaves differently, and what breaks code
 written for the version before it. Commits in parentheses.
 
+## 1.8.19 (2027-01-01)
+
+### What's New
+
+- Submenus open beside the item that opened them (`PopupWindowOptions::beside`), in popup windows and on the canvas, on the side with room.
+- `scroll_to_index` with Center or End places the row exactly in scrolls with a header: plain, sticky or drawn behind.
+- Windows: emoji and every other character reach text fields whole when typed by text expanders and typing tools.
+
 ## 1.8.18 (2027-01-01)
 
 ### What's New
