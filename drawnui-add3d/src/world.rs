@@ -1,8 +1,7 @@
 //! World coordinates and retained GPU resources for Apple Metal, Windows OpenGL, Android Vulkan / GLES and Emscripten WebGL2.
 //! One control, one depth buffer. Use ordinary DrawnUI children above it for HUD.
 pub(crate) mod gpu;
-/// Perspective screen-space reflections on GL and WebGL2. Other backends retain
-/// original shading. Choose distance and allowable depth error in world units.
+/// Perspective screen-space reflections. Choose distance and allowable depth error in world units.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenReflections {
     /// Ray samples before refinement, clamped to 4..=64.
@@ -1211,14 +1210,14 @@ pub struct World3D {
     pub heat_haze: [Option<HeatHaze>; 2],
     /// Shared uniforms for custom scene shaders. Material values take precedence.
     pub scene_uniforms: BTreeMap<String, Uniform>,
-    /// Soft shade in corners and under objects, on the fill light only (OpenGL, WebGL2). `None`
+    /// Soft shade in corners and under objects, on the fill light only. `None`
     /// (default): nothing is drawn or built for it. Set it before the shaders warm up.
     pub ambient_occlusion: Option<AmbientOcclusion3D>,
-    /// Keeps light above white until the end of the frame (OpenGL, WebGL2): bloom, lens blur and
+    /// Keeps light above white until the end of the frame: bloom, lens blur and
     /// exposure then tell a lamp from a white wall. Without them the picture stays the same. Off by
     /// default. Set it before the shaders warm up.
     pub hdr: bool,
-    /// One or two sharper shadow maps near the camera (OpenGL, WebGL2): the width of each in world
+    /// One or two sharper shadow maps near the camera: the width of each in world
     /// units, 0 = none (default). They follow the camera inside `shadow`, share its resolution and
     /// blend into it without a line. About a quarter of the next one each: `[12., 50.]` in a
     /// `shadow` of 200. Set them before the shaders warm up.

@@ -376,7 +376,7 @@ world.screen_reflections = Some(ScreenReflections::default());
 world.material_mut(road).screen_reflection = 0.72;
 ```
 
-GL and WebGL2 resolve opaque color and depth before transparency. Perspective cameras can trace visible geometry on selected surfaces using mesh normals. Use standard vertex stage, opaque depth testing and writing, no cutouts, billboards or polygon offset. Offscreen objects, occluded surfaces and transparent layers are absent. Misses keep original shading. Steps default to 24, distance to 25 world units and thickness to 0.35. Reduce steps to trade hit accuracy for speed. Check `Stats::ssr_batches` for extra draws. Setting `world.screen_reflections = None` releases scene copy on next draw. Android Vulkan uses replayed D16 depth. See platform notes below.
+The opaque color and depth are resolved before transparency. Perspective cameras can trace visible geometry on selected surfaces using mesh normals. Use standard vertex stage, opaque depth testing and writing, no cutouts, billboards or polygon offset. Offscreen objects, occluded surfaces and transparent layers are absent. Misses keep original shading. Steps default to 24, distance to 25 world units and thickness to 0.35. Reduce steps to trade hit accuracy for speed. Check `Stats::ssr_batches` for extra draws. Setting `world.screen_reflections = None` releases scene copy on next draw. Android Vulkan uses replayed D16 depth. See platform notes below.
 
 ## Procedural decals
 
@@ -761,7 +761,7 @@ world.ambient_occlusion = Some(AmbientOcclusion3D {
 - It fades out where the radius is only a few pixels on screen, so open ground stays clean to the horizon.
 - Measured in Full HD on an Intel Arc in a small street scene: about 0.65 ms without MSAA, about 1.6 ms with MSAA 4x. Meant for High and Ultra on desktop.
 - Off, no shader and no pass is made for it, and the picture is the same to the pixel. Set it before the shaders warm up; `WorldFeatures3D` switches it at run time.
-- OpenGL and WebGL2 draw it. Metal and Vulkan draw the scene without it.
+- OpenGL, WebGL2, Vulkan and Metal draw it, the same picture.
 
 ### HDR frame: lamps that shine, walls that stay white
 
@@ -777,7 +777,7 @@ world.post_processing = Some(PostProcessing3D { bloom: 0.35, ..Default::default(
 - How bright a lamp is comes from its `emissive` color: values above 1 glow, 10 to 30 for lamps and headlights.
 - A shader of your own keeps drawing as before: what it writes up to 1 stays as it is.
 - Cost in Full HD on an Intel Arc with bloom on: about 0.2 to 0.3 ms without MSAA, 1.1 to 1.5 ms with MSAA 4x. It takes twice the memory for the frame. Meant for High and Ultra on desktop.
-- Set it before the shaders warm up; `WorldFeatures3D` switches it at run time. OpenGL and WebGL2 draw it; Metal, Vulkan and graphics chips without float targets draw the scene without it.
+- Set it before the shaders warm up; `WorldFeatures3D` switches it at run time. OpenGL, WebGL2, Vulkan and Metal draw it. A graphics chip without float targets draws the scene without it.
 
 ### Near shadows: sharp by the car, still there far away
 
@@ -794,7 +794,7 @@ world.near_shadows = [13., 50.];
 - Tall things far up toward the sun keep their shadow in every map.
 - All maps have the resolution and the filter of the far one. A map whose casters, sun and place did not change is kept; while the camera moves the near ones are drawn every frame, with only the objects they reach.
 - Cost in Full HD with MSAA 4x and maps of 2048 on an Intel Arc: about 1 to 1.5 ms with a still camera, 2.1 to 2.8 ms while it moves (105 shadow draws more). Meant for High and Ultra on desktop.
-- Fog, light shafts and shaders of your own read the far map, as before. Set the widths before the shaders warm up; `WorldFeatures3D` switches them at run time. OpenGL and WebGL2 draw them; Metal and Vulkan keep the one map.
+- Fog, light shafts and shaders of your own read the far map, as before. Set the widths before the shaders warm up; `WorldFeatures3D` switches them at run time. OpenGL, WebGL2, Vulkan and Metal draw them.
 
 ## Camera-relative object motion blur
 
