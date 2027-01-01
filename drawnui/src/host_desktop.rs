@@ -3087,7 +3087,10 @@ impl Desktop {
             // out on every side for the room around it (a shadow).
             false => {
                 let inner = skia::Size::new(size.width - m.horizontal() * to_screen, size.height - m.vertical() * to_screen);
-                let r = crate::place_popup(anchor, request.point, inner, bounds);
+                let r = match request.beside {
+                    true => crate::place_popup_beside(anchor, inner, bounds),
+                    false => crate::place_popup(anchor, request.point, inner, bounds),
+                };
                 skia::Rect::new(r.left - m.left * to_screen, r.top - m.top * to_screen, r.right + m.right * to_screen, r.bottom + m.bottom * to_screen)
             }
         };

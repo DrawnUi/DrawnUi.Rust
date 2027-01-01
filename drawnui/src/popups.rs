@@ -101,6 +101,13 @@ pub struct PopupWindowOptions {
     pub passive: bool,
     /// Where a passive popup goes ([`place_tooltip`]).
     pub tooltip: TooltipPlacement,
+    /// Opens beside its anchor, as a submenu: its left edge at the anchor's right edge, tops
+    /// level; where there is no room on the right, its right edge at the anchor's left edge; with
+    /// room on neither side, on the side with more room. Moved up only as far as the screen needs
+    /// ([`place_popup_beside`]). An anchor inside another popup (a control in it, or a point on
+    /// it) counts with that popup's left and right edges, so a submenu lies next to its menu
+    /// without covering it.
+    pub beside: bool,
 }
 
 /// Where a passive popup (a tooltip) goes from its anchor ([`place_tooltip`]). Offsets in points.
@@ -139,6 +146,9 @@ pub struct PopupWindowRequest {
     pub passive: bool,
     /// Where it goes when passive (`PopupWindowOptions::tooltip`).
     pub tooltip: TooltipPlacement,
+    /// Placed beside its anchor with [`place_popup_beside`] (`PopupWindowOptions::beside`); the
+    /// anchor already carries the edges of the popup it opens from.
+    pub beside: bool,
 }
 
 impl Popup {
@@ -202,6 +212,49 @@ pub fn place_popup(anchor: Rect, point: bool, size: Size, bounds: Rect) -> Rect 
     let left = left.clamp(bounds.left, bounds.right - w).round();
     let top = top.clamp(bounds.top, bounds.bottom - h).round();
     Rect::from_xywh(left, top, w.round(), h.round())
+}
+
+/// Where a popup of `size` goes beside `anchor` (both pixels) inside `bounds`: its left edge at
+/// the anchor's right edge; where that does not fit, its right edge at the anchor's left edge;
+/// where neither fits, on the side with more room. Tops level, moved only to stay inside. Whole
+/// pixels.
+pub fn place_popup_beside(anchor: Rect, size: Size, bounds: Rect) -> Rect {
+    let (w, h) = (size.width.min(bounds.width()).max(0.0), size.height.min(bounds.height()).max(0.0));
+    let (right, left) = (bounds.right - anchor.right, anchor.left - bounds.left);
+    let x = if w <= right || (w > left && right >= left) { anchor.right } else { anchor.left - w };
+    let x = x.clamp(bounds.left, bounds.right - w).round();
+    let y = anchor.top.clamp(bounds.top, bounds.bottom - h).round();
+    Rect::from_xywh(x, y, w.round(), h.round())
+}
+
+/// The anchor of a `beside` popup, pixels: where it lies inside another popup (a control in it,
+/// or a point on it), its left and right edges become that popup's, so the new one opens next to
+/// the whole panel. `popups` = the popups that may hold it.
+pub(crate) fn beside_anchor(popups: &[Popup], tree: &crate::tree::Tree, anchor: PopupAnchor, rect: Rect, windows_on: bool, scale: f32) -> Rect {
+    // A popup's box on the canvas, pixels: in its window, brought over from the window's corner.
+    let panel = |q: &Popup| match q.window {
+        Some((_, own, at)) if q.in_window(windows_on) => {
+            let k = scale / own.max(0.01);
+            Rect::new(at.x + q.rect.left * k, at.y + q.rect.top * k, at.x + q.rect.right * k, at.y + q.rect.bottom * k)
+        }
+        _ => q.rect,
+    };
+    let host = match anchor {
+        PopupAnchor::Control(mut id) => {
+            while let Some(parent) = tree.parent(id) {
+                id = parent;
+            }
+            popups.iter().find(|q| q.root == id)
+        }
+        _ => popups.iter().rev().find(|q| !q.options.passive && skia_safe::Contains::contains(&panel(q), Point::new(rect.left, rect.top))),
+    };
+    match host {
+        Some(q) => {
+            let p = panel(q);
+            Rect::new(p.left, rect.top, p.right, rect.bottom)
+        }
+        None => rect,
+    }
 }
 
 /// Where a tooltip goes, in pixels, inside `bounds`. `scale` = pixels per point.

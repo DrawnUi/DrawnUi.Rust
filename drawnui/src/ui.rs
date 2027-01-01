@@ -2654,7 +2654,10 @@ impl<S: 'static> Ui<S> {
     /// anchor, kept inside `content`; in its window from 0, 0 at the size the host gave it.
     fn layout_popups(&mut self, content: Rect, scale: f32) {
         let mut popups = std::mem::take(&mut self.tree.popups);
-        for p in popups.iter_mut() {
+        for i in 0..popups.len() {
+            // A popup opens from one opened before it: those are placed already.
+            let (before, rest) = popups.split_at_mut(i);
+            let p = &mut rest[0];
             let windowed = p.in_window(self.popup_windows_on);
             let s = match p.window {
                 Some((_, s, _)) if windowed => s,
@@ -2682,9 +2685,13 @@ impl<S: 'static> Ui<S> {
                 _ if windowed => Rect::from_xywh(room.left * s, room.top * s, measured.width, measured.height),
                 _ => {
                     let (anchor, point) = p.anchor.pixels(&self.tree, scale);
-                    match p.options.passive {
-                        true => crate::popups::place_tooltip(anchor, p.options.tooltip, scale, measured, content),
-                        false => crate::popups::place_popup(anchor, point, measured, content),
+                    match (p.options.passive, p.options.beside) {
+                        (true, _) => crate::popups::place_tooltip(anchor, p.options.tooltip, scale, measured, content),
+                        (false, true) => {
+                            let anchor = crate::popups::beside_anchor(before, &self.tree, p.anchor, anchor, self.popup_windows_on, scale);
+                            crate::popups::place_popup_beside(anchor, measured, content)
+                        }
+                        (false, false) => crate::popups::place_popup(anchor, point, measured, content),
                     }
                 }
             };
@@ -2708,7 +2715,15 @@ impl<S: 'static> Ui<S> {
         let on = self.popup_windows_on;
         self.tree.popups.iter().filter(move |p| p.in_window(on)).map(move |p| {
             let (anchor, point) = p.anchor.pixels(&self.tree, scale);
-            crate::PopupWindowRequest { id: p.id, anchor, point, size: p.wanted, margin: p.margin, cpu: p.options.cpu, passive: p.options.passive, tooltip: p.options.tooltip }
+            let anchor = match p.options.beside {
+                true => {
+                    // Only the popups opened before it can hold its anchor.
+                    let before = self.tree.popups.iter().position(|q| q.id == p.id).unwrap_or(0);
+                    crate::popups::beside_anchor(&self.tree.popups[..before], &self.tree, p.anchor, anchor, on, scale)
+                }
+                false => anchor,
+            };
+            crate::PopupWindowRequest { id: p.id, anchor, point, size: p.wanted, margin: p.margin, cpu: p.options.cpu, passive: p.options.passive, tooltip: p.options.tooltip, beside: p.options.beside }
         })
     }
 
