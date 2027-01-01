@@ -932,7 +932,8 @@ impl Renderer {
         let smaa_depth = w.smaa_on(world_samples(c, w) as u32) && world_samples(c, w) == 1;
         let d = c.device();
         if let Some(p) = &selected {
-            alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
+            let format = if w.active_hdr() { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm };
+            alloc(c.target_of(&mut self.selected, p.4, world_samples(c, w), false, format))?;
         } else {
             self.selected = None;
         }
@@ -1229,7 +1230,7 @@ impl Renderer {
                     }
                 }
             }
-            if hdr && matches!(pass, Main | Mask | Overlay | Motion | Bloom | BloomRows | BloomColumns) {
+            if hdr && matches!(pass, Main | Selected | Mask | Overlay | Motion | Bloom | BloomRows | BloomColumns) {
                 samples |= FLOAT;
             }
             let enc = alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?;

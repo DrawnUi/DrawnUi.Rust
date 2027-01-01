@@ -1299,7 +1299,7 @@ fn fullscreen(id: usize) -> bool {
 }
 /// Passes of an HDR frame that hold its light, in half float.
 fn float(id: usize) -> bool {
-    matches!(id, MAIN | MASK | OVERLAY | MOTION_PASS | BLOOM | BLOOM_ROWS | BLOOM_COLUMNS)
+    matches!(id, MAIN | SELECTED | MASK | OVERLAY | MOTION_PASS | BLOOM | BLOOM_ROWS | BLOOM_COLUMNS)
 }
 /// The target a pass draws into: a blur's second half goes back to where it began.
 fn image(id: usize) -> usize {
