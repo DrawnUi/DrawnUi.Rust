@@ -82,9 +82,11 @@ fn scene(sksl: bool) -> World3D {
 fn compare(layer: Handle<SkiaLayout>, tries: u32, cx: &mut Cx) {
     cx.after(layer, 2000., move |_: &mut Handle<SkiaLayout>, cx| {
         cx.take_screenshot(move |_: &mut Handle<SkiaLayout>, shot, cx| {
-            let (width, half) = (shot.width as usize, shot.width as usize / 2);
+            // The two views; the browser's canvas is larger than both.
+            let scale = shot.width as f32 / cx.canvas_size().width;
+            let (width, half, height) = (shot.width as usize, (480. * scale) as usize, (360. * scale) as usize);
             let (mut differ, mut drawn) = (0, 0);
-            for y in 0..shot.height as usize {
+            for y in 0..height.min(shot.height as usize) {
                 for x in 0..half {
                     let at = |x: usize| &shot.rgba[(y * width + x) * 4..][..3];
                     differ += at(x).iter().zip(at(x + half)).any(|(a, b)| a.abs_diff(*b) > 3) as usize;
@@ -94,7 +96,7 @@ fn compare(layer: Handle<SkiaLayout>, tries: u32, cx: &mut Cx) {
             if (differ > 0 || drawn == 0) && tries < 15 {
                 return compare(layer, tries + 1, cx);
             }
-            eprintln!("SkslCheck differ {differ} of {} ({drawn} drawn)", half * shot.height as usize);
+            eprintln!("SkslCheck differ {differ} of {} ({drawn} drawn)", half * height);
         });
     });
 }

@@ -81,7 +81,9 @@ fn shoot(c: &mut Context, w: &mut World3D, name: &str) -> Vec<u8> {
     all += drawn;
     let (second, again) = frame(&mut r, c, w);
     assert!(first.is_some() && first == second, "{name}: two still frames are the same");
-    assert!(w.shadow.is_none() || (all > 0 && again == 0), "{name}: still shadow maps are drawn once ({all}, then {again} draws)");
+    // A caster that moves its own points can change without its node moving: its map is drawn every frame.
+    let moves = w.materials.iter().any(|m| m.own_vertex());
+    assert!(w.shadow.is_none() || (all > 0 && (moves || again == 0)), "{name}: still shadow maps are drawn once ({all}, then {again} draws)");
     assert_eq!(pipelines(&r), warmed, "{name}: everything was warmed up");
     assert!(!w.refused.any(), "{name}: the driver took every shader");
     unsafe { c.prep.dev.device.device_wait_idle().unwrap() };
