@@ -155,7 +155,7 @@ impl Buffers {
         programs: &mut HashMap<ProgramId, Program>,
         input: gl::Texture,
         depth: Option<gl::Texture>,
-        camera: &Camera3D,
+        w: &World3D,
         x: i32,
         y: i32,
         s: &mut Stats,
@@ -179,10 +179,7 @@ impl Buffers {
             .enumerate()
             {
                 let key = if i == 0 { edge.0 } else { STAGES[i] };
-                let p = match programs.entry(key.into()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-                };
+                let p = built(g, w, programs, key, false)?;
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(target.fbo));
                 g.bind_vertex_array(Some(target.vao));
                 if i == 0 {
@@ -192,7 +189,7 @@ impl Buffers {
                 g.use_program(Some(p.0));
                 uniform(g, p, "metrics", &metrics);
                 if i == 0 && depth.is_some() {
-                    uniform(g, p, "depthRange", &depth_range(camera));
+                    uniform(g, p, "depthRange", &depth_range(&w.camera));
                 }
                 for (unit, (name, tex)) in ["sourceTex", "tableA", "tableB"]
                     .into_iter()

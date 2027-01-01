@@ -613,9 +613,28 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
     }
 }
 #[cfg(not(world_metal))]
-unsafe fn program(g: &Context, key: Key) -> Result<Program, String> {
-    unsafe { program_variant(g, key, false) }
+/// The program of `key`, built now when it is missing. `Err` once the driver refused it: the
+/// reason is logged the first time (`refused.rs`), and it is not tried again.
+#[cfg(not(world_metal))]
+unsafe fn built<'a>(g: &Context, w: &World3D, programs: &'a mut HashMap<ProgramId, Program>, key: Key, receive: bool) -> Result<&'a mut Program, String> {
+    use std::collections::hash_map::Entry;
+    match programs.entry(key.into()) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(_) if w.refused.has(key, receive) => Err("a refused shader".into()),
+        Entry::Vacant(e) => match unsafe { program_variant(g, key, receive) } {
+            Ok(p) => Ok(e.insert(p)),
+            // A lost context refuses everything, its successor does not.
+            Err(reason) if unsafe { g.get_error() } == CONTEXT_LOST => Err(reason),
+            Err(reason) => {
+                let _ = w.refused.add(key, receive, &reason);
+                Err(reason)
+            }
+        },
+    }
 }
+/// `GL_CONTEXT_LOST_WEBGL`.
+#[cfg(not(world_metal))]
+const CONTEXT_LOST: u32 = 0x9242;
 #[cfg(not(world_metal))]
 unsafe fn program_variant(g: &Context, key: Key, receive: bool) -> Result<Program, String> {
     unsafe {
@@ -1271,10 +1290,13 @@ pub(crate) fn collect_scene(
     let mut reflected = Vec::new();
     let extra = w.active_mirror()
         .map(|h| ExtraView::Mirror(mirror_projection(vp, h), &mut reflected));
-    let (main, shadow) = match probe {
+    let (mut main, mut shadow) = match probe {
         Some((selection, p)) => selection.gather(w, p, vp, light, stats, extra),
         None => collect_with(w, vp, light, stats, extra, |_, _, _, _| true),
     };
+    for draws in [&mut main, &mut shadow, &mut reflected] {
+        w.leave_out_refused(draws);
+    }
     sort_view(w, &mut reflected);
     (main, shadow, reflected)
 }
@@ -1860,6 +1882,7 @@ pub(crate) fn batches_at(
                     && m.scenery
                     && m.blend == Blend::Opaque
                     && w.shutter > 0.
+                    && w.feature_enabled(features::CAMERA_BLUR)
                     && w.camera.ortho_height.is_none()) as i32,
             );
             int!("planarMap", 8);
@@ -1994,6 +2017,7 @@ pub(crate) fn batches_at(
 #[cfg(any(not(world_metal), test))]
 fn camera_pass(w: &World3D, previous: Option<(Mat4, Vec3, f32)>, vp: Mat4) -> bool {
     if w.camera.ortho_height.is_some() { return false; }
+    if !w.blurs_camera() { return false; }
     if w.heat_haze.iter().any(Option::is_some) { return true; }
     w.shutter > 0. && (previous.is_none_or(|(last, _, _)| last != vp)
         || (w.volume_settings().is_none() && w.finishing().is_none()))
@@ -2111,10 +2135,8 @@ impl Resources {
                         }
                     }
                     let programs = if receiver.is_some() { &mut self.probe_programs } else { &mut self.programs };
-                    let p = match programs.entry(key.into()) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(program_variant(g, key, receiver.is_some())?),
-                    };
+                    // Refused by the driver: this material's objects are left out.
+                    let Ok(p) = built(g, w, programs, key, receiver.is_some()) else { return Ok(()) };
                     if bound_program != Some(p.0) {
                         g.use_program(Some(p.0));
                         bound_program = Some(p.0);
@@ -2273,7 +2295,20 @@ fn supports_two(g: &Context) -> bool {
 
 #[cfg(not(world_metal))]
 impl Renderer {
-    unsafe fn frame(
+    /// A frame; when the driver refuses an effect's shader, drawn again without that effect.
+    unsafe fn frame(&mut self, w: &World3D, size: ISize, aspect: f32, s: &mut Stats) -> Result<u32, String> {
+        let fresh = *s;
+        loop {
+            let refused = w.refused.features();
+            let result = unsafe { self.frame_once(w, size, aspect, s) };
+            if result.is_ok() || w.refused.features() == refused {
+                return result;
+            }
+            unsafe { reset_after_frame(&self.ctx) };
+            *s = fresh;
+        }
+    }
+    unsafe fn frame_once(
         &mut self,
         w: &World3D,
         size: ISize,
@@ -2539,10 +2574,7 @@ impl Renderer {
             let original = (target.color, target.fbo);
             let (output, read) = if needs_motion {
                 let key = MOTION;
-                let p = match r.programs.entry(key.into()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-                };
+                let p = built(g, w, &mut r.programs, key, false)?;
                 let target = r.target.as_mut().unwrap();
                 g.active_texture(gl::TEXTURE0);
                 let post = target.post.as_ref().unwrap();
@@ -2563,7 +2595,7 @@ impl Renderer {
             // SMAA runs on the finished image, after post-processing.
             let (output,read)=if let Some(aa)=r.target.as_ref().unwrap().smaa.as_ref(){
                 let depth=r.target.as_ref().unwrap().depth.ok().filter(|_|!crate::render::debug_flag("smaaluma"));
-                aa.draw(g,&mut r.programs,output,depth,&w.camera,x,y,s)?
+                aa.draw(g,&mut r.programs,output,depth,w,x,y,s)?
             }else{(output,read)};
             // Sharpening is the last pass, so it never brings back the steps SMAA smoothed.
             let (output, read) = r.sharpen_scene(g, w, (output, read), s)?;
@@ -2682,6 +2714,7 @@ impl World3D {
                 unsafe { ctx.get_parameter_string(gl::VERSION) }
             );
             let samples = unsafe { ctx.get_parameter_i32(gl::MAX_SAMPLES) }.clamp(1, 4);
+            self.refused.clear();
             *slot = Some(Renderer {
                 ctx,
                 #[cfg(all(windows,feature="net-world"))]

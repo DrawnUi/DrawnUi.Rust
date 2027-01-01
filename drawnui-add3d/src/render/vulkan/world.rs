@@ -76,11 +76,14 @@ fn describe(k: Key, st: &State) -> String {
         st.write as u8, st.bias as u8, st.blend, ash::vk::Handle::as_raw(st.pass))
 }
 
+/// A program the driver did not take, whether it reads the probe, and why.
+type NotBuilt = (Key, bool, String);
+
 struct Warm {
     total: usize,
     ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    job: std::thread::JoinHandle<(Programs, Vec<(SpecId, State, vk::Pipeline)>, Result<()>)>,
+    job: std::thread::JoinHandle<(Programs, Vec<(SpecId, State, vk::Pipeline)>, Vec<NotBuilt>, Result<()>)>,
 }
 
 impl Warm {
@@ -110,7 +113,7 @@ impl Warm {
             let id = (ProgramId::from(key), state.receive);
             match programs.get(&id) {
                 Some(p) if p.pipelines.contains_key(&state) => {}
-                Some(p) => more.push((id, p.modules, p.layout, state)),
+                Some(p) => more.push((key, p.modules, p.layout, state)),
                 None => fresh.push((key, state)),
             }
         }
@@ -120,6 +123,7 @@ impl Warm {
             .spawn(move || {
                 let mut own = Programs::new();
                 let mut pipes = Vec::new();
+                let mut refused = Vec::new();
                 let tick = || {
                     if cancelled.load(Ordering::Relaxed) {
                         return Err("warm-up cancelled".to_string());
@@ -128,16 +132,21 @@ impl Warm {
                 };
                 let result = fresh.into_iter().try_for_each(|(source, state)| {
                     tick()?;
-                    pipeline(&mut own, &device, cache, pack, source, state)?;
+                    if let Err(e) = pipeline(&mut own, &device, cache, pack, source, state) {
+                        refused.push((source, state.receive, e));
+                    }
                     progress.fetch_add(1, Ordering::Relaxed);
                     Ok(())
-                }).and_then(|_| more.into_iter().try_for_each(|(id, modules, layout, state)| {
+                }).and_then(|_| more.into_iter().try_for_each(|(source, modules, layout, state)| {
                     tick()?;
-                    pipes.push((id, state, make_pipeline(&device, cache, modules, layout, state)?));
+                    match make_pipeline(&device, cache, modules, layout, state) {
+                        Ok(p) => pipes.push(((ProgramId::from(source), state.receive), state, p)),
+                        Err(e) => refused.push((source, state.receive, e)),
+                    }
                     progress.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 }));
-                (own, pipes, result)
+                (own, pipes, refused, result)
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -157,11 +166,13 @@ impl Warm {
         }));
     }
 
-    fn finish(self, programs: &mut Programs, d: &ash::Device, cancel: bool) -> Result<()> {
+    /// Hands over what is built; what the driver refused is noted in `w`.
+    fn finish(self, programs: &mut Programs, d: &ash::Device, w: Option<&World3D>) -> Result<()> {
+        let cancel = w.is_none();
         if cancel {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let (built, pipes, status) = self
+        let (built, pipes, refused, status) = self
             .job
             .join()
             .map_err(|_| "Vulkan worker panicked".to_string())?;
@@ -182,8 +193,22 @@ impl Warm {
                 _ => unsafe { d.destroy_pipeline(pipe, None) },
             }
         }
-        if cancel { Ok(()) } else { status }
+        let Some(w) = w else { return Ok(()) };
+        for (key, receive, e) in refused {
+            refuse(w, key, receive, e)?;
+        }
+        status
     }
+}
+
+/// Notes a program the driver refused (`refused.rs`): `Ok` when only objects go without it or its
+/// effect is off from now on, `Err` when the device itself is gone.
+fn refuse(w: &World3D, key: Key, receive: bool, reason: String) -> Result<()> {
+    if reason.contains("DEVICE_LOST") {
+        return Err(reason);
+    }
+    let _ = w.refused.add(key, receive, &reason);
+    Ok(())
 }
 
 fn pipeline<'a>(
@@ -572,10 +597,10 @@ impl Resources {
         // Join before destroying render passes, shader layouts or device cache.
         let d = &c.prep.dev.device;
         if let Some(job) = self.warm.take() {
-            let _ = job.finish(&mut self.programs, d, true);
+            let _ = job.finish(&mut self.programs, d, None);
         }
         if let Some((_, job, _)) = self.building.take() {
-            let _ = job.finish(&mut self.programs, d, true);
+            let _ = job.finish(&mut self.programs, d, None);
         }
         self.spec.stop(d);
         unsafe {
@@ -665,12 +690,12 @@ impl Resources {
         };
         if self.building.as_ref().is_some_and(|b| b.1.job.is_finished()) {
             let (id, job, asked) = self.building.take().unwrap();
-            if let Err(e) = job.finish(&mut self.programs, &c.prep.dev.device, false) {
+            if let Err(e) = job.finish(&mut self.programs, &c.prep.dev.device, Some(w)) {
                 return late(w, id, "could not be built", e);
             }
             // A program the render thread made meanwhile kept its own pipelines and the
             // worker's went: build what is still missing against the program that stayed.
-            let missing = self.missing(asked);
+            let missing = self.missing(w, asked);
             if !missing.is_empty() {
                 match Warm::start(c, w, &self.programs, missing.clone()) {
                     Ok(job) => self.building = Some((id, job, missing)),
@@ -781,7 +806,7 @@ impl Resources {
         }
         log!("Add3D World3D: prepared state listed, last slice {ms:.2} ms ({} programs asked)", requests.len());
         p.key = Some(key);
-        let missing = if std::mem::take(&mut p.targets_only) { Vec::new() } else { self.missing(requests) };
+        let missing = if std::mem::take(&mut p.targets_only) { Vec::new() } else { self.missing(w, requests) };
         if missing.is_empty() {
             p.stage = PreparedStage::Ready;
             return;
@@ -798,10 +823,10 @@ impl Resources {
         }
     }
     /// What of `requests` is not built yet.
-    fn missing(&self, requests: Vec<Request>) -> Vec<Request> {
+    fn missing(&self, w: &World3D, requests: Vec<Request>) -> Vec<Request> {
         requests
             .into_iter()
-            .filter(|(k, st)| !self.programs.get(&(ProgramId::from(*k), st.receive)).is_some_and(|q| q.pipelines.contains_key(st)))
+            .filter(|(k, st)| !self.programs.get(&(ProgramId::from(*k), st.receive)).is_some_and(|q| q.pipelines.contains_key(st)) && !w.refused.has(*k, st.receive))
             .collect()
     }
     fn prepare(
@@ -1242,7 +1267,21 @@ fn blocks(p: &Program, data: &mut Vec<u8>, alignment: u64, values: &[(&str, Unif
     })
 }
 impl Resources {
-    fn frame(
+    /// A frame; when the driver refuses an effect's shader, drawn again without that effect.
+    fn frame(&mut self, c: &mut Context, w: &World3D, size: ISize, aspect: f32, s: &mut Stats, serial: u64, prepare_only: bool) -> Result<Option<vk::Image>> {
+        let fresh = *s;
+        loop {
+            let refused = w.refused.features();
+            let result = self.frame_once(c, w, size, aspect, s, serial, prepare_only);
+            if result.is_ok() || w.refused.features() == refused {
+                return result;
+            }
+            *s = fresh;
+            // The commands that drew the sun's map were never sent.
+            self.shadow_key = None;
+        }
+    }
+    fn frame_once(
         &mut self,
         c: &mut Context,
         w: &World3D,
@@ -1260,7 +1299,7 @@ impl Resources {
             let job = self.warm.take().unwrap();
             let total = job.total;
             let cancelled = !w.warming_shaders();
-            job.finish(&mut self.programs, &c.prep.dev.device, cancelled)?;
+            job.finish(&mut self.programs, &c.prep.dev.device, (!cancelled).then_some(w))?;
             if !cancelled {
                 *w.warmup.borrow_mut() = Some(Ok(crate::world::ShaderWarmup {
                     ready: total,
@@ -1299,7 +1338,7 @@ impl Resources {
         let probe = w.active_probe().map(|p| (&mut self.selection, p));
         let (draws, casters, sea) = gpu::collect_scene(w, vp, light, s, probe);
         let mirror = w.active_mirror();
-        let post = (w.shutter > 0. || w.heat_haze.iter().any(Option::is_some))
+        let post = w.blurs_camera()
             && w.camera.ortho_height.is_none();
         let fog = w.volume_settings();
         let fog_size = fog.map(|f| {
@@ -1523,14 +1562,15 @@ impl Resources {
                     let source = gpu::skinned(gpu::material_key(w, m, false), skinned);
                     let variant = state.material(m, true);
                     if !request(source, variant) {
-                        pipeline(
+                        // Refused: the draws that want it say so (`emit`).
+                        let _ = pipeline(
                             &mut self.programs,
                             &c.prep.dev.device,
                             c.prep.dev.cache,
                             w.vulkan_pack,
                             source,
                             variant,
-                        )?;
+                        );
                     }
                 }
             }
@@ -1599,14 +1639,22 @@ impl Resources {
                 {
                     log!("Add3D World3D: drawing material {:?} pass {id} asks a new {}", mat, describe(key, &state));
                 }
-                let (program, pipe) = pipeline(
+                // Refused by the driver: an object is left out, an effect goes off (`refused.rs`).
+                if !self.programs.contains_key(&(ProgramId::from(key), state.receive)) && w.refused.has(key, state.receive) {
+                    return w.refused.add(key, state.receive, "refused before");
+                }
+                let (program, pipe) = match pipeline(
                     &mut self.programs,
                     &c.prep.dev.device,
                     c.prep.dev.cache,
                     w.vulkan_pack,
                     key,
                     state,
-                )?;
+                ) {
+                    Ok(found) => found,
+                    Err(e) if e.contains("DEVICE_LOST") => return Err(e),
+                    Err(e) => return w.refused.add(key, state.receive, &e),
+                };
                 let key = (ProgramId::from(key), state.receive);
                 // Each moving root has its own prior matrix, even with shared material.
                 let unique = if id == OVERLAY || id == MASK {
@@ -2287,10 +2335,10 @@ pub(crate) fn draw(
         };
         c.free_retired(gpu.completed_serial());
         let id = Rc::downgrade(&w.lifetime);
-        let mut r = Resources::default();
+        let mut r = None;
         for (key, old) in std::mem::take(&mut c.worlds) {
             if key.ptr_eq(&id) {
-                r = old
+                r = Some(old)
             } else if key.strong_count() == 0 {
                 unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue).ok()? };
                 old.free(c)
@@ -2298,6 +2346,11 @@ pub(crate) fn draw(
                 c.worlds.push((key, old))
             }
         }
+        // A new device answers again about shaders the last one refused.
+        let mut r = r.unwrap_or_else(|| {
+            w.refused.clear();
+            Resources::default()
+        });
         let result = if r.failed {
             None
         } else {
@@ -2343,7 +2396,7 @@ impl External {
     }
     pub(crate) fn cancel_warmup(&mut self) {
         if let Some(job) = self.world.warm.take() {
-            let _ = job.finish(&mut self.world.programs, &self.c.prep.dev.device, true);
+            let _ = job.finish(&mut self.world.programs, &self.c.prep.dev.device, None);
         }
     }
     pub(crate) fn is_current(&self) -> bool {

@@ -206,10 +206,7 @@ impl Resources {
                     return Ok(());
                 }
                 let key = skinned(KEY, skins);
-                let p = match self.programs.entry(key.into()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(program(g, key)?),
-                };
+                let p = built(g, w, &mut self.programs, key, false)?;
                 g.use_program(Some(p.0));
                 for (unit, name, tex) in [
                     (0, "sourceImage", copy.color),

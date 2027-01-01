@@ -2,7 +2,9 @@
 //! saved as PNG. SMAACHECK = none | smaa | msaa, SMAACHECK_OUT = png path, SMAACHECK_OFF = any of
 //! post, fog, ssr, motion, planar to leave that effect out. SMAACHECK_ADD = any of lamps (12 point
 //! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
-//! with soft depth edges). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
+//! with soft depth edges), refused (a box over the hand whose own shader the driver does not take:
+//! the picture stays as without the box),
+//! ambient (ambient occlusion), hdr, near (two near shadow maps). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
 //! the front and above (every effect of the scene off): SMAACHECK_COPIES of them in a row, each
 //! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=studio adds a sky
 //! and a lamp strip to reflect; SMAACHECK_ADD=effects puts
@@ -15,6 +17,7 @@ use glam::{Mat4, Vec3};
 use std::{cell::Cell, rc::Rc};
 
 fn main() {
+    drawnui_add3d::set_log_enabled(true);
     drawnui::run_sized("SmaaCheck", 360., 715., || {
         let mode = std::env::var("SMAACHECK").unwrap_or("smaa".into());
         let out = std::env::var("SMAACHECK_OUT").unwrap_or("smaacheck.png".into());
@@ -152,6 +155,14 @@ fn main() {
                     });
                     let mesh = w.mesh(Mesh3D::cuboid(1.2, 0.9, 0.002));
                     w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.2, 0.2)));
+                }
+                if add.contains("ambient") { w.ambient_occlusion = Some(AmbientOcclusion3D::default()); }
+                if add.contains("hdr") { w.hdr = true; }
+                if add.contains("near") { w.near_shadows = [1.5, 4.]; }
+                if add.contains("refused") {
+                    let mat = w.material(Material3D { fragment: Some("#version 330 core\nout vec4 color;\nvoid main(){ color = missing; }\n"), ..Default::default() });
+                    let mesh = w.mesh(Mesh3D::cuboid(0.8, 0.8, 0.8));
+                    w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.5, 0.2)));
                 }
                 let mut animators = vec![];
                 let mut skies: Vec<Sky3D> = vec![];

@@ -241,6 +241,8 @@ enum Task {
 }
 enum Made {
     Program(Id, Option<Shader>, HashMap<(Mode, usize), Pipeline>),
+    /// Metal did not take it, and why.
+    Refused(Key, bool, String),
     DepthCopy(Pipeline),
 }
 /// Moves Metal objects between the render thread and a worker.
@@ -297,14 +299,26 @@ impl Job {
                 ready.fetch_add(1, Relaxed);
             }
             Task::Program(key, receive, functions, wanted) => {
-                let shader = if functions.is_none() { Some(Shader::new(d, key, receive)?) } else { None };
+                let shader = match functions.is_none().then(|| Shader::new(d, key, receive)).transpose() {
+                    Ok(shader) => shader,
+                    Err(e) => {
+                        ready.fetch_add(wanted.len(), Relaxed);
+                        made.push(Made::Refused(key, receive, e));
+                        return Ok(());
+                    }
+                };
                 let (vs, fs) = functions.unwrap_or_else(|| shader.as_ref().map(|s| (s.vs.clone(), s.fs.clone())).unwrap());
                 let mut pipes = HashMap::new();
                 for (mode, samples) in wanted {
                     if stop.load(Relaxed) {
                         break;
                     }
-                    pipes.insert((mode, samples), Shader::make_pipeline(d, &vs, &fs, mode, samples)?);
+                    match Shader::make_pipeline(d, &vs, &fs, mode, samples) {
+                        Ok(p) => {
+                            pipes.insert((mode, samples), p);
+                        }
+                        Err(e) => made.push(Made::Refused(key, receive, e)),
+                    }
                     ready.fetch_add(1, Relaxed);
                 }
                 made.push(Made::Program((ProgramId::from(key), receive), shader, pipes));
@@ -381,7 +395,14 @@ impl Fitted {
                 let (made, status) = sent.get();
                 result = status;
                 for m in made {
-                    let Made::Program(id, shader, pipes) = m else { continue };
+                    let (id, shader, pipes) = match m {
+                        Made::Program(id, shader, pipes) => (id, shader, pipes),
+                        Made::Refused(_, _, e) => {
+                            result = Err(e);
+                            continue;
+                        }
+                        Made::DepthCopy(_) => continue,
+                    };
                     if let Some(shader) = shader {
                         self.programs.entry(id).or_insert(shader);
                     }
@@ -822,7 +843,23 @@ impl Renderer {
         }
         Ok(())
     }
-    fn frame(
+    /// A frame; when Metal refuses an effect's shader, drawn again without that effect.
+    fn frame(&mut self, c: &Context, w: &World3D, size: ISize, aspect: f32, s: &mut Stats) -> Result<Texture> {
+        let fresh = *s;
+        loop {
+            let refused = w.refused.features();
+            let result = self.frame_once(c, w, size, aspect, s);
+            if result.is_ok() || w.refused.features() == refused {
+                return result;
+            }
+            *s = fresh;
+            // The commands that drew the near maps were never sent.
+            if let Some(near) = &mut self.near {
+                near.keys = [None; 2];
+            }
+        }
+    }
+    fn frame_once(
         &mut self,
         c: &Context,
         w: &World3D,
@@ -862,6 +899,7 @@ impl Renderer {
         // Object blur runs independently in Overlay, even with a fixed camera.
         let camera_moved = self.previous.is_some_and(|(last, _, _)| last != vp);
         let post = w.camera.ortho_height.is_none()
+            && w.blurs_camera()
             && (w.heat_haze.iter().any(Option::is_some)
                 || (w.shutter > 0. && (camera_moved || !finish)));
         let fx = fx.unwrap_or_default();
@@ -1258,12 +1296,20 @@ impl Renderer {
                 }
                 let shaders = if fitted { &mut self.fitted.programs } else { &mut self.shaders };
                 let shader = match shaders.entry((key.into(), receive)) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Shader::new(c.device(), key, receive)?)
+                    // Refused: an object is left out, an effect goes off (`refused.rs`).
+                    std::collections::hash_map::Entry::Vacant(_) if w.refused.has(key, receive) => {
+                        return w.refused.add(key, receive, "refused before");
                     }
+                    std::collections::hash_map::Entry::Vacant(e) => match Shader::new(c.device(), key, receive) {
+                        Ok(shader) => e.insert(shader),
+                        Err(reason) => return w.refused.add(key, receive, &reason),
+                    },
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 };
-                enc.setRenderPipelineState(shader.pipeline(c.device(), mode, samples)?);
+                match shader.pipeline(c.device(), mode, samples) {
+                    Ok(pipe) => enc.setRenderPipelineState(pipe),
+                    Err(reason) => return w.refused.add(key, receive, &reason),
+                }
                 // Mesh and distance fade changes leave per-material uniforms intact.
                 let binding = (ProgramId::from(key), batch.map(|b| (b.mat.0, b.lights)));
                 if fullscreen || last_binding != Some(binding) {
@@ -1839,6 +1885,7 @@ pub(crate) fn draw(
         c.world_draws = true;
         let mut slot = w.renderer.borrow_mut();
         if slot.as_ref().is_none_or(|r| r.epoch != c.epoch) {
+            w.refused.clear();
             *slot = Some(
                 Renderer::new(c)
                     .map_err(|e| eprintln!("World3D Metal: {e}"))
@@ -2772,7 +2819,7 @@ impl Renderer {
                 build(gpu::finish::key(w), Mode::Post, 1 | float, false);
             }
         }
-        if ssr || moving || w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
+        if ssr || moving || w.blurs_camera() {
             build(gpu::MOTION, Mode::Post, 1 | float, false);
         }
         if ambient {
@@ -2799,7 +2846,7 @@ impl Renderer {
         for (key, mode, samples, receive) in wanted {
             let id: Id = (ProgramId::from(key), receive);
             let shader = self.shaders.get(&id);
-            if shader.is_some_and(|s| s.pipes.contains_key(&(mode, samples))) {
+            if shader.is_some_and(|s| s.pipes.contains_key(&(mode, samples))) || w.refused.has(key, receive) {
                 continue;
             }
             let i = *at.entry(id).or_insert_with(|| {
@@ -2817,7 +2864,7 @@ impl Renderer {
     }
     /// Takes over what a finished job made. A program the render thread made meanwhile keeps its
     /// own pipelines and gets the ones it lacks.
-    fn take(&mut self, mut job: Job) -> Result<()> {
+    fn take(&mut self, mut job: Job, w: Option<&World3D>) -> Result<()> {
         let mut result = Ok(());
         for worker in std::mem::take(&mut job.workers) {
             let (made, status) = match worker.join() {
@@ -2827,6 +2874,12 @@ impl Renderer {
             result = result.and(status);
             for m in made {
                 match m {
+                    // Noted in `w`: what it belongs to goes without it (`refused.rs`).
+                    Made::Refused(key, receive, e) => {
+                        if let Some(w) = w {
+                            let _ = w.refused.add(key, receive, &e);
+                        }
+                    }
                     Made::DepthCopy(p) => {
                         self.depth_copy.get_or_insert(p);
                     }
@@ -2861,7 +2914,7 @@ impl Renderer {
             job.cancel();
             if job.finished() {
                 let job = self.warming.take().unwrap();
-                let _ = self.take(job);
+                let _ = self.take(job, None);
             }
         }
     }
@@ -2872,7 +2925,7 @@ impl Renderer {
                 return Ok(job.status());
             }
             let job = self.warming.take().unwrap();
-            self.take(job)?;
+            self.take(job, Some(w))?;
         }
         // Listed again: the app may have changed the world since, or the job was a cancelled one.
         let tasks = self.missing(w, world_samples(c, w));
@@ -2913,7 +2966,7 @@ impl Renderer {
             }
             let id = *id;
             let (_, job) = self.building.take().unwrap();
-            if let Err(e) = self.take(job) {
+            if let Err(e) = self.take(job, Some(w)) {
                 late(id, e);
             } else if let Some(p) = w.prepared.borrow_mut().iter_mut().find(|p| p.id == id && p.stage == Building) {
                 p.stage = Ready;

@@ -100,7 +100,7 @@ impl SceneCopy {
 }
 // Only copied alpha is scratch. Original alpha carries motion depth.
 #[cfg(not(world_metal))]
-pub(super) static MASK: Key = (
+pub(crate) static MASK: Key = (
     VS,
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
 );
@@ -127,7 +127,6 @@ pub(crate) fn selected_plane<'a>(w:&'a World3D,draws:&[Draw],enabled:bool)->Opti
             })
 }
 
-#[cfg(any(test,target_os="android",world_metal))]
 pub(crate) static DEPTH_MASK: Key = (VS, "#version 330 core
 uniform sampler2D opaqueDepth;
 out vec4 frag;
@@ -281,8 +280,8 @@ impl Resources {
             for (key, used) in [(MASK, masked(false)), (skinned(MASK, true), masked(true)),
                 (KEY, true), (skinned(KEY, true), received(true))]
             {
-                if used && let std::collections::hash_map::Entry::Vacant(e) = self.programs.entry(key.into()) {
-                    e.insert(program(g, key)?);
+                if used {
+                    built(g, w, &mut self.programs, key, false)?;
                 }
             }
 

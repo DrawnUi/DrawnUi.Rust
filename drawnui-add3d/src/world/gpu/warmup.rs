@@ -54,7 +54,7 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
         add(ambient::shade(), false);
         add(ambient::BLUR, false);
     }
-    if w.shutter > 0. || w.heat_haze.iter().any(Option::is_some) {
+    if w.blurs_camera() {
         add(MOTION, false)
     }
     if w.shutter > 0. && w.has_object_motion() {
@@ -139,7 +139,7 @@ impl Renderer {
                 } else {
                     &r.programs
                 };
-                !cache.contains_key(&ProgramId::from(*k))
+                !cache.contains_key(&ProgramId::from(*k)) && !w.refused.has(*k, *probe)
             });
             let parallel = g.supported_extensions().iter().any(|s| {
                 matches!(
@@ -199,9 +199,14 @@ impl Renderer {
                             cache.insert(key.into(), program);
                             q.progress.ready += 1;
                         }
-                        Err(e) => {
+                        Err(e) if g.get_error() == super::CONTEXT_LOST => {
                             q.discard(g);
                             return Err(e);
+                        }
+                        // What it belongs to is left out of the picture; the others go on.
+                        Err(e) => {
+                            let _ = w.refused.add(key, probe, &e);
+                            q.progress.ready += 1;
                         }
                     }
                     budget -= 1;

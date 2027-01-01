@@ -23,9 +23,6 @@ impl Default for AmbientOcclusion3D {
 impl World3D {
     /// The settings in use; `None` = off, and nothing is drawn or built for it.
     pub(crate) fn active_ambient(&self) -> Option<AmbientOcclusion3D> {
-        if !features::DESKTOP {
-            return None;
-        }
         self.ambient_occlusion.filter(|a| {
             self.feature_enabled(WorldFeatures3D::AMBIENT_OCCLUSION)
                 && a.radius > 0. && a.radius.is_finite() && a.intensity > 0. && a.intensity.is_finite()

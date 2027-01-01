@@ -28,6 +28,7 @@ pub use ambient::AmbientOcclusion3D;
 pub(crate) mod look;
 pub use look::ColorLook3D;
 mod features;
+mod refused;
 pub use features::WorldFeatures3D;
 mod lights;
 pub use lights::{PointLight3D,SpotLight3D,Glow3D};
@@ -1019,6 +1020,7 @@ impl World3D {
     pub(crate) fn state_copy(&self) -> World3D {
         let mut copy = World3D::new(self.camera.clone());
         copy.disabled_features = self.disabled_features;
+        copy.refused = self.refused.clone();
         // A copy is listed the way warm-up lists: every program its frame would ask for, for
         // every visible node, in view or not.
         copy.list_all = true;
@@ -1162,6 +1164,8 @@ pub(crate) enum PreparedStage {
 
 pub struct World3D {
     disabled_features: WorldFeatures3D,
+    /// What the GPU driver would not take (`refused.rs`).
+    pub(crate) refused: std::rc::Rc<refused::Refused>,
     pub(crate) warmup: RefCell<Option<Result<ShaderWarmup,String>>>,
     pub camera: Camera3D,
     /// Optional view-depth cap in world units for main camera and sea mirror.
@@ -1325,6 +1329,7 @@ impl World3D {
         Self {
             camera,
             disabled_features: WorldFeatures3D::NONE,
+            refused: Default::default(),
             visibility_distance: None,
             sun_direction: Vec3::new(0.6, 0.8, 0.4).normalize(),
             sun_color: Vec3::splat(1.),
