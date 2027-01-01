@@ -1888,7 +1888,6 @@ pub(crate) fn draw(
     s: &mut Stats,
 ) -> Option<Image> {
     with_context(gpu, |c, gpu| {
-        c.world_draws = true;
         let mut slot = w.renderer.borrow_mut();
         if slot.as_ref().is_none_or(|r| r.epoch != c.epoch) {
             w.refused.clear();
