@@ -1,5 +1,6 @@
 //! SkiaSvg: an SVG from a file (`source`, loaded through the tree's asset channel) or inline
-//! markup (`svg_string`), drawn with Skia's SVG module (cargo feature `svg`). As in DrawnUi.React it
+//! markup (`svg_string`), drawn with Skia's SVG module (cargo feature `svg`). A WebP picture inside the
+//! SVG is drawn on the desktop and phones, not in the browser (Skia there reads PNG and JPEG). As in DrawnUi.React it
 //! is rasterized at the pixel size it is displayed at, once per size, and blitted from then on; C#
 //! replays the vector picture on every paint. `tint_color` recolors it (SrcIn).
 //!

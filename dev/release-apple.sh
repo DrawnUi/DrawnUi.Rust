@@ -21,7 +21,7 @@ if [ "$sibling" != "$pin" ]; then
     exit 1
 fi
 key=$(echo "$pin" | cut -c1-20)
-features=ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout
+features=ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout-webpd
 out="$root/target/release-apple"
 rm -rf "$out" && mkdir -p "$out"
 missing=0

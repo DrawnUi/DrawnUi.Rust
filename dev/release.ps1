@@ -32,19 +32,20 @@ if (git -C $root status --porcelain --untracked-files=no) { Write-Warning "uncom
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $out | Out-Null
 
-# The archive drawnui needs per target: its default features (svg pulls textlayout), Vulkan on
-# Android, Metal on Apple targets.
+# The archive drawnui needs per target: its default features (svg pulls textlayout), the WebP
+# decoder on every native target (the browser decodes pictures on the page), Vulkan on Android,
+# Metal on Apple targets. The key sorts its parts.
 $base = "ganesh-gl-jpegd-jpege-pdf-svg-textlayout"
 $wanted = [ordered]@{
-    "x86_64-pc-windows-msvc"      = $base
-    "x86_64-unknown-linux-gnu"    = $base
+    "x86_64-pc-windows-msvc"      = "$base-webpd"
+    "x86_64-unknown-linux-gnu"    = "$base-webpd"
     "wasm32-unknown-emscripten"   = $base
-    "aarch64-linux-android"       = "$base-vulkan"
-    "armv7-linux-androideabi"     = "$base-vulkan"
-    "x86_64-linux-android"        = "$base-vulkan"
-    "aarch64-apple-darwin"        = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout"
-    "aarch64-apple-ios"           = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout"
-    "aarch64-apple-ios-sim"       = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout"
+    "aarch64-linux-android"       = "$base-vulkan-webpd"
+    "armv7-linux-androideabi"     = "$base-vulkan-webpd"
+    "x86_64-linux-android"        = "$base-vulkan-webpd"
+    "aarch64-apple-darwin"        = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout-webpd"
+    "aarch64-apple-ios"           = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout-webpd"
+    "aarch64-apple-ios-sim"       = "ganesh-gl-jpegd-jpege-metal-pdf-svg-textlayout-webpd"
 }
 $missing = @()
 foreach ($target in $wanted.Keys) {

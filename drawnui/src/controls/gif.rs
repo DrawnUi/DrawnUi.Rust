@@ -1,4 +1,5 @@
-//! SkiaGif: plays the frames of a GIF (DrawnUI SkiaGif, React `SkiaGif.ts`). The frames come
+//! SkiaGif: plays the frames of a GIF or an animated WebP (DrawnUI SkiaGif, React `SkiaGif.ts`;
+//! in a browser without ImageDecoder, such as Safari, it shows the first picture). The frames come
 //! decoded from the host through the image manager, once per source; a `FramePlayer` picks the
 //! frame by time on the frame clock; the frame is drawn like SkiaImage draws its bitmap.
 

@@ -101,6 +101,8 @@ pub enum SkiaImageEffect {
 
 props!(@table ImageProps, ImageBuild, ImageSet {
     /// Path or URL, loaded by the host like a font. Empty = no image. Setting another one clears the picture at once.
+    /// PNG, JPEG, WebP (transparency included) and GIF; in the browser, what the browser reads. An animated file shows its first picture (SkiaGif plays it). A file that
+    /// cannot be read sets `has_error`, as any other format does.
     source / set_source: String = String::new(), MEASURE;
     aspect / set_aspect: TransformAspect = TransformAspect::AspectCover, MEASURE;
     horizontal_alignment / set_horizontal_alignment: DrawImageAlignment = DrawImageAlignment::Center, DRAW;

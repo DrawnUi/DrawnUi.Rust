@@ -51,6 +51,9 @@ pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
+# WebP pictures (SkiaImage, SkiaGif): the host decodes them with Skia here. The browser decodes
+# pictures on the page, so its Skia goes without it.
+skia-safe = { workspace = true, features = ["webp-decode"] }
 ureq = { version = "3.5", optional = true }
 winit = "0.30"
 raw-window-handle = "0.6"
