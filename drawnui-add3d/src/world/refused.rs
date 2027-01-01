@@ -32,7 +32,8 @@ impl Refused {
         let effect = pass_features(key);
         if self.programs.borrow_mut().insert((key.into(), receive)) {
             let what = if effect == WorldFeatures3D::NONE { "what it belongs to is not drawn" } else { "its effect is off" };
-            fail!("Add3D World3D: the GPU driver refused a shader, {what}: {reason}");
+            // Always written, in release builds too: without it an object is missing for no visible reason.
+            crate::log_failure(&format!("Add3D World3D: the GPU driver refused a shader, {what}: {reason}"));
         }
         if effect == WorldFeatures3D::NONE {
             return Ok(());
