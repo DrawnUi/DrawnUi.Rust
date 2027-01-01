@@ -272,8 +272,8 @@ fn packed_stage(pack: &[u8], stage: u8, source: &str) -> Option<Vec<u32>> {
 
 pub(super) fn translate_with_pack(vs: &str, fs: &str, pack: &[u8]) -> Result<Translated, String> {
     let (vert, frag, textures) = vulkan_sources(vs, fs);
-    let vs = parse(&vert, naga::ShaderStage::Vertex)?;
-    let fs = parse(&frag, naga::ShaderStage::Fragment)?;
+    let vs = parse(&vert, naga::ShaderStage::Vertex, false)?;
+    let fs = parse(&frag, naga::ShaderStage::Fragment, false)?;
     let vertex = packed_stage(pack, 0, &vert);
     let fragment = packed_stage(pack, 1, &frag);
     if !pack.is_empty() && (vertex.is_none() || fragment.is_none()) {
@@ -294,7 +294,7 @@ pub(super) fn translate_with_pack(vs: &str, fs: &str, pack: &[u8]) -> Result<Tra
 pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String> {
     use naga::back::msl;
     let (vs, fs, textures) = texts(&prepare(vs), &prepare(fs), true);
-    let (vs, fs) = (parse(&vs, naga::ShaderStage::Vertex)?, parse(&fs, naga::ShaderStage::Fragment)?);
+    let (vs, fs) = (parse(&vs, naga::ShaderStage::Vertex, true)?, parse(&fs, naga::ShaderStage::Fragment, true)?);
     let mut resources = msl::BindingMap::new();
     for (binding, buffer) in MSL_BUFFERS.iter().enumerate() {
         resources.insert(naga::ResourceBinding { group: 0, binding: binding as u32 }, msl::BindTarget { buffer: Some(*buffer), ..Default::default() });
@@ -403,12 +403,72 @@ fn member(module: &naga::Module, ty: naga::Handle<naga::Type>, offset: u32) -> O
     }
 }
 
-/// One stage's Vulkan GLSL parsed and validated.
-fn parse(text: &str, stage: naga::ShaderStage) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
+/// `f(s.color)` with an `inout` parameter: SPIR-V's writer takes a whole variable there, so a part
+/// of one goes in and comes back through a variable of its own (GLSL copies in and out anyway).
+fn whole_variables(module: &mut naga::Module) {
+    use naga::{Block, Expression, LocalVariable, Span, Statement, TypeInner};
+    // Per function, what each pointer parameter points at.
+    let pointed: HashMap<naga::Handle<naga::Function>, Vec<Option<naga::Handle<naga::Type>>>> = module
+        .functions
+        .iter()
+        .map(|(h, f)| (h, f.arguments.iter().map(|a| if let TypeInner::Pointer { base, .. } = module.types[a.ty].inner { Some(base) } else { None }).collect()))
+        .collect();
+    fn block(b: &mut Block, f: (&mut naga::Arena<Expression>, &mut naga::Arena<LocalVariable>), pointed: &HashMap<naga::Handle<naga::Function>, Vec<Option<naga::Handle<naga::Type>>>>) {
+        let (expressions, locals) = f;
+        let mut out = Block::with_capacity(b.len());
+        for (mut statement, span) in std::mem::take(b).span_into_iter() {
+            let mut after = Vec::new();
+            match &mut statement {
+                Statement::Block(inner) => block(inner, (expressions, locals), pointed),
+                Statement::If { accept, reject, .. } => {
+                    block(accept, (expressions, locals), pointed);
+                    block(reject, (expressions, locals), pointed);
+                }
+                Statement::Switch { cases, .. } => cases.iter_mut().for_each(|c| block(&mut c.body, (expressions, locals), pointed)),
+                Statement::Loop { body, continuing, .. } => {
+                    block(body, (expressions, locals), pointed);
+                    block(continuing, (expressions, locals), pointed);
+                }
+                Statement::Call { function, arguments, .. } => {
+                    for (argument, ty) in arguments.iter_mut().zip(&pointed[function]) {
+                        let Some(ty) = *ty else { continue };
+                        if !matches!(expressions[*argument], Expression::Access { .. } | Expression::AccessIndex { .. }) {
+                            continue;
+                        }
+                        let part = *argument;
+                        let whole = expressions.append(Expression::LocalVariable(locals.append(LocalVariable { name: None, ty, init: None }, Span::default())), Span::default());
+                        for (from, to, list) in [(part, whole, None), (whole, part, Some(&mut after))] {
+                            let value = expressions.append(Expression::Load { pointer: from }, Span::default());
+                            let copy = [Statement::Emit(naga::Range::new_from_bounds(value, value)), Statement::Store { pointer: to, value }];
+                            match list {
+                                Some(list) => list.extend(copy),
+                                None => copy.into_iter().for_each(|s| out.push(s, Span::default())),
+                            }
+                        }
+                        *argument = whole;
+                    }
+                }
+                _ => {}
+            }
+            out.push(statement, span);
+            after.into_iter().for_each(|s| out.push(s, Span::default()));
+        }
+        *b = out;
+    }
+    for f in module.functions.iter_mut().map(|(_, f)| f).chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
+        block(&mut f.body, (&mut f.expressions, &mut f.local_variables), &pointed);
+    }
+}
+
+/// One stage's Vulkan GLSL parsed and validated. `metal`: for the Metal writer.
+fn parse(text: &str, stage: naga::ShaderStage, metal: bool) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
     let kind = if stage == naga::ShaderStage::Vertex { "vertex" } else { "fragment" };
-    let module = naga::front::glsl::Frontend::default()
+    let mut module = naga::front::glsl::Frontend::default()
         .parse(&naga::front::glsl::Options::from(stage), text)
         .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
+    if !metal {
+        whole_variables(&mut module);
+    }
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("{kind} shader: {}", e.emit_to_string(text)))?;
@@ -956,6 +1016,14 @@ mod tests {
         let vk = translate(&vs, &fs).unwrap();
         assert!(vk.blocks.iter().any(|b| b.get("zoneCenter").is_some()), "Vulkan zone uniforms");
         translate_msl(&vs, &fs).unwrap();
+    }
+
+    #[test]
+    fn a_part_of_a_variable_goes_to_an_inout_parameter() {
+        let vs = "layout(location=0) in vec3 p;\nvoid main(){gl_Position=vec4(p,1.);}";
+        let fs = "struct S{vec3 a;float b[2];};\nout vec4 color;\nfloat two(inout vec3 a,inout float b){\na*=2.;b+=a.x;return b;\n}\nvoid main(){\nS s;s.a=vec3(.1);s.b[1]=0.;\nfor(int i=0;i<2;++i)if(two(s.a,s.b[i])>9.)discard;\ncolor=vec4(s.a,s.b[1]);\n}";
+        translate(vs, fs).expect("compiles for Vulkan");
+        translate_msl(vs, fs).expect("compiles for Metal");
     }
 
     #[test]

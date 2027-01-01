@@ -28,6 +28,8 @@ pub use ambient::AmbientOcclusion3D;
 pub(crate) mod look;
 pub use look::ColorLook3D;
 mod features;
+mod sksl;
+pub use sksl::{FixedValue, MaterialShader3D};
 mod refused;
 pub use features::WorldFeatures3D;
 mod lights;
@@ -144,7 +146,9 @@ pub enum Shading {
     Phong,
     MetallicRoughness,
 }
+/// A value of a shader. More kinds may come: a `match` needs a `_`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Uniform {
     Int(i32),
     Float(f32),
@@ -152,6 +156,8 @@ pub enum Uniform {
     Vec3(Vec3),
     Vec4(Vec4),
     Matrix(Mat4),
+    /// An array, `uniform float4 lamps[16];` in SkSL.
+    Vectors(Vec<Vec4>),
 }
 #[derive(Clone, Debug)]
 pub struct Material3D {
@@ -214,6 +220,8 @@ pub struct Material3D {
     /// Include opaque geometry in horizontal reflection pass.
     pub reflected: bool,
     pub billboard: bool,
+    /// A look of its own in SkSL, on every GPU API: see [MaterialShader3D].
+    pub shader: Option<MaterialShader3D>,
     /// Full GLSL 330 stages. None selects built-in stage.
     pub vertex: Option<&'static str>,
     pub fragment: Option<&'static str>,
@@ -222,6 +230,11 @@ pub struct Material3D {
     pub textures: BTreeMap<String, TextureId>,
 }
 impl Material3D {
+    /// A vertex stage that is not the built-in one: where its points go is not known here.
+    pub(crate) fn own_vertex(&self) -> bool {
+        self.vertex.is_some() || self.shader.as_ref().is_some_and(|s| s.moves())
+    }
+
     /// Replace linear RGB emission, multiplied by emissiveMap when present.
     /// Zero strength turns emission off. Invalid inputs preserve previous value.
     pub fn set_emissive(&mut self, color: Vec3, strength: f32) -> Result<(), &'static str> {
@@ -292,6 +305,7 @@ impl Default for Material3D {
             scenery: false,
             reflected: false,
             billboard: false,
+            shader: None,
             vertex: None,
             fragment: None,
             uniforms: BTreeMap::new(),
@@ -1759,7 +1773,7 @@ pub use import::{GlbFile3D, GlbReading3D, ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;
-#[cfg(all(test, any(target_os = "android", world_metal)))]
+#[cfg(all(test, any(windows, target_os = "android", world_metal)))]
 pub(crate) mod effect_scenes;
 #[cfg(test)]
 mod skin_tests;

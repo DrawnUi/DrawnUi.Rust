@@ -1,4 +1,4 @@
-//! The scenes the Metal and the Vulkan renderer are tested with, and what has to be seen in them.
+//! The scenes the OpenGL, Metal and Vulkan renderers are tested with, and what has to be seen in them.
 //! Pictures are 960 x 640 RGBA rows, top row first.
 use super::*;
 
@@ -97,4 +97,68 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     assert!(boxed > 3000, "the box is in the picture: {boxed} pixels");
     // Edges smoothed by MSAA mix box and wall in one pixel.
     assert!(changed * 50 < boxed, "the box in front of the air stays as it is: {changed} of {boxed} pixels changed");
+}
+
+/// Objects with a look of their own in SkSL (`MaterialShader3D`) beside the library's material
+/// that gives the same picture: every hook, a picture, an array, a moved point and its shadow.
+pub(crate) fn check_hooks(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let scene = |hooks: bool| {
+        let mut world = start(samples);
+        world.shadow = Some(ShadowMap3D { resolution: 1024, span: 24., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.05 });
+        world.set_local_environment(Some(LocalEnvironment::new(Vec3::ZERO, Vec3::splat(30.), 1., Vec3::new(0.1, 0.05, 0.), Vec3::new(0.3, 0.6, 1.)).unwrap()));
+        let pixels = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, if (i / 8 + i / 512) % 2 == 0 { 220 } else { 30 }, 255]).collect();
+        let art = world.texture(Texture::rgba(64, 64, pixels, true));
+        let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+        let mut put = |plain: Material3D, own: Material3D, sksl: &'static str, rise: f32, size: [f32; 3], at: [f32; 3]| {
+            let mut m = plain;
+            let mut at = Vec3::from(at);
+            if hooks {
+                m = own;
+                let shader = MaterialShader3D::new([sksl]);
+                m.shader = Some(if sksl.contains("RAW") { shader.raw() } else { shader });
+                m.shader.as_ref().unwrap().check().unwrap();
+            } else {
+                at.y += rise;
+            }
+            let m = world.material(m);
+            world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at));
+        };
+        let unlit = |r, g, b| Material3D { shading: Shading::Unlit, color: Vec4::new(r, g, b, 1.), ..Default::default() };
+        let glow = Vec3::new(0.3, 0.1, 0.02);
+        let vectors = Uniform::Vectors(vec![Vec4::ZERO, glow.extend(0.), glow.extend(0.) * 0.5]);
+        let pictured = |name: &str| Material3D { textures: [(name.to_string(), art)].into(), ..unlit(1., 1., 1.) };
+        // The ground: `surface`.
+        put(lit(0.35), lit(0.7), "void surface(inout Surface3D s) { s.color *= .5; }", 0., [40., 0.2, 40.], [0., -0.1, 0.]);
+        // Light of its own in `added`, from an array read in a loop.
+        put(
+            Material3D { emissive: glow, ..lit(0.5) },
+            Material3D { uniforms: [("glows".to_string(), vectors.clone())].into(), ..lit(0.5) },
+            "uniform float4 glows[3]; void added(inout Surface3D s, inout Light3D l, inout float3 rgb) { for (int i = 1; i < 2; i++) rgb += glows[i].rgb; }",
+            0., [0.9, 0.9, 0.9], [-2.4, 0.45, 0.],
+        );
+        // The same light through `light`, and half the mirror through `mirror`.
+        let shiny = |reflectivity| Material3D { metallic: 0.5, roughness: 0.3, reflectivity, ..lit(0.5) };
+        put(
+            Material3D { emissive: glow, ..shiny(0.4) },
+            Material3D { uniforms: [("glows".to_string(), vectors)].into(), ..shiny(0.8) },
+            "uniform float4 glows[3]; void light(inout Surface3D s, inout Light3D l) { l.extra = glows[2].rgb * 2.; } void mirror(inout Surface3D s, inout Light3D l, inout Mirror3D m) { m.color *= .5; }",
+            0., [0.9, 0.9, 0.9], [-1.1, 0.45, 0.],
+        );
+        // Raised by its points, with its shadow; the surface gets a value from them.
+        put(
+            lit(0.6), lit(1.),
+            "uniform float4 iCustom; void vertex(inout Vertex3D v) { v.position.y += .8; v.custom.x = .6; } void surface(inout Surface3D s) { s.color *= iCustom.x; }",
+            0.72, [0.9, 0.9, 0.9], [0.2, 0.45, 0.],
+        );
+        // A picture on an unlit wall, `finish` after it, and a glow as it is written.
+        put(pictured("baseMap"), pictured("art"), "uniform shader art; uniform float2 iUV; void surface(inout Surface3D s) { s.color = art.eval(iUV).rgb; }", 0., [2., 2., 0.2], [-1.5, 1.6, -2.]);
+        put(unlit(0.1, 0.3, 0.2), unlit(0.2, 0.6, 0.4), "void finish(inout Surface3D s, inout Light3D l, inout float3 rgb) { rgb *= .5; }", 0., [1.2, 2., 0.2], [0.6, 1.6, -2.]);
+        let light = |r, g, b| Material3D { blend: Blend::Additive, ..unlit(r, g, b) };
+        put(light(0.2, 0.1, 0.05), light(1., 1., 1.), "/* RAW */ void surface(inout Surface3D s) { s.color = pow(float3(.2, .1, .05), float3(1. / 2.2)); s.alpha = 1.; }", 0., [0.8, 0.8, 0.8], [1.8, 1.2, 0.5]);
+        world
+    };
+    let (plain, own) = (shoot(&mut scene(false), "hooks-library"), shoot(&mut scene(true), "hooks-sksl"));
+    let apart = plain.iter().zip(&own).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+    // A moved corner can land one pixel beside on an edge.
+    assert!(apart < 400, "the hooks draw what the library draws: {apart} values differ");
 }

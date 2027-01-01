@@ -384,11 +384,63 @@ For crisp markings at close range, bind `decalMap` on `Material3D`. Compose cust
 
 Coast uses one SkSL text for edge coverage and a few lines of GLSL for fragment derivatives. Measure `fwidth` before folding UVs, fade to filtered mipmaps when markings shrink, and return `filtered` unchanged for other materials sharing program. Check Coast with `?paintTest=8` for door detail and `?paintTest=5` for chase view. Verified on WebGL2. Rebuild offline shader packs after changing shader source.
 
+## Materials in SkSL (development branch)
+
+Give a material a look of its own with one SkSL text. Same text draws on OpenGL, WebGL2, Vulkan and Metal. Light, shadows, fog, reflections, depth and the app's other settings stay the library's work: your text holds only what is different.
+
+```rust
+use drawnui_add3d::world::{Material3D, MaterialShader3D, Shading, Uniform};
+
+// Snow settles on whatever faces up.
+const SNOW: &str = "
+uniform float cover;
+void surface(inout Surface3D s) {
+    float settled = smoothstep(.55, .8, s.normal.y) * cover;
+    s.color = mix(s.color, float3(.85, .9, 1.), settled);
+    s.roughness = mix(s.roughness, .7, settled);
+}";
+let roof = Material3D {
+    shading: Shading::MetallicRoughness,
+    uniforms: [("cover".to_string(), Uniform::Float(0.8))].into(),
+    shader: Some(MaterialShader3D::new([SNOW])),
+    ..Default::default()
+};
+```
+
+Write any of these functions. What you leave out costs nothing.
+
+| Function | Runs |
+|---|---|
+| `void surface(inout Surface3D s)` | after maps and decal, before light. On an `Unlit` material it is whole effect |
+| `void light(inout Surface3D s, inout Light3D l)` | sun and fill are known, not used yet |
+| `void mirror(inout Surface3D s, inout Light3D l, inout Mirror3D m)` | each look into surroundings: base, then clear coat (`m.coat`) |
+| `void added(inout Surface3D s, inout Light3D l, inout float3 rgb)` | all light is in, before exposure |
+| `void finish(inout Surface3D s, inout Light3D l, inout float3 rgb)` | after haze, before display encoding |
+| `void vertex(inout Vertex3D v)` | moves points of mesh in its own space; shadow moves with them |
+| `void place(float3 position, inout float4 clip)` | changes where a point lands on screen |
+
+What each struct holds stands in `src/world/material.sksl`. `own` hands values from function to function, `v.custom` hands them from `vertex` to surface (`iCustom`).
+
+Declare what you read as uniforms:
+
+- Point: `float3 iPosition`, `float3 iNormal` (faces viewer, without normal map), `float iSide` (1 front, -1 back), `float3 iViewDirection`, `float2 iUV`, `float4 iColor`, `float4 iData`, `float4 iAttribute0`, `float4 iCustom`, `float4 iLightField`, `float4 iFragCoord`.
+- Scene: `float3 iEye`, `float3 iSun`, `float3 iSunColor`, `float3 iSkyLight`, `float iTime`, `float4x4 iViewProjection`, and `float4x4 iModel` in `vertex`.
+- Your own values: `Material3D::uniforms` and `World3D::scene_uniforms`, by name. `Uniform::Vectors` fills an array: `uniform float4 lamps[16];`.
+- Pictures: `uniform shader moss;` reads `Material3D::textures["moss"]`. Coordinates go from 0 to 1, not in pixels as in a 2D effect: `moss.eval(uv)`, `moss.eval(atLevel(uv, 3.))`, `moss.eval(withSteps(uv, dx, dy))`, `moss.eval(moving(uv, flow))`. A picture material has not set reads as 0 and its reads are left out of program. Built-in pictures count among six per material.
+
+Helpers: `changeX`, `changeY` and `pixelWidth` (per pixel, `float` to `float4`), `sunShadow(normal)`, `sunShadowOnce(normal)` with one read, `lightField(position)`, `skyRadiance(ray, level)`, `haze(rgb)`, `hazeTo(rgb, position)`, and shared functions of `reflection.sksl`, `wetness.sksl` and `clearcoat.sksl`.
+
+Several texts make one material: `MaterialShader3D::new([HELPERS, SNOW, RAIN])`. They share functions and uniforms, and repeated hooks run in that order. `.when("moss", MOSS)` adds a text only while that picture is set. `.fixed("FAR", true)` changes `const bool FAR = false;` in text, so one text serves near and far material and what it turns off is not in program. `.raw()` on an `Unlit` material writes color and alpha as they are, without haze, encoding and multiplying by alpha.
+
+`check()` compiles texts and names text and line of a mistake. A world draws library's plain surface for a text that does not compile, and logs reason once.
+
+Write numbers with a decimal point where a float is meant (`x * 2.`), index arrays by a loop counter with a constant end, and set `s.cut = true` only where pixels are really dropped: a discard slows phones down.
+
 ## Shader contract
 
 `World3D.scene_uniforms` supplies shared values to color passes. Material uniforms override shared values with matching names. Coast packs up to 16 nearby car poses and beam ranges into five matrices. Paired headlights follow steering and fade at tunnel portals. They illuminate road, lower walls and vehicles up to 31 m ahead. First car near beam center shortens both beams. For nearby headlights, shaft shader integrates scattered light across ten samples inside depth-tested bounds up to 11 m long. Both cones share one box per vehicle. Entry depth and nearest car determine visibility approximately. No per-light shadow maps or scene-wide fog pass.
 
-GLSL 330 core supports either stage override on Material3D. See src/world/standard.vert and standard.frag. Renderer prefixes default fragment body with version directive. Coast prepends paint functions to this body for custom environment shading. Shared shader functions live in `examples/coast/shared/` with overrides in `shared/tuned/`. Original comparison shaders live in `examples/coast/bak/` and compile when `coast-sksl` is disabled. Web builds use `coast-tuned` unless invoked with `-LegacyShaders`. Built-in colors use linear values and output display RGB premultiplied by alpha. Texture uploads use RGBA8. Supply linear color data or decode in custom shaders. Use premultiplied output with Alpha and Additive modes.
+`Material3D::vertex` and `fragment` take whole stages in GLSL 330 core; new looks are better written in SkSL, above. See src/world/standard.vert and standard.frag. Renderer prefixes default fragment body with version directive. Coast prepends paint functions to this body for custom environment shading. Shared shader functions live in `examples/coast/shared/` with overrides in `shared/tuned/`. Original comparison shaders live in `examples/coast/bak/` and compile when `coast-sksl` is disabled. Web builds use `coast-tuned` unless invoked with `-LegacyShaders`. Built-in colors use linear values and output display RGB premultiplied by alpha. Texture uploads use RGBA8. Supply linear color data or decode in custom shaders. Use premultiplied output with Alpha and Additive modes.
 
 | Locations | Input |
 |---|---|

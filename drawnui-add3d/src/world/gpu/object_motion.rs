@@ -113,7 +113,7 @@ impl History {
             let m = &w.materials[d.mat.0];
             if d.opacity != 255
                 || m.blend != Blend::Opaque
-                || m.vertex.is_some()
+                || m.own_vertex()
                 || !m.depth_write
                 || !m.depth_test
                 || m.billboard

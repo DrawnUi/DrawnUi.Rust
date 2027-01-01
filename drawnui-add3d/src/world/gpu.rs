@@ -186,6 +186,7 @@ fn same_uniform(old: &Uniform, new: &Uniform) -> bool {
         (Uniform::Vec2(a), Uniform::Vec2(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
         (Uniform::Vec3(a), Uniform::Vec3(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
         (Uniform::Vec4(a), Uniform::Vec4(b)) => a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits),
+        (Uniform::Vectors(a), Uniform::Vectors(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)),
         (Uniform::Matrix(a), Uniform::Matrix(b)) => a.to_cols_array().map(f32::to_bits) == b.to_cols_array().map(f32::to_bits),
         _ => false,
     }
@@ -613,6 +614,7 @@ fn uniform(g: &Context, p: &mut Program, k: &str, v: &Uniform) {
             Uniform::Vec3(x) => g.uniform_3_f32_slice(l, &x.to_array()),
             Uniform::Vec4(x) => g.uniform_4_f32_slice(l, &x.to_array()),
             Uniform::Matrix(x) => g.uniform_matrix_4_f32_slice(l, false, &x.to_cols_array()),
+            Uniform::Vectors(x) => g.uniform_4_f32_slice(l, &x.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>()),
         }
     }
 }
@@ -715,7 +717,8 @@ unsafe fn finish_program(g:&Context,p:gl::Program,key:Key,receive:bool)->Result<
         for i in 0..g.get_active_uniforms(p) {
             if let Some(a) = g.get_active_uniform(p, i) {
                 if let Some(l) = g.get_uniform_location(p, &a.name) {
-                    u.insert(a.name, (l, None));
+                    // An array is listed by its first element.
+                    u.insert(a.name.trim_end_matches("[0]").to_string(), (l, None));
                 }
             }
         }
@@ -1316,7 +1319,7 @@ pub(crate) fn sun_shadow_key(w: &World3D, light: Mat4, casters: &[Draw], changed
     for v in light.to_cols_array() { v.to_bits().hash(&mut h) }
     for d in casters {
         let m = &w.materials[d.mat.0];
-        if m.vertex.is_some() || m.billboard || changed(d.mesh.0) { return None; }
+        if m.own_vertex() || m.billboard || changed(d.mesh.0) { return None; }
         (d.mesh.0, d.mat.0, d.opacity).hash(&mut h);
         if d.skin > 0 { w.pose_version(d.node).hash(&mut h); }
         for v in d.instance { v.to_bits().hash(&mut h) }
@@ -1421,7 +1424,7 @@ fn collect_with(
             if !cull { return true; }
             if !inside(planes, center, radius) { return false; }
             let material = &world.materials[mat.0];
-            if material.vertex.is_some() || material.billboard { return true; }
+            if material.own_vertex() || material.billboard { return true; }
             box_visible(planes, center, matrix, half)
         };
         // Selective mirror and its exclusion mask share transforms, not frusta.
@@ -1587,14 +1590,40 @@ fn skinned_vs(motion: bool) -> &'static str {
     }))[motion as usize]
 }
 
+/// The built-in stages (`sksl.rs` writes an app's hooks into them), the skinned vertex stage, and
+/// the motion filter of a picture.
+pub(crate) fn standard() -> &'static str {
+    FS
+}
+
+pub(crate) fn standard_vertex() -> &'static str {
+    VS
+}
+
+pub(crate) fn skinned_vertex(motion: bool) -> &'static str {
+    skinned_vs(motion)
+}
+
+pub(crate) fn moving_sample() -> String {
+    let start = FS.find("vec4 movingSample(").expect("standard.frag");
+    let end = FS[start..].find("\n}").expect("standard.frag") + start + 2;
+    FS[start..end].replace("\r\n", "\n")
+}
+
 /// `key` for skinned draws when `on`; keys with a vertex stage of their own stay.
 pub(crate) fn skinned(key: Key, on: bool) -> Key {
-    if on && key.0 == VS { (skinned_vs(key.1 == object_motion::KEY.1), key.1) } else { key }
+    let motion = key.1 == object_motion::KEY.1;
+    match on.then(|| super::sksl::skinned_vertex(key.0, motion)).flatten() {
+        Some(vs) => (vs, key.1),
+        None if on && key.0 == VS => (skinned_vs(motion), key.1),
+        None => key,
+    }
 }
 
 pub(crate) fn material_key(w:&World3D,m:&Material3D,depth:bool)->Key{
     let fs=if w.local_environment.is_some() && m.shading==Shading::MetallicRoughness { ENV_FS } else { FS };
-    (m.vertex.unwrap_or(VS), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | if w.active_hdr() { 0 } else { looks(w) }) })
+    let (vs,fs)=m.shader.as_ref().and_then(|s| s.stages(m,fs)).unwrap_or((VS,fs));
+    (m.vertex.unwrap_or(vs), if depth { DEPTH } else { variant(m.fragment.unwrap_or(fs), world_shadow_grid(w), world_options(w) | fades(m) | maps(m) | if w.active_hdr() { 0 } else { looks(w) }) })
 }
 
 /// The text of `fs` (one with `standard.frag`'s `WORLD_SPEC` block) with the switches the draw
@@ -1982,7 +2011,14 @@ pub(crate) fn batches_at(
                 zone.uniforms(|name, value| set(name, Uniform::Vec4(value)));
             }
         }
-        if !depth {
+        let hooks = m.shader.as_ref().is_some_and(|s| s.moves());
+        if depth && hooks {
+            // `vertex` and `place` move the shadow as the surface: they read the same values.
+            set("sun", Uniform::Vec3(w.sun_direction.normalize()));
+            set("sunColor", Uniform::Vec3(w.sun_color));
+            set("skyLight", Uniform::Vec3(w.sky_light));
+        }
+        if !depth || hooks {
             for (k, v) in &w.scene_uniforms {
                 set(k, v.clone());
             }
@@ -2808,6 +2844,8 @@ impl World3D {
     }
 }
 
+#[cfg(all(test, windows))]
+mod gl_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

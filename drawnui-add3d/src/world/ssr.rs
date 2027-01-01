@@ -27,7 +27,7 @@ pub(crate) fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
 pub(crate) fn receiver(m: &Material3D) -> bool {
     m.screen_reflection > 0.
         && m.screen_reflection.is_finite()
-        && m.vertex.is_none()
+        && !m.own_vertex()
         && m.blend == Blend::Opaque
         && !m.billboard
         && m.depth_test

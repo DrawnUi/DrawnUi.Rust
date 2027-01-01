@@ -185,6 +185,7 @@ impl Shader {
                     Uniform::Vec3(x) => write(&x.to_array()),
                     Uniform::Vec4(x) => write(&x.to_array()),
                     Uniform::Matrix(x) => write(&x.to_cols_array()),
+                    Uniform::Vectors(x) => write(&x.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>()),
                 }
             }
             // SAFETY: reflected non-empty block and fixed MSL buffer slots.
@@ -2231,6 +2232,7 @@ mod tests {
             };
             effect_scenes::check_corner(samples, shoot);
             effect_scenes::check_haze(samples, shoot);
+            effect_scenes::check_hooks(samples, shoot);
         }
     }
 

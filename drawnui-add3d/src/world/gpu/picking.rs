@@ -38,7 +38,7 @@ impl World3D {
         for d in draws {
             let mat = &self.materials[d.mat.0];
             if mat.blend != Blend::Opaque
-                || mat.vertex.is_some()
+                || mat.own_vertex()
                 || mat.billboard
                 || mat.alpha_cutoff > 0.
             {

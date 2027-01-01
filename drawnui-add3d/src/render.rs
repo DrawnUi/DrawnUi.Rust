@@ -1104,6 +1104,13 @@ pub(super) fn blocks(size: ISize, side: i32) -> ISize {
 #[allow(dead_code)]
 mod vk_glsl;
 
+/// Whether a program compiles for Vulkan and for Metal.
+#[cfg(test)]
+pub(crate) fn translates(vs: &str, fs: &str) -> Result<(), String> {
+    vk_glsl::translate(vs, fs).map_err(|e| format!("Vulkan: {e}"))?;
+    vk_glsl::translate_msl(vs, fs).map(|_| ()).map_err(|e| format!("Metal: {e}"))
+}
+
 // The .NET model viewer translates with the library World3D is in: one translator in the app.
 #[cfg(all(feature = "net-world", target_os = "android"))]
 mod glsl_c;

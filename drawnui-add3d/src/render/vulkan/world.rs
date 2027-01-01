@@ -1397,6 +1397,7 @@ fn blocks(p: &Program, data: &mut Vec<u8>, alignment: u64, values: &[(&str, Unif
                     Uniform::Vec3(x) => write(out, &x.to_array()),
                     Uniform::Vec4(x) => write(out, &x.to_array()),
                     Uniform::Matrix(x) => write(out, &x.to_cols_array()),
+                    Uniform::Vectors(x) => write(out, &x.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>()),
                 }
             }
         }
@@ -2089,7 +2090,7 @@ impl Resources {
                 if moving && w.warming_shaders() {
                     // Motion cannot be inferred from a single pose. Queue both cull modes.
                     for (i, m) in w.materials.iter().enumerate() {
-                        if m.vertex.is_none()
+                        if !m.own_vertex()
                             && m.blend == Blend::Opaque
                             && m.polygon_offset.is_none()
                         {

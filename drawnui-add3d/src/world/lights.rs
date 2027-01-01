@@ -255,7 +255,7 @@ impl Lighting {
     /// them where the bounds do not hold (`cull` off, a custom vertex stage, a billboard).
     pub fn reaching(&self, n: &Node, m: &Material3D, matrix: Mat4, center: Vec3, radius: f32, half: Vec3) -> u16 {
         let all = self.all();
-        if all == 0 || !n.cull || m.vertex.is_some() || m.billboard || crate::render::debug_flag("nolightlist")
+        if all == 0 || !n.cull || m.own_vertex() || m.billboard || crate::render::debug_flag("nolightlist")
             || !m.fragment.is_none_or(standard_lights)
         {
             return all;
