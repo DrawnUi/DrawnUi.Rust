@@ -28,6 +28,7 @@ try {
         $env:SKIA_BINARIES_URL = "file://$($PWD.Path.Replace('\','/'))/target/skia-bin/skia-binaries-{key}.tar.gz"
     }
     $env:CARGO_PROFILE_RELEASE_PANIC = 'unwind'
+    . "$PSScriptRoot/remap-paths.ps1"
     $strip = Get-ChildItem "$env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-strip*" | Select-Object -First 1
     if (!$strip) { throw 'llvm-strip not found: set ANDROID_NDK_HOME' }
     $names = @{ 'arm64-v8a' = 'Arm64'; 'armeabi-v7a' = 'Arm'; 'x86_64' = 'X64'; 'x86' = 'X86' }
