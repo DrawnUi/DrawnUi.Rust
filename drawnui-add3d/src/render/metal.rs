@@ -1265,14 +1265,15 @@ impl Pipelines {
         };
         let me = Pipelines { library, vs, vs_variants: Made::new(), sets: Made::new() };
         match me.make(device, 1, false, 0, super::shadow_grid(None), 0) {
-            // The 4 and 9 tap filters ahead, so switching to them builds nothing in a frame.
-            Some(set) if set[0].is_some() => {
-                for g in super::SHADOW_GRIDS_AHEAD {
-                    me.make(device, 1, false, 0, g, 0);
-                }
-                Ok(me)
-            }
+            Some(set) if set[0].is_some() => Ok(me),
             _ => Err("the shaders made no pipeline".to_string()),
+        }
+    }
+
+    /// The 4 and 9 tap shadow filters ahead, so switching to them waits for nothing.
+    fn grids_ahead(&self, device: &Device) {
+        for g in super::SHADOW_GRIDS_AHEAD {
+            self.make(device, 1, false, 0, g, 0);
         }
     }
 
@@ -1378,6 +1379,7 @@ impl Program {
 
     fn of(device: Retained<Device>, pipelines: impl FnOnce(&Device) -> Result<Pipelines, String>) -> Option<Self> {
         let pipelines = pipelines(&device).map_err(|e| fail!("SkiaModel3D shader: {e}")).ok()?;
+        pipelines.grids_ahead(&device);
         Some(Self { device, pipelines, floors: Made::new() })
     }
 
@@ -1505,22 +1507,22 @@ fn write_binding(out: &mut [u8], b: &shaders::Binding, values: &[f32]) {
     }
 }
 
-/// The one thread that compiles slot programs, off the thread that draws: a program is built
-/// while the app lays out and the frames before it is ready leave its objects out, as the GL
-/// worker does. One thread, not one per program: a page with a dozen slot texts would otherwise
-/// start a dozen compiles at once.
+/// The few threads that compile slot programs and pipelines, off the thread that draws: a program is
+/// built while the app lays out and the frames before it is ready leave its objects out, as the GL
+/// worker does. Half the cores and not one thread per program: a page with a dozen slot texts would
+/// otherwise start a dozen compiles at once.
 struct Worker {
     jobs: std::sync::mpsc::Sender<Job>,
     done: std::sync::Arc<Mutex<Vec<Built>>>,
 }
 
-/// A program the worker finished, by the number its job was given.
+/// A program a worker finished, by the number its job was given.
 type Built = (u64, Result<SlotProgram, String>);
 
 /// One thing to compile.
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Does `job` on the worker, or here when there is none (it stopped).
+/// Does `job` on a worker, or here when there is none (they stopped).
 fn on_worker(job: impl FnOnce() + Send + 'static) {
     if let Err(job) = worker().jobs.send(Box::new(job)) {
         (job.0)();
@@ -1530,15 +1532,14 @@ fn on_worker(job: impl FnOnce() + Send + 'static) {
 /// Compiles the program of slots on the worker: its number, the device, its MSL and where its uniforms go.
 fn compile(id: u64, device: Retained<Device>, source: String, layout: SlotLayout) {
     on_worker(move || {
-        let built = match Pipelines::new(&device, &source) {
-            Ok(pipelines) => Ok(SlotProgram { pipelines, layout }),
-            Err(log) => {
-                fail!("SkiaModel3D SkSL: {log}");
-                Err(log)
-            }
-        };
+        let built = Pipelines::new(&device, &source).inspect_err(|log| fail!("SkiaModel3D SkSL: {log}"));
+        // After what frames wait for: those jobs are in the queue before this one.
+        if let Ok(pipelines) = &built {
+            let (pipelines, device) = (pipelines.clone(), device.clone());
+            on_worker(move || pipelines.grids_ahead(&device));
+        }
         if let Ok(mut done) = worker().done.lock() {
-            done.push((id, built));
+            done.push((id, built.map(|pipelines| SlotProgram { pipelines, layout })));
         }
     });
 }
@@ -1548,12 +1549,22 @@ static WORKER: std::sync::OnceLock<Worker> = std::sync::OnceLock::new();
 fn worker() -> &'static Worker {
     WORKER.get_or_init(|| {
         let (jobs, take) = std::sync::mpsc::channel::<Job>();
+        let take = Arc::new(Mutex::new(take));
         let done: std::sync::Arc<Mutex<Vec<Built>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
-        std::thread::spawn(move || {
-            while let Ok(job) = take.recv() {
-                objc2::rc::autoreleasepool(|_| job());
-            }
-        });
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        for _ in 0..(cores / 2).clamp(2, 4) {
+            let take = take.clone();
+            std::thread::spawn(move || {
+                // Someone looks at the place the object will be at: the fast cores.
+                low_priority(false);
+                loop {
+                    // The lock is held only while waiting, never while a job runs.
+                    let job = take.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = job else { break };
+                    objc2::rc::autoreleasepool(|_| job());
+                }
+            });
+        }
         Worker { jobs, done }
     })
 }
@@ -3544,6 +3555,7 @@ mod tests {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return };
         let max = [4, 2].into_iter().find(|n| device.supportsTextureSampleCount(*n)).unwrap_or(1);
         let pipelines = Pipelines::new(&device, SHADERS).expect("the plain shaders compile");
+        pipelines.grids_ahead(&device);
         let sets = || pipelines.sets.made.lock().unwrap().len();
         // The single-sampled set of the default filter and of the 4 and 9 taps built ahead.
         let grid = crate::render::shadow_grid(None);
@@ -3585,6 +3597,23 @@ mod tests {
         }
         let set = pipelines.sets.get(&key).expect("made");
         assert!(set[0].is_some() && set[1].is_some(), "opaque and blended");
+    }
+
+    /// Two programs compile side by side: a product page with a dozen shows soon.
+    #[test]
+    fn jobs_run_side_by_side() {
+        let (say, heard) = std::sync::mpsc::channel();
+        let both = Arc::new(std::sync::Barrier::new(2));
+        for _ in 0..2 {
+            let (say, both) = (say.clone(), both.clone());
+            on_worker(move || {
+                both.wait();
+                let _ = say.send(());
+            });
+        }
+        for _ in 0..2 {
+            heard.recv_timeout(std::time::Duration::from_secs(30)).expect("the second job started while the first one ran");
+        }
     }
 
     /// The worker compiles a program off the thread that draws and hands it back by its number.
