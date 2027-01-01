@@ -44,7 +44,7 @@ pub use gestures::{ContextMenuSource, Gesture, GestureKind, LONG_PRESS_MS, Manip
 pub use gpu::{GlLoad, GlTarget, GlTicket, GlWorker, Gpu, GpuApi, VulkanHandles};
 pub use images::{Frames, ImageRequest, Images};
 pub use keyboard::{Cursor, InputKey, KEY_CODES, KeyEvent, KeyKind, Keyboard, Modifiers, key_name};
-pub use popups::{PopupAnchor, PopupId, PopupWindowOptions, PopupWindowRequest, TooltipPlacement, place_popup, place_tooltip};
+pub use popups::{PopupAnchor, PopupId, PopupWindowOptions, PopupWindowRequest, TooltipPlacement, place_popup, place_popup_beside, place_tooltip};
 pub use tree::{Base, Build, Container, ControlId, ControlProps, Cx, Detached, Handle, IntoChildren, Mut, Tree, downcast_state, modal_registered};
 pub use ui::{ACCESSIBILITY_INTERVAL_MS, AccessibilityNode, AccessibilityTextLine, AccessibilityValue, Aria, ContextMenu, FrameStats, HistoryOp, Screenshot};
 pub use types::{
