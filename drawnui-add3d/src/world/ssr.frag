@@ -47,6 +47,14 @@ float hitConfidence(vec3 lo,inout vec3 hi,vec3 path){
 }
 uniform int matchDepth;
 //!include world/receiver_depth.sksl
+#ifdef WORLD_HDR
+//!include world/range.sksl
+//!include world/reflected_light.sksl
+vec3 reflectedOverScene(vec4 sum,float share){
+    return reflectedOver(sum,texelFetch(sceneColor,ivec2(gl_FragCoord.xy),0).rgb,share);
+}
+vec4 mirrorTap(vec4 tap){return reflectedTap(tap.rgb/max(tap.a,.001),tap.a);}
+#endif
 void main(){
     if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
     frag=vec4(0.);
@@ -76,20 +84,35 @@ void main(){
         vec2 uv=screen+worldMirrorSlope(blur)*(shift.xy-(2.*screen-1.)*shift.w);
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,.2);
         vec4 layer=textureLod(selectedMirror,uv,0.);
+#ifdef WORLD_HDR
+        vec4 light=mirrorTap(layer);
+#endif
         // Within one bilinear cell, symmetric taps cancel linear and xy terms.
         vec2 sizePx=vec2(textureSize(selectedMirror,0));
         vec2 phase=fract(uv*sizePx-.5);
         if(any(greaterThan(radius*sizePx,min(phase,1.-phase)))){
             layer*=.4;
+#ifdef WORLD_HDR
+            light*=.4;
+#endif
             for(int k=0;k<4;k++){
                 float angle=float(k)*.7853981634;
                 vec2 tap=vec2(cos(angle),sin(angle))*radius;
+#ifdef WORLD_HDR
+                vec4 one=textureLod(selectedMirror,uv+tap,0.),two=textureLod(selectedMirror,uv-tap,0.);
+                layer+=.075*(one+two);
+                light+=.075*(mirrorTap(one)+mirrorTap(two));
+#else
                 layer+=.075*(textureLod(selectedMirror,uv+tap,0.)+textureLod(selectedMirror,uv-tap,0.));
+#endif
             }
         }
         if(layer.a>.001){
             float f=worldHitWeight(dot(-incident,normal),0.,1.);
             frag=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
+#ifdef WORLD_HDR
+            frag.rgb=reflectedOverScene(light,frag.a);
+#endif
             return;
         }
     }
@@ -119,13 +142,26 @@ void main(){
         vec2 radius=vec2(.45,1.)*worldBlurRadius(blur,length(hi.xy-start.xy));
         vec4 source=textureLod(sceneColor,hi.xy,0.);
         if(useSelected!=0 && source.a>.5)return;
+#ifdef WORLD_HDR
+        vec4 light=reflectedTap(source.rgb,.2);
+#else
         vec3 color=source.rgb*0.2;
+#endif
         for(int k=0;k<4;k++){
             float angle=float(k)*0.785398;
             vec2 tap=vec2(cos(angle),sin(angle))*radius*(k%2==0?1.:0.55);
+#ifdef WORLD_HDR
+            light+=reflectedTap(sceneTap(hi.xy+tap,source.rgb),.1)+reflectedTap(sceneTap(hi.xy-tap,source.rgb),.1);
+#else
             color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
+#endif
         }
+#ifdef WORLD_HDR
+        frag.a=strength*confidence*mask*weight*(1.-0.28*blur);
+        frag.rgb=reflectedOverScene(light,frag.a);
+#else
         frag=vec4(color,strength*confidence*mask*weight*(1.-0.28*blur));
+#endif
         return;
     }
 }

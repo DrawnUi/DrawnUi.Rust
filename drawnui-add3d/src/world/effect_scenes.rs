@@ -162,3 +162,49 @@ pub(crate) fn check_hooks(samples: u32, mut shoot: impl FnMut(&mut World3D, &str
     // A moved corner can land one pixel beside on an edge.
     assert!(apart < 400, "the hooks draw what the library draws: {apart} values differ");
 }
+
+/// Two neon signs, strength 7 and 20, over a dark wet road in an HDR frame: in the planar mirror
+/// (`mirror`), else in plain screen reflections.
+pub(crate) fn neon(samples: u32, mirror: bool) -> World3D {
+    let mut world = start(samples);
+    world.sun_color = Vec3::splat(0.05);
+    world.sky_light = Vec3::splat(0.02);
+    world.ground_light = Vec3::splat(0.02);
+    world.clear = Vec3::splat(0.01);
+    world.hdr = true;
+    world.screen_reflections = Some(Default::default());
+    let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+    let road = world.material(Material3D { roughness: 0.05, screen_reflection: 0.6, planar_receiver: mirror, ..lit(0.1) });
+    world.add(None, mesh, road, Mat4::from_scale_rotation_translation(Vec3::new(40., 0.2, 40.), glam::Quat::IDENTITY, Vec3::new(0., -0.1, 0.)));
+    let mut plane = PlanarReflection::new(0., 1).unwrap();
+    for (strength, x) in [(7., -1.5), (20., 1.5)] {
+        let sign = world.material(Material3D { emissive: Vec3::new(1., 0.15, 0.4) * strength, ..lit(0.) });
+        plane.include(world.add(None, mesh, sign, Mat4::from_scale_rotation_translation(Vec3::new(1.2, 1., 0.2), glam::Quat::IDENTITY, Vec3::new(x, 1.2, -1.))));
+    }
+    world.set_planar_reflection(mirror.then_some(plane));
+    world
+}
+
+/// A mirrored lamp keeps its color (`neon`).
+pub(crate) fn check_neon(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    for (mirror, name) in [(true, "neon-mirror"), (false, "neon-screen")] {
+        let picture = shoot(&mut neon(samples, mirror), name);
+        // The road below the signs, left and right half.
+        for half in 0..2 {
+            let (mut sum, mut count) = ([0u32; 3], 0);
+            for y in 370..600 {
+                for x in half * 480..(half + 1) * 480 {
+                    let p = &picture[(y * 960 + x) * 4..][..3];
+                    if p[0] > 60 {
+                        count += 1;
+                        sum.iter_mut().zip(p).for_each(|(s, v)| *s += *v as u32);
+                    }
+                }
+            }
+            assert!(count > 2000, "{name}: sign {half} is in the road: {count} pixels");
+            let [r, g, b] = sum.map(|s| s / count);
+            println!("{samples}x {name} sign {half}: {r} {g} {b}");
+            assert!(r > 200 && g + 12 < r && g + 8 < b, "{name}: sign {half} keeps its pink in the road: {r} {g} {b}");
+        }
+    }
+}

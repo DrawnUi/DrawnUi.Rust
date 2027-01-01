@@ -1,0 +1,16 @@
+// Reflections in an HDR frame (World3D::hdr) are mixed as light: a lamp keeps its color in a dark
+// road. Stored colors come after the tone curve, where every strong color is nearly white.
+
+// The light of one stored sample and its weight. A lone bright one counts less: no flicker, no dots.
+float4 reflectedTap(float3 stored, float share) {
+    float3 light = worldReal(pow(max(stored, float3(0.0)), float3(2.2)));
+    float weight = share / (1.0 + max(light.x, max(light.y, light.z)));
+    return float4(light * weight, weight);
+}
+
+// Summed samples over what the surface shows, as the color for a blend with `share`.
+float3 reflectedOver(float4 sum, float3 under, float share) {
+    float3 below = worldReal(pow(max(under, float3(0.0)), float3(2.2)));
+    float3 light = mix(below, sum.xyz / max(sum.w, 0.00001), share);
+    return max((pow(worldWide(light), float3(1.0 / 2.2)) - under * (1.0 - share)) / max(share, 0.001), float3(0.0));
+}

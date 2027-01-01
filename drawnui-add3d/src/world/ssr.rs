@@ -11,6 +11,11 @@ pub(crate) static KEY: Key = (
     ),
 );
 
+/// `KEY` for what the world draws: an HDR frame mixes its reflections as light.
+pub(crate) fn key(w: &World3D) -> Key {
+    (KEY.0, variant(KEY.1, 2, if w.active_hdr() { HDR } else { 0 }))
+}
+
 pub(crate) fn surface_normal(m: &Material3D) -> Option<(TextureId, Vec3)> {
     let strength = m.screen_normal_strength;
     if !strength.is_finite() || strength <= 0. {
@@ -276,8 +281,9 @@ impl Resources {
         unsafe {
             let masked = |on| subjects.is_some_and(|list| list.iter().any(|d| (d.skin > 0) == on));
             let received = |on| draws.iter().any(|d| (d.skin > 0) == on && receiver(&w.materials[d.mat.0]));
+            let own = key(w);
             for (key, used) in [(MASK, masked(false)), (skinned(MASK, true), masked(true)),
-                (KEY, true), (skinned(KEY, true), received(true))]
+                (own, true), (skinned(own, true), received(true))]
             {
                 if used {
                     built(g, w, &mut self.programs, key, false)?;
@@ -349,7 +355,7 @@ impl Resources {
                 if skins && !received(true) {
                     break;
                 }
-                let p = self.programs.get_mut(&skinned(KEY, skins).into()).unwrap();
+                let p = self.programs.get_mut(&skinned(own, skins).into()).unwrap();
                 g.use_program(Some(p.0));
                 for (unit, name, t) in [(0, "sceneColor", copy.color), (1, "sceneDepth", copy.depth)] {
                     g.active_texture(gl::TEXTURE0 + unit);
@@ -492,6 +498,14 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_hdr_world_mixes_reflections_as_light() {
+        let mut w = World3D::new(crate::world::Camera3D::perspective(45., 0.1, 100.));
+        assert!(std::ptr::eq(key(&w).1, KEY.1));
+        w.hdr = true;
+        assert!(key(&w).1.contains("#define WORLD_HDR"));
+    }
     #[test]
     fn planar_cache_tracks_configuration_not_visibility() {
         let mut w = World3D::new(Camera3D::perspective(60., 0.1, 100.));

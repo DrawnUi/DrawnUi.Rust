@@ -1265,7 +1265,7 @@ impl Renderer {
                 } else if pass == Mask && m.is_some() {
                     Mode::Mask
                 } else if pass == Overlay && m.is_some() {
-                    if key.1 == gpu::ssr::KEY.1 {
+                    if key.1 == gpu::ssr::key(w).1 {
                         Mode::Ssr
                     } else {
                         Mode::Object
@@ -1627,7 +1627,7 @@ impl Renderer {
                                 ),
                             ];
                             emit(
-                                gpu::ssr::KEY,
+                                gpu::ssr::key(w),
                                 &args,
                                 Some(first.mat.0),
                                 first.mesh.0,
@@ -2233,6 +2233,7 @@ mod tests {
             effect_scenes::check_corner(samples, shoot);
             effect_scenes::check_haze(samples, shoot);
             effect_scenes::check_hooks(samples, shoot);
+            effect_scenes::check_neon(samples, shoot);
         }
     }
 
@@ -2607,6 +2608,7 @@ mod tests {
             .unwrap();
         for (key, mode, receive) in [
             (gpu::ssr::KEY, Mode::Ssr, false),
+            ((vertex, gpu::variant(gpu::ssr::KEY.1, 2, gpu::HDR)), Mode::Ssr, false),
             (gpu::ssr::DEPTH_MASK, Mode::Mask, false),
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
@@ -2770,7 +2772,7 @@ impl Renderer {
         let skins: &[bool] = if w.skins.is_empty() { &[false] } else { &[false, true] };
         if ssr {
             for skinned in skins {
-                build(gpu::skinned(gpu::ssr::KEY, *skinned), Mode::Ssr, 1 | float, false);
+                build(gpu::skinned(gpu::ssr::key(w), *skinned), Mode::Ssr, 1 | float, false);
                 build(gpu::skinned(gpu::ssr::DEPTH_MASK, *skinned), Mode::Mask, 1 | float, false);
             }
         }
