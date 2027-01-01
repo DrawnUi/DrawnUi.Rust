@@ -55,7 +55,7 @@ fn read(c: &Context, image: vk::Image, size: ISize) -> Vec<u8> {
 }
 
 /// A world's second frame. Checked on the way: what is drawn was warmed up, still frames are the
-/// same, and near shadow maps that did not change are kept.
+/// same, and shadow maps that did not change are kept, the ones of the frames that warm up too.
 fn shoot(c: &mut Context, w: &mut World3D, name: &str) -> Vec<u8> {
     let size = ISize::new(960, 640);
     let mut r = Resources::default();
@@ -69,14 +69,16 @@ fn shoot(c: &mut Context, w: &mut World3D, name: &str) -> Vec<u8> {
     w.warm_up_shaders();
     let w = &*w;
     let started = std::time::Instant::now();
+    let mut all = 0;
     while w.warming_shaders() {
-        frame(&mut r, c, w);
+        all += frame(&mut r, c, w).1;
         assert!(started.elapsed().as_secs() < 120, "{name}: the warm-up never ends");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let pipelines = |r: &Resources| r.programs.values().map(|p| p.pipelines.len()).sum::<usize>();
     let warmed = pipelines(&r);
-    let (first, all) = frame(&mut r, c, w);
+    let (first, drawn) = frame(&mut r, c, w);
+    all += drawn;
     let (second, again) = frame(&mut r, c, w);
     assert!(first.is_some() && first == second, "{name}: two still frames are the same");
     assert!(w.shadow.is_none() || (all > 0 && again == 0), "{name}: still shadow maps are drawn once ({all}, then {again} draws)");

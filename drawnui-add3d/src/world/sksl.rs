@@ -192,9 +192,8 @@ impl MaterialShader3D {
     /// Whether the texts compile, with the reason, the text's number (from 1) and its line.
     /// A world draws the plain surface for texts that do not, and logs the reason once.
     pub fn check(&self) -> Result<(), String> {
-        let all = self.pictures.len().min(64);
         // With every picture, and with none: a text of `when` is checked alone with the others.
-        for set in [if all == 64 { u64::MAX } else { (1 << all) - 1 }, 0] {
+        for set in [u64::MAX, 0] {
             self.compile(set)?;
         }
         let unlit = self.stages_of(gpu::standard(), false, true, u64::MAX).and_then(|_| self.stages_of(gpu::standard(), false, false, 0));
@@ -234,9 +233,9 @@ impl MaterialShader3D {
         self.texts.iter().enumerate().filter(|(_, (_, when))| on(when)).map(|(i, (t, _))| (i, &**t)).collect()
     }
 
-    /// Skia's own SkSL compiler reads the texts, as it reads a 2D effect.
-    #[cfg(not(feature = "net-world"))]
-    fn compile(&self, set: u64) -> Result<(), String> {
+    /// What Skia's compiler is given: the texts of this set as one effect. With the lines before the
+    /// texts, and the line each text starts at after them.
+    pub(crate) fn effect(&self, set: u64) -> (String, usize, Vec<(usize, usize)>) {
         let (mut head, mut body) = (STRUCTS.to_string() + &SHARED.map(|(_, t)| t).concat(), String::new());
         let mut calls = String::new();
         let mut declared = BTreeSet::new();
@@ -266,25 +265,36 @@ impl MaterialShader3D {
             body.push('\n');
         }
         let before = head.lines().count();
-        drawnui::skia::RuntimeEffect::make_for_shader(format!("{head}{body}half4 main(float2 p) {{ Surface3D s; Light3D l; Mirror3D m; Vertex3D v; float3 c = float3(0.); float4 q = float4(0.); {calls} return half4(1.); }}\n"), None).map(|_| ()).map_err(|log| {
-            // "error: 57: ...": the line in the whole, named as the line of the app's text.
-            let mut out = String::new();
-            for line in log.lines() {
-                let at = line.strip_prefix("error: ").and_then(|r| r.split_once(": ")).and_then(|(l, why)| Some((l.parse::<usize>().ok()?, why)));
-                match at.filter(|(l, _)| *l > before) {
-                    Some((l, why)) => {
-                        let l = l - before - 1;
-                        let (start, n) = starts.iter().rev().find(|(s, _)| *s <= l).copied().unwrap_or_default();
-                        out.push_str(&format!("text {}, line {}: {why}\n", n + 1, l - start + 1));
-                    }
-                    None => out.push_str(&format!("{line}\n")),
-                }
-            }
-            out.trim_end().to_string()
-        })
+        let text = format!("{head}{body}half4 main(float2 p) {{ Surface3D s; Light3D l; Mirror3D m; Vertex3D v; float3 c = float3(0.); float4 q = float4(0.); {calls} return half4(1.); }}\n");
+        (text, before, starts)
     }
 
-    /// The native library of DrawnUI for .NET has no Skia: the app's SkiaSharp checks the texts.
+    /// Skia's message about `effect`, its lines named as the lines of the app's texts.
+    pub(crate) fn told(&self, set: u64, log: &str) -> String {
+        let (_, before, starts) = self.effect(set);
+        let mut out = String::new();
+        for line in log.lines() {
+            let at = line.strip_prefix("error: ").and_then(|r| r.split_once(": ")).and_then(|(l, why)| Some((l.parse::<usize>().ok()?, why)));
+            match at.filter(|(l, _)| *l > before) {
+                Some((l, why)) => {
+                    let l = l - before - 1;
+                    let (start, n) = starts.iter().rev().find(|(s, _)| *s <= l).copied().unwrap_or_default();
+                    out.push_str(&format!("text {}, line {}: {why}\n", n + 1, l - start + 1));
+                }
+                None => out.push_str(&format!("{line}\n")),
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Skia's own SkSL compiler reads the texts, as it reads a 2D effect.
+    #[cfg(not(feature = "net-world"))]
+    fn compile(&self, set: u64) -> Result<(), String> {
+        drawnui::skia::RuntimeEffect::make_for_shader(self.effect(set).0, None).map(|_| ()).map_err(|log| self.told(set, &log))
+    }
+
+    /// The native library of DrawnUI for .NET has no Skia: the app's SkiaSharp checks `effect`
+    /// (`dui_material_shader_text_v1`).
     #[cfg(feature = "net-world")]
     fn compile(&self, _set: u64) -> Result<(), String> {
         Ok(())
@@ -675,9 +685,13 @@ impl App {
                 if !rest.is_empty() {
                     before = before.replacen("vec4 jointRow(", "vec3 dui_rest;\nvec4 jointRow(", 1);
                 }
-                head.push_str("out vec4 dui_custom;\n");
+                let custom = self.uniforms.contains_key("iCustom");
+                if custom {
+                    head.push_str("out vec4 dui_custom;\n");
+                }
                 main = format!("    Vertex3D dui_v=Vertex3D(position,normal,uv,color,instanceData,attribute0,vec4(0.));\n{calls}{rest}    vec3 position=dui_v.position,normal=dui_v.normal;\n    vec2 uv=dui_v.uv;\n    vec4 color=dui_v.color,instanceData=dui_v.data,attribute0=dui_v.attribute0;\n{main}");
-                main = once(&main, "    gl_Position=", "    N=normalize(N);\n    dui_custom=dui_v.custom;\n    gl_Position=")?;
+                let custom = if custom { "    dui_custom=dui_v.custom;\n" } else { "" };
+                main = once(&main, "    gl_Position=", &format!("    N=normalize(N);\n{custom}    gl_Position="))?;
             }
             if !self.calls[PLACE].is_empty() {
                 let end = main.rfind('}').ok_or("standard.vert changed")?;
@@ -709,7 +723,7 @@ impl App {
                 first.push_str("    dui_field=vec4(.5,.5,.5,1.);\n    if(hasLightField)dui_field=textureLod(lightField,(P.xz-lightBounds.xy)*lightBounds.zw,0.);\n");
             }
         }
-        if custom {
+        if custom && on("iCustom") {
             globals.push_str("in vec4 dui_custom;\n");
         }
         for (input, line) in [("iTime", "uniform float time;\n"), ("iViewProjection", "uniform mat4 vp;\n")] {
@@ -806,7 +820,7 @@ impl App {
             ("in vec4 C;\n", "C", true),
             ("in vec4 D;\n", "D", on("iData")),
             ("in vec4 A;\n", "A", on("iAttribute0")),
-            ("in vec4 dui_custom;\n", "dui_custom", custom),
+            ("in vec4 dui_custom;\n", "dui_custom", custom && on("iCustom")),
             ("uniform vec4 baseColor;\n", "baseColor", true),
             ("uniform sampler2D baseMap;\n", "baseMap", base_map),
             ("uniform bool opaqueMask;\n", "opaqueMask", !raw),

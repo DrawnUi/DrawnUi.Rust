@@ -2102,6 +2102,193 @@ pub unsafe extern "C" fn dui_world_uniform_v1(
     })
 }
 
+/// A `MaterialShader3D` of C#, and the last text handed out of it.
+pub struct NetMaterialShader {
+    shader: super::super::MaterialShader3D,
+    text: String,
+}
+
+/// SAFETY: `at` points to `length` bytes, or is null for none.
+unsafe fn text<'a>(at: *const u8, length: u32) -> Option<&'a str> {
+    if at.is_null() || length > 1 << 20 {
+        return (length == 0).then_some("");
+    }
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(at, length as usize) }).ok()
+}
+
+/// The material of records split by a zero byte, each a letter, a name, a tab and the rest:
+/// `T` a text, `W` a text while a picture is there (its name), `B` `I` `F` a value built in
+/// (its name), `R` raw. Null = not such a list. Free it with `dui_material_shader_free_v1`.
+///
+/// # Safety
+/// `records` points to `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_material_shader_v1(records: *const u8, length: u32) -> *mut NetMaterialShader {
+    let Some(records) = (unsafe { text(records, length) }) else {
+        return std::ptr::null_mut();
+    };
+    let made = std::panic::catch_unwind(|| {
+        let mut m = super::super::MaterialShader3D::new(Vec::<String>::new());
+        for record in records.split('\0') {
+            let (kind, rest) = record.split_at_checked(1)?;
+            let (name, value) = rest.split_once('\t')?;
+            m = match kind {
+                "T" => m.with(value.to_string()),
+                "W" => m.when(name, value.to_string()),
+                "B" => m.fixed(name, value == "1"),
+                "I" => m.fixed(name, value.parse::<i32>().ok()?),
+                "F" => m.fixed(name, value.parse::<f32>().ok()?),
+                "R" => m.raw(),
+                _ => return None,
+            };
+        }
+        Some(m)
+    });
+    match made {
+        Ok(Some(shader)) => Box::into_raw(Box::new(NetMaterialShader { shader, text: String::new() })),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// The SkSL effect Skia checks: with every picture (`all` 1) or none. `out` stays valid until the
+/// next call with this shader. Returns its length.
+///
+/// # Safety
+/// `shader` comes from `dui_material_shader_v1`, `out` points to one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_material_shader_text_v1(shader: *mut NetMaterialShader, all: u32, out: *mut *const u8) -> u32 {
+    let Some(s) = (unsafe { shader.as_mut() }) else {
+        return 0;
+    };
+    s.text = s.shader.effect(if all != 0 { u64::MAX } else { 0 }).0;
+    unsafe { *out = s.text.as_ptr() };
+    s.text.len() as u32
+}
+
+/// What is wrong with the texts, named by text and line: Skia's `log` about the effect of `all`, or
+/// without a log the library's own check. 0 = nothing. `out` as above.
+///
+/// # Safety
+/// As `dui_material_shader_text_v1`; `log` points to `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_material_shader_check_v1(shader: *mut NetMaterialShader, all: u32, log: *const u8, length: u32, out: *mut *const u8) -> u32 {
+    let (Some(s), Some(log)) = (unsafe { (shader.as_mut(), text(log, length)) }) else {
+        return 0;
+    };
+    s.text = match log {
+        "" => s.shader.check().err().unwrap_or_default(),
+        log => s.shader.told(if all != 0 { u64::MAX } else { 0 }, log),
+    };
+    unsafe { *out = s.text.as_ptr() };
+    s.text.len() as u32
+}
+
+/// # Safety
+/// `shader` comes from `dui_material_shader_v1` and is not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_material_shader_free_v1(shader: *mut NetMaterialShader) {
+    if !shader.is_null() {
+        drop(unsafe { Box::from_raw(shader) });
+    }
+}
+
+/// Gives a material its SkSL; null takes it away. 0 = not such a group.
+///
+/// # Safety
+/// `shader` is null or comes from `dui_material_shader_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_material_shader_v1(id: u64, index: u32, shader: *const NetMaterialShader) -> u32 {
+    let shader = unsafe { shader.as_ref() }.map(|s| s.shader.clone());
+    access(id, |h| {
+        let Some((_, mat)) = h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) else {
+            return 0;
+        };
+        h.w.material_mut(mat).shader = shader;
+        1
+    })
+}
+
+/// A value the app's shader text declares: `count` of `parts` floats (1 to 4, or 16 for a matrix; more
+/// than one = an array of 4). `index` u32::MAX: for every material of the world.
+///
+/// # Safety
+/// `name` points to `name_length` bytes, `values` to `count * parts` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_values_v1(id: u64, index: u32, name: *const u8, name_length: u32, values: *const f32, parts: u32, count: u32) -> u32 {
+    let Some(name) = (unsafe { text(name, name_length) }).filter(|n| !n.is_empty()) else {
+        return 0;
+    };
+    if values.is_null() || !(1..=1024).contains(&count) || !matches!(parts, 1..=4 | 16) {
+        return 0;
+    }
+    let v = unsafe { std::slice::from_raw_parts(values, (count * parts) as usize) };
+    if !v.iter().all(|x| x.is_finite()) {
+        return 0;
+    }
+    let value = match (v, parts) {
+        (_, 4) if count > 1 => Uniform::Vectors(v.chunks_exact(4).map(Vec4::from_slice).collect()),
+        _ if count > 1 => return 0,
+        ([x], _) => Uniform::Float(*x),
+        ([x, y], _) => Uniform::Vec2([*x, *y]),
+        ([x, y, z], _) => Uniform::Vec3(Vec3::new(*x, *y, *z)),
+        ([x, y, z, w], _) => Uniform::Vec4(Vec4::new(*x, *y, *z, *w)),
+        _ => Uniform::Matrix(Mat4::from_cols_slice(v)),
+    };
+    access(id, |h| {
+        let all = match index {
+            u32::MAX => &mut h.w.scene_uniforms,
+            _ => match h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) {
+                Some((_, mat)) => &mut h.w.material_mut(mat).uniforms,
+                None => return 0,
+            },
+        };
+        all.insert(name.into(), value);
+        1
+    })
+}
+
+/// A picture the material's SkSL reads by this name, from RGBA; again with the same size: new pixels.
+///
+/// # Safety
+/// `name` points to `name_length` bytes, `rgba` to `width * height * 4`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_named_map_v1(id: u64, index: u32, name: *const u8, name_length: u32, width: i32, height: i32, rgba: *const u8, repeat: u32) -> u32 {
+    let Some(name) = (unsafe { text(name, name_length) }).filter(|n| !n.is_empty()) else {
+        return 0;
+    };
+    if rgba.is_null() || !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return 0;
+    }
+    let pixels = unsafe { std::slice::from_raw_parts(rgba, (width * height * 4) as usize) };
+    access(id, |h| {
+        let Some((_, mat)) = h.nodes.get(index as usize).and_then(|n| h.w.node(*n).geometry) else {
+            return 0;
+        };
+        if h.live.is_some() {
+            return 0;
+        }
+        if let Some(slot) = MAPS.iter().position(|m| *m == name) {
+            bind_map(h, mat, slot as u32, name, Texture::rgba(width, height, pixels.to_vec(), repeat != 0));
+            return 1;
+        }
+        let had = h.w.material_mut(mat).textures.get(name).copied();
+        match had {
+            Some(t) => {
+                let image = h.w.texture_mut(t);
+                if image.w != width || image.h != height || image.repeat != (repeat != 0) {
+                    return 0;
+                }
+                image.update(0, 0, width, height, pixels);
+            }
+            None => {
+                let t = h.w.texture(Texture::rgba(width, height, pixels.to_vec(), repeat != 0));
+                h.w.material_mut(mat).textures.insert(name.into(), t);
+            }
+        }
+        1
+    })
+}
+
 /// Transform-only node. Takes one transform slot and parents others through dui_world_parent_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn dui_world_group_v1(id: u64) -> u32 {

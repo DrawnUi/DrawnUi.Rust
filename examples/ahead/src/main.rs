@@ -1,10 +1,14 @@
-// drawnui-add3d's aheadcheck (default) and colorcheck (`?CHECK=color`) for the browser.
+// drawnui-add3d's aheadcheck (default), colorcheck (`?CHECK=color`) and skslcheck
+// (`?CHECK=sksl`) for the browser.
 mod ahead {
     include!("../../../drawnui-add3d/examples/aheadcheck.rs");
     pub fn run() { main() }
 }
 mod color {
     include!("../../../drawnui-add3d/examples/colorcheck.rs");
+}
+mod sksl {
+    include!("../../../drawnui-add3d/examples/skslcheck.rs");
 }
 
 fn main() {
@@ -22,5 +26,9 @@ fn main() {
     };
     #[cfg(not(target_os = "emscripten"))]
     let check = std::env::var("CHECK").unwrap_or_default();
-    if check == "color" { color::main() } else { ahead::run() }
+    match &check[..] {
+        "color" => color::main(),
+        "sksl" => sksl::main(),
+        _ => ahead::run(),
+    }
 }

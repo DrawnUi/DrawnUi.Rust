@@ -208,16 +208,22 @@ fn a_fixed_value_replaces_the_constant() {
 #[test]
 fn an_error_names_the_text_and_its_line_and_leaves_the_plain_surface() {
     let bad = [
-        ("\n\nvoid surface(inout Surface3D s) { s.color = nothing; }", "text 2, line 3"),
         ("uniform float2 p;\nvoid surface(inout Surface3D s) {\n s.color.r = atLevel(p, 0.).x; }", "text 2, line 3"),
         ("void surface(inout Surface3D s) {\n s.color = lost.eval(float2(0.)).rgb; }", "text 2, line 2"),
         ("uniform float2 iPosition; void surface(inout Surface3D s) { s.color.rg = iPosition; }", "iPosition is a float3"),
-        ("void surface(Surface3D s, float x) { }", "surface"),
         ("uniform float4 sun; void surface(inout Surface3D s) { s.color = sun.rgb; }", "sun is the library's"),
         ("uniform float4 iCustom; void surface(inout Surface3D s) { s.color = iCustom.rgb; }", "iCustom"),
     ];
+    // What Skia finds: the library built for .NET has none, the app checks there.
+    let skia: &[(&str, &str)] = match cfg!(feature = "net-world") {
+        true => &[],
+        false => &[
+            ("\n\nvoid surface(inout Surface3D s) { s.color = nothing; }", "text 2, line 3"),
+            ("void surface(Surface3D s, float x) { }", "surface"),
+        ],
+    };
     let w = world();
-    for (text, says) in bad {
+    for &(text, says) in bad.iter().chain(skia) {
         let shader = MaterialShader3D::new(["float fine(float x) { return x; }", text]);
         let why = shader.check().unwrap_err();
         assert!(why.contains(says), "{why}");
