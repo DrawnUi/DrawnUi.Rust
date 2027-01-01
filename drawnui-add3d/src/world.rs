@@ -926,7 +926,8 @@ fn fullscreen_preserves_adaptive_budget_and_recovers() {
     m.resize(2100000., 8000000.);
     assert_eq!(m.scale, 0.65);
 }
-/// Local screen refraction along a world-space segment. Radius in metres at source.
+/// Hot air along a world-space segment: what is behind it bends, what stands in front of it does
+/// not. Radius in metres at source.
 #[derive(Clone, Copy, Debug)]
 pub struct HeatHaze {
     pub start: Vec3,
@@ -1758,5 +1759,7 @@ pub use import::{GlbFile3D, GlbReading3D, ImportedModel3D, ImportedPart3D};
 
 #[cfg(test)]
 mod interaction_tests;
+#[cfg(all(test, any(target_os = "android", world_metal)))]
+pub(crate) mod effect_scenes;
 #[cfg(test)]
 mod skin_tests;

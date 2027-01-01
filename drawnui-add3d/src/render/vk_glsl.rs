@@ -38,7 +38,7 @@ const DRAW_MARK: &str = "//dui-draw-block\n";
 /// in both stages.
 #[allow(dead_code)]
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
-#[cfg(not(target_os = "android"))]
+#[cfg(any(test, not(target_os = "android")))]
 pub(super) const MSL_BUFFERS: [u8; 4] = [8, 9, 10, 11];
 
 /// Where a uniform sits in its block and how its values are written: `rows` x `columns` values per
@@ -98,7 +98,7 @@ pub(super) struct Translated {
 /// A program for Metal: both stages' MSL and the names of their functions; the blocks and textures
 /// as for Vulkan (see the module for where Metal binds them).
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
-#[cfg(not(target_os = "android"))]
+#[cfg(any(test, not(target_os = "android")))]
 #[allow(dead_code)]
 pub(super) struct TranslatedMsl {
     pub(super) vs: String,
@@ -289,7 +289,7 @@ pub(super) fn translate_with_pack(vs: &str, fs: &str, pack: &[u8]) -> Result<Tra
 
 /// The GL program `vs` + `fs` for Metal; `Err` = the compiler's message.
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
-#[cfg(not(target_os = "android"))]
+#[cfg(any(test, not(target_os = "android")))]
 #[allow(dead_code)]
 pub(super) fn translate_msl(vs: &str, fs: &str) -> Result<TranslatedMsl, String> {
     use naga::back::msl;
@@ -806,7 +806,7 @@ impl Translated {
 
 #[allow(dead_code)]
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
-#[cfg(not(target_os = "android"))]
+#[cfg(any(test, not(target_os = "android")))]
 impl TranslatedMsl {
     /// "DUM4": four blocks (the draw block came after "DUIM", which had three).
     const MAGIC: u32 = 0x344d_5544;
@@ -833,7 +833,7 @@ impl TranslatedMsl {
 }
 
 // Metal only: build.rs and the tests (the Android binary has no MSL writer).
-#[cfg(not(target_os = "android"))]
+#[cfg(any(test, not(target_os = "android")))]
 /// `translate_msl`, kept in `dir` as `translate_cached` keeps the Vulkan program.
 #[allow(dead_code)]
 pub(super) fn translate_msl_cached(vs: &str, fs: &str, dir: Option<&std::path::Path>) -> Result<TranslatedMsl, String> {
@@ -967,7 +967,7 @@ mod tests {
         let vk = translate(vs, fs).unwrap();
         assert_eq!(vk.textures[0].name, "sky");
         assert!(!vk.textures[0].shadow);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(test, not(target_os = "android")))]
         assert!(translate_msl(vs, fs).unwrap().fs.contains("texturecube"));
     }
 
@@ -977,7 +977,7 @@ mod tests {
         let fs = "uniform vec4 drops; // how strong\nuniform float a, b; // two\nout vec4 color;\nvoid main(){color=drops*a*b;}";
         let vk = translate(vs, fs).expect("compiles for Vulkan");
         assert!(vk.blocks.iter().any(|b| b.get("drops").is_some()));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(test, not(target_os = "android")))]
         translate_msl(vs, fs).expect("compiles for Metal");
     }
 
@@ -996,7 +996,7 @@ const int n = DUI_SHADOWS;
     }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(test, not(target_os = "android")))]
     fn a_cached_program_reads_back_as_compiled() {
         let vs = "layout(location=0) in vec3 p;\nuniform mat4 vp;\nvoid main(){gl_Position=vp*vec4(p,1.);}";
         let fs = "uniform vec4 tint;\nout vec4 color;\nvoid main(){color=tint;}";

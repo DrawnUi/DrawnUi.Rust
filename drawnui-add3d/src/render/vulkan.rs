@@ -191,6 +191,8 @@ struct Dev {
     /// `passes[0]` with its depth kept and left ready to sample (World3D post passes read the main
     /// pass's depth instead of drawing the scene again); null where the depth format cannot be sampled.
     keep_depth_pass: vk::RenderPass,
+    /// The same with a half-float color (null where the device cannot draw half floats).
+    keep_depth_hdr_pass: vk::RenderPass,
     /// Into a pick's float pixel (null where the device cannot draw into one: the CPU ray picks).
     pick_pass: vk::RenderPass,
     /// Per frame pass: its variants for a frame with glass, [before the copy of the frame, after it]
@@ -491,6 +493,8 @@ pub(in super::super) struct Target {
     /// Made for frames with glass: its multisampled color, depth and second color kept in ordinary
     /// memory (stored and loaded around the copy), the scene copyable.
     glass: bool,
+    /// A half-float frame (`hdr_target`, `color_target`).
+    float: bool,
     /// The copy of the frame behind glass and its mipmap levels, made at the first frame with glass.
     behind: Option<(Img, u32)>,
 }
@@ -755,7 +759,7 @@ impl Context {
             let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).ok()?;
             device.bind_image_memory(image, memory, 0).ok()?;
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers);
-            let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(if layers==6 { vk::ImageViewType::CUBE } else {vk::ImageViewType::TYPE_2D}).format(format).subresource_range(range), None).ok()?;
+            let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(match layers { 6 => vk::ImageViewType::CUBE, 1 => vk::ImageViewType::TYPE_2D, _ => vk::ImageViewType::TYPE_2D_ARRAY }).format(format).subresource_range(range), None).ok()?;
             Some(Img { image, memory, view })
         }
     }
@@ -1135,6 +1139,29 @@ impl Context {
         t.epoch == self.epoch && t.size == size && t.samples == samples && t.post.is_none() && !t.glass
     }
 
+    /// The half-float frame of a World3D at `size` with its own depth, resolved where `samples` ask
+    /// for it. Its passes read it; Skia never does.
+    fn hdr_target(&self, size: ISize, (samples, down): (u32, bool), serial: u64) -> Option<Target> {
+        let samples = sample_count(self.prep.samples, samples, down);
+        let pass = self.prep.dev.hdr_passes[pass_index(samples)];
+        if pass == vk::RenderPass::null() {
+            return None;
+        }
+        let single = vk::SampleCountFlags::TYPE_1;
+        let color = vk::ImageAspectFlags::COLOR;
+        let mut images = vec![self.image(HDR_FORMAT, size, 1, single, HDR_USAGE, color)?];
+        if samples != single {
+            images.push(self.image(HDR_FORMAT, size, 1, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | kept(false), color)?);
+        }
+        images.push(self.image(self.prep.depth_format, size, 1, samples, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | kept(false), vk::ImageAspectFlags::DEPTH)?);
+        let mut views: Vec<_> = images.iter().map(|i| i.view).collect();
+        if samples != single {
+            views.rotate_left(1);
+        }
+        let framebuffer = self.frame(pass, &views, size)?;
+        Some(Target { epoch: self.epoch, size, samples, color: images[0].image, images, framebuffer, post: None, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None, glass: false, float: true, behind: None })
+    }
+
     /// The control's frame at `size` for this context, made again when either changed; the
     /// multisampled part with `samples` (0 = none) as near as the device has.
     fn target(&self, slot: &mut Option<Target>, size: ISize, (samples, down): (u32, bool), serial: u64, bloom: bool, motion: bool, ao: bool, shafts: bool, dof: bool, custom: Option<&[u8]>, glass: bool) -> Option<()> {
@@ -1165,7 +1192,7 @@ impl Context {
         // With bloom the scene has its own half-float frame; the image only takes the last pass.
         if bloom {
             let post = self.post_frames(size, samples, motion, ao, shafts, dof, custom, glass)?;
-            let mut t = self.color_target(size, samples, serial, Some(post))?;
+            let mut t = self.color_target(size, samples, serial, Some(post), false)?;
             t.glass = glass;
             *slot = Some(t);
             return Some(());
@@ -1187,20 +1214,22 @@ impl Context {
                 .ok()?
         };
         let color = images[0].image;
-        *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post: None, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None, glass, behind: None });
+        *slot = Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post: None, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None, glass, float: false, behind: None });
         Some(())
     }
 
     /// Single resolved color attachment. Callers must cover every pixel before reading.
-    fn color_target(&self, size: ISize, samples: vk::SampleCountFlags, serial: u64, post: Option<Post>) -> Option<Target> {
-        let output = self.image(COLOR_FORMAT, size, 1, vk::SampleCountFlags::TYPE_1, COLOR_USAGE, vk::ImageAspectFlags::COLOR)?;
-        let Some(framebuffer) = self.frame(self.prep.dev.post_passes[1], &[output.view], size) else {
+    /// `float`: in half float, for the passes of an HDR frame.
+    fn color_target(&self, size: ISize, samples: vk::SampleCountFlags, serial: u64, post: Option<Post>, float: bool) -> Option<Target> {
+        let (format, usage) = if float { (HDR_FORMAT, HDR_USAGE) } else { (COLOR_FORMAT, COLOR_USAGE) };
+        let output = self.image(format, size, 1, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR)?;
+        let Some(framebuffer) = self.frame(self.prep.dev.post_passes[!float as usize], &[output.view], size) else {
             self.free_image(&output);
             return None;
         };
         let color = output.image;
         let images = vec![output];
-        Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None, glass: false, behind: None })
+        Some(Target { epoch: self.epoch, size, samples, images, color, framebuffer, post, shadow_maps: Vec::new(), shadow_size: 0, shadow_key: None, serial, retired: self.retired.clone(), pick: None, pending: None, glass: false, float, behind: None })
     }
 
     /// A frame of `pass` over `views`.
@@ -1662,11 +1691,11 @@ fn render_pass(device: &ash::Device, samples: vk::SampleCountFlags, depth_format
 /// The single-sampled `render_pass` whose depth is stored and left in `SHADER_READ_ONLY_OPTIMAL`
 /// for later passes to sample. Compatible with `render_pass` (same formats and samples), so the
 /// same pipelines draw into it.
-fn keep_depth_pass(device: &ash::Device, depth_format: vk::Format) -> Option<vk::RenderPass> {
+fn keep_depth_pass(device: &ash::Device, depth_format: vk::Format, color: vk::Format) -> Option<vk::RenderPass> {
     let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
     let attachments = [
         vk::AttachmentDescription::default()
-            .format(COLOR_FORMAT)
+            .format(color)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -2050,7 +2079,8 @@ impl Prepared {
                 both_passes,
                 post_passes,
                 shadow_pass: shadow_pass(&device, shadow_format)?,
-                keep_depth_pass: if features(depth_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) { keep_depth_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
+                keep_depth_pass: if features(depth_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) { keep_depth_pass(&device, depth_format, COLOR_FORMAT).unwrap_or_default() } else { null },
+                keep_depth_hdr_pass: if hdr && features(depth_format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) { keep_depth_pass(&device, depth_format, HDR_FORMAT).unwrap_or_default() } else { null },
                 pick_pass: if features(PICK_FORMAT).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) { pick_pass(&device, depth_format).unwrap_or_default() } else { vk::RenderPass::null() },
                 glass_passes,
                 uniforms_layout,
@@ -2270,7 +2300,7 @@ impl Drop for Context {
                 p.free(&device);
             }
             let dev = &self.prep.dev;
-            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.motion_passes).chain(dev.both_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.keep_depth_pass, dev.pick_pass]).chain(dev.glass_passes.iter().flat_map(|g| g.1)) {
+            for pass in dev.passes.into_iter().chain(dev.hdr_passes).chain(dev.motion_passes).chain(dev.both_passes).chain(dev.post_passes).chain([dev.shadow_pass, dev.keep_depth_pass, dev.keep_depth_hdr_pass, dev.pick_pass]).chain(dev.glass_passes.iter().flat_map(|g| g.1)) {
                 if pass != vk::RenderPass::null() {
                     device.destroy_render_pass(pass, None);
                 }

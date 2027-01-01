@@ -127,6 +127,11 @@ impl World3D {
         (self.shutter > 0. || self.heat_haze.iter().any(Option::is_some)) && self.feature_enabled(CAMERA_BLUR)
     }
 
+    /// Hot air is drawn: its pass reads how far the scene is.
+    pub(crate) fn hazes(&self) -> bool {
+        self.heat_haze.iter().flatten().any(|h| h.strength > 0.) && self.blurs_camera() && self.camera.ortho_height.is_none()
+    }
+
     pub(crate) fn active_wetness(&self, m: &Material3D) -> Vec4 {
         if self.feature_enabled(WorldFeatures3D::WETNESS) {
             m.wetness

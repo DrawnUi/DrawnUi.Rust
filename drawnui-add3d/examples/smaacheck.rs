@@ -4,7 +4,8 @@
 //! lights, most of them out of reach), spots (a spot light with a shaft), fade (a see-through plane
 //! with soft depth edges), refused (a box over the hand whose own shader the driver does not take:
 //! the picture stays as without the box),
-//! ambient (ambient occlusion), hdr, near (two near shadow maps). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
+//! ambient (ambient occlusion), hdr, near (two near shadow maps), or instead of the scene:
+//! stripes (a red box before a striped wall), haze (the same with hot air between them). SMAACHECK_GLB = a .glb shown instead of the dial and the hand, seen from
 //! the front and above (every effect of the scene off): SMAACHECK_COPIES of them in a row, each
 //! playing the file's clip SMAACHECK_CLIP (a name) from its own time; SMAACHECK_ADD=studio adds a sky
 //! and a lamp strip to reflect; SMAACHECK_ADD=effects puts
@@ -163,6 +164,28 @@ fn main() {
                     let mat = w.material(Material3D { fragment: Some("#version 330 core\nout vec4 color;\nvoid main(){ color = missing; }\n"), ..Default::default() });
                     let mesh = w.mesh(Mesh3D::cuboid(0.8, 0.8, 0.8));
                     w.add(None, mesh, mat, Mat4::from_translation(Vec3::new(0., 0.5, 0.2)));
+                }
+                if add.contains("stripes") || add.contains("haze") {
+                    // Hot air in front of a striped wall, a red box nearer than the air.
+                    w = World3D::new(Camera3D::perspective(50., 0.1, 400.));
+                    w.camera.eye = Vec3::new(0., 1.2, 7.);
+                    w.camera.target = Vec3::new(0., 1., 0.);
+                    w.resolution.target_ms = None;
+                    w.resolution.scale = 1.;
+                    w.msaa = mode == "msaa";
+                    w.shutter = 0.012;
+                    let mesh = w.mesh(Mesh3D::cuboid(1., 1., 1.));
+                    let paint = [[0., 0.05, 0.1], [0., 0.8, 0.9], [0.9, 0., 0.]].map(|c| w.material(Material3D { shading: Shading::Unlit, color: Vec3::from(c).extend(1.), ..Default::default() }));
+                    let put = |size: [f32; 3], at: [f32; 3]| Mat4::from_translation(at.into()) * Mat4::from_scale(size.into());
+                    w.add(None, mesh, paint[0], put([12., 12., 0.2], [0., 1., -2.2]));
+                    for i in 0..50 {
+                        w.add(None, mesh, paint[1], put([0.06, 12., 0.1], [i as f32 * 0.12 - 3., 1., -2.]));
+                    }
+                    w.add(None, mesh, paint[2], put([0.5, 0.9, 0.3], [0.2, 1., 2.]));
+                    if add.contains("haze") {
+                        w.heat_haze[0] = Some(HeatHaze { start: Vec3::new(-1.4, 1., 0.), end: Vec3::new(1.5, 1., 0.), radius: 0.35, strength: 12., flow_speed: 12. });
+                    }
+                    hand = w.group(None, Mat4::IDENTITY);
                 }
                 let mut animators = vec![];
                 let mut skies: Vec<Sky3D> = vec![];

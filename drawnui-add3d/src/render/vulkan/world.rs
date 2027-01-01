@@ -1,11 +1,15 @@
 //! World batches on Add3D's existing Vulkan context, render targets, submission slots and Skia imports.
 #[path = "probe.rs"]
 mod probe;
+#[cfg(test)]
+#[path = "world_tests.rs"]
+mod tests;
 use super::*;
 use crate::render::vk_glsl::{self, Translated};
 use crate::world::{PreparedStage, 
     Blend, Stats, Uniform, World3D,
     gpu::{self, Key, ProgramId},
+    near_shadows,
 };
 use glam::Vec4;
 use vk::{
@@ -500,12 +504,56 @@ fn free_depth(c: &Context, s: Shadow) -> Result<()> {
     c.free_image(&s.img);
     Ok(())
 }
-fn shadow_pass(d: &ash::Device) -> Result<vk::RenderPass> {
+/// The near shadow maps: the layers of one depth texture, and what each shows
+/// (`gpu::sun_shadow_key`, `None` = draw it).
+struct NearMaps {
+    size: (i32, usize),
+    img: Img,
+    /// All layers together, as the surfaces read them.
+    all: vk::ImageView,
+    layers: Vec<(vk::ImageView, vk::Framebuffer)>,
+    keys: [Option<u64>; 2],
+}
+impl NearMaps {
+    fn new(c: &Context, pass: vk::RenderPass, size: (i32, usize)) -> Result<Self> {
+        let d = &c.prep.dev.device;
+        let (side, count) = (ISize::new(size.0, size.0), size.1 as u32);
+        let format = vk::Format::D16_UNORM;
+        let aspect = vk::ImageAspectFlags::DEPTH;
+        let img = ok(c.layered_image(format, side, 1, ONE, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, aspect, count))?;
+        let view = |kind, first, count| {
+            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).base_array_layer(first).layer_count(count);
+            check(unsafe { d.create_image_view(&vk::ImageViewCreateInfo::default().image(img.image).view_type(kind).format(format).subresource_range(range), None) })
+        };
+        let all = view(vk::ImageViewType::TYPE_2D_ARRAY, 0, count)?;
+        let layers = (0..count).map(|i| {
+            let v = view(vk::ImageViewType::TYPE_2D, i, 1)?;
+            Ok((v, ok(c.frame(pass, &[v], side))?))
+        }).collect::<Result<_>>()?;
+        Ok(Self { size, img, all, layers, keys: [None; 2] })
+    }
+    fn free(self, c: &Context) {
+        let d = &c.prep.dev.device;
+        unsafe {
+            for (v, f) in self.layers {
+                d.destroy_framebuffer(f, None);
+                d.destroy_image_view(v, None);
+            }
+            d.destroy_image_view(self.all, None);
+        }
+        c.free_image(&self.img);
+    }
+}
+
+/// A pass that draws a depth of `format` and leaves it to be read.
+fn shadow_pass(d: &ash::Device, format: vk::Format) -> Result<vk::RenderPass> {
     let a = [vk::AttachmentDescription::default()
-        .format(vk::Format::D16_UNORM)
+        .format(format)
         .samples(ONE)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .final_layout(READ)];
     let depth = vk::AttachmentReference {
         attachment: 0,
@@ -561,10 +609,14 @@ pub(super) struct Resources {
     /// SMAA's area and search tables (RG / R in RGBA8), made the first time SMAA is on.
     smaa_tables: Option<[Img; 2]>,
     pass: vk::RenderPass,
+    /// Ambient occlusion: its depth at half size, as fine as the frame's own, and the pass for it.
+    fine_pass: vk::RenderPass,
+    ambient_depth: Option<Shadow>,
+    near: Option<NearMaps>,
     samplers: Vec<vk::Sampler>,
     queries: HashMap<usize, (vk::QueryPool, usize)>,
     pools: HashMap<usize, (usize, vk::DescriptorPool)>,
-    targets: [Option<Target>; 14],
+    targets: [Option<Target>; TARGETS],
     probe: Option<probe::Probe>,
     selection: gpu::probe_selection::Selection,
     objects: gpu::object_motion::History,
@@ -576,6 +628,7 @@ pub(super) struct Resources {
     stash: Vec<(usize, Target)>,
     stash_shadows: Vec<(Shadow, Option<u64>)>,
     stash_depths: Vec<Shadow>,
+    stash_near: Vec<NearMaps>,
     stash_main: Vec<(Shadow, (vk::ImageView, ISize, u32))>,
     spare_probes: Vec<probe::Probe>,
     stash_size: ISize,
@@ -625,11 +678,15 @@ impl Resources {
             let stashed = self.stash_shadows.into_iter().map(|m| m.0)
                 .chain(self.stash_depths)
                 .chain(self.stash_main.into_iter().map(|m| m.0));
-            for s in [self.shadow, self.scene_depth, self.main_depth.map(|m| m.0)].into_iter().flatten().chain(stashed) {
+            for s in [self.shadow, self.scene_depth, self.ambient_depth, self.main_depth.map(|m| m.0)].into_iter().flatten().chain(stashed) {
                 d.destroy_framebuffer(s.fb, None);
                 c.free_image(&s.img)
             }
             d.destroy_render_pass(self.pass, None);
+            d.destroy_render_pass(self.fine_pass, None);
+        }
+        for n in self.near.into_iter().chain(self.stash_near) {
+            n.free(c);
         }
         for (v, i, _) in self.meshes {
             c.free_buffer(&v);
@@ -673,6 +730,12 @@ impl Resources {
             .collect();
         for s in depths {
             free_depth(c, s)?;
+        }
+        if !self.stash_near.is_empty() {
+            check(unsafe { c.prep.dev.device.queue_wait_idle(c.prep.queue) })?;
+            for n in self.stash_near.drain(..) {
+                n.free(c);
+            }
         }
         Ok(())
     }
@@ -848,7 +911,8 @@ impl Resources {
     ) -> Result<()> {
         let d = &c.prep.dev.device;
         if self.pass == vk::RenderPass::null() {
-            self.pass = shadow_pass(d)?;
+            self.pass = shadow_pass(d, vk::Format::D16_UNORM)?;
+            self.fine_pass = shadow_pass(d, fine_depth(c))?;
             for i in 0..4 {
                 let mode = if i == 1 {
                     vk::SamplerAddressMode::REPEAT
@@ -934,6 +998,26 @@ impl Resources {
                 self.scene_depth = Some(depth_frame(c, self.pass, vk::Format::D16_UNORM, size)?);
             }
         }
+        let half = w.active_ambient().map(|_| half(size));
+        if self.ambient_depth.as_ref().map(|s| s.size) != half && let Some(half) = half {
+            if let Some(old) = self.ambient_depth.take() {
+                free_depth(c, old)?;
+            }
+            if self.spend() {
+                self.ambient_depth = Some(depth_frame(c, self.fine_pass, fine_depth(c), half)?);
+            }
+        }
+        if let (Some(spans), Some(map)) = (w.active_near_shadows(), w.shadow) {
+            let want = (map.resolution.max(1), 1 + (spans[1] > 0.) as usize);
+            if self.near.as_ref().is_none_or(|n| n.size != want) {
+                self.stash_near.extend(self.near.take());
+                if let Some(k) = self.stash_near.iter().position(|n| n.size == want) {
+                    self.near = Some(self.stash_near.swap_remove(k));
+                } else if self.spend() {
+                    self.near = Some(NearMaps::new(c, self.pass, want)?);
+                }
+            }
+        }
         // The probe: a listed state works on its own (the live one is put aside meanwhile).
         let want = w.active_probe().map(|p| p.size);
         if self.probe.as_ref().map(|p| p.size) != want {
@@ -948,6 +1032,7 @@ impl Resources {
                 }
             }
         }
+        let hdr = w.active_hdr();
         for (i, enabled) in [
             true,
             mirror,
@@ -963,6 +1048,9 @@ impl Resources {
             smaa,
             smaa,
             w.sharpening().is_some(),
+            half.is_some(),
+            half.is_some(),
+            bloom && hdr,
         ]
         .into_iter()
         .enumerate()
@@ -982,8 +1070,10 @@ impl Resources {
                 selected.unwrap()
             } else if i == FOG {
                 fog.unwrap()
-            } else if i == BLOOM {
+            } else if i == BLOOM || i == BLOOM_ROWS {
                 ISize::new((size.width + 3) / 4, (size.height + 3) / 4)
+            } else if i == AMBIENT || i == AMBIENT_ROWS {
+                half.unwrap()
             } else if i == 1 {
                 {
                     let d = w.mirror_divisor.max(1) as i32;
@@ -993,14 +1083,15 @@ impl Resources {
                 size
             };
             // These passes begin with a full-screen write and never test depth.
-            // Use same RGBA8 render pass for allocation and pipeline selection.
+            // Use the same render pass for allocation and pipeline selection.
             let color = color_only(c, i);
             let samples = (match i {
                 MAIN => w.requested_samples(),
                 SELECTED => w.requested_samples(),
                 _ => 1,
             }, true);
-            let fits = |t: &Target| if color { t.epoch == c.epoch && t.size == dim } else { c.target_fits(t, dim, samples) };
+            let light = hdr && float(i);
+            let fits = |t: &Target| t.float == light && if color { t.epoch == c.epoch && t.size == dim } else { c.target_fits(t, dim, samples) };
             if !self.targets[i].as_ref().is_some_and(fits) {
                 if let Some(k) = self.stash.iter().position(|(j, t)| *j == i && fits(t)) {
                     let (_, t) = self.stash.swap_remove(k);
@@ -1015,7 +1106,11 @@ impl Resources {
             }
             if color {
                 if self.targets[i].is_none() {
-                    self.targets[i] = Some(ok(c.color_target(dim, ONE, serial, None))?);
+                    self.targets[i] = Some(ok(c.color_target(dim, ONE, serial, None, light))?);
+                }
+            } else if light {
+                if self.targets[i].is_none() {
+                    self.targets[i] = Some(ok(c.hdr_target(dim, samples, serial))?);
                 }
             } else {
                 ok(c.target(&mut self.targets[i], dim, samples, serial, false, false, false, false, false, None, false))?;
@@ -1047,7 +1142,7 @@ impl Resources {
                     let fb = check(unsafe {
                         d.create_framebuffer(
                             &vk::FramebufferCreateInfo::default()
-                                .render_pass(c.prep.dev.keep_depth_pass)
+                                .render_pass(keep_pass(c, hdr))
                                 .attachments(&[color, img.view])
                                 .width(dim.width as u32)
                                 .height(dim.height as u32)
@@ -1196,8 +1291,35 @@ struct Draw {
 }
 // Color pass identifiers index scratch targets. Depth passes use separate D16 attachments.
 fn color_only(c: &Context, id: usize) -> bool {
-    matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND | SHARPEN)
-        && c.prep.dev.post_passes[1] != vk::RenderPass::null()
+    fullscreen(id) && c.prep.dev.post_passes[1] != vk::RenderPass::null()
+}
+/// Passes that draw the whole picture from other pictures.
+fn fullscreen(id: usize) -> bool {
+    matches!(id, MOTION_PASS | FOG | BLOOM | BLOOM_ROWS | BLOOM_COLUMNS | FINISH | OVERLAY | MASK | AMBIENT | AMBIENT_ROWS | AMBIENT_COLUMNS | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND | SHARPEN)
+}
+/// Passes of an HDR frame that hold its light, in half float.
+fn float(id: usize) -> bool {
+    matches!(id, MAIN | MASK | OVERLAY | MOTION_PASS | BLOOM | BLOOM_ROWS | BLOOM_COLUMNS)
+}
+/// The target a pass draws into: a blur's second half goes back to where it began.
+fn image(id: usize) -> usize {
+    match id {
+        AMBIENT_COLUMNS => AMBIENT,
+        BLOOM_COLUMNS => BLOOM,
+        FIRST_FACE.. => PROBE_FACE,
+        own => own,
+    }
+}
+fn keep_pass(c: &Context, hdr: bool) -> vk::RenderPass {
+    if hdr { c.prep.dev.keep_depth_hdr_pass } else { c.prep.dev.keep_depth_pass }
+}
+/// The finest depth the device can draw and read.
+fn fine_depth(c: &Context) -> vk::Format {
+    if c.prep.dev.keep_depth_pass == vk::RenderPass::null() { vk::Format::D16_UNORM } else { c.prep.depth_format }
+}
+/// Ambient occlusion's size.
+fn half(size: ISize) -> ISize {
+    ISize::new((size.width + 1) / 2, (size.height + 1) / 2)
 }
 
 const MAIN: usize = 0;
@@ -1216,9 +1338,24 @@ const SMAA_WEIGHT: usize = 11;
 const SMAA_BLEND: usize = 12;
 /// The last pass, on the finished and smoothed image (`World3D::sharpen`).
 const SHARPEN: usize = 13;
-const CAMERA_DEPTH: usize = 14;
-const SUN_DEPTH: usize = 15;
-const FIRST_FACE: usize = SUN_DEPTH + 1;
+/// Ambient occlusion at half size, and its blur along the rows.
+const AMBIENT: usize = 14;
+const AMBIENT_ROWS: usize = 15;
+/// An HDR frame's bloom, blurred along the rows.
+const BLOOM_ROWS: usize = 16;
+const TARGETS: usize = 17;
+/// Time stamps a frame can take: one a pass and one before them.
+const TIMES: usize = 40;
+const CAMERA_DEPTH: usize = 17;
+const SUN_DEPTH: usize = 18;
+/// The two near shadow maps (`World3D::near_shadows`).
+const NEAR: usize = 19;
+const NEAR_TWO: usize = 20;
+const AMBIENT_DEPTH: usize = 21;
+/// The blurs along the columns, back into `AMBIENT` and `BLOOM`.
+const AMBIENT_COLUMNS: usize = 22;
+const BLOOM_COLUMNS: usize = 23;
+const FIRST_FACE: usize = 24;
 
 struct Pass {
     face: Option<u8>,
@@ -1277,8 +1414,11 @@ impl Resources {
                 return result;
             }
             *s = fresh;
-            // The commands that drew the sun's map were never sent.
+            // The commands that drew the sun's maps were never sent.
             self.shadow_key = None;
+            if let Some(n) = &mut self.near {
+                n.keys = [None; 2];
+            }
         }
     }
     fn frame_once(
@@ -1345,9 +1485,8 @@ impl Resources {
             let d = f.divisor as i32;
             ISize::new((size.width + d - 1) / d, (size.height + d - 1) / d)
         });
-        let fx = w
-            .enabled_post()
-            .and_then(crate::world::PostProcessing3D::active);
+        let hdr = w.active_hdr();
+        let fx = w.finishing();
         let finish = fx.is_some() || fog.is_some();
         // SMAA on the finished image (as GL).
         let smaa = w.smaa_on(sample_count(c.prep.samples, w.requested_samples(), true).as_raw());
@@ -1376,12 +1515,12 @@ impl Resources {
             let m = &w.materials[d.mat.0];
             m.depth_fade > 0. && m.blend != Blend::Opaque
         });
-        let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0. || fade;
+        let depth_needed = overlay || fog.is_some() || fx.blur_pixels > 0. || fade || w.hazes();
         // Without MSAA the post passes read the main pass's own depth: no second draw of the scene.
         // SMAA's depth predication reads it too (kept, never drawn again for it).
         let reuse_depth = (depth_needed || moving || smaa)
             && !fade
-            && c.prep.dev.keep_depth_pass != vk::RenderPass::null()
+            && keep_pass(c, hdr) != vk::RenderPass::null()
             && w.requested_samples() == 1;
         let input = if overlay { OVERLAY } else { MAIN };
         // Object motion already lives in the overlay. When reprojection is identity,
@@ -1441,11 +1580,39 @@ impl Resources {
         let joints = push(&mut data, bytes(&w.palette.borrow().rows), c.prep.uniform_align);
         // A still sun over still casters: last frame's map is this frame's.
         let sun_key = light.and_then(|l| gpu::sun_shadow_key(w, l, &casters, |m| self.meshes[m].2));
-        let keep_sun = !w.warming_shaders() && sun_key.is_some() && sun_key == self.shadow_key;
-        // A listed state draws nothing: the map still shows what it showed.
-        if self.listed.is_none() {
+        let drawn = self.listed.is_none() && !w.warming_shaders();
+        let keep_sun = drawn && sun_key.is_some() && sun_key == self.shadow_key;
+        // A listed or warming state draws nothing: the map still shows what it showed.
+        if drawn {
             self.shadow_key = sun_key;
         }
+        // The near maps, and which of them are drawn: their casters, the sun or their place changed.
+        let mut near_casters: [Option<Vec<gpu::Draw>>; 2] = [None, None];
+        let near = match (w.active_near_shadows(), light, &mut self.near) {
+            (Some(_), Some(light), Some(maps)) => {
+                let places = near_shadows::places(w, vp, light);
+                for (i, place) in places.into_iter().enumerate() {
+                    let Some(place) = place else { continue };
+                    let mine: Vec<_> = casters.iter().filter(|d| d.near & 1 << i != 0).copied().collect();
+                    let key = gpu::sun_shadow_key(w, near_shadows::matrix(light, place), &mine, |m| self.meshes[m].2);
+                    if !drawn || key.is_none() || key != maps.keys[i] {
+                        if drawn {
+                            maps.keys[i] = key;
+                        }
+                        near_casters[i] = Some(mine);
+                    }
+                }
+                Some(places.map(|p| p.unwrap_or(near_shadows::NOWHERE)))
+            }
+            _ => None,
+        };
+        let occlusion = w.active_ambient();
+        let half = half(size);
+        // Sky domes and overlays that leave no depth in the frame leave none here.
+        let solid: Vec<gpu::Draw> = draws.iter().filter(|d| {
+            let m = &w.materials[d.mat.0];
+            occlusion.is_some() && d.opacity == 255 && m.blend == Blend::Opaque && m.depth_test && m.depth_write
+        }).copied().collect();
         let mut passes = Vec::new();
         let shadow = self.shadow.as_ref().unwrap();
         let view = |i: usize| {
@@ -1457,7 +1624,9 @@ impl Resources {
         // Replay depth writers at 1x because Android
         // Vulkan 1.1 does not guarantee multisampled depth resolve.
         for id in std::iter::once(SUN_DEPTH)
+            .chain([NEAR, NEAR_TWO])
             .chain(FIRST_FACE..FIRST_FACE + face_count as usize)
+            .chain([AMBIENT_DEPTH, AMBIENT, AMBIENT_ROWS, AMBIENT_COLUMNS])
             .chain(if fade {
                 [MIRROR, SELECTED, CAMERA_DEPTH, MAIN]
             } else {
@@ -1469,6 +1638,8 @@ impl Resources {
                 MOTION_PASS,
                 FOG,
                 BLOOM,
+                BLOOM_ROWS,
+                BLOOM_COLUMNS,
                 FINISH,
                 SMAA_EDGE,
                 SMAA_WEIGHT,
@@ -1485,14 +1656,26 @@ impl Resources {
                 || (id == MOTION_PASS && skip_reprojection)
                 || (matches!(id, SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND) && !smaa)
                 || (id == SHARPEN && !sharpen)
+                || (matches!(id, AMBIENT_DEPTH | AMBIENT | AMBIENT_ROWS | AMBIENT_COLUMNS) && occlusion.is_none())
+                || (matches!(id, BLOOM_ROWS | BLOOM_COLUMNS) && !(hdr && fx.bloom > 0.))
+                || (matches!(id, NEAR | NEAR_TWO) && near_casters[id - NEAR].is_none())
             {
                 continue;
             }
-            let camera_depth = id == CAMERA_DEPTH;
-            let depth = id == CAMERA_DEPTH || id == SUN_DEPTH;
+            let camera_depth = id == CAMERA_DEPTH || id == AMBIENT_DEPTH;
+            let near_map = matches!(id, NEAR | NEAR_TWO).then(|| id - NEAR);
+            let depth = camera_depth || id == SUN_DEPTH || near_map.is_some();
             let reflected = id == MIRROR || id == SELECTED;
-            let fullscreen = matches!(id, MOTION_PASS | FOG | BLOOM | FINISH | OVERLAY | MASK | SMAA_EDGE | SMAA_WEIGHT | SMAA_BLEND | SHARPEN);
-            let (fb, dim, ms, pass) = if depth {
+            let fullscreen = fullscreen(id);
+            let (fb, dim, ms, pass) = if let Some(i) = near_map {
+                let maps = self.near.as_ref().unwrap();
+                (maps.layers[i].1, ISize::new(maps.size.0, maps.size.0), ONE, self.pass)
+            } else if id == AMBIENT_DEPTH {
+                let Some(target) = self.ambient_depth.as_ref() else {
+                    continue;
+                };
+                (target.fb, target.size, ONE, self.fine_pass)
+            } else if depth {
                 let target = if camera_depth {
                     let Some(target) = self.scene_depth.as_ref() else {
                         continue;
@@ -1503,7 +1686,7 @@ impl Resources {
                 };
                 (target.fb, target.size, ONE, self.pass)
             } else {
-                let Some(t) = &self.targets[if face.is_some() { PROBE_FACE } else { id }] else {
+                let Some(t) = &self.targets[image(id)] else {
                     continue;
                 };
 
@@ -1511,10 +1694,10 @@ impl Resources {
                     t.framebuffer,
                     t.size,
                     t.samples,
-                    if color_only(c, id) {
-                        c.prep.dev.post_passes[1]
-                    } else {
-                        c.prep.dev.passes[pass_index(t.samples)]
+                    match (color_only(c, id), hdr && float(id)) {
+                        (true, light) => c.prep.dev.post_passes[!light as usize],
+                        (false, true) => c.prep.dev.hdr_passes[pass_index(t.samples)],
+                        (false, false) => c.prep.dev.passes[pass_index(t.samples)],
                     },
                 )
             };
@@ -1534,7 +1717,7 @@ impl Resources {
             let kept = (id == MAIN).then(|| self.main_depth.as_ref()).flatten();
             let mut pass = Pass {
                 face,
-                begin: kept.map(|_| c.prep.dev.keep_depth_pass),
+                begin: kept.map(|_| keep_pass(c, hdr)),
                 fb: kept.map_or(fb, |m| m.0.fb),
                 size: dim,
                 state,
@@ -1548,11 +1731,14 @@ impl Resources {
             };
             // First use of Vulkan constant-alpha pipelines can block for hundreds
             // of milliseconds. Prepare only variants requested by distance fades.
-            if self.listed.is_some() && matches!(id, MAIN | SUN_DEPTH | MIRROR) {
+            if self.listed.is_some() && matches!(id, MAIN | SUN_DEPTH | MIRROR | AMBIENT_DEPTH) {
                 // Distant LODs of every visible node, whichever one the camera picked, in each
                 // pass that draws them: the view, the sun's shadow (casters) and the mirror.
                 for (mat, skinned) in gpu::distant_materials(w, id == SUN_DEPTH) {
                     let m = &w.materials[mat.0];
+                    if id == AMBIENT_DEPTH && !(m.blend == Blend::Opaque && m.depth_test && m.depth_write) {
+                        continue;
+                    }
                     request(gpu::skinned(gpu::material_key(w, m, depth), skinned), state.material(m, false));
                 }
             }
@@ -1666,35 +1852,24 @@ impl Resources {
                     && id == MAIN
                     && m.is_some_and(|m| m.depth_fade > 0. && m.blend != Blend::Opaque);
                 let bindings = *by_material.entry((mat, unique, lights.get(), window.get(), key)).or_insert_with(|| {
-                    let mut extra;
-                    let values = if fading {
+                    let mut extra = Vec::new();
+                    if fading {
                         let rc = w.render_camera();
-                        extra = values.to_vec();
                         extra.push(("depthFade", Uniform::Float(m.unwrap().depth_fade)));
                         extra.push((
                             "depthCamera",
                             Uniform::Vec3(glam::Vec3::new(rc.near, rc.far, rc.ortho_height.is_some() as u8 as f32)),
                         ));
-                        if state.receive {
-                            let p = capture.unwrap();
-                            extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
-                            extra.push((
-                                "probeParams",
-                                Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
-                            ));
-                        }
-                        &extra[..]
-                    } else if state.receive {
+                    }
+                    if state.receive {
                         let p = capture.unwrap();
-                        extra = values.to_vec();
                         extra.push(("probeBounds", Uniform::Vec4(p.center.extend(p.radius))));
                         extra.push((
                             "probeParams",
                             Uniform::Vec2([m.unwrap().probe_strength, (p.size as f32).log2()]),
                         ));
-                        &extra[..]
-                    } else if let Some(cam) = camera {
-                        extra = values.to_vec();
+                    }
+                    if let Some(cam) = camera {
                         extra.push(("eye", Uniform::Vec3(cam.eye)));
                         extra.push((
                             "cameraRight",
@@ -1704,9 +1879,22 @@ impl Resources {
                         extra.push(("hasPlanar", Uniform::Int(0)));
                         if let Some(m) = m { extra.extend(w.material_look(m.blend, true)) }
                         extra.push(("scenery", Uniform::Int(0)));
-                        &extra[..]
-                    } else {
+                    }
+                    if let Some([a, b]) = near.filter(|_| !depth && !fullscreen) {
+                        extra.push(("nearShadowA", Uniform::Vec3(a)));
+                        extra.push(("nearShadowB", Uniform::Vec3(b)));
+                    }
+                    // Only the main pass reads the shade; uniforms start at 0, which is off.
+                    if let Some(a) = occlusion.filter(|_| id == MAIN) {
+                        extra.push(("ambientCamera", Uniform::Vec4(gpu::ambient::camera(w).extend(a.radius * 0.5))));
+                        extra.push(("ambientScale", Uniform::Vec2([half.width as f32 / size.width as f32, half.height as f32 / size.height as f32])));
+                    }
+                    let values = if extra.is_empty() {
                         values
+                    } else {
+                        // After the shared values: a pass's own ones win.
+                        extra.splice(0..0, values.iter().cloned());
+                        &extra[..]
                     };
                     let joints = joints + window.get().saturating_sub(1) as u64 * (crate::world::skin::WINDOW * 16) as u64;
                     let blocks = blocks(program, &mut data, c.prep.uniform_align, values, joints);
@@ -1721,6 +1909,10 @@ impl Resources {
                             "environmentMap" => (sky_image(&self.cube, &self.skies, w, 0).view, 0),
                             "environmentNext" => (sky_image(&self.cube, &self.skies, w, 1).view, 0),
                             "shadowMap" => (shadow.img.view, 2),
+                            "nearShadowMap" if let Some(n) = self.near.as_ref() => (n.all, 2),
+                            "ambientMap" => (view(AMBIENT), 3),
+                            "u_depth" => (self.ambient_depth.as_ref().map_or(c.blank.view, |s| s.img.view), 3),
+                            "u_ao" => (view(if id == AMBIENT_ROWS { AMBIENT } else { AMBIENT_ROWS }), 3),
                             "planarMap" if !reflected && mirror.is_some() => (view(MIRROR), 0),
                             "sourceImage" if id == MOTION_PASS => (view(input), 0),
                             "sourceImage" if id == OVERLAY || id == MASK => (view(MAIN), 0),
@@ -1739,7 +1931,8 @@ impl Resources {
                             "lookTable" => (w.look_table().map_or(c.blank.view, |t| self.textures[t.0].view), 0),
                             "noiseField" if fullscreen => (self.noise.as_ref().unwrap().view, 1),
                             "imageColor" if fullscreen => (view(output), 0),
-                            "imageBloom" if id == FINISH => (view(BLOOM), 0),
+                            "imageBloom" if id == FINISH || id == BLOOM_ROWS => (view(BLOOM), 0),
+                            "imageBloom" if id == BLOOM_COLUMNS => (view(BLOOM_ROWS), 0),
                             // SMAA: the finished image, then the edges, then the weights.
                             "sourceTex" if id == SMAA_EDGE || id == SMAA_BLEND => (view(finished), 0),
                             "sourceTex" if id == SHARPEN => (view(smoothed), 0),
@@ -1949,10 +2142,26 @@ impl Resources {
                 gpu::finish::sharpen_uniforms(w, size.width, size.height, |k, v| args.push((k, v)));
                 emit(gpu::finish::SHARPEN, &args, None, 0, 255, &[])?;
                 s.batches += 1;
-            } else if id == BLOOM || id == FINISH {
+            } else if let (AMBIENT | AMBIENT_ROWS | AMBIENT_COLUMNS, Some(a)) = (id, occlusion) {
+                let args = [
+                    ("u_inverse", Uniform::Matrix(vp.inverse())),
+                    ("u_radius", Uniform::Float(a.radius)),
+                    ("u_intensity", Uniform::Float(a.intensity)),
+                    ("u_apart", Uniform::Float(a.radius * 0.5)),
+                    ("u_dir", Uniform::Vec2(if id == AMBIENT_ROWS { [1., 0.] } else { [0., 1.] })),
+                    ("u_camera", Uniform::Vec3(gpu::ambient::camera(w))),
+                ];
+                emit(if id == AMBIENT { gpu::ambient::shade() } else { gpu::ambient::BLUR }, &args, None, 0, 255, &[])?;
+                s.ssr_batches += 1;
+            } else if matches!(id, BLOOM | BLOOM_ROWS | BLOOM_COLUMNS | FINISH) {
                 let mut args = vec![];
                 gpu::finish::uniforms(w, size.width, size.height, fx, |k, v| args.push((k, v)));
-                args.push(("stage", Uniform::Int((id == BLOOM) as i32)));
+                args.push(("stage", Uniform::Int(match id {
+                    BLOOM => 1,
+                    BLOOM_ROWS => 2,
+                    BLOOM_COLUMNS => 3,
+                    _ => 0,
+                })));
                 args.extend(w.finish_look(id == FINISH));
                 args.push((
                     "volumeSize",
@@ -1972,8 +2181,12 @@ impl Resources {
                 emit(gpu::MOTION, &values, None, 0, 255, &[])?;
             } else {
                 let objects;
-                let (list, matrix) = if camera_depth {
+                let (list, matrix) = if id == AMBIENT_DEPTH {
+                    (&solid, vp)
+                } else if camera_depth {
                     (&draws, vp)
+                } else if let (Some(i), Some(places)) = (near_map, near) {
+                    (near_casters[i].as_ref().unwrap(), near_shadows::matrix(light.unwrap(), places[i]))
                 } else if depth {
                     (&casters, light.unwrap_or_default())
                 } else if let Some(cam) = camera {
@@ -2044,7 +2257,9 @@ impl Resources {
             if id == SELECTED {
                 s.planar_batches += pass.draws.len();
             }
-            if camera_depth {
+            if id == AMBIENT_DEPTH {
+                s.ssr_batches += pass.draws.len();
+            } else if camera_depth {
                 s.batches += pass.draws.len();
             }
             passes.push(pass)
@@ -2084,7 +2299,7 @@ impl Resources {
                         d.create_query_pool(
                             &vk::QueryPoolCreateInfo::default()
                                 .query_type(vk::QueryType::TIMESTAMP)
-                                .query_count(18),
+                                .query_count(TIMES as u32),
                             None,
                         )
                         .unwrap_or_default(),
@@ -2092,7 +2307,7 @@ impl Resources {
                     )
                 });
                 if *q != vk::QueryPool::null() {
-                    let mut t = [0u64; 18];
+                    let mut t = [0u64; TIMES];
                     if *n > 1
                         && d.get_query_pool_results(
                             *q,
@@ -2110,7 +2325,7 @@ impl Resources {
                         eprintln!("Add3DTimes {times:.2?}");
                     }
                     *n = passes.len() + 1;
-                    d.cmd_reset_query_pool(cmd, *q, 0, 18);
+                    d.cmd_reset_query_pool(cmd, *q, 0, TIMES as u32);
                     d.cmd_write_timestamp(cmd, S::TOP_OF_PIPE, *q, 0);
                     Some(*q)
                 } else {

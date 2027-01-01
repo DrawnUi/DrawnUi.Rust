@@ -926,7 +926,7 @@ impl Renderer {
             let m = &w.materials[d.mat.0];
             m.depth_fade > 0. && m.blend != Blend::Opaque
         });
-        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0. || fade;
+        let need_depth = overlay || fog.is_some() || fx.blur_pixels > 0. || fade || w.hazes();
         // SMAA's depth predication reads the main pass's depth where it is kept at one sample.
         let smaa_depth = w.smaa_on(world_samples(c, w) as u32) && world_samples(c, w) == 1;
         let d = c.device();
@@ -2190,12 +2190,12 @@ mod tests {
         (rows, w, h)
     }
 
-    /// Ambient occlusion, an HDR frame and near shadow maps, alone and together, with 1 and 4
-    /// samples: each does its work, what is drawn was warmed up, and still maps are kept.
+    /// Ambient occlusion, an HDR frame, near shadow maps and hot air, with 1 and 4 samples: each does
+    /// its work, what is drawn was warmed up, and still maps are kept.
     /// `ADD3D_SHOTS=<folder>` keeps the pictures.
     #[test]
     fn desktop_effects_on_metal() {
-        use crate::world::{AmbientOcclusion3D, Camera3D, Material3D, PostProcessing3D, Shading, ShadowMap3D};
+        use crate::world::effect_scenes;
         let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             return;
         };
@@ -2203,44 +2203,14 @@ mod tests {
         // SAFETY: both Metal objects remain alive until the last submission completes.
         let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
         for samples in [1u32, 4] {
-            let mut world = World3D::new(Camera3D::perspective(50., 0.1, 400.));
-            world.camera.eye = Vec3::new(1., 2.2, 7.);
-            world.camera.target = Vec3::new(0., 0.8, 0.);
-            world.sun_direction = Vec3::new(0.5, 0.8, 0.35).normalize();
-            world.sun_color = Vec3::splat(1.2);
-            world.sky_light = Vec3::splat(0.5);
-            world.ground_light = Vec3::splat(0.4);
-            world.clear = Vec3::new(0.1, 0.2, 0.4);
-            world.msaa = samples > 1;
-            world.msaa_samples = samples as _;
-            world.shutter = 0.;
-            world.shadow = Some(ShadowMap3D { resolution: 1024, span: 150., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.2 });
-            world.screen_reflections = Some(Default::default());
-            world.post_processing = Some(PostProcessing3D { bloom: 0.5, blur_pixels: 0.5, focus_distance: 7., focus_range: 40., ..Default::default() });
-            let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
-            let lit = |v: f32| Material3D { shading: Shading::MetallicRoughness, color: Vec4::new(v, v, v, 1.), roughness: 0.8, exposure: 1., ..Default::default() };
-            let ground = world.material(Material3D { roughness: 0.15, screen_reflection: 0.8, ..lit(0.35) });
-            let wall = world.material(lit(0.9));
-            let lamp = world.material(Material3D { emissive: Vec3::new(12., 3., 1.), ..lit(0.1) });
-            let mut put = |m, size: [f32; 3], at: [f32; 3]| world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at.into()));
-            put(ground, [120., 0.2, 120.], [0., -0.1, 0.]);
-            put(wall, [8., 3., 0.3], [0., 1.5, -2.]);
-            put(wall, [1.2, 1.2, 1.2], [-1.6, 0.6, -1.]);
-            put(lamp, [0.3, 0.3, 0.3], [1.8, 1.6, -1.6]);
-            for i in 0..12 {
-                put(wall, [0.05, 1., 0.05], [-1. + i as f32 * 0.3, 0.5, 2.]);
-            }
-            let mut shoot = |name: &str, ao: bool, hdr: bool, near: [f32; 2]| {
-                world.ambient_occlusion = ao.then_some(AmbientOcclusion3D { radius: 0.6, intensity: 2. });
-                world.hdr = hdr;
-                world.near_shadows = near;
+            let shoot = |world: &mut World3D, name: &str| {
                 let mut renderer = Renderer::new(&c).unwrap();
-                assert!(renderer.warm_now(&c, &world).unwrap().complete);
+                assert!(renderer.warm_now(&c, world).unwrap().complete);
                 let pipelines = |r: &Renderer| r.shaders.values().map(|p| p.pipes.len()).sum::<usize>();
                 let warmed = pipelines(&renderer);
                 let mut frame = || {
                     let mut stats = Stats::default();
-                    let out = renderer.frame(&c, &world, ISize::new(960, 640), 1.5, &mut stats).unwrap();
+                    let out = renderer.frame(&c, world, ISize::new(960, 640), 1.5, &mut stats).unwrap();
                     (texture_bytes(&device, &queue, &out).0, stats.shadow_batches)
                 };
                 let (first, all) = frame();
@@ -2248,7 +2218,7 @@ mod tests {
                 assert!(first == second, "{name}: two still frames are the same");
                 // The first frame uploads the mesh, so its maps are drawn once more; the third keeps them.
                 let (_, again) = frame();
-                if near[0] > 0. {
+                if world.near_shadows[0] > 0. {
                     assert!(again < all, "{name}: near maps are kept ({again} of {all} draws)");
                 }
                 assert_eq!(pipelines(&renderer), warmed, "{name}: everything was warmed up");
@@ -2260,16 +2230,8 @@ mod tests {
                 }
                 first
             };
-            let plain = shoot("plain", false, false, [0.; 2]);
-            let differ = |a: &[u8], b: &[u8], by: i32| a.iter().zip(b).filter(|(a, b)| **a as i32 - **b as i32 >= by).count();
-            let ao = shoot("ambient", true, false, [0.; 2]);
-            assert!(differ(&plain, &ao, 15) > 1500, "corners are darker: {}", differ(&plain, &ao, 15));
-            assert!(differ(&ao, &plain, 15) < 200, "nothing gets brighter: {}", differ(&ao, &plain, 15));
-            let hdr = shoot("hdr", false, true, [0.; 2]);
-            assert!(differ(&hdr, &plain, 15) > 1500 || differ(&plain, &hdr, 15) > 1500, "the lamp glows on its own");
-            let near = shoot("near", false, false, [12., 45.]);
-            assert!(differ(&plain, &near, 25) > 500, "thin shadows are darker: {}", differ(&plain, &near, 25));
-            shoot("all", true, true, [12., 45.]);
+            effect_scenes::check_corner(samples, shoot);
+            effect_scenes::check_haze(samples, shoot);
         }
     }
 
@@ -2760,7 +2722,7 @@ impl Renderer {
         // The main image of an HDR frame, and what is copied from it.
         let float = if w.active_hdr() { FLOAT } else { 0 };
         let main = samples | float;
-        let depth = ssr || moving || fog || fx.is_some_and(|f| f.blur_pixels > 0.)
+        let depth = ssr || moving || fog || w.hazes() || fx.is_some_and(|f| f.blur_pixels > 0.)
             || w.materials.iter().any(|m| gpu::fades(m) != 0);
         let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
         let receives = |m: &crate::world::Material3D| {

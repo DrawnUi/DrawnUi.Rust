@@ -107,6 +107,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body = include_str!("sky.sksl").replace("float4x4", "mat4").replace("float4", "vec4").replace("float3", "vec3");
         out = out.replace("//!include world/sky.sksl", &body).into();
     }
+    if out.contains("//!include world/haze.sksl") {
+        let body = include_str!("haze.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
+        out = out.replace("//!include world/haze.sksl", &body).into();
+    }
     if out.contains("//!include world/range.sksl") {
         out = out.replace("//!include world/range.sksl", &include_str!("range.sksl").replace("float3", "vec3")).into();
     }
@@ -2041,6 +2045,7 @@ pub(crate) fn motion(
     set("reproject", &Uniform::Matrix(last * vp.inverse()));
     // Pack two projected segments as column pairs, in viewport heights.
     let mut jets = [Vec4::ZERO; 4];
+    let mut ends = Vec4::ONE;
     let scale = Vec3::new(aspect, 1., 0.) * 0.5;
     for (i, jet) in w.heat_haze.iter().enumerate() {
         let Some(jet) = jet else { continue };
@@ -2056,6 +2061,7 @@ pub(crate) fn motion(
         let length = jet.start.distance(jet.end).max(0.001);
         let span = (jet.flow_speed * w.shutter / length).clamp(0., 0.24);
         jets[2 * i + 1] = Vec4::new(to.x - from.x, to.y - from.y, span, 0.);
+        (ends[2 * i], ends[2 * i + 1]) = (a.w, b.w);
     }
     // Longest streak is 19 texels. Phones keep three taps a side: their streaks are a few points long.
     // ponytail: by platform, a phone's browser counts as a computer; needs the quality level if one turns shutter on there.
@@ -2064,6 +2070,8 @@ pub(crate) fn motion(
         "jets",
         &Uniform::Matrix(Mat4::from_cols(jets[0], jets[1], jets[2], jets[3])),
     );
+    set("jetEnds", &Uniform::Vec4(ends));
+    set("jetCamera", &Uniform::Vec3(Vec3::new(cam.near, cam.far, 0.)));
     set("clockTime", &Uniform::Float(w.time));
     let z = cam.far - cam.near;
     set(
@@ -2429,7 +2437,7 @@ impl Renderer {
             }
             let fade = draws.iter().any(|d| { let m = &w.materials[d.mat.0]; m.depth_fade > 0. && m.blend != Blend::Opaque });
             if target.scene_copy.is_none() && (ssr_settings.is_some() || r.objects.enabled() || fade
-                || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.)) {
+                || volume.is_some() || fx.is_some_and(|f| f.blur_pixels > 0.) || w.hazes()) {
                 target.scene_copy = Some(ssr::SceneCopy::new(g, x, y, format)?);
             }
             let planar = r.prepare_planar(g, w, &draws, vp, (x, y), ssr_settings.is_some())?;
@@ -2554,7 +2562,7 @@ impl Renderer {
                 }
                 end
             } else {
-                if !w.finishing().is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() {
+                if !w.finishing().is_some_and(|fx|fx.blur_pixels>0.) && w.volume_settings().is_none() && !w.hazes() {
                     if let Some(copy) = r.target.as_mut().unwrap().scene_copy.take() { copy.free(g); }
                 }
                 0
@@ -2576,6 +2584,21 @@ impl Renderer {
                 let key = MOTION;
                 let p = built(g, w, &mut r.programs, key, false)?;
                 let target = r.target.as_mut().unwrap();
+                // Hot air bends only what is behind it: the opaque depth, copied here unless the
+                // reflections did.
+                let depth = match target.scene_copy.as_ref().filter(|_| w.hazes()) {
+                    Some(copy) => {
+                        if ssr_settings.is_none() {
+                            g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(target.ms.map_or(target.fbo, |m| m.0)));
+                            g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(copy.fb));
+                            g.blit_framebuffer(0, 0, x, y, 0, 0, x, y, gl::DEPTH_BUFFER_BIT, gl::NEAREST);
+                        }
+                        copy.depth
+                    }
+                    None => target.color,
+                };
+                g.active_texture(gl::TEXTURE1);
+                g.bind_texture(gl::TEXTURE_2D, Some(depth));
                 g.active_texture(gl::TEXTURE0);
                 let post = target.post.as_ref().unwrap();
                 g.bind_framebuffer(gl::FRAMEBUFFER, Some(post.fbo));
@@ -2585,6 +2608,7 @@ impl Renderer {
                 g.bind_vertex_array(Some(post.vao));
                 g.use_program(Some(p.0));
                 g.bind_texture(gl::TEXTURE_2D, Some(target.color));
+                uniform(g, p, "sceneDepth", &Uniform::Int(1));
                 motion(w, r.previous, vp, aspect, |k, v| uniform(g, p, k, v));
                 g.draw_arrays(gl::TRIANGLES, 0, 3);
                 (post.texture, post.fbo)
