@@ -1,6 +1,10 @@
-//! KHR_texture_basisu. Route image sources before core glTF validation.
+//! KHR_texture_basisu and EXT_texture_webp. Route image sources before core glTF validation.
 //! Optional transcoder expands level 0 to ordinary unpremultiplied RGBA8.
 const EXT: &str = "KHR_texture_basisu";
+const WEBP: &str = "EXT_texture_webp";
+
+/// The picture decoder of this build reads WebP: SkiaSharp's in .NET apps does.
+pub(super) const WEBP_READ: bool = cfg!(feature = "net-world");
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageKind {
@@ -19,27 +23,37 @@ pub(super) fn select(root: &mut gltf::json::Root) -> Result<Vec<ImageKind>, Stri
     }
     let mut plan = vec![ImageKind::Normal; root.images.len()];
     for (i, texture) in root.textures.iter_mut().enumerate() {
-        let Some(extension) = texture.extensions.as_ref().and_then(|e| e.others.get(EXT)) else {
-            continue;
+        let source = |name: &str| match texture.extensions.as_ref().and_then(|e| e.others.get(name)) {
+            None => Ok(None),
+            Some(extension) => extension
+                .get("source")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (n as usize) < plan.len())
+                .map(Some)
+                .ok_or_else(|| format!("{name} texture {i} has invalid image source")),
         };
-        let index = extension
-            .get("source")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (n as usize) < plan.len())
-            .ok_or_else(|| format!("{EXT} texture {i} has invalid image source"))?;
+        let (basis, webp) = (source(EXT)?, source(WEBP)?);
+        if basis.is_none() && webp.is_none() {
+            continue;
+        }
         let core = texture.source.value();
         if core != u32::MAX as usize && core >= plan.len() {
             return Err(format!("invalid fallback source for texture {i}"));
         }
-        if super::world::packed::available() {
-            if core < plan.len() && plan[core] != ImageKind::Basis {
-                plan[core] = ImageKind::Unused;
+        let pick = match (basis, webp) {
+            (Some(n), _) if super::world::packed::available() => Some((n, ImageKind::Basis)),
+            (_, Some(n)) if WEBP_READ => Some((n, ImageKind::Normal)),
+            _ => None,
+        };
+        for other in [Some(core as u32), basis, webp].into_iter().flatten() {
+            if let Some(slot) = plan.get_mut(other as usize).filter(|slot| **slot != ImageKind::Basis) {
+                *slot = ImageKind::Unused;
             }
-            texture.source = gltf::json::Index::new(index);
-            plan[index as usize] = ImageKind::Basis;
-        } else {
-            plan[index as usize] = ImageKind::Unused;
+        }
+        if let Some((n, kind)) = pick {
+            texture.source = gltf::json::Index::new(n);
+            plan[n as usize] = kind;
         }
     }
     // Another texture can still use a skipped fallback. Keep original image indices stable.
@@ -48,7 +62,7 @@ pub(super) fn select(root: &mut gltf::json::Root) -> Result<Vec<ImageKind>, Stri
             *slot = ImageKind::Normal;
         }
     }
-    root.extensions_required.retain(|s| s != EXT);
+    root.extensions_required.retain(|s| s != EXT && !(WEBP_READ && s == WEBP));
     Ok(plan)
 }
 
@@ -84,6 +98,21 @@ mod tests {
             assert_eq!(calls, ["core.jpg"]);
             assert!(result.err().unwrap().contains("core.jpg"));
         }
+    }
+
+    #[test]
+    fn webp_is_taken_where_it_can_be_read() {
+        const DOC: &str = r#"{"asset":{"version":"2.0"},"extensionsUsed":["EXT_texture_webp"],"images":[{"uri":"core.jpg"},{"uri":"test.webp","mimeType":"image/webp"}],"textures":[{"source":0,"extensions":{"EXT_texture_webp":{"source":1}}}]}"#;
+        let mut calls = Vec::new();
+        let _ = GltfAsset3D::resolve(DOC.as_bytes(), |uri| {
+            calls.push(uri.to_owned());
+            None
+        });
+        assert_eq!(calls, [if super::WEBP_READ { "test.webp" } else { "core.jpg" }]);
+        // Without a fallback only the WebP is there.
+        let only = r#"{"asset":{"version":"2.0"},"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"images":[{"uri":"test.webp","mimeType":"image/webp"}],"textures":[{"extensions":{"EXT_texture_webp":{"source":0}}}]}"#;
+        let error = GltfAsset3D::resolve(only.as_bytes(), |_| None).err().unwrap();
+        assert!(error.contains(if super::WEBP_READ { "test.webp" } else { "EXT_texture_webp" }), "{error}");
     }
 
     #[test]

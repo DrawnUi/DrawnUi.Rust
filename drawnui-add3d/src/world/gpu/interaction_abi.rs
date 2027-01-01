@@ -122,6 +122,13 @@ pub extern "C" fn dui_world_transcoder_v1(f: crate::world::packed::external::Tra
     crate::world::packed::external::set(f);
 }
 
+/// Pictures: this library decodes none itself, it calls the app's decoder (SkiaSharp), from any thread. Set before
+/// the first file or picture is read.
+#[unsafe(no_mangle)]
+pub extern "C" fn dui_world_decoder_v1(f: crate::scene::decoder::Decode) {
+    crate::scene::decoder::set(f);
+}
+
 unsafe fn import(id: u64, bytes: &[u8], read: Option<crate::scene::Scene>, copies: u32, out: *mut *const u8) -> u32 {
     let mut read = Some(read);
     access(id, |h| {

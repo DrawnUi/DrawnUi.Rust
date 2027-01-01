@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use glam::{Mat4, Quat, Vec3};
+#[cfg(any(not(feature = "net-world"), test))]
 use drawnui::skia::Data;
 use drawnui::{ControlId, Dirty};
 
@@ -1113,21 +1114,88 @@ pub(super) fn data_uri(uri: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(all(target_os = "emscripten", feature = "net-world"))]
-pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    if encoded.starts_with(b"\xabKTX 20\xbb") { return super::basis::decode(encoded); }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    reader.limits(limits);
-    let pixels = reader.decode().ok()?.into_rgba8();
-    let (w, h) = pixels.dimensions();
-    Some((pixels.into_raw(), w, h))
+/// The .NET build has no picture decoder of its own: the app's SkiaSharp decodes, called back from here.
+#[cfg(feature = "net-world")]
+pub(crate) mod decoder {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Decodes `file` to unpremultiplied RGBA, on any thread: writes width and height to `size`, and with `out` not
+    /// null the pixels, `capacity` bytes. 1 = done, 0 = no picture it reads.
+    pub type Decode = unsafe extern "C" fn(file: *const u8, length: u32, out: *mut u8, capacity: u32, size: *mut [u32; 2]) -> u32;
+    static DECODE: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set(f: Decode) {
+        DECODE.store(f as usize, Ordering::Release);
+    }
+
+    pub fn get() -> Option<Decode> {
+        let f = DECODE.load(Ordering::Acquire);
+        // SAFETY: only `set` writes it.
+        (f != 0).then(|| unsafe { std::mem::transmute::<usize, Decode>(f) })
+    }
+
+    /// The longest side of a picture, in pixels.
+    const LONGEST: u32 = 16384;
+
+    pub fn read(f: Decode, file: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+        let length = u32::try_from(file.len()).ok().filter(|&n| n > 0)?;
+        let mut size = [0; 2];
+        // SAFETY: the file and the size live through the call; no pixels are asked for.
+        if unsafe { f(file.as_ptr(), length, std::ptr::null_mut(), 0, &mut size) } != 1 {
+            return None;
+        }
+        let [w, h] = size;
+        if !(1..=LONGEST).contains(&w) || !(1..=LONGEST).contains(&h) {
+            return None;
+        }
+        let bytes = (w * h * 4) as usize;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(bytes).ok()?;
+        pixels.resize(bytes, 0u8);
+        // SAFETY: as above, and `pixels` holds the capacity given.
+        let done = unsafe { f(file.as_ptr(), length, pixels.as_mut_ptr(), bytes as u32, &mut size) } == 1;
+        (done && size == [w, h]).then_some((pixels, w, h))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::read;
+
+        /// A file is width, height, what the second call answers, then the pixels' value.
+        unsafe extern "C" fn fake(file: *const u8, length: u32, out: *mut u8, capacity: u32, size: *mut [u32; 2]) -> u32 {
+            let file = unsafe { std::slice::from_raw_parts(file, length as usize) };
+            let &[w, h, answer, value] = file else { return 0 };
+            unsafe { *size = [if w == 255 { 1 << 20 } else { w as u32 }, h as u32] };
+            if out.is_null() {
+                return 1;
+            }
+            assert_eq!(capacity, w as u32 * h as u32 * 4);
+            unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) }.fill(value);
+            answer as u32
+        }
+
+        #[test]
+        fn a_picture_comes_through_the_callback_or_is_refused() {
+            assert_eq!(read(fake, &[2, 3, 1, 7]), Some((vec![7; 24], 2, 3)));
+            assert_eq!(read(fake, &[2, 3, 0, 7]), None, "broken while decoding");
+            assert_eq!(read(fake, &[1, 2, 3]), None, "not a picture");
+            assert_eq!(read(fake, &[]), None);
+            assert_eq!(read(fake, &[0, 3, 1, 7]), None);
+            assert_eq!(read(fake, &[255, 3, 1, 7]), None, "larger than any GPU takes");
+        }
+    }
 }
 
-#[cfg(not(all(target_os = "emscripten", feature = "net-world")))]
+/// PNG, JPEG and WebP through the app's decoder, as unpremultiplied RGBA.
+#[cfg(all(feature = "net-world", not(test)))]
+pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if encoded.starts_with(b"\xabKTX 20\xbb") {
+        return super::basis::decode(encoded);
+    }
+    decoder::read(decoder::get()?, encoded)
+}
+
+#[cfg(any(not(feature = "net-world"), test))]
 /// PNG and JPEG through Skia's codecs, as unpremultiplied RGBA.
 pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     #[cfg(feature="ktx2")]
@@ -1139,7 +1207,7 @@ pub(super) fn decode_image(encoded: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 /// A picture with transparency, its colors as the file holds them: read through an image, a fully
 /// transparent pixel turns black and darkens the edge next to it. `None` for one without
 /// transparency, or turned by its camera orientation, which only the image applies.
-#[cfg(not(all(target_os = "emscripten", feature = "net-world")))]
+#[cfg(any(not(feature = "net-world"), test))]
 fn straight_pixels(data: Data) -> Option<(Vec<u8>, u32, u32)> {
     use drawnui::skia::{AlphaType, Codec, ColorType, EncodedOrigin, ImageInfo, codec::Result};
     let mut codec = Codec::from_data(data)?;

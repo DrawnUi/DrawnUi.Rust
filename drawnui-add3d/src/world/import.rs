@@ -158,6 +158,7 @@ impl World3D {
                     | "EXT_meshopt_compression"
                     | "KHR_meshopt_compression"
             ) && !(ext == "KHR_texture_basisu" && super::packed::available())
+                && !(ext == "EXT_texture_webp" && crate::basis::WEBP_READ)
             {
                 warnings.push(format!("Optional extension {ext} may be ignored"))
             }
