@@ -276,11 +276,11 @@ Use `SkiaWorld3D::fixed` for static scenes. Embed either control in normal Drawn
 - `Texture::rgba` takes tightly packed RGBA8. `texture_mut(id).update` uploads changed rectangle and regenerates mipmaps. Cubemap face order is +X, -X, +Y, -Y, +Z, -Z.
 - IDs belong to one world. Reuse hidden objects for pools. Call `clear()` to release all scene resources and discard IDs. GPU caches are retained per world until clear, drop or context replacement. No individual asset eviction.
 
-## Thin glass (development branch)
+## Thin glass
 
 `Material3D { shading: MetallicRoughness, blend: Blend::Alpha, depth_write: false, thin_glass: true, reflectivity: 1., color: tint with alpha 0.15, .. }` for car windows, lamp covers and shop windows. Alpha dims only the tint and what is seen through. Sun and lamp highlights, sky reflection and clear coat keep full strength, stronger at grazing angles. The sky reflection needs an environment (`environment_hdr` or `set_local_environment`). A node's tint alpha fades the whole pane. One blended draw, no refraction and no blur of the scene behind. Give each pane its own mesh so front and rear sort by distance.
 
-## Daylight from a sky picture (development branch)
+## Daylight from a sky picture
 
 One Radiance .hdr panorama lights the world: reflections blurred by roughness, and directional fill in place of `sky_light` and `ground_light` (a white ball under a sunset is warm on the sun side, cool on the other).
 
@@ -299,7 +299,7 @@ world.set_sky(Some(Sky3D { image: dusk, intensity: 0.8, rotation: 40. }), 8.);
 - `None` goes back to `sky_light`, `ground_light` and `environment_hdr`. A world that never had a sky builds the same shaders as before.
 - Baked shadows: put a map in `aoMap` with `occlusion_uv2: true` and its coordinates in `Vertex::attributes[0]` (GLB files bring both). It dims fill light only, never the sun, so a car stands on its ground with live shadows off.
 
-## Models from files (development branch)
+## Models from files
 
 `world.import_glb(&bytes)` adds a GLB; `import_glb_copies(&bytes, 12)` adds twelve that share geometry, textures and materials, each with its own nodes, pose and clip time. A file that cannot be used returns an error and leaves the world as it was.
 
@@ -384,7 +384,7 @@ For crisp markings at close range, bind `decalMap` on `Material3D`. Compose cust
 
 Coast uses one SkSL text for edge coverage and a few lines of GLSL for fragment derivatives. Measure `fwidth` before folding UVs, fade to filtered mipmaps when markings shrink, and return `filtered` unchanged for other materials sharing program. Check Coast with `?paintTest=8` for door detail and `?paintTest=5` for chase view. Verified on WebGL2. Rebuild offline shader packs after changing shader source.
 
-## Materials in SkSL (development branch)
+## Materials in SkSL
 
 Give a material a look of its own with one SkSL text. Same text draws on OpenGL, WebGL2, Vulkan and Metal. Light, shadows, fog, reflections, depth and the app's other settings stay the library's work: your text holds only what is different.
 
@@ -465,7 +465,7 @@ Coast defaults to clear sun. Haze starts 24 m from camera with density 0.00082 a
 
 Under original noon lighting, terrain and foliage haze rises from 0% at 75 m to 39% at 515 m. Solar intensity is set to 85%. Sky disc, daylight halo, direct light, shadow camera, reflected water glints and HDR environment highlight share one sun direction. Environment map is baked during scene creation. Spruce tips sample filtered sky reflections and direct highlights. Distant tree cards approximate crown sheen. Dark green-tinted convex side mirrors sample environment and local tunnel lighting. They do not render another camera or show live traffic.
 
-## Dynamic reflection probes (Rust World3D, development branch)
+## Dynamic reflection probes
 
 Use one local cubemap to reflect moving opaque objects, including objects outside main camera view. Available on World3D GL, WebGL2 and Android Vulkan. No CPU readback. In Coast use B to toggle probes and J to toggle screen reflections independently.
 
@@ -493,7 +493,7 @@ Choose power-of-2 face size from 16 through 512 pixels and budget of 1–6 faces
 
 One shared viewpoint uses approximate spherical parallax correction. This cannot provide exact reflections for multiple receivers or mirror-accurate glass. Transparent geometry is omitted.
 
-## Height fog and sun shafts (Rust World3D, development branch)
+## Height fog and sun shafts
 
 `World3D::atmosphere` defaults to `None`, preserving existing `fog`. Enable height-dependent aerial perspective in linear RGB with no additional render pass.
 
@@ -527,7 +527,7 @@ if (airControl.x > 0.0) rgb = worldAtmosphere(rgb, eye, P, sun);
 
 Built-in standard.frag already applies helper. Keep atmospheric calculations in world/atmosphere.sksl. WebGL2 tested. Offline shader translation alone does not establish device support.
 
-## Far view: big surfaces in stretches (development branch, also C# `AddStretches`)
+## Far view: big surfaces in stretches (also C# `AddStretches`)
 
 Terrain, a road or long walls in one mesh are drawn whole even when a corner of them is in view, with every triangle however far away. `add_stretches` cuts such a surface into stretches of ground. Stretches out of sight are skipped, and the far ones show a simple version that keeps the outline. Points two stretches share stay in place, so a simple stretch meets a full one without a gap.
 
@@ -551,7 +551,7 @@ For a single object with a far version of your own, use `Node::set_distant_lod`.
 
 ## Seeded scatter and cutout mipmaps
 
-Rust World3D (development branch). Place scenery once during scene setup. Coordinates and spacing use world units on XZ plane. Example excludes central road strip.
+Place scenery once during scene setup. Coordinates and spacing use world units on XZ plane. Example excludes central road strip.
 
 ```rust
 let field = Scatter2D::new(42, [-100., -50.], [100., 50.], 2.5)?;
@@ -835,7 +835,7 @@ Rust World3D.add_rain(center, Rain3D::default()) returns Result<NodeId, _>. C# W
 
 1 indexed draw per visible field. Wind uses XZ world units/second. Shutter controls streak duration in seconds. HalfWidth and HalfDepth bound footprint. Count includes descending and landing phases, 1–16384. Set RippleRadius to 0 to disable splashes and rings. Shader uses horizontal impact plane at center.Y and ordinary depth testing, without collision detection on arbitrary surfaces. Scope verified in Blazor WebGL2 only. See Isles/Conditions.cs. Rebuild matching net-world archive before testing.
 
-## Preparing World3D shaders behind a splash screen (unreleased)
+## Preparing World3D shaders behind a splash screen
 
 Use on GL/WebGL2 or Android Vulkan. Configure nodes, custom materials, LODs, lights, shadows, probes and optional effects before requesting preparation. Keep scene mounted, sized and drawing underneath splash. For Rust, call `world.warm_up_shaders()` before mounting SkiaWorld3D. During preparation, animation receives zero delta. Read `world.shader_warmup()` for `Option<Result<ShaderWarmup, String>>` with ready, total, complete and parallel flags. Handle failures explicitly. `cancel_shader_warmup()` abandons remaining work on next paint. Manual requests on already mounted fixed scenes require scheduling redraws.
 

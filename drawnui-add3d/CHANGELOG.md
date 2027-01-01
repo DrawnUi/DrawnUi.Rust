@@ -6,7 +6,10 @@ Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3
 
 ### What's New
 
-- World3D materials in SkSL (`MaterialShader3D`): one text for a surface's look, its light, its reflections and the movement of its points, on OpenGL, WebGL2, Vulkan and Metal. See [WORLD3D.md](WORLD3D.md#materials-in-sksl-development-branch).
+- Materials of your own for World3D, written in SkSL (`MaterialShader3D`): one text for a surface's look, its light, its reflections and the movement of its points, on OpenGL, WebGL2, Vulkan and Metal. See [WORLD3D.md](WORLD3D.md#materials-in-sksl).
+- Reflections, soft shade in corners, HDR light and sharp shadows near the camera draw on every graphics system, phones included
+- An object on screen keeps its picture while its new look is prepared
+- Faster first 3D picture on iPhone, iPad and Mac
 
 ## 1.1.0 alpha (crates.io, 2027-01-01)
 
