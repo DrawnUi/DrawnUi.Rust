@@ -102,7 +102,7 @@ browser, next to the screen's buttons, text and lists. Needs `drawnui` 0.1.0-pre
   sharp on a surface seen at an angle.
 - `antialias(true)` / `set_antialias` on `SkiaModel3D` and `SkiaScene3D`: smooth edges with 4x multisampling (or
   the most the device offers). Off by default; on uses more GPU memory per pixel of the control, the same CPU time.
-- Images on materials: `Texture3D` (from PNG / JPEG / WebP bytes, or any Skia image in memory), put on a material by
+- Images on materials: `Texture3D` (from PNG / JPEG bytes, or any Skia image in memory), put on a material by
   name with `set_material_image` (`SkiaModel3D`, and per object on `SkiaScene3D`) or `material_image` when built;
   switched live, uploaded once however many materials show it. Shapes made in code carry texture coordinates (a
   box shows the image on each face, a sphere wraps it around, an extruded path shows it on its front), and spheres
