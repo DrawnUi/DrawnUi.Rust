@@ -13,6 +13,7 @@ Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3
 - SMAA edge smoothing
 - Runs on websites with strict security rules
 - Crisp spot light shadows on Android
+- Pictures for models and worlds in PNG, JPEG and KTX2 (feature `ktx2`)
 - Starts with the same settings as DrawnUI for .NET: 4 shadow samples on Android, iPhone, iPad and Mac (16 elsewhere), lens blur focus range 0.36, aperture 0.087, max blur 0.035
 
 ### Fixed

@@ -133,3 +133,29 @@ fn drain(gpu: &mut Gpu) -> bool {
         !pending.is_empty()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shaders::ShaderState;
+    use drawnui::prelude::Color;
+
+    const GLOW: &str = "half4 main(float2 p) { return half4(1.0); }";
+
+    /// The GPU context keeps one program per `Slots` key: a model draws without building a new
+    /// program when the key it asks for at the draw (no skin, no shadow maps) is the one
+    /// `prepare_shaders` built. Shadows and skeletons ask for other keys (see the doc comment).
+    #[test]
+    fn a_prepared_set_is_the_program_a_model_with_its_shader_draws_with() {
+        let sun = crate::Light::Directional { direction: [0.0, 1.0, -1.0], color: Color::WHITE, intensity: 1.0 };
+        for lit in [false, true] {
+            let mut state = ShaderState::default();
+            state.set_slot(Slot::Glow, Some(GLOW));
+            state.set_lights(if lit { std::slice::from_ref(&sun) } else { &[] });
+            let prepared = ShaderSet::new().glow(GLOW).lit(lit).0;
+            assert_eq!(state.slots.variant(false, 0), prepared, "lit {lit}: drawn key = prepared key");
+            assert_ne!(state.slots.variant(true, 0), prepared, "lit {lit}: a skinned mesh asks for another program");
+            assert_ne!(state.slots.variant(false, 1), prepared, "lit {lit}: shadow maps ask for another program");
+        }
+    }
+}
