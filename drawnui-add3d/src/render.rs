@@ -1104,6 +1104,10 @@ pub(super) fn blocks(size: ISize, side: i32) -> ISize {
 #[allow(dead_code)]
 mod vk_glsl;
 
+// The .NET model viewer translates with the library World3D is in: one translator in the app.
+#[cfg(all(feature = "net-world", target_os = "android"))]
+mod glsl_c;
+
 /// Whether a world program translates for Vulkan as the device would build it (tests).
 #[cfg(test)]
 pub(crate) fn vulkan_translates(vs: &str, fs: &str) -> Result<(), String> {
