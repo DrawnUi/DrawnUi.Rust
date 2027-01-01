@@ -2768,6 +2768,23 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
         }
+        // Objects whose programs are still being built are left out until they are.
+        let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
+        let all_wait = building(&base_keys[0]);
+        let skin_wait = building(&base_keys[1]);
+        let waiting: Vec<bool> = items
+            .iter()
+            .enumerate()
+            .map(|(n, item)| {
+                let skins = !item.scene.skins.is_empty();
+                all_wait
+                    || (skins && skin_wait)
+                    || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
+            })
+            .collect();
+        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
+            return None;
+        }
         // The environment's panorama, uploaded the first time a control draws with it.
         if let Some(e) = &style.environment
             && !context.envs.contains_key(&e.data.id)
@@ -2852,20 +2869,6 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             other => other,
         };
 
-        // Objects whose programs are still being built are left out until they are.
-        let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
-        let all_wait = building(&base_keys[0]);
-        let skin_wait = building(&base_keys[1]);
-        let waiting: Vec<bool> = items
-            .iter()
-            .enumerate()
-            .map(|(n, item)| {
-                let skins = !item.scene.skins.is_empty();
-                all_wait
-                    || (skins && skin_wait)
-                    || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
-            })
-            .collect();
         // Shapes still building: their surfaces draw at rest meanwhile, and a frame is asked for after.
         WAITING.set(waiting.contains(&true) || !context.variant_building.is_empty());
         let program_of = |s: &Slots| -> Option<Rc<Program>> {

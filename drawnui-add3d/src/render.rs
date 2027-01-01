@@ -93,6 +93,8 @@ impl Style<'_> {
 
 /// How a control draws its objects: the look, and an outline around every shape.
 pub(super) struct Style<'a> {
+    /// The objects in the control's last picture, their keys in order; empty = it has none at this size.
+    pub(super) shown: &'a [u32],
     pub(super) fragment: Option<(&'static str, [f32; 4])>,
     pub(super) look: super::Look,
     /// Tone mapping and exposure.
@@ -632,6 +634,41 @@ pub(super) fn pending() -> bool {
     false
 }
 
+thread_local! {
+    static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last `draw` put into its picture (`take_shown`).
+    static SHOWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The objects in the picture the last `draw` gave, in order; `shown` comes back empty for the next.
+pub(super) fn take_shown(shown: &mut Vec<u32>) {
+    SHOWN.with_borrow_mut(|s| std::mem::swap(s, shown));
+}
+
+/// The last `draw` gave no image because the control's last picture stays (`keeps`).
+pub(super) fn kept() -> bool {
+    KEPT.get()
+}
+
+/// An object on screen whose look changed to programs still being built (`waiting`): the control's
+/// last picture stays as it is until they are. An object not shown yet is left out instead.
+fn keeps(shown: &[u32], pick: bool, items: &[Item], waiting: &[bool]) -> bool {
+    let keep = items.iter().zip(waiting).any(|(i, wait)| *wait && i.key != crate::PARTICLES && shown.binary_search(&i.key).is_ok());
+    KEPT.set(keep);
+    if keep {
+        if pick {
+            PICKS.with_borrow_mut(|r| r.taken = Some(false));
+        }
+        return true;
+    }
+    SHOWN.with_borrow_mut(|s| {
+        s.clear();
+        s.extend(items.iter().zip(waiting).filter(|(_, wait)| !**wait).map(|(i, _)| i.key));
+        s.sort_unstable();
+    });
+    false
+}
+
 /// The last `draw` left objects out: their programs are still being built on the GL worker.
 pub(super) fn waiting() -> bool {
     #[cfg(target_os = "android")]
@@ -835,6 +872,7 @@ pub(super) fn start_program() {
 /// Draws one 3D control. With the `firstlog` flag, says once how long after the first 3D control
 /// the first image came (a cold start: programs built, pipelines made, textures read).
 pub(super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
+    KEPT.set(false);
     let image = backend_draw(target, gpu, items, style, view_proj, size);
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if image.is_some() && debug_flag("firstlog") && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4194,6 +4232,30 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             }
             items.iter().map(|item| model(context, item.scene)).collect()
         });
+        let waiting: Vec<bool> = CONTEXT.with_borrow(|context| {
+            let context = context.as_ref().expect("made above");
+            // Objects whose programs the worker is still building are left out until they are.
+            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
+            let all_wait = building(&style.shaders.slots.variant(false, maps));
+            let skin_wait = building(&style.shaders.slots.variant(true, maps));
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| {
+                    let skins = !item.scene.skins.is_empty();
+                    all_wait
+                        || (skins && skin_wait)
+                        || own.as_ref().is_some_and(|(keys, starts)| {
+                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(&k.variant(false, maps)) || (skins && building(&k.variant(true, maps))))
+                        })
+                })
+                .collect()
+        });
+        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
+            // Images and models may have gone to the GPU above.
+            gpu.reset_gl_state();
+            return None;
+        }
         let (output, color) = ensure_target(target, epoch, size);
         // With bloom the scene goes into the half-float frame, the last pass into `output`.
         // Motion blur draws a velocity image with the scene and blurs in the last passes, as bloom.
@@ -4229,22 +4291,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             let base = (slotted(&shaders.slots.variant(false, maps)), slotted(&shaders.slots.variant(true, maps)));
             let mirror_maps = maps | super::MIRROR_VARIANT;
             let base_mirror = (slotted(&shaders.slots.variant(false, mirror_maps)), slotted(&shaders.slots.variant(true, mirror_maps)));
-            // Objects whose programs the worker is still building are left out until they are.
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
-            let all_wait = building(&shaders.slots.variant(false, maps));
-            let skin_wait = building(&shaders.slots.variant(true, maps));
-            let waiting: Vec<bool> = items
-                .iter()
-                .enumerate()
-                .map(|(n, item)| {
-                    let skins = !item.scene.skins.is_empty();
-                    all_wait
-                        || (skins && skin_wait)
-                        || own.as_ref().is_some_and(|(keys, starts)| {
-                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(&k.variant(false, maps)) || (skins && building(&k.variant(true, maps))))
-                        })
-                })
-                .collect();
             // The mirror floor's programs still building: the frame without the reflection asks
             // for another one, so a still control draws it once they are ready.
             let mirror_wait = style.mirror.is_some()
@@ -5156,6 +5203,25 @@ mod shadow_tests {
             let p = p.truncate() / p.w;
             assert!(p.abs().max_element() < 1.0, "{p:?}");
         }
+    }
+
+    /// A new object is left out while its programs are built; one on screen whose look changed keeps the picture.
+    #[test]
+    fn an_object_on_screen_stays_while_its_new_look_is_built() {
+        let scene = Rc::new(crate::shapes::Model3D::new().part("ball", crate::shapes::Mesh3D::cylinder(0.3, 1.0), Color::WHITE).to_scene());
+        let items: Vec<Item> = [7, 3].map(|key| Item { scene: &scene, pose: &[], before: None, hidden: &[], materials: &[], field: Mat4::IDENTITY, mouse: [0.0; 4], key, casts: true, morphs: Default::default(), skinned: Default::default() }).into();
+        let mut shown = Vec::new();
+        let mut frame = |waiting: [bool; 2]| {
+            let keep = super::keeps(&shown, false, &items, &waiting);
+            if !keep {
+                super::take_shown(&mut shown);
+            }
+            (keep, super::kept(), shown.clone())
+        };
+        assert_eq!(frame([false, true]), (false, false, vec![7]), "the new one is left out, the other drawn");
+        assert_eq!(frame([false, false]), (false, false, vec![3, 7]));
+        assert_eq!(frame([true, false]), (true, true, vec![3, 7]), "on screen: the picture stays");
+        assert_eq!(frame([false, false]), (false, false, vec![3, 7]), "its new look");
     }
 
     /// Culling may only drop what its pass draws nowhere: for the scene pass (the camera, `vp *

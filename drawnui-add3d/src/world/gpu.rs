@@ -2600,7 +2600,9 @@ impl Renderer {
             // Sharpening is the last pass, so it never brings back the steps SMAA smoothed.
             let (output, read) = r.sharpen_scene(g, w, (output, read), s)?;
             r.previous = Some((vp, w.camera.eye, w.time));
-            #[cfg(not(all(feature="net-world",target_os="emscripten")))]
+            #[cfg(feature = "net-world")]
+            let _ = read;
+            #[cfg(not(feature = "net-world"))]
             if let Some(path) = w.capture.take() {
                 g.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(read));
                 g.bind_buffer(gl::PIXEL_PACK_BUFFER, None);

@@ -2960,6 +2960,18 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
         let context = &*context;
         let program = context.program()?;
+        // Objects whose programs the worker is still building are left out until they are, so a
+        // surface is never drawn plain for a frame or two and then with its slots.
+        let building = |s: &Slots| !context.building.is_empty() && context.building.contains_key(s);
+        let all_wait = building(&slots);
+        let waiting: Vec<bool> = items
+            .iter()
+            .enumerate()
+            .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
+            .collect();
+        if super::keeps(style.shown, style.pick.is_some(), items, &waiting) {
+            return None;
+        }
         let env = style.environment.as_ref().filter(|_| env_ready);
         let samples = super::msaa_level(style.samples.0, context.max as i32) as usize;
         let glass = super::has_glass(items);
@@ -3025,15 +3037,6 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         };
         let slotted = |s: &Slots| context.slotted.get(s).and_then(|p| p.as_ref().ok());
         let base = slotted(&slots);
-        // Objects whose programs the worker is still building are left out until they are, so a
-        // surface is never drawn plain for a frame or two and then with its slots.
-        let building = |s: &Slots| !context.building.is_empty() && context.building.contains_key(s);
-        let all_wait = building(&slots);
-        let waiting: Vec<bool> = items
-            .iter()
-            .enumerate()
-            .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
-            .collect();
         WAITING.set(waiting.contains(&true));
 
         // Shadows: per casting light a depth map, drawn again only when what it shows changed.

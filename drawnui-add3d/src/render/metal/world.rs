@@ -1832,6 +1832,9 @@ impl Renderer {
         let output = if sharpen { &self.post[&Sharpen] } else { smoothed };
         #[cfg(feature = "metal-bench")]
         bench::record(&cmd, scene.msaa.as_ref().map_or(1, |(t, _)| t.sampleCount()));
+        #[cfg(feature = "net-world")]
+        cmd.commit();
+        #[cfg(not(feature = "net-world"))]
         if let Some(path) = w.capture.take() {
             // Only explicit diagnostics wait for a GPU readback.
             let stride = output.width() * 4;
