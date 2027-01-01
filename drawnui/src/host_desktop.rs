@@ -5621,6 +5621,168 @@ mod surrogates {
                 .join()
                 .unwrap();
             }
+
+            unsafe extern "system" {
+                fn MapVirtualKeyExW(code: u32, map: u32, layout: isize) -> u32;
+                fn SetKeyboardState(state: *const u8) -> i32;
+            }
+
+            /// Keys winit reads with `ToUnicodeEx` in `prepare_layout`: the ones that can give text.
+            fn text_keys() -> Vec<u32> {
+                let mut keys = vec![0x20];
+                keys.extend(0x30..=0x39);
+                keys.extend(0x41..=0x5A);
+                keys.extend(0x60..=0x6F);
+                keys.extend(0xBA..=0xC0);
+                keys.extend(0xDB..=0xDF);
+                keys.push(0xE2);
+                keys
+            }
+
+            fn scan(key: u32, layout: isize) -> u32 {
+                unsafe { MapVirtualKeyExW(key, 4, layout) }
+            }
+
+            fn chars(key: u32, state: &[u8; 256], flags: u32, layout: isize) -> (i32, String) {
+                let mut out = [0u16; 8];
+                let n = unsafe { ToUnicodeEx(key, scan(key, layout), state.as_ptr(), out.as_mut_ptr(), 8, flags, layout) };
+                (n, String::from_utf16_lossy(&out[..n.max(0) as usize]))
+            }
+
+            fn with_mods(shift: bool, altgr: bool, caps: bool) -> [u8; 256] {
+                let mut state = [0u8; 256];
+                if shift {
+                    state[0x10] = 0x80;
+                    state[0xA0] = 0x80;
+                }
+                if altgr {
+                    state[0x11] = 0x80;
+                    state[0xA2] = 0x80;
+                    state[0x12] = 0x80;
+                    state[0xA5] = 0x80;
+                }
+                if caps {
+                    state[0x14] = 0x01;
+                }
+                state
+            }
+
+            /// No dead key stored afterwards.
+            fn flush(layout: isize) {
+                let zero = [0u8; 256];
+                while stored(layout) {
+                    chars(0x20, &zero, 0, layout);
+                }
+            }
+
+            /// winit 0.30.13 `prepare_layout`: the numpad keys, then every key under the 16
+            /// modifier states in its order, each with ToUnicodeEx flags 0 and a second call
+            /// after a dead key.
+            fn winit_reads_layout(layout: isize) {
+                let mut state = [0u8; 256];
+                for key in 0x60..=0x6F {
+                    if chars(key, &state, 0, layout).0 < 0 {
+                        chars(key, &state, 0, layout);
+                    }
+                }
+                for mods in 0u8..16 {
+                    state = with_mods(mods & 1 != 0, false, mods & 8 != 0);
+                    if mods & 2 != 0 {
+                        state[0x11] = 0x80;
+                    }
+                    if mods & 4 != 0 {
+                        state[0x12] = 0x80;
+                    }
+                    for key in text_keys() {
+                        if scan(key, layout) == 0 {
+                            continue;
+                        }
+                        if chars(key, &state, 0, layout).0 < 0 {
+                            chars(key, &state, 0, layout);
+                        }
+                    }
+                }
+            }
+
+            /// Every dead key of several layouts, plain, with Shift, AltGr and both, followed by a
+            /// letter it joins: the same text as the two presses alone, with winit reading the
+            /// layout between the dead key's press and the next message, and with the layout
+            /// already read.
+            #[test]
+            fn every_dead_key_of_common_layouts_joins_its_letter() {
+                std::thread::spawn(|| {
+                    let layouts = [
+                        "00000407", "0000040C", "0000040A", "0000080A", "00000416", "00000405",
+                        "00010415", "00000408", "00020409",
+                    ];
+                    let mut failures = Vec::new();
+                    let mut checked = 0;
+                    for name in layouts {
+                        let id: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+                        let layout = unsafe { LoadKeyboardLayoutW(id.as_ptr(), 0) };
+                        assert_ne!(layout, 0, "{name}");
+                        let before = unsafe { ActivateKeyboardLayout(layout, 0) };
+                        let zero = [0u8; 256];
+                        for (shift, altgr) in [(false, false), (true, false), (false, true), (true, true)] {
+                            let mods = with_mods(shift, altgr, false);
+                            for key in text_keys() {
+                                if scan(key, layout) == 0 {
+                                    continue;
+                                }
+                                flush(layout);
+                                if chars(key, &mods, 0, layout).0 >= 0 {
+                                    continue;
+                                }
+                                // A letter this dead key joins, and the text the two give alone.
+                                let mut pair = None;
+                                for letter in 0x41..=0x5A {
+                                    flush(layout);
+                                    chars(key, &mods, 0, layout);
+                                    let joined = chars(letter, &zero, 0, layout).1;
+                                    flush(layout);
+                                    let plain = chars(letter, &zero, 0, layout).1;
+                                    if joined.chars().count() == 1 && joined != plain {
+                                        pair = Some((letter, joined));
+                                        break;
+                                    }
+                                }
+                                let Some((letter, expected)) = pair else { continue };
+                                for cleared in [true, false] {
+                                    flush(layout);
+                                    checked += 1;
+                                    unsafe { SetKeyboardState(mods.as_ptr()) };
+                                    let lparam = ((scan(key, layout) as isize) << 16) | 1;
+                                    watch(WM_KEYDOWN, key as usize, lparam);
+                                    // TranslateMessage stores the dead key.
+                                    chars(key, &mods, 0, layout);
+                                    if cleared {
+                                        winit_reads_layout(layout);
+                                    }
+                                    unsafe { SetKeyboardState(zero.as_ptr()) };
+                                    watch(0x0101, key as usize, lparam | 0xC000_0000u32 as isize);
+                                    let got = chars(letter, &zero, 0, layout).1;
+                                    if got != expected {
+                                        failures.push(format!(
+                                            "{name} key {key:#x} shift {shift} altgr {altgr} letter {letter:#x} cleared {cleared}: {got:?}, expected {expected:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        flush(layout);
+                        unsafe {
+                            SetKeyboardState(zero.as_ptr());
+                            ActivateKeyboardLayout(before, 0);
+                            UnloadKeyboardLayout(layout);
+                        }
+                    }
+                    println!("checked {checked}");
+                    assert!(checked > 100, "only {checked} cases");
+                    assert!(failures.is_empty(), "{} of {checked} failed:\n{}", failures.len(), failures.join("\n"));
+                })
+                .join()
+                .unwrap();
+            }
         }
     }
 
