@@ -5,10 +5,12 @@
 use super::*;
 use crate::render::vk_glsl::{self, MSL_BUFFERS, TranslatedMsl};
 use crate::world::{
-    Blend, Stats, Uniform, Vertex, World3D,
+    Blend, Stats, Uniform, World3D,
     gpu::{self, Key, ProgramId},
     near_shadows,
 };
+#[cfg(test)]
+use crate::world::Vertex;
 use drawnui::skia;
 use glam::Vec4;
 use objc2_metal::{MTLFunction, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction};

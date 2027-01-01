@@ -99,7 +99,6 @@ impl SceneCopy {
     }
 }
 // Only copied alpha is scratch. Original alpha carries motion depth.
-#[cfg(not(world_metal))]
 pub(crate) static MASK: Key = (
     VS,
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
