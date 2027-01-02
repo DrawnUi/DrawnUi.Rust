@@ -932,8 +932,7 @@ impl Renderer {
         let smaa_depth = w.smaa_on(world_samples(c, w) as u32) && world_samples(c, w) == 1;
         let d = c.device();
         if let Some(p) = &selected {
-            let format = if w.active_hdr() { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm };
-            alloc(c.target_of(&mut self.selected, p.4, world_samples(c, w), false, format))?;
+            alloc(c.target(&mut self.selected, p.4, world_samples(c, w), false))?;
         } else {
             self.selected = None;
         }
@@ -1230,7 +1229,7 @@ impl Renderer {
                     }
                 }
             }
-            if hdr && matches!(pass, Main | Selected | Mask | Overlay | Motion | Bloom | BloomRows | BloomColumns) {
+            if hdr && matches!(pass, Main | Mask | Overlay | Motion | Bloom | BloomRows | BloomColumns) {
                 samples |= FLOAT;
             }
             let enc = alloc(cmd.renderCommandEncoderWithDescriptor(&desc))?;
@@ -2729,6 +2728,8 @@ impl Renderer {
         let depth = ssr || moving || fog || w.hazes() || fx.is_some_and(|f| f.blur_pixels > 0.)
             || w.materials.iter().any(|m| gpu::fades(m) != 0);
         let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
+        // The planar mirror keeps eight bits in an HDR frame, with the main image's samples.
+        let mirrored = float != 0 && samples != 1 && gpu::ssr::keep_planar_target(w);
         let receives = |m: &crate::world::Material3D| {
             w.active_probe().is_some()
                 && m.probe_strength > 0.
@@ -2750,6 +2751,9 @@ impl Renderer {
                 if secondary && main != 1 {
                     build(key, mat.blend.into(), 1, false);
                 }
+                if mirrored {
+                    build(key, mat.blend.into(), samples, false);
+                }
             }
             let shadow = gpu::skinned(gpu::material_key(w, mat, true), skinned);
             if casts_shadow {
@@ -2768,6 +2772,9 @@ impl Renderer {
             }
             if secondary && main != 1 {
                 build(key, Mode::Fade, 1, false);
+            }
+            if mirrored {
+                build(key, Mode::Fade, samples, false);
             }
         }
         let skins: &[bool] = if w.skins.is_empty() { &[false] } else { &[false, true] };

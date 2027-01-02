@@ -110,7 +110,7 @@ pub(crate) static MASK: Key = (
 );
 
 #[cfg(any(test, not(world_metal)))]
-fn keep_planar_target(w: &World3D) -> bool {
+pub(crate) fn keep_planar_target(w: &World3D) -> bool {
     w.feature_enabled(WorldFeatures3D::SSR | WorldFeatures3D::PLANAR) && w.screen_reflections.is_some() && w.planar_reflection.is_some()
 }
 
@@ -224,15 +224,14 @@ impl Resources {
             if objects.is_empty() && mask.is_empty() {
                 return Ok(None);
             }
-            // The mirror image is antialiased like the view it reflects into, and holds light above
-            // white where that view does (`World3D::hdr`).
-            let (samples, format) = self.target.as_ref().map_or((1, gl::RGBA8), |t| (t.size.2, t.format));
+            // The mirror image is antialiased like the view it reflects into.
+            let samples = self.target.as_ref().map_or(1, |t| t.size.2);
             let dims = ((x / plane.divisor).max(1), (y / plane.divisor).max(1), samples);
-            if self.planar.as_ref().is_none_or(|t| t.size != dims || t.format != format) {
+            if self.planar.as_ref().is_none_or(|t| t.size != dims) {
                 if let Some(t) = self.planar.take() {
                     t.free(g);
                 }
-                self.planar = Some(Target::new(g, dims, format)?);
+                self.planar = Some(Target::new(g, dims, gl::RGBA8)?);
                 g.bind_texture(gl::TEXTURE_2D, None);
             }
             Ok(Some(PlanarPass { objects, mask, reflected, height: plane.y }))
