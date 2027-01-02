@@ -69,10 +69,9 @@ float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 fl
         at = uv + bend * part;
     }
     float4 c = hazeScene(at);
-    float4 jet = first ? jetA : jetB;
-    float4 flow = first ? flowA : flowB;
-    // Integrate refracted samples along projected flow only within hot air.
-    float2 span = flow.xy * flow.z * max(left, right);
+    // Integrate refracted samples along projected flow only within hot air. Where both jets meet,
+    // each has its share, so neither ends in a line.
+    float2 span = (flowA.xy * flowA.z * left + flowB.xy * flowB.z * right) * max(left, right) / (left + right);
     float pixels = length(span) * height;
     if (pixels <= 0.75) return c;
     float2 stride = span * (min(1.0, 16.0 / pixels) / 6.0);
@@ -81,7 +80,10 @@ float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 fl
         if (i == 0) continue;
         float ignored;
         float2 q = p + float(i) * stride;
-        float2 ray = (q + hazeShift(q, jet, flow.xy, clock, ignored)) / scale;
+        float2 ray = q;
+        if (left > 0.0) ray += hazeShift(q, jetA, flowA.xy, clock, ignored) * behindA;
+        if (right > 0.0) ray += hazeShift(q, jetB, flowB.xy, clock, ignored) * behindB;
+        ray /= scale;
         sum += (hazeClear(ray, air, reach) ? hazeScene(ray).rgb : c.rgb) * (4.0 - abs(float(i)));
     }
     return float4(sum / 16.0, c.a);
