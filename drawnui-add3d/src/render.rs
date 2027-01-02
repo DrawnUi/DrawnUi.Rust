@@ -3602,10 +3602,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) -> bool {
         let asked = request_one(gpu, context, slots);
         // Each program comes with its twin for surfaces drawn one at a time, built ahead with it.
-        if slots.4 & super::NOINST_VARIANT == 0 {
-            request_one(gpu, context, &Slots(slots.0.clone(), slots.1, slots.2, slots.3, slots.4 | super::NOINST_VARIANT));
-        }
-        asked
+        asked & (slots.4 & super::NOINST_VARIANT != 0
+            || request_one(gpu, context, &Slots(slots.0.clone(), slots.1, slots.2, slots.3, slots.4 | super::NOINST_VARIANT)))
     }
 
     fn request_one(gpu: &Gpu, context: &mut Context, slots: &Slots) -> bool {
@@ -3613,8 +3611,10 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             return true;
         }
         // Its text and handing it over take a few milliseconds.
+        // A browser on Direct3D compiles all it is given at once, on every core: the page itself then
+        // gets no time and stands still, so a few programs at a time.
         let soon = soon();
-        if soon && !super::upload_left() {
+        if soon && (!super::upload_left() || context.building.len() >= 4) {
             return false;
         }
         if !submit(gpu, context, slots) {
