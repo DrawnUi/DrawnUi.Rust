@@ -2027,6 +2027,7 @@ mod tests {
         let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
         let mut renderer = Renderer::new(&c).unwrap();
         let mut world = World3D::new(Camera3D::perspective(60., 0.1, 100.));
+        world.smaa_auto = false;
         world.camera.eye = Vec3::new(0., 2., 5.);
         world.camera.target = Vec3::ZERO;
         world.msaa = false;
@@ -2085,6 +2086,7 @@ mod tests {
         let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
         let mut renderer = Renderer::new(&c).unwrap();
         let mut w = World3D::new(crate::world::Camera3D::perspective(60., 0.1, 100.));
+        w.smaa_auto = false;
         w.camera.eye = Vec3::new(0., 4., 8.);
         w.camera.target = Vec3::ZERO;
         let map = w.texture(Map::rgba(8, 8, (0..64u32).flat_map(|i| [110 + (i * 37 % 60) as u8, 120, 200 + (i % 50) as u8, 180]).collect(), true));
@@ -2151,6 +2153,7 @@ mod tests {
         let c = unsafe { Context::from_handles(Retained::as_ptr(&device).cast(), Retained::as_ptr(&queue).cast(), 0) }.unwrap();
         let mut renderer = Renderer::new(&c).unwrap();
         let mut world = World3D::new(crate::world::Camera3D::perspective(60., 0.1, 100.));
+        world.smaa_auto = false;
         let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
         let mat = world.material(Default::default());
         world.add(None, mesh, mat, Mat4::IDENTITY);
@@ -2258,6 +2261,7 @@ mod tests {
         for (divisor, shift) in [(1, 0.), (2, 0.), (1, 3.), (2, 5.)] {
             let mut renderer = Renderer::new(&c).unwrap();
             let mut world = World3D::new(Camera3D::perspective(50., 0.1, 100.));
+            world.smaa_auto = false;
             world.camera.eye = Vec3::new(0., 1.6, 6.5) + Vec3::new(0.013, 0.007, -0.011) * shift;
             world.camera.target = Vec3::new(0., 0.7, 0.);
             world.sun_color = Vec3::splat(0.1);
@@ -2378,6 +2382,7 @@ mod tests {
         let lit = |color: [f32; 3]| Material3D { shading: Shading::MetallicRoughness, color: Vec3::from(color).extend(1.), roughness: 0.8, exposure: 1., ..Default::default() };
         let start = || {
             let mut world = World3D::new(Camera3D::perspective(50., 0.1, 400.));
+            world.smaa_auto = false;
             world.camera.eye = Vec3::new(0., 5., 12.);
             world.camera.target = Vec3::new(0., 0., -12.);
             world.sun_direction = Vec3::new(0.5, 0.7, 0.35).normalize();

@@ -3665,6 +3665,9 @@ mod tests {
             bias: 0.001,
             normal_bias: 0.01,
         });
+        w.msaa = true;
+        w.set_quality(Quality3D::Desktop);
+        assert!(w.msaa, "what the app set stays");
         w.set_quality(Quality3D::Mobile);
         assert!(!w.msaa);
         assert_eq!(w.shadow.unwrap().resolution, 1024);
@@ -3679,7 +3682,6 @@ mod tests {
         }
         assert_eq!(w.resolution.scale, 0.55);
         w.set_quality(Quality3D::Full);
-        assert!(w.msaa);
         assert_eq!(w.shadow.unwrap().resolution, 2048);
         assert_eq!(w.resolution.target_ms, None);
         assert_eq!(w.resolution.effective_scale(3840., 2160.), 1.);

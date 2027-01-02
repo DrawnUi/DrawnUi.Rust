@@ -22,6 +22,8 @@ fn start(samples: u32) -> World3D {
     world.clear = Vec3::new(0.1, 0.2, 0.4);
     world.msaa = samples > 1;
     world.msaa_samples = samples as _;
+    // The checks count pixels of the effect itself, without smoothed edges.
+    world.smaa_auto = false;
     world.shutter = 0.;
     world
 }

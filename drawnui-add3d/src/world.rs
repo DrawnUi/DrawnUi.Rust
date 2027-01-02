@@ -860,7 +860,7 @@ fn parent_changes_preserve_order_and_local_pose() {
 #[test]
 fn a_state_copy_keeps_smaa_auto() {
     let mut w = World3D::new(Camera3D::perspective(45., 0.1, 100.));
-    w.smaa_auto = true;
+    assert!(w.smaa_auto && !w.smaa && !w.msaa, "SMAA smooths edges by default");
     let copy = w.state_copy();
     assert!(copy.smaa_auto && copy.smaa_on(1) == w.smaa_on(1) && copy.smaa_on(4) == w.smaa_on(4));
 }
@@ -1202,6 +1202,8 @@ pub struct World3D {
     pub clear: Vec3,
     pub shadow: Option<ShadowMap3D>,
     pub resolution: Resolution,
+    /// MSAA of the main pass. Off by default: `smaa_auto` smooths the edges. `true` smooths them with
+    /// MSAA instead, where the device has it.
     pub msaa: bool,
     /// Main pass sample ceiling. 4 by default, 2 requests exact 2x or single sampling.
     /// Values below 2 disable MSAA. The msaa switch always takes priority.
@@ -1229,14 +1231,16 @@ pub struct World3D {
     /// `shadow` of 200. Set them before the shaders warm up.
     pub near_shadows: [f32; 2],
     /// SMAA edge antialiasing on the finished image (OpenGL, WebGL2, Vulkan, Metal). Use it
-    /// with `msaa` off: over an MSAA picture it only softens. Off by default.
+    /// with `msaa` off: over an MSAA picture it only softens. Off by default: `smaa_auto` turns it on
+    /// where it is needed.
     /// Without MSAA it reads the main pass's depth (no extra draw): edges are found where colour
     /// and depth step, so texture detail on one surface (a crowd, small letters) mostly keeps its
     /// pixels. With MSAA it finds edges from colour alone.
     pub smaa: bool,
     /// SMAA only when the main pass really draws with one sample (MSAA off, or not available on
     /// this device), so edges are smoothed once, by MSAA where it runs and by SMAA where it does
-    /// not. `smaa = true` turns SMAA on always. Off by default.
+    /// not. `smaa = true` turns SMAA on always. On by default; off together with `smaa` and `msaa`: no
+    /// edge smoothing.
     pub smaa_auto: bool,
     /// Sharpens the finished picture, 0 (default, no such pass) to 1. For a world drawn below the
     /// screen's resolution, which looks soft once scaled up. Contrast adaptive: soft detail gains
@@ -1329,7 +1333,7 @@ impl World3D {
         let timing = self.resolution.timing;
         self.resolution = quality.resolution();
         self.resolution.timing = timing;
-        self.msaa = quality != Quality3D::Mobile;
+        self.msaa &= quality != Quality3D::Mobile;
         if let Some(shadow) = &mut self.shadow {
             shadow.resolution = quality.shadow_size();
         }
@@ -1361,7 +1365,7 @@ impl World3D {
             clear: Vec3::new(0.5, 0.8, 1.),
             shadow: None,
             resolution: quality.resolution(),
-            msaa: quality != Quality3D::Mobile,
+            msaa: false,
             msaa_samples: 4,
             shutter: 0.,
             motion_roots: Default::default(),
@@ -1374,7 +1378,7 @@ impl World3D {
             hdr: false,
             near_shadows: [0.; 2],
             smaa: false,
-            smaa_auto: false,
+            smaa_auto: true,
             sharpen: 0.,
             specialized_shaders: false,
             shadow_samples: None,

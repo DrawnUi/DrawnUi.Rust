@@ -276,6 +276,8 @@ mod tests {
     fn deduplicates_and_includes_optional_passes() {
         let mut w = World3D::new(Camera3D::perspective(55., 0.1, 120.));
         w.shutter = 0.;
+        assert!(variants(&w).iter().all(|(k, _)| smaa::STAGES.contains(k) || *k == smaa::EDGE_DEPTH) && !variants(&w).is_empty());
+        w.smaa_auto = false;
         assert!(variants(&w).is_empty());
         let mat = w.material(Material3D::default());
         w.add(None, MeshId(0), mat, Mat4::IDENTITY);
