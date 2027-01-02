@@ -755,7 +755,7 @@ pub struct SkiaModel3D {
     last_ms: Option<f64>,
     ticking: bool,
     nodes: Vec<NodeOverride>,
-    materials: Vec<MaterialOverride>,
+    materials: scene::Looks,
     events: Vec<Event>,
     /// What taps and the pointer met, asked and answered in order (`pick`).
     picks: Picker<ModelHit>,
@@ -925,7 +925,7 @@ impl SkiaModel3D {
             last_ms: None,
             ticking: false,
             nodes: vec![NodeOverride::default(); nodes],
-            materials: vec![MaterialOverride::default(); materials],
+            materials: scene::Looks::new(materials),
             events: Vec::new(),
             picks: Picker::default(),
             mouse: [0.0; 4],
@@ -1085,7 +1085,7 @@ impl SkiaModel3D {
             .iter()
             .flat_map(|s| s.materials.iter())
             .map(|m| format!("material '{}'", m.name))
-            .zip(&self.materials)
+            .zip(self.materials.iter())
             .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
 
@@ -1150,7 +1150,7 @@ impl SkiaModel3D {
                 self.player = Player::new(Some(&scene));
                 (self.player.playing, self.player.speed, self.player.fade) = (playing, speed, fade);
                 self.nodes = vec![NodeOverride::default(); scene.nodes.len()];
-                self.materials = vec![MaterialOverride::default(); scene.materials.len()];
+                self.materials = scene::Looks::new(scene.materials.len());
                 (self.scene, self.error, self.load_state) = (Some(scene), None, LoadState3D::Ready);
                 self.start_named_animation();
             }
@@ -1584,16 +1584,17 @@ impl SkiaModel3D {
         let item = render::Item { scene, pose: &pose, before: before.as_ref().map(|b| &b.1[..]), hidden: &hidden, materials: &self.materials, field, mouse: self.mouse, key: 0, casts: true, morphs: self.player.morphs(scene), skinned: Default::default() };
         let mut built = self.built_particles.borrow_mut();
         let mut uniforms = self.particle_uniforms.borrow_mut();
-        let image = match &self.particles {
+        let looks = |key: u32| (key == 0).then_some(&self.materials);
+        let (image, late) = match &self.particles {
             Some(p) => {
                 // Snow, rain, fire...: one more object per kind over the scene, falling through the box around it.
                 particles::build_sets(&mut built, p, |_| scene.bounds, |b| b.face(view_proj));
                 style.shaders.uniforms = particles::merged_uniforms(&mut uniforms, &self.shaders.uniforms, &built);
                 let mut items = vec![item];
                 items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: PARTICLES, casts: true, morphs: Default::default(), skinned: Default::default() }));
-                render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size)
+                render::draw_looks(&mut self.target.borrow_mut(), gpu, &mut items, looks, &style, view_proj, size)
             }
-            None => render::draw(&mut self.target.borrow_mut(), gpu, &[item], &style, view_proj, size),
+            None => render::draw_looks(&mut self.target.borrow_mut(), gpu, &mut [item], looks, &style, view_proj, size),
         };
         self.picks.after_draw(
             pick.is_some(),
@@ -1625,7 +1626,7 @@ impl SkiaModel3D {
             }
             return None;
         }
-        self.left_out.set(render::waiting() || render::kept());
+        self.left_out.set(late || render::waiting() || render::kept());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until
         // the programs are in.

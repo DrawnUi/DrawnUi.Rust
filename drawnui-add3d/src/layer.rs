@@ -61,7 +61,7 @@ struct Object {
     visible: bool,
     player: Player,
     offsets: Vec<(usize, Option<Vec3>, Option<Quat>)>,
-    materials: Vec<MaterialOverride>,
+    materials: scene::Looks,
     /// `iMouse` of its slots (`fragCoord` units).
     mouse: [f32; 4],
     /// A blob shadow under it in place of its shadow in the maps (`set_blob_shadow`).
@@ -340,7 +340,7 @@ impl SkiaScene3D {
 
     /// A slot moves with time: its SkSL reads `iTime`.
     fn shaders_animate(&self) -> bool {
-        self.shaders.animates(self.objects.iter().flat_map(|o| &o.materials).chain(&self.particle_materials))
+        self.shaders.animates(self.objects.iter().flat_map(|o| o.materials.iter()).chain(&self.particle_materials))
     }
 
     fn set_particles(&mut self, particles: Option<super::Particles3D>) {
@@ -427,7 +427,7 @@ impl SkiaScene3D {
     fn labeled_materials(&self) -> impl Iterator<Item = (String, &MaterialOverride)> {
         self.objects.iter().flat_map(|o| {
             let names = self.models[o.model].scene.materials.iter().map(move |m| format!("object '{}', material '{}'", o.name, m.name));
-            names.zip(&o.materials)
+            names.zip(o.materials.iter())
         })
         .chain(self.particle_materials.iter().map(|m| ("particles".to_string(), m)))
     }
@@ -594,7 +594,7 @@ impl SkiaScene3D {
 
     /// A movement slot moves surfaces and the layer has drawn on a GPU: picks wait for it.
     fn picks_on_gpu(&self) -> bool {
-        self.gpu_ready.get() && self.shaders.moves(self.objects.iter().flat_map(|o| &o.materials))
+        self.gpu_ready.get() && self.shaders.moves(self.objects.iter().flat_map(|o| o.materials.iter()))
     }
 
     /// What is under this point (points from the corner): asked of the GPU (`picks_on_gpu`) or the CPU ray now.
@@ -725,7 +725,7 @@ impl Control for SkiaScene3D {
         // Programs of slots or lights set since are built after a frame too (see `idle_gpu`).
         let maps = if self.quality() == super::ShadowQuality3D::Maps { render::shadow_variant(render::shadow_maps(&self.shaders.lights), render::shadow_grid(self.shadows.samples)) } else { 0 };
         self.shaders.set_variants(self.models.iter().any(|m| !m.scene.skins.is_empty()), maps, self.objects.iter().any(|o| self.blobbed(o)), self.mirror_floor.is_some());
-        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.models.iter().any(|m| m.scene.lods.stepping())) {
+        if !self.prefetch_queued && (!self.gpu_ready.get() || self.shaders.in_use(self.objects.iter().flat_map(|o| o.materials.iter())) || self.environment.as_ref().is_some_and(|e| e.image.stepping()) || self.models.iter().any(|m| m.scene.lods.stepping())) {
             self.prefetch_queued = true;
             cx.request_idle_gpu();
         }
@@ -759,7 +759,7 @@ impl Control for SkiaScene3D {
         if self.gpu_ready.get() {
             // Slots or lights set later (an object added, a material given a slot) are built
             // after a frame too: such a control keeps being asked.
-            if self.shaders.in_use(self.objects.iter().flat_map(|o| &o.materials)) {
+            if self.shaders.in_use(self.objects.iter().flat_map(|o| o.materials.iter())) {
                 return IdleGpu::Wait;
             }
             self.prefetch_queued = false;
@@ -778,7 +778,7 @@ impl Control for SkiaScene3D {
 
     fn on_gesture(&mut self, cx: &mut GestureCx, gesture: &Gesture) -> Handled {
         // Hit-tested for the app (taps) and for slots reading `iMouse` (the press, drag and release).
-        let reads_mouse = self.shaders.reads_mouse(self.objects.iter().flat_map(|o| &o.materials));
+        let reads_mouse = self.shaders.reads_mouse(self.objects.iter().flat_map(|o| o.materials.iter()));
         if self.on_tapped.is_none() && !reads_mouse {
             return Handled::No;
         }
@@ -902,7 +902,7 @@ impl SkiaScene3D {
             let field = ground.inverse();
             items.extend(built.iter().map(|b| render::Item { scene: &b.scene, pose: &b.pose, before: None, hidden: &b.hidden, materials: &b.materials, field, mouse: [0.0; 4], key: super::PARTICLES, casts: true, morphs: Default::default(), skinned: Default::default() }));
         }
-        let image = render::draw(&mut self.target.borrow_mut(), gpu, &items, &style, view_proj, size);
+        let (image, late) = render::draw_looks(&mut self.target.borrow_mut(), gpu, &mut items, |key| self.objects.get(key as usize).map(|o| &o.materials), &style, view_proj, size);
         self.picks.after_draw(
             pick.is_some(),
             (size.width as f32, size.height as f32),
@@ -938,7 +938,7 @@ impl SkiaScene3D {
             }
             return None;
         }
-        self.left_out.set(render::waiting() || render::kept());
+        self.left_out.set(late || render::waiting() || render::kept());
         // Left out with no idle pass queued (the program was asked for by a change that drew
         // without a layout, such as the mirror floor turned on): draw again next frame, until
         // the programs are in.
@@ -1674,7 +1674,7 @@ impl Scene3DSet for Mut<'_, SkiaScene3D> {
             player: Player::new(Some(scene)),
             offsets: Vec::new(),
             mouse: [0.0; 4],
-            materials: vec![MaterialOverride::default(); scene.materials.len()],
+            materials: scene::Looks::new(scene.materials.len()),
             blob: false,
         };
         match layer.place(name) {

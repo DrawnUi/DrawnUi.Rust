@@ -46,6 +46,50 @@ impl MaterialOverride {
     }
 }
 
+/// The materials of an object as the app wants them, and as they were in the last picture while the
+/// new ones are on their way (`before`). Changing one keeps the look that is on screen.
+pub(super) struct Looks {
+    now: Vec<MaterialOverride>,
+    before: Vec<MaterialOverride>,
+    /// `now` is in the last picture, or `before` is (both false: neither was ever drawn).
+    drawn: std::cell::Cell<bool>,
+    changed: std::cell::Cell<bool>,
+}
+
+impl Looks {
+    pub(super) fn new(count: usize) -> Self {
+        Self { now: vec![MaterialOverride::default(); count], before: Vec::new(), drawn: false.into(), changed: false.into() }
+    }
+
+    /// The look of the last picture, when it is another than the one wanted now.
+    pub(super) fn before(&self) -> Option<&[MaterialOverride]> {
+        self.changed.get().then_some(&self.before)
+    }
+
+    /// A picture shows the wanted look.
+    pub(super) fn drawn(&self) {
+        self.drawn.set(true);
+        self.changed.set(false);
+    }
+}
+
+impl std::ops::Deref for Looks {
+    type Target = Vec<MaterialOverride>;
+    fn deref(&self) -> &Self::Target {
+        &self.now
+    }
+}
+
+impl std::ops::DerefMut for Looks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.drawn.replace(false) {
+            self.before.clone_from(&self.now);
+            self.changed.set(true);
+        }
+        &mut self.now
+    }
+}
+
 /// An image to put on a material (`set_material_image`): a PNG or JPEG file, or any Skia
 /// image (a photo, a pattern drawn in code). Cheap to clone: the GPU keeps one copy of it however
 /// many materials and controls show it. It wraps by the surface's texture coordinates (glTF's, or

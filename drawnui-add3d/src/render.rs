@@ -643,6 +643,8 @@ thread_local! {
     static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the last `draw` put into its picture (`take_shown`).
     static SHOWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The objects on screen the last `draw` gave no picture for (`keeps`): their new looks are being built.
+    static LATE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -847,11 +849,41 @@ pub(super) fn kept() -> bool {
     KEPT.get()
 }
 
+/// `draw`, where an object on screen whose new look is still being built is drawn in the one it had, and
+/// everything goes on moving. `looks`: the look of an item's key. True = some object waits in its old look.
+pub(super) fn draw_looks<'a>(target: &mut Option<Target>, gpu: &mut Gpu, items: &mut [Item<'a>], looks: impl Fn(u32) -> Option<&'a super::scene::Looks>, style: &Style, view_proj: Mat4, size: ISize) -> (Option<Image>, bool) {
+    let mut image = draw(target, gpu, items, style, view_proj, size);
+    let mut late = Vec::new();
+    if image.is_none() && kept() {
+        late = LATE.take();
+        let old = !late.is_empty() && late.iter().all(|&key| looks(key).is_some_and(|l| l.before().is_some()));
+        if old {
+            for item in items.iter_mut().filter(|i| late.contains(&i.key)) {
+                item.materials = looks(item.key).and_then(|l| l.before()).expect("asked above");
+            }
+            // Nothing was drawn yet: the look on screen has its programs, or the picture stays after all.
+            image = draw(target, gpu, items, style, view_proj, size);
+        }
+    }
+    if image.is_some() {
+        SHOWN.with_borrow(|shown| shown.iter().filter(|key| !late.contains(key)).filter_map(|&key| looks(key)).for_each(|l| l.drawn()));
+    }
+    (image, !late.is_empty())
+}
+
 /// An object on screen whose look changed to programs still being built (`waiting`): the control's
 /// last picture stays as it is until they are. An object not shown yet is left out instead.
 /// `all`: what the whole frame needs (its post passes, its floor) is still being built.
 fn keeps(shown: &[u32], pick: bool, all: bool, items: &[Item], waiting: &[bool]) -> bool {
-    let keep = all || items.iter().zip(waiting).any(|(i, wait)| *wait && i.key != crate::PARTICLES && shown.binary_search(&i.key).is_ok());
+    let keep = LATE.with_borrow_mut(|late| {
+        late.clear();
+        late.extend(items.iter().zip(waiting).filter(|(i, wait)| **wait && i.key != crate::PARTICLES && shown.binary_search(&i.key).is_ok()).map(|(i, _)| i.key));
+        let keep = all || !late.is_empty();
+        if all {
+            late.clear();
+        }
+        keep
+    });
     KEPT.set(keep);
     if keep {
         if pick {
@@ -5756,8 +5788,25 @@ mod shadow_tests {
         assert_eq!(frame([false, true], false), (false, false, vec![7]), "the new one is left out, the other drawn");
         assert_eq!(frame([false, false], false), (false, false, vec![3, 7]));
         assert_eq!(frame([true, false], false), (true, true, vec![3, 7]), "on screen: the picture stays");
+        assert_eq!(super::LATE.take(), vec![7], "the one that waits, to be drawn in its old look");
         assert_eq!(frame([false, false], false), (false, false, vec![3, 7]), "its new look");
         assert_eq!(frame([false, false], true), (true, true, vec![3, 7]), "an effect on its way");
+    }
+
+    /// The look on screen is kept from the first change until a picture shows the wanted one.
+    #[test]
+    fn the_look_on_screen_is_kept_until_the_new_one_is_drawn() {
+        let mut looks = crate::scene::Looks::new(1);
+        let roughness = |l: Option<&[crate::scene::MaterialOverride]>| l.map(|l| l[0].roughness);
+        looks[0].roughness = Some(0.1);
+        assert_eq!(roughness(looks.before()), None, "never drawn: no look to keep");
+        looks.drawn();
+        looks[0].roughness = Some(0.2);
+        looks[0].roughness = Some(0.3);
+        assert_eq!(roughness(looks.before()), Some(Some(0.1)), "the one on screen, not the one between");
+        assert_eq!(looks[0].roughness, Some(0.3));
+        looks.drawn();
+        assert_eq!(roughness(looks.before()), None);
     }
 
     /// Culling may only drop what its pass draws nowhere: for the scene pass (the camera, `vp *
