@@ -10,6 +10,7 @@
 - A new sky panorama replaces the old one in one step: the old one stays until the new one is read
 - Calmer reflections on rough ground
 - Pages in the browser stay smooth while 3D models load and their shaders are prepared
+- Text and pictures beside a 3D view show at once
 
 ## 1.1.1 alpha (2027-01-01)
 

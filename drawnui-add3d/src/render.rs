@@ -3156,7 +3156,9 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         post: std::cell::OnceCell<PostPrograms>,
         /// Programs the GL builds while frames go on (`soon`): the post passes', the app's post
         /// shaders by text, the floors' by taps (0 = blobs).
-        post_links: RefCell<Option<[Link; 12]>>,
+        post_links: RefCell<Vec<Link>>,
+        /// How many of `post_links` are linked.
+        post_linked: std::cell::Cell<usize>,
         custom_links: RefCell<Vec<(String, bool, Link)>>,
         floor_links: RefCell<HashMap<u8, Link>>,
         /// The last pass with an app's post shader, by its text; `None` = it did not compile.
@@ -3618,10 +3620,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             return true;
         }
         // Its text and handing it over take a few milliseconds.
-        // A browser on Direct3D compiles all it is given at once, on every core: the page itself then
-        // gets no time and stands still, so a few programs at a time.
         let soon = soon();
-        if soon && (!super::upload_left() || context.building.len() >= 4) {
+        if soon && (!super::upload_left() || context.building.len() + waiting_passes(context) >= AT_ONCE) {
             return false;
         }
         if !submit(gpu, context, slots) {
@@ -3818,6 +3818,10 @@ void main() {
         }
     }
 
+    /// Programs given to the GL at a time. A browser compiles all it is given at once: on Direct3D on
+    /// every core, so the page gets no time and stands still; Safari answers nothing until it is through.
+    const AT_ONCE: usize = 4;
+
     /// Frames go on while the GL builds what a control needs (the control keeps its last picture or
     /// shows up once it is there): browsers, and ANGLE, where a build takes long enough to see.
     fn soon() -> bool {
@@ -3835,9 +3839,30 @@ void main() {
         STARTED.get().is_none_or(|(program, vs, fs)| Link { program, vs, fs }.ready())
     }
 
-    /// The post passes' programs are there, or asked for and linked.
+    /// The post passes' programs are there, or linked; asks for the next ones while the GL has room
+    /// (`AT_ONCE`).
     fn passes_ready(context: &Context) -> bool {
-        context.post.get().is_some() || context.post_links.borrow_mut().get_or_insert_with(post_links).iter().all(Link::ready)
+        if context.post.get().is_some() {
+            return true;
+        }
+        let waiting = waiting_passes(context);
+        let mut links = context.post_links.borrow_mut();
+        let room = AT_ONCE.saturating_sub(context.building.len() + waiting);
+        let next = links.len()..(links.len() + room).min(POST_TEXTS.len());
+        links.extend(next.map(|n| Link::new(POST_VS, POST_TEXTS[n])));
+        waiting == 0 && room > 0 && links.len() == POST_TEXTS.len() && links.last().is_some_and(Link::ready)
+    }
+
+    /// Post programs asked for and not linked yet. They are built in order: only the oldest is asked
+    /// about, each question is a wait of its own in some browsers.
+    fn waiting_passes(context: &Context) -> usize {
+        let links = context.post_links.borrow();
+        let mut linked = context.post_linked.get().min(links.len());
+        while linked < links.len() && links[linked].ready() {
+            linked += 1;
+        }
+        context.post_linked.set(linked);
+        links.len() - linked
     }
 
     /// The same for the app's post shader `text`.
@@ -3868,12 +3893,13 @@ void main() {
     }
 
     /// In `post_programs`' order.
-    fn post_links() -> [Link; 12] {
-        [POST_DOWN_FS, POST_UP_FS, POST_LAST_FS, POST_BLUR_FS, POST_TILES_FS, POST_NEAR_FS, ENV_BACKGROUND_FS, POST_AO_FS, POST_AO_BLUR_FS, POST_SHAFTS_FS, POST_DOF_FS, POST_DEPTH_FS].map(|fs| Link::new(POST_VS, fs))
-    }
+    const POST_TEXTS: [&str; 12] = [POST_DOWN_FS, POST_UP_FS, POST_LAST_FS, POST_BLUR_FS, POST_TILES_FS, POST_NEAR_FS, ENV_BACKGROUND_FS, POST_AO_FS, POST_AO_BLUR_FS, POST_SHAFTS_FS, POST_DOF_FS, POST_DEPTH_FS];
 
     fn post_programs(context: &Context) -> PostPrograms {
-        let links = context.post_links.borrow_mut().take().unwrap_or_else(post_links);
+        // Those not asked for yet are built now.
+        let asked = context.post_links.take();
+        context.post_linked.set(0);
+        let links: [Link; 12] = std::array::from_fn(|n| asked.get(n).copied().unwrap_or_else(|| Link::new(POST_VS, POST_TEXTS[n])));
         let [down, up, last, blur, tiles, near, env, ao, ao_blur, shafts, dof, depth] = links.map(Link::end);
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
@@ -4298,7 +4324,7 @@ void main() {
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: Default::default(), blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), models_coming: HashMap::new(), images_coming: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_links: RefCell::default(), custom_links: RefCell::default(), floor_links: RefCell::default(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
+            Context { epoch, program, uniforms, ground: Default::default(), blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), models_coming: HashMap::new(), images_coming: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_links: RefCell::default(), post_linked: std::cell::Cell::new(0), custom_links: RefCell::default(), floor_links: RefCell::default(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
         })
     }
 
@@ -4337,16 +4363,17 @@ void main() {
         }
         CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
-            if soon() {
-                // The first frame with them takes them once linked.
-                passes_ready(context);
+            // The first frame with them takes them once linked.
+            let done = if soon() {
+                passes_ready(context)
             } else {
                 let context = &*context;
                 context.post.get_or_init(|| post_programs(context));
-            }
-        });
-        gpu.reset_gl_state();
-        true
+                true
+            };
+            gpu.reset_gl_state();
+            done
+        })
     }
 
     /// The program of these slots on the current context (`super::slots_state`); no GL context
