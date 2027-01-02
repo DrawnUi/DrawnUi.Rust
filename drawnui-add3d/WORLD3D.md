@@ -770,7 +770,7 @@ world.hdr = true;
 world.post_processing = Some(PostProcessing3D { bloom: 0.35, ..Default::default() });
 ```
 
-- Light above white is kept, up to about nine times white, until the end of the frame. Bloom then comes from what is truly bright, in its own color, as a round glow; lens blur keeps a bright lamp bright; screen reflections and the planar mirror show a lamp in its color.
+- Light above white is kept, up to about nine times white, until the end of the frame. Bloom then comes from what is truly bright, in its own color, as a round glow; lens blur keeps a bright lamp bright; screen reflections and the planar mirror show a lamp in its color. The planar mirror keeps light up to about seven times white, so a lamp far above that looks a little paler in it.
 - Exposure works on light: two stops darker turns a white wall gray and leaves the lamp shining. The curve to screen colors runs once, at the end; contrast, saturation and the color table come after it.
 - With no effect on, the picture is the one without HDR, to one step in 255 (with MSAA, edges between bright and dark differ a little).
 - Exposure and balance other than their defaults give another picture than without HDR, because they now work on light. Tune them with HDR on.
