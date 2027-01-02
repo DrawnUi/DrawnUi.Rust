@@ -940,14 +940,20 @@ fn fullscreen_preserves_adaptive_budget_and_recovers() {
     assert_eq!(m.scale, 0.65);
 }
 /// Hot air along a world-space segment: what is behind it bends, what stands in front of it does
-/// not. Radius in metres at source.
+/// not. Needs a perspective camera (an orthographic one draws without it) and a scene that fills the
+/// picture: a transparent background comes out opaque.
 #[derive(Clone, Copy, Debug)]
 pub struct HeatHaze {
+    /// Where the air leaves its source, in world units. Its effect fades out towards `end`.
     pub start: Vec3,
     pub end: Vec3,
+    /// Half the width of the air at `start`, in world units. It is about 2.5 times as wide at `end`.
     pub radius: f32,
+    /// 1 moves what is behind by up to about 0.4 % of the picture's height, less where the air is
+    /// thin on screen. Start with 1.
     pub strength: f32,
-    /// Apparent downstream speed in metres per second. Zero keeps refraction sharp.
+    /// Apparent downstream speed in world units per second; the picture smears along it while
+    /// `World3D::shutter` is open. Zero keeps the shimmer sharp.
     pub flow_speed: f32,
 }
 

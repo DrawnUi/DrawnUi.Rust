@@ -1926,6 +1926,33 @@ pub unsafe extern "C" fn dui_world_shutter_v1(id: u64, seconds: f32, reset: u32)
     })
 }
 
+/// World3D::heat_haze[index]: start, end, radius, strength, flow_speed; null turns it off.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dui_world_heat_haze_v1(id: u64, index: u32, params: *const [f32; 9]) -> u32 {
+    access(id, |h| {
+        let Some(place) = h.w.heat_haze.get_mut(index as usize) else {
+            return 0;
+        };
+        if params.is_null() {
+            *place = None;
+            return 1;
+        }
+        // SAFETY: the caller gives null or nine floats.
+        let a = unsafe { &*params };
+        if a.iter().any(|v| !v.is_finite()) || a[6] <= 0. || a[7] < 0. || a[8] < 0. {
+            return 0;
+        }
+        *place = Some(crate::world::HeatHaze {
+            start: Vec3::new(a[0], a[1], a[2]),
+            end: Vec3::new(a[3], a[4], a[5]),
+            radius: a[6],
+            strength: a[7],
+            flow_speed: a[8],
+        });
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dui_world_volume_v1(id: u64, params: *const [f32; 23]) -> u32 {
     access(id, |h| {

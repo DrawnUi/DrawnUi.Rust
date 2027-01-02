@@ -97,6 +97,8 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     assert!(boxed > 3000, "the box is in the picture: {boxed} pixels");
     // Edges smoothed by MSAA mix box and wall in one pixel.
     assert!(changed * 50 < boxed, "the box in front of the air stays as it is: {changed} of {boxed} pixels changed");
+    world.heat_haze[0] = None;
+    assert!(shoot(&mut world, "haze-off-again") == plain, "without the air the picture is the first one again");
 }
 
 /// Objects with a look of their own in SkSL (`MaterialShader3D`) beside the library's material

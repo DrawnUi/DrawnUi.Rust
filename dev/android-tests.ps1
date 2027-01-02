@@ -11,9 +11,10 @@ Push-Location (Join-Path $PSScriptRoot "..")
 try {
     $env:ANDROID_NDK_HOME = $Ndk
     $env:CARGO_TARGET_DIR = "target/a"
-    # Cargo says where the program is: the folder differs between its versions.
-    $program = cargo ndk -t arm64-v8a --platform 26 test -p drawnui-add3d --features net-world --release --lib --no-run --message-format json-render-diagnostics |
-        Where-Object { $_.StartsWith("{") } | ForEach-Object { ($_ | ConvertFrom-Json).executable } | Where-Object { $_ } | Select-Object -Last 1
+    cargo ndk -t arm64-v8a --platform 26 test -p drawnui-add3d --features net-world --release --lib --no-run
+    # cargo-ndk 4 keeps cargo's messages to itself, and the folder differs between cargo versions: the newest program.
+    $program = Get-ChildItem "target/a/aarch64-linux-android/release" -Recurse -File -Filter "drawnui_add3d-*" |
+        Where-Object { -not $_.Extension } | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
     if ($LASTEXITCODE -or -not $program) { throw "the test program was not built" }
     $there = "/data/local/tmp/drawnui-tests"
     adb -s $Serial shell "rm -rf $there; mkdir -p $there/shots"
