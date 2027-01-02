@@ -348,6 +348,7 @@ void main(){
             vec3 f0=mix(vec3(.04),rgb,metal);
             vec3 F=f0+(1.-f0)*pow(max(1.-vh,0.),5.);
             float a2=pow(rough,4.);
+            if(hasNormal){vec3 across=dFdx(n),down=dFdy(n);a2=worldGlint(a2,dot(across,across)+dot(down,down));}
             float q=nh*nh*(a2-1.)+1.;
             float d=a2/(3.141593*q*q);
             float k=(rough+1.)*(rough+1.)*.125;

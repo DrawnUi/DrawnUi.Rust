@@ -1,3 +1,10 @@
 float worldWetRough(float base, float target, float wet) {
     return mix(base, min(base, max(0.085, target)), wet);
 }
+
+// Bumps finer than a pixel spread a highlight instead of turning it into single white dots.
+// a2 = roughness to the fourth, turn = how far the normal turns from pixel to pixel, squared.
+// Tokuyoshi and Kaplanyan, "Improved Geometric Specular Antialiasing", their two constants.
+float worldGlint(float a2, float turn) {
+    return min(1.0, a2 + min(0.5 * turn, 0.18));
+}
