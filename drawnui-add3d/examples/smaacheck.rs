@@ -35,6 +35,7 @@ fn main() {
                 w.resolution.scale = 1.;
                 w.msaa = mode == "msaa";
                 w.smaa = mode == "smaa";
+                w.smaa_auto = false;
                 w.sharpen = std::env::var("SMAACHECK_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.);
                 let mut dial = Material3D {
                     shading: Shading::MetallicRoughness,
@@ -173,6 +174,7 @@ fn main() {
                     w.resolution.target_ms = None;
                     w.resolution.scale = 1.;
                     w.msaa = mode == "msaa";
+                    w.smaa_auto = false;
                     w.shutter = 0.012;
                     let mesh = w.mesh(Mesh3D::cuboid(1., 1., 1.));
                     let paint = [[0., 0.05, 0.1], [0., 0.8, 0.9], [0.9, 0., 0.]].map(|c| w.material(Material3D { shading: Shading::Unlit, color: Vec3::from(c).extend(1.), ..Default::default() }));

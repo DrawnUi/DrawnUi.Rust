@@ -110,6 +110,8 @@ SMAA smooths edges on the finished image, after post-processing. Use it instead 
 | nothing | `Smaa = false` | `world.smaa_auto = false;` |
 | both | `Msaa = true; Smaa = true` | `world.msaa = true; world.smaa = true;` |
 
+An app that only turns MSAA off gets SMAA. For a "no smoothing" setting turn both off.
+
 With `World3DGl`, MSAA is the `msaa` argument of `Render` and of the shader preparation.
 
 `DisabledFeatures = WorldFeatures3D.Smaa` turns it off as the other features do. Uses the SMAA reference shaders (MIT, `src/world/smaa/LICENSE.txt`).

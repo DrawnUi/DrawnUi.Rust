@@ -25,7 +25,7 @@ fn scene(sksl: bool) -> World3D {
     world.resolution.target_ms = None;
     world.resolution.scale = 1.;
     world.msaa = false;
-    world.smaa = false;
+    world.smaa_auto = false;
     world.shadow = Some(ShadowMap3D { resolution: 1024, span: 24., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.05 });
     world.set_local_environment(Some(LocalEnvironment::new(Vec3::ZERO, Vec3::splat(30.), 1., Vec3::new(0.1, 0.05, 0.), Vec3::new(0.3, 0.6, 1.)).unwrap()));
     let pixels = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, if (i / 8 + i / 512) % 2 == 0 { 220 } else { 30 }, 255]).collect();
