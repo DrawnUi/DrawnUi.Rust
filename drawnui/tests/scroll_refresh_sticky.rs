@@ -29,12 +29,16 @@ enum Header {
 }
 
 fn scene(header: Header) -> Host {
+    scene_with(header, false)
+}
+
+fn scene_with(header: Header, refreshing: bool) -> Host {
     let ui = Ui::new(App::default(), move |app: &mut App| {
         let rows: Vec<Build<SkiaShape>> = (0..12).map(|_| SkiaShape::new().fill_x().height_request(40).background_color(Color::BLUE)).collect();
         let indicator = SkiaShape::new().fill_x().height_request(50).background_color(GREEN).assign(&mut app.indicator);
         let mut scroll = SkiaScroll::new().fill_x().height_request(220).background_color(Color::WHITE);
         scroll = scroll.refresh_enabled(true).refresh_distance_limit(60.0).refresh_indicator(indicator);
-        scroll = scroll.on_refresh(|_me, _app: &mut App, _cx| {});
+        scroll = scroll.on_refresh(|_me, _app: &mut App, _cx| {}).is_refreshing(refreshing);
         if header != Header::None {
             scroll = scroll
                 .header(SkiaShape::new().fill_x().height_request(HEADER).background_color(RED))
@@ -97,5 +101,26 @@ fn other_headers_keep_the_indicator_at_the_start() {
         for (i, (a, b)) in plain.iter().zip(&tops).enumerate() {
             assert!((a - b).abs() < 0.01, "{header:?} move {i}: {b} instead of {a}");
         }
+    }
+}
+
+fn opacity(host: &Host) -> f32 {
+    host.ui.tree.base(host.ui.state.indicator).unwrap().p.opacity
+}
+
+/// A refresh switched on while the page is built (before the scroll and its indicator were
+/// measured) shows the indicator where one switched on later does (React f508fc7).
+#[test]
+fn a_refresh_set_before_the_first_frame_shows_the_indicator() {
+    for header in [Header::None, Header::Sticky] {
+        let early = scene_with(header, true);
+        let mut late = scene(header);
+        let id = late.ui.state.scroll;
+        late.ui.tree.get_mut(id).unwrap().set_is_refreshing(true);
+        late.settle();
+        let (a, b) = (indicator_top(&early), indicator_top(&late));
+        assert!((a - b).abs() < 0.01, "{header:?}: set early {a}, set late {b}");
+        assert!((opacity(&early) - 1.0).abs() < 0.01 && (opacity(&late) - 1.0).abs() < 0.01, "{header:?}: opacity {} / {}", opacity(&early), opacity(&late));
+        assert!(a > -50.0 + 1.0, "{header:?}: the indicator is hidden at {a}");
     }
 }
