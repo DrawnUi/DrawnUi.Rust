@@ -28,6 +28,14 @@ float hazeBehind(float2 uv, float air) {
     return smoothstep(1.0, 1.03, hazeDistance(uv) / air);
 }
 
+// Only what is behind the air shows at uv. Edge smoothing and the picture's filter mix what stands in
+// front into the pixels beside it, so those count as in front too. reach = a pixel and a half.
+bool hazeClear(float2 uv, float air, float2 reach) {
+    float2 side = float2(reach.x, -reach.y);
+    float near = min(min(hazeDistance(uv + reach), hazeDistance(uv - reach)), min(hazeDistance(uv + side), hazeDistance(uv - side)));
+    return min(near, hazeDistance(uv)) > air * 1.015;
+}
+
 // The picture at uv through both jets. at = where it was read.
 float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 flowA, float4 jetB, float4 flowB, float4 ends, float clock, out float2 at) {
     float2 p = uv * scale;
@@ -46,9 +54,20 @@ float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 fl
     if (left + right <= 0.0) return hazeScene(uv);
     bool first = left > right;
     float air = first ? airA : airB;
-    // What stands in front of the air gives it no color.
-    float2 bent = uv + (a * behindA + b * behindB) / scale;
-    if (hazeBehind(bent, air) > 0.5) at = bent;
+    // What stands in front of the air gives it no color: the bend ends beside it.
+    float2 bend = (a * behindA + b * behindB) / scale;
+    float2 reach = 1.5 / (scale * height);
+    if (hazeClear(uv + bend, air, reach)) {
+        at = uv + bend;
+    } else {
+        float part = 0.0;
+        float next = 0.5;
+        for (int i = 0; i < 4; i++) {
+            if (hazeClear(uv + bend * (part + next), air, reach)) part += next;
+            next *= 0.5;
+        }
+        at = uv + bend * part;
+    }
     float4 c = hazeScene(at);
     float4 jet = first ? jetA : jetB;
     float4 flow = first ? flowA : flowB;
@@ -63,7 +82,7 @@ float4 hazeThrough(float2 uv, float2 scale, float height, float4 jetA, float4 fl
         float ignored;
         float2 q = p + float(i) * stride;
         float2 ray = (q + hazeShift(q, jet, flow.xy, clock, ignored)) / scale;
-        sum += (hazeBehind(ray, air) > 0.5 ? hazeScene(ray).rgb : c.rgb) * (4.0 - abs(float(i)));
+        sum += (hazeClear(ray, air, reach) ? hazeScene(ray).rgb : c.rgb) * (4.0 - abs(float(i)));
     }
     return float4(sum / 16.0, c.a);
 }

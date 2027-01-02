@@ -67,8 +67,8 @@ pub(crate) fn check_corner(samples: u32, mut shoot: impl FnMut(&mut World3D, &st
     shoot("all", true, true, [12., 45.]);
 }
 
-/// Hot air over a striped wall, with a red box in front of half of it.
-pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+/// A striped wall without any red, with a red box in front of half of it.
+pub(crate) fn haze_wall(samples: u32) -> World3D {
     let mut world = start(samples);
     world.shutter = 0.012;
     let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
@@ -81,6 +81,12 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     }
     put(red, [0.5, 0.9, 0.3], [0.4, 1.3, 2.]);
     world.time = 0.4;
+    world
+}
+
+/// Hot air between the wall and the box.
+pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let mut world = haze_wall(samples);
     let plain = shoot(&mut world, "haze-off");
     world.heat_haze[0] = Some(HeatHaze { start: Vec3::new(-1.2, 1., 0.), end: Vec3::new(1.6, 1., 0.), radius: 0.35, strength: 12., flow_speed: 12. });
     let hazed = shoot(&mut world, "haze-on");
@@ -97,7 +103,42 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     assert!(boxed > 3000, "the box is in the picture: {boxed} pixels");
     // Edges smoothed by MSAA mix box and wall in one pixel.
     assert!(changed * 50 < boxed, "the box in front of the air stays as it is: {changed} of {boxed} pixels changed");
-    world.heat_haze[0] = None;
+    // The wall has no red: beside the box none may appear, not even from its smoothed edge.
+    let jet = |strength, flow_speed| Some(HeatHaze { start: Vec3::new(-1.2, 1., 0.), end: Vec3::new(1.6, 1., 0.), radius: 0.35, strength, flow_speed });
+    let back = HeatHaze { start: Vec3::new(1.9, 1.3, 0.), end: Vec3::new(-0.9, 1.3, 0.), radius: 0.35, strength: 3., flow_speed: 12. };
+    for (name, haze) in [
+        ("haze-1", [jet(1., 0.), None]),
+        ("haze-3", [jet(3., 0.), None]),
+        ("haze-12", [jet(12., 0.), None]),
+        ("haze-flow", [jet(3., 12.), None]),
+        ("haze-second", [None, Some(back)]),
+        ("haze-both", [jet(3., 12.), Some(back)]),
+    ] {
+        world.heat_haze = haze;
+        let hazed = shoot(&mut world, name);
+        let leaked = plain.chunks_exact(4).zip(hazed.chunks_exact(4)).filter(|(a, b)| a[0] <= 2 && b[0] > 8).count();
+        let bent = plain.chunks_exact(4).zip(hazed.chunks_exact(4)).filter(|(a, b)| a[1].abs_diff(b[1]) > 8).count();
+        println!("{samples}x {name}: {leaked} red pixels beside the box, {bent} bent");
+        assert!(bent > 1000, "{name}: the wall bends, {bent} pixels");
+        assert!(leaked == 0, "{name}: the box gives the air no color, {leaked} pixels");
+    }
+    // The same with the camera's own blur on top: both pictures are the second frame of one move.
+    let (eye, target, time) = (world.camera.eye, world.camera.target, world.time);
+    let moved = [[None; 2], [jet(3., 0.), Some(back)]].map(|haze| {
+        world.heat_haze = haze;
+        for (step, name) in [(0., "haze-still"), (1., if haze[0].is_some() { "haze-moving" } else { "haze-off-moving" })] {
+            world.time = time + step * 0.016;
+            world.camera.eye = eye + Vec3::X * 0.06 * step;
+            world.camera.target = target + Vec3::X * 0.06 * step;
+            if step > 0. { return shoot(&mut world, name); }
+            shoot(&mut world, name);
+        }
+        unreachable!()
+    });
+    let leaked = moved[0].chunks_exact(4).zip(moved[1].chunks_exact(4)).filter(|(a, b)| a[0] <= 2 && b[0] > 8).count();
+    println!("{samples}x haze-moving: {leaked} red pixels beside the box");
+    (world.camera.eye, world.camera.target, world.time) = (eye, target, time);
+    world.heat_haze = [None; 2];
     assert!(shoot(&mut world, "haze-off-again") == plain, "without the air the picture is the first one again");
 }
 
