@@ -4309,9 +4309,9 @@ void main() {
         }
     }
 
-    /// The program of these slots compiled and linked now (`super::prepare_slots`). Creating,
-    /// compiling and linking change no binding: Skia's state stays as it is.
-    pub(in super::super) fn prepare_slots(gpu: &Gpu, slots: &Slots) {
+    /// The program of these slots compiled and linked now (`super::prepare_slots`). The context's
+    /// first use binds textures of its own, and a built program is set up in use: Skia is told.
+    pub(in super::super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
         if !load_api(gpu) {
             return;
         }
@@ -4324,9 +4324,10 @@ void main() {
             poll_building(context, epoch);
             request_slots(gpu, context, slots);
         });
+        gpu.reset_gl_state();
     }
 
-    pub(in super::super) fn prepare_bloom(gpu: &Gpu) -> bool {
+    pub(in super::super) fn prepare_bloom(gpu: &mut Gpu) -> bool {
         if !load_api(gpu) {
             return true;
         }
@@ -4344,6 +4345,7 @@ void main() {
                 context.post.get_or_init(|| post_programs(context));
             }
         });
+        gpu.reset_gl_state();
         true
     }
 
