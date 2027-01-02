@@ -20,7 +20,7 @@ impl Maps {
             let ty = gl::TEXTURE_2D_ARRAY;
             g.active_texture(gl::TEXTURE14);
             g.bind_texture(ty, Some(depth));
-            g.tex_image_3d(ty, 0, gl::DEPTH_COMPONENT24 as i32, size, size, layers, 0, gl::DEPTH_COMPONENT, gl::UNSIGNED_INT, Slice(None));
+            g.tex_image_3d(ty, 0, super::shadow_format() as i32, size, size, layers, 0, gl::DEPTH_COMPONENT, gl::UNSIGNED_INT, Slice(None));
             for (name, value) in [
                 (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
                 (gl::TEXTURE_MAG_FILTER, gl::LINEAR),

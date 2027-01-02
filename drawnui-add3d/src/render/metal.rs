@@ -1172,8 +1172,18 @@ const OPAQUE: u8 = 0;
 const BLENDED: u8 = 1;
 const PICK: u8 = 2;
 const SHADOW: u8 = 3;
-/// The depth format of the frames and the shadow maps.
+/// The depth format of the frames.
 const DEPTH_FORMAT: MTLPixelFormat = MTLPixelFormat::Depth32Float;
+/// The depth format of the shadow maps. Shadow edges are smooth only where the GPU filters the
+/// comparison: every GPU does it in 16 bits, in 32 bits the Macs and the iPhones from A17 Pro on.
+fn shadow_format(device: &Device) -> MTLPixelFormat {
+    // `DRAWNUI_TEST_SHADOW16`: the tests on a newer GPU draw as an older one.
+    if device.supports32BitFloatFiltering() && !(cfg!(test) && std::env::var_os("DRAWNUI_TEST_SHADOW16").is_some()) {
+        MTLPixelFormat::Depth32Float
+    } else {
+        MTLPixelFormat::Depth16Unorm
+    }
+}
 /// The pick target's format: the point and the normal as they are, not as 8-bit color.
 const PICK_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA32Float;
 /// The frame a control draws into with bloom or motion blur: light brighter than white is kept,
@@ -1314,7 +1324,7 @@ impl Pipelines {
         if blend {
             blend_over(&color);
         }
-        d.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
+        d.setDepthAttachmentPixelFormat(if draws == SHADOW { shadow_format(device) } else { DEPTH_FORMAT });
         d.setRasterSampleCount(if draws < PICK { samples } else { 1 });
         device
             .newRenderPipelineStateWithDescriptor_error(&d)
@@ -2287,7 +2297,7 @@ impl Context {
             t.shadow_size = size;
         }
         while t.shadow_maps.len() < count {
-            t.shadow_maps.push(render_texture(self.device(), DEPTH_FORMAT, ISize::new(size, size), 1, true)?);
+            t.shadow_maps.push(render_texture(self.device(), shadow_format(self.device()), ISize::new(size, size), 1, true)?);
             t.shadow_key = None;
         }
         Some(())
@@ -3234,7 +3244,14 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
                 // A step of a 32-bit float is 2^-26 where the sun sees the model, of Vulkan's 16 bits 2^-16.
-                pass.shadow.set((c.bias, if c.even() { 4096.0 } else { 4.0 }));
+                // In steps of the map's format: a 16-bit step is 256 times a 24-bit one.
+                let fine = shadow_format(context.device()) == DEPTH_FORMAT;
+                pass.shadow.set((c.bias, match (c.even(), fine) {
+                    (true, true) => 4096.0,
+                    (true, false) => 16.0,
+                    (false, true) => 4.0,
+                    (false, false) => 1.0,
+                }));
                 pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false, None);
                 encoder.endEncoding();
             }

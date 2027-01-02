@@ -650,6 +650,27 @@ impl Camera3D {
     }
 }
 
+/// Shadow maps in 16-bit depth instead of 24: the browsers of iPhone and iPad, where the phones up to
+/// A16 compare a finer map without smoothing (small steps along shadow edges). 16 bits are smooth on all.
+#[cfg(not(world_metal))]
+pub(crate) fn coarse_shadows() -> bool {
+    #[cfg(target_os = "emscripten")]
+    {
+        unsafe extern "C" {
+            // src/web.c
+            fn dui_add3d_ios() -> i32;
+        }
+        static IOS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: no arguments, reads the browser's name.
+        *IOS.get_or_init(|| unsafe { dui_add3d_ios() } != 0)
+    }
+    // `DRAWNUI_TEST_SHADOW16`: the tests draw as an iPhone's browser does.
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        cfg!(test) && std::env::var_os("DRAWNUI_TEST_SHADOW16").is_some()
+    }
+}
+
 /// The soft shadow filter's taps (`shadow_samples`) nearest to `n`: 1, 4, 9 or 16.
 pub(crate) fn shadow_samples_of(n: u8) -> u8 {
     match n {

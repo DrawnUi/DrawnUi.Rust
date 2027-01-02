@@ -807,6 +807,11 @@ impl Buffers {
         }
     }
 }
+/// The depth format of shadow maps: `coarse_shadows`, 16 bits, else 24.
+#[cfg(not(world_metal))]
+pub(crate) fn shadow_format() -> u32 {
+    if crate::coarse_shadows() { gl::DEPTH_COMPONENT16 } else { gl::DEPTH_COMPONENT24 }
+}
 #[cfg(not(world_metal))]
 unsafe fn texture(g: &Context, w:i32, h:i32, internal:u32, repeat:bool, data:Option<&[u8]>) -> Result<gl::Texture,String> {
     unsafe { texture_with_mips(g, w, h, internal, repeat, data, None) }
@@ -897,7 +902,7 @@ unsafe fn texture_with_mips(
         let t = g.create_texture()?;
         let ty = gl::TEXTURE_2D;
         g.bind_texture(ty, Some(t));
-        let depth = internal == gl::DEPTH_COMPONENT24;
+        let depth = matches!(internal, gl::DEPTH_COMPONENT24 | gl::DEPTH_COMPONENT16);
         g.tex_image_2d(
             ty,
             0,
@@ -1096,7 +1101,7 @@ impl Shadow {
         unsafe {
             let fbo = g.create_framebuffer()?;
             g.bind_framebuffer(gl::FRAMEBUFFER, Some(fbo));
-            let depth = texture(g, size, size, gl::DEPTH_COMPONENT24, false, None)?;
+            let depth = texture(g, size, size, shadow_format(), false, None)?;
             g.tex_parameter_i32(
                 gl::TEXTURE_2D,
                 gl::TEXTURE_COMPARE_MODE,

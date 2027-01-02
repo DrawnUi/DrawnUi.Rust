@@ -129,7 +129,7 @@ impl Shader {
             desc.setVertexDescriptor(Some(&layout()));
         }
         if !matches!(mode, Mode::Post | Mode::Mask | Mode::Ssr | Mode::Object) {
-            desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+            desc.setDepthAttachmentPixelFormat(if mode == Mode::Shadow { shadow_format(d) } else { MTLPixelFormat::Depth32Float });
         }
         if mode != Mode::Shadow {
             // SAFETY: every color pass has attachment zero.
@@ -517,7 +517,7 @@ struct NearMaps {
 impl NearMaps {
     fn new(d: &Device, size: usize, layers: usize) -> Result<Self> {
         // SAFETY: a valid format, a size and a count above zero.
-        let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::Depth32Float, size, size, false) };
+        let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(shadow_format(d), size, size, false) };
         desc.setTextureType(MTLTextureType::Type2DArray);
         unsafe { desc.setArrayLength(layers) };
         desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
@@ -824,7 +824,7 @@ impl Renderer {
         if self.shadow.as_ref().is_none_or(|t| t.width() != n as usize) {
             self.shadow = Some(alloc(render_texture(
                 d,
-                MTLPixelFormat::Depth32Float,
+                shadow_format(d),
                 ISize::new(n, n),
                 1,
                 true,

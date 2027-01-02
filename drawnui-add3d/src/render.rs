@@ -3750,12 +3750,12 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
 
     /// A `size` square depth texture that `texture()` compares, linear: unbound again after.
     fn depth_texture(size: i32) -> u32 {
-        let mut depth = 0;
+        let (mut depth, format) = (0, if crate::coarse_shadows() { 0x81A5 } else { DEPTH_COMPONENT24 });
         // SAFETY: as `shader`.
         unsafe {
             glGenTextures(1, &mut depth);
             glBindTexture(TEXTURE_2D, depth);
-            glTexImage2D(TEXTURE_2D, 0, DEPTH_COMPONENT24 as i32, size, size, 0, 0x1902, UNSIGNED_INT, std::ptr::null());
+            glTexImage2D(TEXTURE_2D, 0, format as i32, size, size, 0, 0x1902, UNSIGNED_INT, std::ptr::null());
             glTexParameteri(TEXTURE_2D, 0x2801, 0x2601); // MIN_FILTER LINEAR
             glTexParameteri(TEXTURE_2D, 0x2800, 0x2601); // MAG_FILTER LINEAR
             glTexParameteri(TEXTURE_2D, 0x2802, 0x812F); // WRAP_S CLAMP_TO_EDGE
@@ -4816,7 +4816,12 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                             glViewport(0, 0, map, map);
                             glClear(0x0100);
                             // 24 bits here, 16 on Vulkan: 4 of its steps are 4 x 256 of these.
-                            glPolygonOffset(1.5, if c.even() { 1024.0 } else { 4.0 });
+                            // In steps of the map's format: a 16-bit step is 256 times a 24-bit one.
+                            glPolygonOffset(1.5, match (c.even(), crate::coarse_shadows()) {
+                                (true, false) => 1024.0,
+                                (false, true) => 1.0,
+                                _ => 4.0,
+                            });
                             shadow_bias.set(c.bias);
                             run(c.view_proj, 3, &mut Vec::new(), None);
                         }
