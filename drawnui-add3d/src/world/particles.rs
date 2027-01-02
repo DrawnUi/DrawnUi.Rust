@@ -78,8 +78,8 @@ pub struct ParticleSystem3D {
     pub world_space: bool,
     /// How much of the scene's light the particles take, 0 to 1: the fill of the sky
     /// (`World3D::set_sky`, or its two colors), the sun and the point and spot lights in reach, as
-    /// on a soft ball, brighter on the side of the light. Shadows are not read. 0 = the plain
-    /// color, for flames and sparks.
+    /// on a soft ball, brighter on the side of the light and darker in the shadow of the sun
+    /// (`World3D::shadow`). 0 = the plain color, for flames and sparks.
     pub lit: f32,
     /// Tone mapping of lit particles, as `Material3D::exposure`: take the value of the ground.
     pub exposure: f32,

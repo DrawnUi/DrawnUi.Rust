@@ -26,7 +26,18 @@ uniform int worldLightCount;
 uniform mat4 worldPos0,worldPos1,worldPos2;
 uniform mat4 worldRgb0,worldRgb1,worldRgb2;
 uniform mat4 worldAxis0,worldAxis1,worldAxis2;
+uniform int hasShadow;
+uniform mat4 lightVP;
+uniform vec3 shadowSettings;
+uniform sampler2DShadow shadowMap;
 //!include world/sky.sksl
+//!include world/shadow_edge.sksl
+// 1 where the sun reaches p, 0 in its shadow: one look into the map for each corner of a particle.
+float sunReaches(vec3 p){
+    if(hasShadow==0)return 1.;
+    vec3 q=(lightVP*vec4(p,1.)).xyz*.5+.5;
+    return mix(1.,textureLod(shadowMap,vec3(q.xy,q.z-shadowSettings.x),0.),worldShadowCoverage(q.x,q.y,q.z));
+}
 // 1 for a point light; the cone of a spot (worldSpotCone of standard.frag).
 vec3 lamp(vec4 source,vec4 rgb,vec4 axis,vec3 pos,vec3 n){
     float f=1.;
@@ -70,7 +81,7 @@ void main(){
 #ifdef PARTICLE_LIT
     vec3 n=normalize(normalize(offset.x*cameraRight+offset.y*cameraUp+cameraRight*1e-6)+.7*cross(cameraRight,cameraUp));
     // Reach and cone of a lamp at the middle: a beam narrower than the particle still lights it.
-    vec3 light=worldSkyFill(skyFillA,skyFillB,n)+sunColor*particleWrap(n,sun);
+    vec3 light=worldSkyFill(skyFillA,skyFillB,n)+sunColor*particleWrap(n,sun)*sunReaches(mix(center,corner,.5));
     for(int j=0;j<4;++j)if(j<worldLightCount)light+=lamp(worldPos0[j],worldRgb0[j],worldAxis0[j],center,n);
     for(int j=0;j<4;++j)if(j+4<worldLightCount)light+=lamp(worldPos1[j],worldRgb1[j],worldAxis1[j],center,n);
     for(int j=0;j<4;++j)if(j+8<worldLightCount)light+=lamp(worldPos2[j],worldRgb2[j],worldAxis2[j],center,n);

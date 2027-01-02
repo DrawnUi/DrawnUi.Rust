@@ -101,6 +101,47 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     assert!(shoot(&mut world, "haze-off-again") == plain, "without the air the picture is the first one again");
 }
 
+/// Lit smoke on both sides of a wall: the sun reaches the right one, the left one is in the wall's shadow.
+pub(crate) fn smoke(samples: u32) -> (World3D, [MaterialId; 2]) {
+    let mut world = start(samples);
+    world.shadow = Some(ShadowMap3D { resolution: 1024, span: 24., center: Vec3::ZERO, bias: 0.0006, normal_bias: 0.05 });
+    world.time = 0.7;
+    let mesh = world.mesh(crate::Mesh3D::cuboid(1., 1., 1.));
+    let (ground, wall) = (world.material(lit(0.35)), world.material(lit(0.7)));
+    for (m, size, at) in [(ground, [40., 0.2, 40.], [0., -0.1, 0.]), (wall, [0.3, 3., 6.], [0., 1.5, 0.])] {
+        world.add(None, mesh, m, Mat4::from_scale_rotation_translation(size.into(), glam::Quat::IDENTITY, at.into()));
+    }
+    let plume = ParticleSystem3D {
+        count: 60, extent: Vec3::new(0.15, 0.05, 0.15), velocity: Vec3::Y * 1.2, spread: Vec3::new(0.2, 0.15, 0.2), lifetime: 2., size: [0.4, 1.1],
+        color: Vec4::new(0.8, 0.8, 0.8, 0.35), lit: 1., exposure: 1., ..Default::default()
+    };
+    let materials = [-1.3, 1.7].map(|x| {
+        let id = world.add_particles(None, Vec3::new(x, 0.1, 1.), plume).unwrap();
+        world.node(id).geometry.unwrap().1
+    });
+    (world, materials)
+}
+
+pub(crate) fn check_smoke(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
+    let (mut world, materials) = smoke(samples);
+    let shaded = shoot(&mut world, "smoke-shaded");
+    for m in materials {
+        world.material_mut(m).receives_shadow = false;
+    }
+    let plain = shoot(&mut world, "smoke-plain");
+    let (mut left, mut right, mut brighter) = (0, 0, 0);
+    for (i, (a, b)) in plain.chunks_exact(4).zip(shaded.chunks_exact(4)).enumerate() {
+        let darker = a[1] as i32 - b[1] as i32;
+        *if i % 960 < 430 { &mut left } else { &mut right } += (darker > 12) as usize;
+        brighter += (darker < -3) as usize;
+    }
+    assert!(left > 4000, "smoke behind the wall is darker: {left} pixels");
+    assert!(right * 50 < left, "smoke in the sun stays as it is: {right} pixels changed");
+    assert!(brighter == 0, "nothing gets brighter: {brighter}");
+    world.shadow = None;
+    shoot(&mut world, "smoke-no-map");
+}
+
 /// Objects with a look of their own in SkSL (`MaterialShader3D`) beside the library's material
 /// that gives the same picture: every hook, a picture, an array, a moved point and its shadow.
 pub(crate) fn check_hooks(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {

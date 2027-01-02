@@ -713,7 +713,7 @@ world.set_particle_state(smoke, wheel, seconds, slip);
 - Keep calling `set_particle_state` while the emitter is off: the emitter then knows its speed and tells a respawn from fast driving. A respawn leaves no line of smoke. A clock set back empties the air.
 - `lit`: 0 to 1, how much of the scene's light the particles take, as soft balls: the sky (`set_sky`, or its two colors), the sun, brighter on its side, and the point and spot lights in reach. Worked out at the corners of each particle. Flames and sparks stay at 0.
 - `exposure`: the same as `Material3D::exposure` of the ground, so smoke and road are toned alike.
-- Shadows are not read: in a tunnel, lower `lit` or the opacity.
+- In the shadow of the sun (`World3D::shadow`) lit particles get darker: the shadow map is read at the corners of each particle. `receives_shadow = false` on the material of the emitter leaves them in the sun.
 
 ### Projected marks: dirt, cracks, paint, grime
 

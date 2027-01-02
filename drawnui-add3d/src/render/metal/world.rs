@@ -2232,6 +2232,7 @@ mod tests {
             };
             effect_scenes::check_corner(samples, shoot);
             effect_scenes::check_haze(samples, shoot);
+            effect_scenes::check_smoke(samples, shoot);
             effect_scenes::check_hooks(samples, shoot);
             effect_scenes::check_neon(samples, shoot);
         }

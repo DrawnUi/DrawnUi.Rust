@@ -144,6 +144,7 @@ fn effects_on_opengl() {
     for samples in [1, 4] {
         effect_scenes::check_corner(samples, |w, name| shoot(&mut r, w, name));
         effect_scenes::check_haze(samples, |w, name| shoot(&mut r, w, name));
+        effect_scenes::check_smoke(samples, |w, name| shoot(&mut r, w, name));
         effect_scenes::check_hooks(samples, |w, name| shoot(&mut r, w, name));
         effect_scenes::check_neon(samples, |w, name| shoot(&mut r, w, name));
     }
