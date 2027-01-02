@@ -176,6 +176,9 @@ fn a_kept_program_comes_back_the_same() {
             // Damaged: dropped, and built again.
             std::fs::write(&file, b"not a program").unwrap();
             assert!(kept::load(g, &file).is_none() && !file.exists());
+            // Whole, and not taken by the driver, as after an update of it: dropped the same way.
+            kept::write(&file, 1, &[7; 500]);
+            assert!(kept::load(g, &file).is_none() && !file.exists());
         }
         assert_eq!(g.get_error(), 0);
     }

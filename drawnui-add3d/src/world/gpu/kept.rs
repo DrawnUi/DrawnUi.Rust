@@ -70,14 +70,19 @@ pub(super) unsafe fn save(g: &Context, file: PathBuf, p: gl::Program) {
         static EMPTY: std::sync::Once = std::sync::Once::new();
         let Some(dir) = file.parent() else { return };
         EMPTY.call_once(|| empty(dir, LIMIT));
-        let rest = [&binary.format.to_le_bytes()[..], &binary.buffer].concat();
-        let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        // Whole or not at all; a file that cannot be written only costs the build next time.
-        let all = [&hash(&[&rest]).to_le_bytes()[..], &rest].concat();
-        if std::fs::create_dir_all(dir).is_ok() && (std::fs::write(&temp, all).is_err() || std::fs::rename(&temp, &file).is_err()) {
-            let _ = std::fs::remove_file(&temp);
-        }
+        write(&file, binary.format, &binary.buffer);
     });
+}
+
+/// Whole or not at all; a file that cannot be written only costs the build next time.
+pub(super) fn write(file: &Path, format: u32, buffer: &[u8]) {
+    let Some(dir) = file.parent() else { return };
+    let rest = [&format.to_le_bytes()[..], buffer].concat();
+    let temp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let all = [&hash(&[&rest]).to_le_bytes()[..], &rest].concat();
+    if std::fs::create_dir_all(dir).is_ok() && (std::fs::write(&temp, all).is_err() || std::fs::rename(&temp, file).is_err()) {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 fn empty(dir: &Path, limit: u64) {
@@ -107,6 +112,9 @@ fn a_damaged_file_is_not_used_and_a_full_folder_is_emptied() {
     assert!(read(&file).is_none());
     std::fs::write(&file, &all[..5]).unwrap();
     assert!(read(&file).is_none());
+    // No folder can be made where a file has its name.
+    write(&file.join("b.program"), 1, &[7, 8, 9]);
+    assert!(!file.join("b.program").exists());
     std::fs::write(dir.join("other.txt"), [0; 100]).unwrap();
     empty(&dir, 50);
     assert!(file.exists());
