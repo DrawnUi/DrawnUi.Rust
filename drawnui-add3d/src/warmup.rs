@@ -122,15 +122,14 @@ pub fn prepare_shaders(cx: &mut Cx, sets: &[ShaderSet]) -> ShaderWarmup {
 /// After a frame, with the GPU: asks for every pending program; true while some are not built.
 fn drain(gpu: &mut Gpu) -> bool {
     if BLOOM.get() {
-        render::prepare_bloom(gpu);
-        BLOOM.set(false);
+        BLOOM.set(!render::prepare_bloom(gpu));
     }
     PENDING.with_borrow_mut(|pending| {
         for s in pending.iter() {
             render::prepare_slots(gpu, s);
         }
         pending.retain(|s| render::slots_state(s).is_none());
-        !pending.is_empty()
+        !pending.is_empty() || BLOOM.get()
     })
 }
 

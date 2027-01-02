@@ -600,16 +600,20 @@ pub(super) fn prepare_slots(gpu: &mut Gpu, slots: &Slots) {
 }
 
 /// Builds the bloom passes' programs on this GPU context now (OpenGL, WebGL and Vulkan; Metal
-/// nothing yet).
-pub(super) fn prepare_bloom(gpu: &mut Gpu) {
+/// nothing yet). False = call again after the next frame.
+pub(super) fn prepare_bloom(gpu: &mut Gpu) -> bool {
     #[cfg(target_os = "android")]
     if uses_vulkan(gpu) {
-        return vulkan::prepare_bloom(gpu);
+        vulkan::prepare_bloom(gpu);
+        return true;
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    gl::prepare_bloom(gpu);
+    return gl::prepare_bloom(gpu);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let _ = gpu;
+    {
+        let _ = gpu;
+        true
+    }
 }
 
 /// The program of these slots on this GPU context: `None` = not built yet, `Some(Err)` = why it
@@ -638,6 +642,32 @@ thread_local! {
     static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the last `draw` put into its picture (`take_shown`).
     static SHOWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// When this frame's pieces began, and when the last one ended (`upload_left`).
+    static UPLOADS: std::cell::Cell<Option<(std::time::Instant, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// One more piece of what the GPU gets for the first time (a picture's rows, a surface, a program)
+/// goes into this frame: about 3 ms for all views together, the rest goes into the next ones.
+fn upload_left() -> bool {
+    // 120 frames a second leave 8.3 ms; a pause of 4 tells the next frame from the next view.
+    let now = std::time::Instant::now();
+    match UPLOADS.get() {
+        Some((start, last)) if (now - last).as_micros() <= 4000 => (now - start).as_micros() < 3000,
+        _ => {
+            UPLOADS.set(Some((now, now)));
+            true
+        }
+    }
+}
+
+/// A piece went over.
+fn upload_done() {
+    if let Some((start, _)) = UPLOADS.get() {
+        UPLOADS.set(Some((start, std::time::Instant::now())));
+    }
 }
 
 /// The objects in the picture the last `draw` gave, in order; `shown` comes back empty for the next.
@@ -1175,6 +1205,10 @@ pub(super) const MIRROR_VARIANT: u8 = 0x80;
 /// (`DUI_INSTANCING`), for surfaces drawn one at a time: ANGLE (D3D11) fetches every declared
 /// input for each vertex, even a disabled one, so a draw of one object paid for them per vertex.
 pub(super) const NOINST_VARIANT: u8 = 0x40;
+/// The bit in `Slots`' shadow count of a GL program that draws into a shadow map and declares no
+/// color: ANGLE (D3D11) builds a fragment shader for its first color target when it links, on its
+/// own threads; drawn into a frame without color it is built again inside that draw (seconds).
+pub(super) const DEPTH_VARIANT: u8 = 0x08;
 
 // The post pass text every backend builds the app's post shaders from (GL, Vulkan, Metal).
 /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
@@ -1561,6 +1595,9 @@ mod gl {
         /// two half floats for either, four for both.
         second: u32,
         second_format: u32,
+        /// The scene's depth buffer copied into a texture, from which `second` is filled in a frame
+        /// of its own (0 = the surfaces write it): (its frame, its texture, `second`'s frame).
+        from_depth: (u32, u32, u32),
         /// With motion blur: the scene blurred along the velocity.
         motion: Option<Motion>,
         /// With ambient occlusion: the light reaching each pixel at half size, then blurred.
@@ -1694,6 +1731,11 @@ mod gl {
             if post.second != 0 {
                 glDeleteTextures(1, &post.second);
             }
+            let (depth_frame, depth_texture, second_frame) = post.from_depth;
+            if depth_frame != 0 {
+                glDeleteFramebuffers(2, [depth_frame, second_frame].as_ptr());
+                glDeleteTextures(1, &depth_texture);
+            }
             for l in [post.ao, post.shafts].into_iter().flatten().flat_map(|(a, b)| [a, b]).chain(post.dof) {
                 glDeleteFramebuffers(1, &l.frame);
                 glDeleteTextures(1, &l.texture);
@@ -1711,6 +1753,26 @@ mod gl {
         /// The GL cannot draw into half-float targets (WebGL2 without EXT_color_buffer_float): bloom
         /// stays off, said once.
         static NO_HALF_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A depth texture the multisampled or plain scene's depth is copied into, and its frame.
+    fn depth_copy(size: ISize) -> (u32, u32) {
+        let (mut frame, mut texture) = (0, 0);
+        // SAFETY: as `shader`; the frame is left bound, the caller binds its own next.
+        unsafe {
+            glGenTextures(1, &mut texture);
+            glBindTexture(TEXTURE_2D, texture);
+            glTexImage2D(TEXTURE_2D, 0, DEPTH_COMPONENT24 as i32, size.width, size.height, 0, 0x1902, UNSIGNED_INT, std::ptr::null());
+            for (name, value) in [(0x2801, NEAREST as i32), (0x2800, NEAREST as i32), (0x2802, 0x812F), (0x2803, 0x812F)] {
+                glTexParameteri(TEXTURE_2D, name, value);
+            }
+            glBindTexture(TEXTURE_2D, 0);
+            glGenFramebuffers(1, &mut frame);
+            glBindFramebuffer(FRAMEBUFFER, frame);
+            glFramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, texture, 0);
+            glDrawBuffers(1, [0u32].as_ptr());
+        }
+        (frame, texture)
     }
 
     /// The bloom frames of `size` (made or re-made here), `None` without bloom or where the GL
@@ -1746,7 +1808,17 @@ mod gl {
             let up = down.iter().take(down.len().saturating_sub(1)).map(|l| half_float_level(l.size)).collect();
             // The velocity or the depth (two half floats), both (four).
             let second_format = super::second_format(motion, ao || shafts || dof || read_depth, RG16F, RGBA16F);
+            // ANGLE builds a shader for its first target only (`DEPTH_VARIANT`): there the surfaces keep
+            // one, and the depth is read from the depth buffer after the scene. Motion blur needs
+            // the surfaces to write their move.
+            let mut from_depth = (0, 0, 0);
             let second = (second_format != 0).then(|| {
+                if !motion && angle_d3d() {
+                    let second = float_level(size, RG16F, RG);
+                    let (frame, texture) = depth_copy(size);
+                    from_depth = (frame, texture, second.frame);
+                    return second.texture;
+                }
                 let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
                 // SAFETY: as `shader`; the texture goes on the scene frame as its second target, its
                 // own frame is not needed.
@@ -1769,7 +1841,7 @@ mod gl {
             let quarter = super::shafts_size(size);
             let shafts = shafts.then(|| (half_float_level(quarter), half_float_level(quarter)));
             let dof = dof.then(|| half_float_level(half));
-            let post = Post { extra: Vec::new(), size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, motion, ao, shafts, dof };
+            let post = Post { extra: Vec::new(), size, frame: scene.frame, color: scene.texture, depth, down, up, second: second.unwrap_or(0), second_format, from_depth, motion, ao, shafts, dof };
             if !complete {
                 fail!("SkiaModel3D: this GPU cannot draw into half-float targets; bloom is off");
                 NO_HALF_FLOAT.set(true);
@@ -2430,6 +2502,7 @@ void main() {
     const MAX_SAMPLES: u32 = 0x8D57;
     const COLOR_BUFFER_BIT: u32 = 0x4000;
     const NEAREST: u32 = 0x2600;
+    const DEPTH_BUFFER_BIT: u32 = 0x0100;
     const DEPTH_TEST: u32 = 0x0B71;
     const POLYGON_OFFSET_FILL: u32 = 0x8037;
     const CULL_FACE: u32 = 0x0B44;
@@ -2776,6 +2849,9 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
         /// Images put on materials from code (`set_material_image`), by their pixels' address.
         images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, u32)>,
+        /// Models and images only a part of which is on the GPU, by the same keys; an image's texture and next row.
+        models_coming: HashMap<usize, Coming>,
+        images_coming: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, u32, u32)>,
         /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
         /// (a texture shared with a material keeps its own mipmaps and repeat).
         child_sampler: u32,
@@ -2791,6 +2867,11 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         worker_lost: bool,
         /// The bloom passes' programs, made the first time a control draws with bloom.
         post: std::cell::OnceCell<PostPrograms>,
+        /// Programs the GL builds while frames go on (`soon`): the post passes', the app's post
+        /// shaders by text, the floors' by taps (0 = blobs).
+        post_links: RefCell<Option<[Link; 12]>>,
+        custom_links: RefCell<Vec<(String, bool, Link)>>,
+        floor_links: RefCell<HashMap<u8, Link>>,
         /// The last pass with an app's post shader, by its text; `None` = it did not compile.
         post_custom: RefCell<std::collections::VecDeque<(String, bool, Option<Rc<PostProgram>>)>>,
         // ponytail: a panorama's texture stays until the context goes; free it with its image when
@@ -3017,6 +3098,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     fn slot_sources(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
         let (vs, fs, decls) = slot_texts(slots);
         let fs = if slots.4 & super::MIRROR_VARIANT != 0 { fs } else { without_mirror(&fs) };
+        let fs = if slots.4 & super::DEPTH_VARIANT != 0 { without_color(&fs) } else { fs };
         let instancing = slots.4 & super::NOINST_VARIANT == 0;
         (source(&vs, instancing).into_owned(), source(&fs, instancing).into_owned(), decls)
     }
@@ -3027,6 +3109,11 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         fs.replacen("if (u_mirror_fade.x > 0.0)", "if (false)", 1)
     }
 
+    /// `fs` declaring no color target (`DEPTH_VARIANT`).
+    fn without_color(fs: &str) -> String {
+        fs.replacen("layout(location=0) out vec4 o_color;", "vec4 o_color;", 1).replacen("layout(location=1) out vec4 o_velocity;", "vec4 o_velocity;", 1)
+    }
+
     /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
     /// uniforms the slots declare. The Vulkan path draws from the same texts.
     pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
@@ -3035,7 +3122,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let (vs, fs) = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::SHADOW_GRID_BITS) {
+        let (vs, fs) = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::DEPTH_VARIANT | super::SHADOW_GRID_BITS) {
             0 => (vs, fs),
             n => {
                 let grid = ((slots.4 & super::SHADOW_GRID_BITS) >> 4) + 1;
@@ -3191,6 +3278,9 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     fn poll_building(context: &mut Context, epoch: u32) {
         let finished: Vec<Slots> = context.building.iter().filter(|(_, b)| b.job.finished()).map(|(s, _)| s.clone()).collect();
         for slots in finished {
+            if soon() && !super::upload_left() {
+                break;
+            }
             let Some(b) = context.building.remove(&slots) else { continue };
             let built = match b.job {
                 Job::Worker { ticket, .. } if ticket.is_lost() => {
@@ -3214,21 +3304,35 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 fail!("SkiaModel3D SkSL: {log}");
             }
             context.slotted.insert(slots, program);
+            super::upload_done();
         }
     }
 
     /// The program of these slots asked for: on the GL worker when there is one, else built now.
-    fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) {
+    /// False = this frame has no time left for it (`soon`).
+    fn request_slots(gpu: &Gpu, context: &mut Context, slots: &Slots) -> bool {
+        let asked = request_one(gpu, context, slots);
         // Each program comes with its twin for surfaces drawn one at a time, built ahead with it.
         if slots.4 & super::NOINST_VARIANT == 0 {
-            request_slots(gpu, context, &Slots(slots.0.clone(), slots.1, slots.2, slots.3, slots.4 | super::NOINST_VARIANT));
+            request_one(gpu, context, &Slots(slots.0.clone(), slots.1, slots.2, slots.3, slots.4 | super::NOINST_VARIANT));
         }
+        asked
+    }
+
+    fn request_one(gpu: &Gpu, context: &mut Context, slots: &Slots) -> bool {
         if slots.is_empty() || context.slotted.contains_key(slots) || context.building.contains_key(slots) {
-            return;
+            return true;
+        }
+        // Its text and handing it over take a few milliseconds.
+        let soon = soon();
+        if soon && !super::upload_left() {
+            return false;
         }
         if !submit(gpu, context, slots) {
             ensure_slots(context, slots);
         }
+        super::upload_done();
+        true
     }
 
     /// The context's GL objects, made at its first use (a new context after a GPU reset).
@@ -3257,7 +3361,19 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         tiles: (u32, [i32; 6]),
         near: (u32, [i32; 1]),
         env: (u32, [i32; 6]),
+        depth: (u32, [i32; 1]),
     }
+
+    /// The depth buffer written as the surfaces write it (`DEPTH_OUT`, main_fs.glsl).
+    const POST_DEPTH_FS: &str = "#version 300 es
+precision highp float;
+uniform highp sampler2D u_depth;
+out vec4 o_color;
+void main() {
+    float far = 1.0 - texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    float far_hi = unpackHalf2x16(packHalf2x16(vec2(far, 0.0)) & 0xFFFCu).x;
+    o_color = vec4(far_hi, far_hi > 0.0 ? (far - far_hi) / far_hi * 256.0 : 0.0, 0.0, 1.0);
+}";
 
 
     /// A level of the chain from the one twice its size. The first (u_threshold >= 0) reads the
@@ -3316,6 +3432,12 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
 
     type PostProgram = (u32, [i32; 20], SlotProgram, [i32; 2]);
 
+    /// The fragment text of the app's post shader, and the uniforms it declares.
+    fn custom_text(text: &str, intermediate: bool) -> (String, Vec<shaders::Decl>) {
+        let (fs, decls) = post_last_text(text);
+        (if intermediate { fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1) } else { fs }, decls)
+    }
+
     fn post_custom(context: &Context, text: &str, intermediate: bool) -> Option<Rc<PostProgram>> {
         // Programs belong to this GL context. Retain only recent sources, including failures.
         let mut cache = context.post_custom.borrow_mut();
@@ -3325,23 +3447,21 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             cache.push_front(entry);
             return program;
         }
-        let (mut fs, decls) = post_last_text(text);
-        if intermediate {
-            fs = fs.replacen("#define DUI_POST", "#define DUI_INTERMEDIATE\n#define DUI_POST", 1);
-        }
+        let (fs, decls) = custom_text(text, intermediate);
+        let mut links = context.custom_links.borrow_mut();
+        let asked = links.iter().position(|(source, stage, _)| *stage == intermediate && source == text).map(|at| links.remove(at).2);
+        drop(links);
+        let Link { program, vs, fs: f } = asked.unwrap_or_else(|| Link::new(POST_VS, &fs));
+        check(vs);
         // SAFETY: as `compile`.
         let built = unsafe {
-            let (vs, f) = (check(compile(0x8B31, POST_VS)), compile(0x8B30, &fs));
             if let Some(why) = failed(f) {
+                glDeleteProgram(program);
                 glDeleteShader(vs);
                 glDeleteShader(f);
                 fail!("SkiaModel3D post shader: {why}");
                 None
             } else {
-                let program = glCreateProgram();
-                glAttachShader(program, vs);
-                glAttachShader(program, f);
-                glLinkProgram(program);
                 let mut ok = 0;
                 glGetProgramiv(program, 0x8B82, &mut ok);
                 for stage in [vs, f] {
@@ -3368,21 +3488,97 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         built
     }
 
-    fn post_programs() -> PostPrograms {
-        let link = |fs: &str| {
-            // SAFETY: as `compile`.
+    /// A program handed to the GL: compiling and linking, its status not asked yet.
+    #[derive(Clone, Copy)]
+    struct Link {
+        program: u32,
+        vs: u32,
+        fs: u32,
+    }
+
+    impl Link {
+        fn new(vs: &str, fs: &str) -> Self {
+            // SAFETY: as `compile`; creating, compiling and linking change no binding.
             unsafe {
-                let (vs, fs) = (check(compile(0x8B31, POST_VS)), check(compile(0x8B30, fs)));
+                let (vs, fs) = (compile(0x8B31, vs), compile(0x8B30, fs));
                 let program = glCreateProgram();
                 glAttachShader(program, vs);
                 glAttachShader(program, fs);
                 glLinkProgram(program);
-                program
+                Self { program, vs, fs }
             }
-        };
-        let (down, up, last, blur) = (link(POST_DOWN_FS), link(POST_UP_FS), link(POST_LAST_FS), link(POST_BLUR_FS));
-        let (tiles, near, env) = (link(POST_TILES_FS), link(POST_NEAR_FS), link(ENV_BACKGROUND_FS));
-        let (ao, ao_blur, shafts, dof) = (link(POST_AO_FS), link(POST_AO_BLUR_FS), link(POST_SHAFTS_FS), link(POST_DOF_FS));
+        }
+
+        /// Asking for its status will not wait.
+        fn ready(&self) -> bool {
+            Job::Parallel { program: self.program, vs: self.vs, fs: self.fs }.finished()
+        }
+
+        /// The program, its shaders checked; waits for it when it is not `ready`.
+        fn end(self) -> u32 {
+            check(self.vs);
+            check(self.fs);
+            self.program
+        }
+    }
+
+    /// Frames go on while the GL builds what a control needs (the control keeps its last picture or
+    /// shows up once it is there): browsers, and ANGLE, where a build takes long enough to see.
+    fn soon() -> bool {
+        (cfg!(target_os = "emscripten") || angle_d3d()) && parallel_compile()
+    }
+
+    /// The plain program is there, or `program()` will not wait for it.
+    fn main_ready(epoch: u32) -> bool {
+        CONTEXT.with_borrow_mut(|c| {
+            if c.as_ref().is_some_and(|c| c.epoch != epoch) {
+                *c = None;
+            }
+        });
+        start_program();
+        STARTED.get().is_none_or(|(program, vs, fs)| Link { program, vs, fs }.ready())
+    }
+
+    /// The post passes' programs are there, or asked for and linked.
+    fn passes_ready(context: &Context) -> bool {
+        context.post.get().is_some() || context.post_links.borrow_mut().get_or_insert_with(post_links).iter().all(Link::ready)
+    }
+
+    /// The same for the app's post shader `text`.
+    fn custom_ready(context: &Context, text: &str, intermediate: bool) -> bool {
+        if context.post_custom.borrow().iter().any(|(source, stage, _)| *stage == intermediate && source == text) {
+            return true;
+        }
+        let mut links = context.custom_links.borrow_mut();
+        if !links.iter().any(|(source, stage, _)| *stage == intermediate && source == text) {
+            // Texts changed again before they were drawn: not more than a few chains of them.
+            if links.len() >= 32 {
+                let (_, _, old) = links.remove(0);
+                // SAFETY: as `compile`; nothing draws with it.
+                unsafe {
+                    glDeleteProgram(old.program);
+                    glDeleteShader(old.vs);
+                    glDeleteShader(old.fs);
+                }
+            }
+            links.push((text.to_owned(), intermediate, Link::new(POST_VS, &custom_text(text, intermediate).0)));
+        }
+        links.iter().find(|(source, stage, _)| *stage == intermediate && source == text).is_some_and(|l| l.2.ready())
+    }
+
+    /// The floor program `key` (0 = the blobs', else the shadow floor's taps per side) is linked; asks for it.
+    fn floor_ready(context: &Context, key: u8) -> bool {
+        context.floor_links.borrow_mut().entry(key).or_insert_with(|| if key == 0 { Link::new(BLOB_VS, BLOB_FS) } else { Link::new(GROUND_VS, &ground_fs(key)) }).ready()
+    }
+
+    /// In `post_programs`' order.
+    fn post_links() -> [Link; 12] {
+        [POST_DOWN_FS, POST_UP_FS, POST_LAST_FS, POST_BLUR_FS, POST_TILES_FS, POST_NEAR_FS, ENV_BACKGROUND_FS, POST_AO_FS, POST_AO_BLUR_FS, POST_SHAFTS_FS, POST_DOF_FS, POST_DEPTH_FS].map(|fs| Link::new(POST_VS, fs))
+    }
+
+    fn post_programs(context: &Context) -> PostPrograms {
+        let links = context.post_links.borrow_mut().take().unwrap_or_else(post_links);
+        let [down, up, last, blur, tiles, near, env, ao, ao_blur, shafts, dof, depth] = links.map(Link::end);
         let locs = |p: u32, names: &[&str]| names.iter().map(|n| location(p, n)).collect::<Vec<_>>();
         let mut vao = 0;
         // SAFETY: as `shader`.
@@ -3400,6 +3596,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             tiles: (tiles, locs(tiles, &["u_velocity", "u_scale", "u_size", "u_tile", "u_step", "u_max"]).try_into().expect("6")),
             near: (near, locs(near, &["u_tiles"]).try_into().expect("1")),
             env: (env, locs(env, &["u_env", "u_env_look", "u_inverse", "u_hdr", "u_tone", "u_exposure"]).try_into().expect("6")),
+            depth: (depth, locs(depth, &["u_depth"]).try_into().expect("1")),
         }
     }
 
@@ -3408,7 +3605,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
     /// `aa`: smooth the edges in the last pass (the scene drawn without multisampling).
     /// `ao`: ambient occlusion, its radius in world units and clip space to world.
     fn post_passes(context: &Context, p: &Post, bloom: Option<crate::Bloom>, blur: Option<crate::MotionBlur>, ao: Option<(crate::AmbientOcclusion, f32, Mat4)>, shafts: Option<super::Shafts>, dof: Option<(crate::DepthOfField, Mat4)>, mut custom: Option<(Rc<PostProgram>, &Shaders, Mat4)>, chain: Option<&crate::PostChain3D>, tone: (crate::ToneMapping, f32), output: u32, aa: bool) {
-        let pp = context.post.get_or_init(post_programs);
+        let pp = context.post.get_or_init(|| post_programs(context));
         // Without bloom: no chain, the last pass adds no glow.
         let n = if bloom.is_some() { p.down.len() } else { 0 };
         let bloom = bloom.unwrap_or(crate::Bloom { strength: 0.0, ..Default::default() });
@@ -3436,6 +3633,15 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 glActiveTexture(TEXTURE0 + unit);
                 glBindTexture(TEXTURE_2D, texture);
             };
+            if p.from_depth.0 != 0 {
+                let (prog, [depth]) = pp.depth;
+                glUseProgram(prog);
+                glBindFramebuffer(FRAMEBUFFER, p.from_depth.2);
+                glViewport(0, 0, p.size.width, p.size.height);
+                bind(0, p.from_depth.1);
+                glUniform1i(depth, 0);
+                glDrawArrays(TRIANGLES, 0, 3);
+            }
             // Motion blur: the blurred scene (half size) and the tiles' moves the last pass picks by.
             let blurred = match (blur, p.motion) {
                 (Some(blur), Some(m)) => {
@@ -3704,20 +3910,17 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         }
     }
 
-    fn ground_program(grid: u8) -> Ground {
-        floor_program(GROUND_VS, &ground_fs(grid), "u_ground")
+    fn ground_program(context: &Context, grid: u8) -> Ground {
+        let link = context.floor_links.borrow_mut().remove(&grid);
+        floor_program(link.unwrap_or_else(|| Link::new(GROUND_VS, &ground_fs(grid))), "u_ground")
     }
 
     /// A program drawing points of the ground (`a_pos`, 3 floats): the shadow floor's, the blobs'
     /// (`darkness` names its float uniform).
-    fn floor_program(vs: &str, fs: &str, darkness: &str) -> Ground {
+    fn floor_program(link: Link, darkness: &str) -> Ground {
+        let program = link.end();
         // SAFETY: as `compile`; the vertex array is unbound again before returning.
         unsafe {
-            let (vs, fs) = (check(compile(0x8B31, vs)), check(compile(0x8B30, fs)));
-            let program = glCreateProgram();
-            glAttachShader(program, vs);
-            glAttachShader(program, fs);
-            glLinkProgram(program);
             let (mut vao, mut vbo) = (0, 0);
             glGenVertexArrays(1, &mut vao);
             glGenBuffers(1, &mut vbo);
@@ -3799,7 +4002,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         slot.get_or_insert_with(|| {
             let (program, uniforms) = program();
             let child_sampler = child_sampler();
-            Context { epoch, program, uniforms, ground: Default::default(), blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
+            Context { epoch, program, uniforms, ground: Default::default(), blob: None, no_shadow: depth_texture(1), fragments: HashMap::new(), slotted: HashMap::new(), models: HashMap::new(), images: HashMap::new(), models_coming: HashMap::new(), images_coming: HashMap::new(), child_sampler, pick_target: std::cell::Cell::new(None), color_textures: HashMap::new(), building: HashMap::new(), worker_lost: false, post: std::cell::OnceCell::new(), post_links: RefCell::default(), custom_links: RefCell::default(), floor_links: RefCell::default(), post_custom: RefCell::default(), envs: HashMap::new(), instancing: std::cell::Cell::new((0, 0, 0)), behind: std::cell::Cell::new((0, 0, 0, 0, false)) }
         })
     }
 
@@ -3817,6 +4020,9 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             return;
         }
         let epoch = gpu.epoch();
+        if soon() && !main_ready(epoch) {
+            return;
+        }
         CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
             poll_building(context, epoch);
@@ -3824,20 +4030,32 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         });
     }
 
-    pub(in super::super) fn prepare_bloom(gpu: &Gpu) {
+    pub(in super::super) fn prepare_bloom(gpu: &Gpu) -> bool {
         if !load_api(gpu) {
-            return;
+            return true;
         }
         let epoch = gpu.epoch();
+        if soon() && !main_ready(epoch) {
+            return false;
+        }
         CONTEXT.with_borrow_mut(|slot| {
-            context(slot, epoch).post.get_or_init(post_programs);
+            let context = context(slot, epoch);
+            if soon() {
+                // The first frame with them takes them once linked.
+                passes_ready(context);
+            } else {
+                let context = &*context;
+                context.post.get_or_init(|| post_programs(context));
+            }
         });
+        true
     }
 
     /// The program of these slots on the current context (`super::slots_state`); no GL context
     /// at all (Android on Vulkan) has nothing to build.
     pub(in super::super) fn slots_state(slots: &Slots) -> Option<Result<(), String>> {
         CONTEXT.with_borrow(|c| match c {
+            None if STARTED.get().is_some() => None,
             None => Some(Ok(())),
             Some(c) if c.building.contains_key(slots) => None,
             Some(c) => c.slotted.get(slots).map(|p| p.as_ref().map(|_| ()).map_err(Clone::clone)),
@@ -3871,6 +4089,15 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             glGenTextures(1, &mut t);
             glBindTexture(TEXTURE_2D, t);
             glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, *w as i32, *h as i32, 0, RGBA, UNSIGNED_BYTE, rgba.as_ptr());
+            texture_sampling();
+            t
+        }
+    }
+
+    /// The bound texture's mipmaps, and how it is read.
+    unsafe fn texture_sampling() {
+        // SAFETY: as `shader`.
+        unsafe {
             glGenerateMipmap(TEXTURE_2D);
             glTexParameteri(TEXTURE_2D, 0x2801, 0x2703); // MIN_FILTER LINEAR_MIPMAP_LINEAR
             glTexParameteri(TEXTURE_2D, 0x2800, 0x2601); // MAG_FILTER LINEAR
@@ -3879,87 +4106,177 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             if most > 1.0 {
                 glTexParameterf(TEXTURE_2D, 0x84FE, most); // TEXTURE_MAX_ANISOTROPY_EXT
             }
-            t
         }
     }
 
-    /// The texture of an image put on a material, uploaded the first time it is drawn.
+    /// The next rows of a picture (2 MB, about a millisecond on a phone) into `texture` (made at
+    /// the first ones); true = it is all there.
+    fn texture_rows(image: &(Vec<u8>, u32, u32), texture_id: &mut u32, row: &mut u32) -> bool {
+        let (rgba, w, h) = image;
+        let rows = ((1 << 21) / (w.max(&1) * 4)).max(1);
+        if *h <= rows {
+            *texture_id = texture(image);
+            return true;
+        }
+        // SAFETY: as `shader`; the rows are inside the image's pixels.
+        unsafe {
+            glPixelStorei(UNPACK_ALIGNMENT, 4);
+            if *texture_id == 0 {
+                glGenTextures(1, texture_id);
+                glBindTexture(TEXTURE_2D, *texture_id);
+                glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, *w as i32, *h as i32, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
+            } else {
+                glBindTexture(TEXTURE_2D, *texture_id);
+            }
+            let n = rows.min(h - *row);
+            let at = *row as usize * *w as usize * 4;
+            glTexSubImage2D(TEXTURE_2D, 0, 0, *row as i32, *w as i32, n as i32, RGBA, UNSIGNED_BYTE, rgba[at..].as_ptr());
+            *row += n;
+            if *row < *h {
+                return false;
+            }
+            texture_sampling();
+        }
+        true
+    }
+
+    /// The texture of an image put on a material, uploaded the first time it is drawn; with `soon`
+    /// as far as this frame has time. True = it can be drawn.
     // ponytail: like models, a texture whose image is gone is deleted only when the context goes.
-    fn image_texture(context: &mut Context, image: &super::super::scene::Texture3D) -> u32 {
+    fn image_texture(context: &mut Context, image: &super::super::scene::Texture3D, soon: bool) -> bool {
         let key = Rc::as_ptr(&image.0) as usize;
-        if let Some((weak, t)) = context.images.get(&key)
-            && weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))
-        {
-            return *t;
+        if context.images.get(&key).is_some_and(|(weak, _)| weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))) {
+            return true;
         }
-        let t = texture(&image.0);
+        let (mut texture_id, mut row) = match context.images_coming.remove(&key) {
+            Some((weak, t, row)) if weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0)) => (t, row),
+            _ => (0, 0),
+        };
+        loop {
+            if soon && !super::upload_left() {
+                context.images_coming.insert(key, (Rc::downgrade(&image.0), texture_id, row));
+                return false;
+            }
+            let all = texture_rows(&image.0, &mut texture_id, &mut row);
+            super::upload_done();
+            if all {
+                break;
+            }
+        }
         context.images.retain(|_, (weak, _)| weak.strong_count() > 0);
-        context.images.insert(key, (Rc::downgrade(&image.0), t));
-        t
+        context.images.insert(key, (Rc::downgrade(&image.0), texture_id));
+        true
     }
 
-    fn upload(scene: &Scene) -> Model {
+    /// A model on its way to the GPU: its pictures in order, the one under way by rows, then its
+    /// surfaces, then its morphs.
+    struct Coming {
+        scene: Weak<Scene>,
+        model: Model,
+        row: u32,
+        texture: u32,
+    }
+
+    impl Coming {
+        fn new(scene: &Rc<Scene>) -> Self {
+            let model = Model { meshes: Vec::new(), textures: Vec::new(), morphs: HashMap::new() };
+            Self { scene: Rc::downgrade(scene), model, row: 0, texture: 0 }
+        }
+
+        /// Uploads the next piece; true = that was the last.
+        fn piece(&mut self, scene: &Scene) -> bool {
+            let model = &mut self.model;
+            if let Some(image) = scene.images.get(model.textures.len()) {
+                if texture_rows(image, &mut self.texture, &mut self.row) {
+                    model.textures.push(self.texture);
+                    (self.texture, self.row) = (0, 0);
+                }
+                return false;
+            }
+            // The mesh under way is the last one started.
+            if model.meshes.last().zip(scene.meshes.get(model.meshes.len().wrapping_sub(1))).is_none_or(|(done, all)| done.len() == all.len()) && model.meshes.len() < scene.meshes.len() {
+                model.meshes.push(Vec::new());
+            }
+            if let Some((mesh, done)) = scene.meshes.get(model.meshes.len().wrapping_sub(1)).zip(model.meshes.last_mut())
+                && let Some(p) = mesh.get(done.len())
+            {
+                done.push(surface(p));
+                return false;
+            }
+            if model.meshes.len() < scene.meshes.len() {
+                return false;
+            }
+            let Some((&key, data)) = scene.morphs.surfaces.iter().find(|(key, _)| !model.morphs.contains_key(key)) else { return true };
+            model.morphs.insert(key, morph_texture(data));
+            false
+        }
+    }
+
+    fn surface(p: &super::super::scene::Primitive) -> (u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>) {
+        let mut vao = 0;
         // SAFETY: as `shader`.
         unsafe {
-            let textures = scene.images.iter().map(texture).collect();
-            let meshes = scene
-                .meshes
-                .iter()
-                .map(|primitives| {
-                    primitives
-                        .iter()
-                        .map(|p| {
-                            let mut vao = 0;
-                            glGenVertexArrays(1, &mut vao);
-                            glBindVertexArray(vao);
-                            attribute(0, bytes(&p.positions), 3);
-                            attribute(1, bytes(&p.normals), 3);
-                            attribute(2, bytes(&p.uvs), 2);
-                            attribute(3, bytes(&p.joints), 4);
-                            attribute(4, bytes(&p.weights), 4);
-                            attribute(5, bytes(&super::outline_normals(p)), 3);
-                            attribute(6, bytes(&p.tangents), 4);
-                            attribute(7, bytes(&p.colors), 4);
-                            attribute(8, bytes(&p.map_uvs[0]), 4);
-                            attribute(9, bytes(&p.map_uvs[1]), 4);
-                            let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
-                            glBindVertexArray(0);
-                            (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
-                        })
-                        .collect()
-                })
-                .collect();
-            let mut morphs=HashMap::new();
-            for (&key,data) in &scene.morphs.surfaces {
-                // One-row textures can use exact width. Longer streams use
-                // shader row stride, with padding only on last row.
-                let width = data.len().min(2048);
-                let h = data.len().div_ceil(width);
-                let mut padded = std::borrow::Cow::Borrowed(data);
-                if data.len() != h * width {
-                    padded.to_mut().resize(width * h, [0.; 4]);
-                }
-                let mut tex=0;
-                glGenTextures(1,&mut tex);
-                glBindTexture(TEXTURE_2D,tex);
-                glTexParameteri(TEXTURE_2D,0x2801,NEAREST as i32);
-                glTexParameteri(TEXTURE_2D,0x2800,NEAREST as i32);
-                glTexImage2D(TEXTURE_2D,0,0x8814,width as i32,h as i32,0,RGBA,FLOAT,padded.as_ptr().cast());
-                morphs.insert(key,tex);
-            }
-            Model { meshes, textures, morphs }
+            glGenVertexArrays(1, &mut vao);
+            glBindVertexArray(vao);
+            attribute(0, bytes(&p.positions), 3);
+            attribute(1, bytes(&p.normals), 3);
+            attribute(2, bytes(&p.uvs), 2);
+            attribute(3, bytes(&p.joints), 4);
+            attribute(4, bytes(&p.weights), 4);
+            attribute(5, bytes(&super::outline_normals(p)), 3);
+            attribute(6, bytes(&p.tangents), 4);
+            attribute(7, bytes(&p.colors), 4);
+            attribute(8, bytes(&p.map_uvs[0]), 4);
+            attribute(9, bytes(&p.map_uvs[1]), 4);
+            let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
+            glBindVertexArray(0);
+            (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
         }
     }
 
-    /// The scene's model on this context, uploaded the first time any control draws it.
-    fn model(context: &mut Context, scene: &Rc<Scene>) -> Rc<Model> {
+    fn morph_texture(data: &Vec<[f32; 4]>) -> u32 {
+        // One-row textures can use exact width. Longer streams use
+        // shader row stride, with padding only on last row.
+        let width = data.len().min(2048);
+        let h = data.len().div_ceil(width);
+        let mut padded = std::borrow::Cow::Borrowed(data);
+        if data.len() != h * width {
+            padded.to_mut().resize(width * h, [0.; 4]);
+        }
+        let mut tex = 0;
+        // SAFETY: as `shader`.
+        unsafe {
+            glGenTextures(1, &mut tex);
+            glBindTexture(TEXTURE_2D, tex);
+            glTexParameteri(TEXTURE_2D, 0x2801, NEAREST as i32);
+            glTexParameteri(TEXTURE_2D, 0x2800, NEAREST as i32);
+            glTexImage2D(TEXTURE_2D, 0, 0x8814, width as i32, h as i32, 0, RGBA, FLOAT, padded.as_ptr().cast());
+        }
+        tex
+    }
+
+    /// The scene's model on this context, uploaded the first time any control draws it; with `soon`
+    /// as far as this frame has time, `None` until it is all there.
+    fn model(context: &mut Context, scene: &Rc<Scene>, soon: bool) -> Option<Rc<Model>> {
         let key = Rc::as_ptr(scene) as usize;
         if let Some((weak, model)) = context.models.get(&key)
             && weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))
         {
-            return model.clone();
+            return Some(model.clone());
         }
-        let model = Rc::new(upload(scene));
+        let mut coming = context.models_coming.remove(&key).filter(|c| c.scene.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))).unwrap_or_else(|| Coming::new(scene));
+        loop {
+            if soon && !super::upload_left() {
+                context.models_coming.insert(key, coming);
+                return None;
+            }
+            let all = coming.piece(scene);
+            super::upload_done();
+            if all {
+                break;
+            }
+        }
+        let model = Rc::new(coming.model);
         context.models.retain(|_, (weak, old)| {
             if weak.strong_count() > 0 { return true; }
             // Only release in owning context, never on a context-loss Drop.
@@ -3967,7 +4284,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             false
         });
         context.models.insert(key, (Rc::downgrade(scene), model.clone()));
-        model
+        Some(model)
     }
 
     fn ensure_target(slot: &mut Option<Target>, epoch: u32, size: ISize) -> (u32, u32) {
@@ -4194,31 +4511,59 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         // A program reads `iMaterialImage` (its own unit, after the children's).
         let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
         let reads_material = reads_image(style.shaders.slots) || items.iter().any(|i| i.materials.iter().any(|m| reads_image(&m.shaders)));
+        // What the whole frame needs is still being built: the control keeps its last picture.
+        let soon = soon();
+        let mut late = false;
+        if soon && !main_ready(epoch) {
+            super::keeps(style.shown, style.pick.is_some(), true, items, &[]);
+            gpu.reset_gl_state();
+            return None;
+        }
+        // On ANGLE shadow maps are drawn with programs of their own (`DEPTH_VARIANT`).
+        let casting = angle_d3d() && style.shadows.as_ref().is_some_and(|s| !s.casters.is_empty());
+        // Programs this frame had no time to ask for; objects whose model or pictures are not all there.
+        let mut unasked = false;
+        let mut missing = vec![false; items.len()];
         let models: Vec<Rc<Model>> = CONTEXT.with_borrow_mut(|slot| {
             let context = context(slot, epoch);
             poll_building(context, epoch);
+            if soon {
+                let chain = style.post_chain.map(|c| &c.0.passes[..]).unwrap_or_default();
+                let passes = style.bloom.is_some() || style.motion_blur.is_some() || style.ambient_occlusion.is_some() || style.light_shafts.is_some() || style.depth_of_field.is_some();
+                if passes || !chain.is_empty() || style.post_shader.is_some() || style.environment.as_ref().is_some_and(|e| e.background) {
+                    late |= !passes_ready(context);
+                }
+                for (i, pass) in chain.iter().enumerate() {
+                    late |= !custom_ready(context, &pass.source, i + 1 < chain.len());
+                }
+                if let (Some(text), true) = (style.post_shader, chain.is_empty()) {
+                    late |= !custom_ready(context, text, false);
+                }
+            }
             let slots = style.shaders.slots;
             // Each program in the variants drawn: skinned meshes, the shadow maps read.
             let skins: &[bool] = if items.iter().any(|i| !i.scene.skins.is_empty()) { &[false, true] } else { &[false] };
-            let variants: &[u8] = if style.mirror.is_some() { &[maps, maps | super::MIRROR_VARIANT] } else { &[maps] };
+            let variants = [Some(maps), style.mirror.is_some().then_some(maps | super::MIRROR_VARIANT), casting.then_some(super::DEPTH_VARIANT)];
             for &skinned in skins {
                 // Legacy GL fragment override uses standard vertex interface.
                 if let Some((source, _)) = style.fragment {
                     context.fragments.entry((source, skinned)).or_insert_with(||
                         slot_program(&Slots::default().variant(skinned, 0), Some(source)));
                 }
-                for &maps in variants {
-                    request_slots(gpu, context, &slots.variant(skinned, maps));
+                for maps in variants.into_iter().flatten() {
+                    unasked |= !request_slots(gpu, context, &slots.variant(skinned, maps));
                     for (key, _) in own.iter().flat_map(|(keys, _)| keys) {
-                        request_slots(gpu, context, &key.variant(skinned, maps));
+                        unasked |= !request_slots(gpu, context, &key.variant(skinned, maps));
                     }
                 }
             }
             for (_, image) in style.shaders.images {
-                image_texture(context, image);
+                late |= !image_texture(context, image, soon);
             }
-            for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
-                image_texture(context, image);
+            for (item, missing) in items.iter().zip(&mut missing) {
+                for image in item.materials.iter().filter_map(|m| m.image.as_ref()) {
+                    *missing |= !image_texture(context, image, soon);
+                }
             }
             // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
             if reads_material {
@@ -4231,39 +4576,70 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 }
             }
             if style.blobs.is_some() && context.blob.is_none() {
-                context.blob = Some(floor_program(BLOB_VS, BLOB_FS, "u_blob_z"));
+                if soon && !floor_ready(context, 0) {
+                    late = true;
+                } else {
+                    let link = context.floor_links.borrow_mut().remove(&0);
+                    context.blob = Some(floor_program(link.unwrap_or_else(|| Link::new(BLOB_VS, BLOB_FS)), "u_blob_z"));
+                }
             }
             // The floor's program for this filter, with the 4 and 9 taps ahead (`SHADOW_GRIDS_AHEAD`).
             if let Some(s) = style.shadows.as_ref().filter(|s| s.ground > 0.0) {
                 for g in std::iter::once(s.grid).chain(super::SHADOW_GRIDS_AHEAD) {
-                    context.ground[g as usize - 1].get_or_insert_with(|| ground_program(g));
+                    if context.ground[g as usize - 1].is_some() {
+                        continue;
+                    }
+                    if soon && !floor_ready(context, g) {
+                        late |= g == s.grid;
+                        continue;
+                    }
+                    context.ground[g as usize - 1] = Some(ground_program(context, g));
                 }
             }
             if let Some(e) = &style.environment {
-                context.envs.entry(e.data.id).or_insert_with(|| env_texture(&e.data));
+                if !context.envs.contains_key(&e.data.id) {
+                    if soon && !super::upload_left() {
+                        late = true;
+                    } else {
+                        context.envs.insert(e.data.id, env_texture(&e.data));
+                        super::upload_done();
+                    }
+                }
             }
-            items.iter().map(|item| model(context, item.scene)).collect()
+            let empty = Rc::new(Model { meshes: Vec::new(), textures: Vec::new(), morphs: HashMap::new() });
+            items
+                .iter()
+                .zip(&mut missing)
+                .map(|(item, missing)| {
+                    model(context, item.scene, soon).unwrap_or_else(|| {
+                        *missing = true;
+                        empty.clone()
+                    })
+                })
+                .collect()
         });
         let waiting: Vec<bool> = CONTEXT.with_borrow(|context| {
             let context = context.as_ref().expect("made above");
             // Objects whose programs the worker is still building are left out until they are.
-            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
-            let all_wait = building(&style.shaders.slots.variant(false, maps));
-            let skin_wait = building(&style.shaders.slots.variant(true, maps));
+            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots) || unasked && !slots.is_empty() && !context.slotted.contains_key(slots);
+            let building = |slots: &Slots, skinned: bool| building(&slots.variant(skinned, maps)) || casting && building(&slots.variant(skinned, super::DEPTH_VARIANT));
+            let all_wait = building(style.shaders.slots, false);
+            let skin_wait = building(style.shaders.slots, true);
             items
                 .iter()
                 .enumerate()
                 .map(|(n, item)| {
                     let skins = !item.scene.skins.is_empty();
-                    all_wait
+                    missing[n]
+                        || all_wait
                         || (skins && skin_wait)
                         || own.as_ref().is_some_and(|(keys, starts)| {
-                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(&k.variant(false, maps)) || (skins && building(&k.variant(true, maps))))
+                            keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| building(k, false) || (skins && building(k, true)))
                         })
                 })
                 .collect()
         });
-        if super::keeps(style.shown, style.pick.is_some(), false, items, &waiting) {
+        if super::keeps(style.shown, style.pick.is_some(), late, items, &waiting) {
             // Images and models may have gone to the GPU above.
             gpu.reset_gl_state();
             return None;
@@ -4277,7 +4653,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let shafts = style.light_shafts.is_some();
         let dof = style.depth_of_field.is_some();
         let custom = style.post_shader.is_some() || style.post_chain.is_some();
-        let post = ensure_post(target, style.bloom.is_some() || motion || ao || shafts || dof || custom, motion, ao, shafts, dof, custom, size).map(|p| (p.frame, p.motion.is_some(), p.second_format));
+        let post = ensure_post(target, style.bloom.is_some() || motion || ao || shafts || dof || custom, motion, ao, shafts, dof, custom, size).map(|p| (p.frame, p.motion.is_some(), if p.from_depth.0 != 0 { 0 } else { p.second_format }));
         if let Some(p) = target.as_mut().and_then(|t| t.post.as_mut()) {
             prepare_levels(p, style.post_chain);
         }
@@ -4285,7 +4661,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let motion = post.is_some_and(|p| p.1);
         // What the surfaces write into the second target (`DEPTH_OUT`): the depth for ambient
         // occlusion and light shafts.
-        let second_out = super::second_out(motion, post.is_some() && (ao || shafts || dof || custom));
+        let second_out = if second == 0 { 0 } else { super::second_out(motion, post.is_some() && (ao || shafts || dof || custom)) };
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
@@ -4303,7 +4679,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             let base = (slotted(&shaders.slots.variant(false, maps)), slotted(&shaders.slots.variant(true, maps)));
             let mirror_maps = maps | super::MIRROR_VARIANT;
             let base_mirror = (slotted(&shaders.slots.variant(false, mirror_maps)), slotted(&shaders.slots.variant(true, mirror_maps)));
-            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots);
+            let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots) || unasked && !slots.is_empty() && !context.slotted.contains_key(slots);
             // The mirror floor's programs still building: the frame without the reflection asks
             // for another one, so a still control draws it once they are ready.
             let mirror_wait = style.mirror.is_some()
@@ -4332,6 +4708,19 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
             let base_one_mirror = (slotted(&shaders.slots.variant(false, mirror_maps | single)), slotted(&shaders.slots.variant(true, mirror_maps | single)));
             let programs_one = programs_of(maps | single);
             let programs_one_mirror = if style.mirror.is_some() { programs_of(mirror_maps | single) } else { Vec::new() };
+            // The shadow maps' programs on ANGLE, the plain ones where they did not compile.
+            let depth = if casting { super::DEPTH_VARIANT } else { maps };
+            let depth_of = |one: u8, plain: (Option<_>, Option<_>)| {
+                (slotted(&shaders.slots.variant(false, depth | one)).or(plain.0), slotted(&shaders.slots.variant(true, depth | one)).or(plain.1))
+            };
+            let (base_depth, base_one_depth) = (depth_of(0, base), depth_of(single, base_one));
+            let depths_of = |one: u8, plain: &[(Option<_>, Option<_>, f32)]| -> Vec<_> {
+                if !casting {
+                    return plain.to_vec();
+                }
+                programs_of(depth | one).into_iter().zip(plain).map(|(d, p)| (d.0.or(p.0), d.1.or(p.1), d.2)).collect()
+            };
+            let (programs_depth, programs_one_depth) = (depths_of(0, &programs), depths_of(single, &programs_one));
             // The mirror pass waits for its own programs (the plain ones have no fade and no cut).
             let mirror_ready = base_mirror.0.is_some() && (!any_skins || base_mirror.1.is_some()) && programs_mirror.iter().all(|p| p.0.is_some() && (!any_skins || p.1.is_some()));
             let starts = own.as_ref().map(|(_, s)| s);
@@ -4407,8 +4796,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 // The bias of the shadow map being drawn, 0 outside a shadow map's pass.
                 let shadow_bias = std::cell::Cell::new(0.0f32);
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
-                let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else { (base, &programs) };
-                let (base_one, programs_one) = if mirror.is_some() { (base_one_mirror, &programs_one_mirror) } else { (base_one, &programs_one) };
+                let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else if pick == 3 { (base_depth, &programs_depth) } else { (base, &programs) };
+                let (base_one, programs_one) = if mirror.is_some() { (base_one_mirror, &programs_one_mirror) } else if pick == 3 { (base_one_depth, &programs_one_depth) } else { (base_one, &programs_one) };
                 let planes = super::frustum(vp);
                 let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
@@ -4849,7 +5238,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 // The environment behind everything: no depth, the scene draws over it (under the
                 // reflection, where one is drawn).
                 if let Some((e, (texture, _))) = env.filter(|e| e.0.background) {
-                    let pp = context.post.get_or_init(post_programs);
+                    let pp = context.post.get_or_init(|| post_programs(context));
                     let (prog, [env_at, look, inverse, hdr, tone, exposure]) = pp.env;
                     glUseProgram(prog);
                     glBindVertexArray(pp.vao);
@@ -4979,6 +5368,11 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                 glDisable(CULL_FACE);
                 glDisable(BLEND);
                 glDepthMask(1);
+                if let Some(p) = target.post.as_ref().filter(|p| p.from_depth.0 != 0) {
+                    glBindFramebuffer(READ_FRAMEBUFFER, frame);
+                    glBindFramebuffer(DRAW_FRAMEBUFFER, p.from_depth.0);
+                    glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, DEPTH_BUFFER_BIT, NEAREST);
+                }
                 if let Some(msaa) = msaa {
                     timer_pass("resolve");
                     glBindFramebuffer(READ_FRAMEBUFFER, msaa);
