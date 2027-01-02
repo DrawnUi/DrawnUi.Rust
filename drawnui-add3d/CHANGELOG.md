@@ -6,6 +6,7 @@
 
 - In HDR scenes lamps and neon keep their color in reflections
 - Calmer reflections on rough ground
+- Pages in the browser stay smooth while 3D models load and their shaders are prepared
 
 ## 1.1.1 alpha (2027-01-01)
 

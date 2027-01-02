@@ -157,7 +157,7 @@ thread_local! {
 /// `take_url` (call it on every props change while waiting). Every control asking for a url while
 /// it loads waits for the same fetch, and they share the one copy read from it. The file is read
 /// on a thread of its own, never on the UI thread (a city's textures take most of a second on a
-/// phone), except in the browser. A failure is not remembered: the next request fetches again.
+/// phone); in the browser the pictures are decoded beside the page (`page`). A failure is not remembered: the next request fetches again.
 pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Option<Result<Rc<Scene>, String>> {
     let fetch = URLS.with_borrow_mut(|urls| {
         match urls.get_mut(url) {
@@ -190,15 +190,16 @@ pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Op
     cx.fetch_bytes(url, move |cx, bytes| {
         let key = key;
         let waker = cx.waker();
-        let read = move || {
-            let started = std::time::Instant::now();
-            let read = if bytes.is_empty() { Err("the url could not be loaded".to_owned()) } else { Scene::load(&bytes).map(|scene| Scene { name: key.clone(), ..scene }) };
+        let started = std::time::Instant::now();
+        let size = bytes.len();
+        let finish = move |read: Result<Scene, String>| {
+            let read = read.map(|scene| Scene { name: key.clone(), ..scene });
             // A model that does not come leaves its view empty and quiet: said once per fetch.
             if let Err(why) = &read {
                 fail!("SkiaModel3D: {key} could not be read: {why}");
             }
             if super::render::debug_flag("firstlog") {
-                measure!("SkiaModel3D: {key} ({} KB) read in {:.0} ms", bytes.len() / 1024, started.elapsed().as_secs_f32() * 1000.0);
+                measure!("SkiaModel3D: {key} ({} KB) read in {:.0} ms", size / 1024, started.elapsed().as_secs_f32() * 1000.0);
             }
             // Handed over and the controls woken under one lock: one that joins later finds it
             // already there (`take_url` right after `load_url`).
@@ -208,13 +209,94 @@ pub(super) fn load_url(cx: &mut drawnui::Cx<'_>, url: &str, me: ControlId) -> Op
                 waker.invalidate(*id, Dirty::DRAW_APPLY);
             }
         };
-        // The browser has no threads here: read now.
+        if bytes.is_empty() {
+            return finish(Err("the url could not be loaded".to_owned()));
+        }
+        // The browser has no threads here: its own decoder reads the pictures beside the page.
         #[cfg(target_os = "emscripten")]
-        read();
+        page::read(&bytes, finish);
         #[cfg(not(target_os = "emscripten"))]
-        std::thread::spawn(read);
+        std::thread::spawn(move || finish(Scene::load(&bytes)));
     });
     None
+}
+
+/// Reading a model in the browser while the page goes on: a web worker decodes the pictures
+/// (`src/web.c`), and the scene is made once the last one is there.
+#[cfg(target_os = "emscripten")]
+mod page {
+    use super::{DecodedImage, OpenGltf, Scene};
+    use std::{cell::RefCell, collections::HashMap};
+
+    struct Job {
+        file: OpenGltf,
+        /// `None` = not there yet.
+        pictures: Vec<Option<DecodedImage>>,
+        left: usize,
+        finish: Box<dyn FnOnce(Result<Scene, String>)>,
+    }
+
+    thread_local! {
+        static JOBS: RefCell<(i32, HashMap<i32, Job>)> = RefCell::default();
+    }
+
+    unsafe extern "C" {
+        /// Asks for picture `image` of `job`; 0 when the page cannot answer.
+        fn dui_add3d_decode(job: i32, image: i32, file: *const u8, length: i32) -> i32;
+    }
+
+    pub(super) fn read(bytes: &[u8], finish: impl FnOnce(Result<Scene, String>) + 'static) {
+        let file = match OpenGltf::open(bytes, None, &mut |_| None, true) {
+            Ok(file) => file,
+            Err(why) => return finish(Err(why)),
+        };
+        // The answers come later, never from inside the call.
+        let pictures: Vec<_> = file.encoded.iter().enumerate().map(|(i, (kind, _))| (*kind == crate::basis::ImageKind::Unused).then(|| file.decode(i))).collect();
+        let left = pictures.iter().filter(|p| p.is_none()).count();
+        if left == 0 {
+            return finish(file.scene(pictures.into_iter().flatten().collect()));
+        }
+        let job = JOBS.with_borrow_mut(|(last, _)| {
+            *last += 1;
+            *last
+        });
+        for (i, (_, encoded)) in file.encoded.iter().enumerate().filter(|(i, _)| pictures[*i].is_none()) {
+            // SAFETY: the page copies the bytes before it returns.
+            if unsafe { dui_add3d_decode(job, i as i32, encoded.as_ptr(), encoded.len() as i32) } == 0 {
+                return finish(Scene::load(bytes));
+            }
+        }
+        JOBS.with_borrow_mut(|(_, jobs)| jobs.insert(job, Job { file, pictures, left, finish: Box::new(finish) }));
+    }
+
+    /// Room for a picture the page decoded, `width` x `height` RGBA; null for a job that is gone.
+    #[unsafe(no_mangle)]
+    extern "C" fn dui_add3d_picture(job: i32, image: i32, width: i32, height: i32) -> *mut u8 {
+        JOBS.with_borrow_mut(|(_, jobs)| {
+            let Some(slot) = jobs.get_mut(&job).and_then(|j| j.pictures.get_mut(image as usize)) else { return std::ptr::null_mut() };
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            let at = pixels.as_mut_ptr();
+            *slot = Some(Some(((pixels, width as u32, height as u32), None)));
+            at
+        })
+    }
+
+    /// Picture `image` is filled in, or the page has none: then it is decoded here, one per call.
+    #[unsafe(no_mangle)]
+    extern "C" fn dui_add3d_picture_done(job: i32, image: i32) {
+        let done = JOBS.with_borrow_mut(|(_, jobs)| {
+            let j = jobs.get_mut(&job)?;
+            let slot = j.pictures.get_mut(image as usize)?;
+            if slot.is_none() {
+                *slot = Some(j.file.decode(image as usize));
+            }
+            j.left -= 1;
+            if j.left == 0 { jobs.remove(&job) } else { None }
+        });
+        if let Some(j) = done {
+            (j.finish)(j.file.scene(j.pictures.into_iter().flatten().collect()));
+        }
+    }
 }
 
 /// The scene of `url` once read, for a control waiting for it (`load_url`): `Some` once, then it
@@ -653,7 +735,9 @@ impl OpenGltf {
                     // Seen-through surfaces draw with the blended ones, over what is behind them.
                     blend: m.alpha_mode() == gltf::material::AlphaMode::Blend || transmission(&m)[0] > 0.0,
                     mask: (m.alpha_mode() == gltf::material::AlphaMode::Mask).then(|| m.alpha_cutoff().unwrap_or(0.5)),
-                    texture_alpha: pbr.base_color_texture().and_then(|t| images.get(t.texture().source().index())).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
+                    // A JPEG holds no transparency: nothing to look for.
+                    texture_alpha: pbr.base_color_texture().map(|t| t.texture().source().index()).filter(|i| !encoded[*i].1.starts_with(&[0xff, 0xd8]))
+                        .and_then(|i| images.get(i)).map_or(255, |i: &(Vec<u8>, u32, u32)| min_alpha(&i.0)),
                     maps: Maps {
                         normal: m.normal_texture().map(|t| (t.texture().source().index(), t.scale())),
                         metal_rough: pbr.metallic_roughness_texture().map(|t| t.texture().source().index()),
