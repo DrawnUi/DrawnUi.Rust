@@ -3244,14 +3244,9 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&descriptor) else { continue };
                 let blank = &context.blank_depth;
                 // A step of a 32-bit float is 2^-26 where the sun sees the model, of Vulkan's 16 bits 2^-16.
-                // In steps of the map's format: a 16-bit step is 256 times a 24-bit one.
+                // In steps of the map's format: 16 bits take Vulkan's 4.
                 let fine = shadow_format(context.device()) == DEPTH_FORMAT;
-                pass.shadow.set((c.bias, match (c.even(), fine) {
-                    (true, true) => 4096.0,
-                    (true, false) => 16.0,
-                    (false, true) => 4.0,
-                    (false, false) => 1.0,
-                }));
+                pass.shadow.set((c.bias, if c.even() && fine { 4096.0 } else { 4.0 }));
                 pass.run(&encoder, &mut frame, c.view_proj, 3, &mut Vec::new(), [blank, blank], false, None);
                 encoder.endEncoding();
             }

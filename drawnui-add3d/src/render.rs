@@ -4816,12 +4816,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
                             glViewport(0, 0, map, map);
                             glClear(0x0100);
                             // 24 bits here, 16 on Vulkan: 4 of its steps are 4 x 256 of these.
-                            // In steps of the map's format: a 16-bit step is 256 times a 24-bit one.
-                            glPolygonOffset(1.5, match (c.even(), crate::coarse_shadows()) {
-                                (true, false) => 1024.0,
-                                (false, true) => 1.0,
-                                _ => 4.0,
-                            });
+                            // In steps of the map's format: 16 bits take Vulkan's 4.
+                            glPolygonOffset(1.5, if c.even() && !crate::coarse_shadows() { 1024.0 } else { 4.0 });
                             shadow_bias.set(c.bias);
                             run(c.view_proj, 3, &mut Vec::new(), None);
                         }
