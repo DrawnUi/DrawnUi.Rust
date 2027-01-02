@@ -12,7 +12,7 @@ void main(){
     vec4 mirrored=hasPlanar==1?textureLod(planarMap,gl_FragCoord.xy/vec2(textureSize(planarMap,0)*3),0.):vec4(0.);
     float share=.35*mirrored.a;
 #ifdef WORLD_HDR
-    mirrored.rgb=reflectedOver(mirrored.rgb,water,share);
+    if(share>0.)mirrored.rgb=reflectedOver(mirrored.rgb,water,share);
 #endif
     outputColor=vec4(mix(water,mirrored.rgb,share),1.);
 }

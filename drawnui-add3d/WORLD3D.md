@@ -953,7 +953,7 @@ In an HDR frame `planarMap` holds colors after the tone curve, where a strong la
 #endif
 // in main: `mirrored` from planarMap, `water` your color as shown on screen, `share` how much is mirrored
 #ifdef WORLD_HDR
-    mirrored.rgb=reflectedOver(mirrored.rgb,water,share);
+    if(share>0.)mirrored.rgb=reflectedOver(mirrored.rgb,water,share);
 #endif
     outputColor=vec4(mix(water,mirrored.rgb,share),1.);
 ```
