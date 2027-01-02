@@ -101,7 +101,7 @@ Default ceiling is 4. C# accepts 2 or 4. Turning MSAA off forces single sampling
 
 ### World3D SMAA
 
-SMAA smooths edges on the finished image, after post-processing. Use it instead of MSAA, one kind of edge smoothing at a time: SMAA over an MSAA picture makes it softer and costs one more full-screen pass. SMAA is off by default and MSAA is on in `SkiaWorld3D`, so choosing SMAA means setting both. Runs on OpenGL, WebGL2, Vulkan and Metal.
+SMAA smooths edges on the finished image, after post-processing. Use it instead of MSAA, one kind of edge smoothing at a time: SMAA over an MSAA picture makes it softer and costs one more full-screen pass. SMAA is off by default. MSAA starts on in `SkiaWorld3D` (.NET) on every platform. In Rust it follows the quality level: off with `Quality3D::Mobile`, on otherwise. Rust picks `Mobile` by itself in Android and iOS apps, and in the browser on Android or on a dense screen used by touch. Choosing SMAA means setting both. Runs on OpenGL, WebGL2, Vulkan and Metal.
 
 ```csharp
 scene.Msaa = false; scene.Smaa = true; // SkiaWorld3D
