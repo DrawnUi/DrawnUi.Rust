@@ -12,5 +12,10 @@ vec3 probeLighting(vec3 p,vec3 ray,float rough,vec3 fallback){
     float weight=probeParams.x*(1.-smoothstep(.55,1.,length(offset)));
     if(weight<=0.)return fallback;
     vec4 sampleColor=textureLod(dynamicCube,probeDirection(offset,ray),rough*rough*probeParams.y);
-    return probeComposite(fallback,sampleColor,weight);
+    vec3 light=probeShown(sampleColor);
+#ifdef WORLD_HDR
+    // The cube holds colors after the tone curve, where a strong lamp is nearly white.
+    if(surfaceParams.z>0.)light=worldMirrored(light,surfaceParams.z);
+#endif
+    return mix(fallback,light,clamp(sampleColor.a*weight,0.,1.));
 }

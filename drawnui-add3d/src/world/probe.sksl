@@ -6,8 +6,6 @@ float3 probeDirection(float3 offset, float3 ray) {
 }
 
 // Clear texels have zero coverage. Undo filtered coverage before decoding display RGB.
-float3 probeComposite(float3 fallback, float4 hit, float strength) {
-    float3 srgb = clamp(hit.rgb / max(hit.a, 0.0001), 0.0, 1.0);
-    float3 linearColor = pow(srgb, float3(2.2));
-    return mix(fallback, linearColor, clamp(hit.a * strength, 0.0, 1.0));
+float3 probeShown(float4 hit) {
+    return pow(clamp(hit.rgb / max(hit.a, 0.0001), 0.0, 1.0), float3(2.2));
 }

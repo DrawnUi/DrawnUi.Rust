@@ -17,3 +17,8 @@ float3 worldReal(float3 shown) {
     float3 c = (b + sqrt(max(b * b + 0.56 * a * e, float3(0.0)))) / (2.0 * a);
     return max(c, float3(0.0)) + 4.0 * min(max(shown - 1.0, float3(0.0)), float3(14.19));
 }
+
+// The same for a surface that mirrors the value and multiplies by its `exposure` before the curve.
+float3 worldMirrored(float3 shown, float exposure) {
+    return worldReal(shown) / exposure;
+}

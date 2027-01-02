@@ -770,7 +770,7 @@ world.hdr = true;
 world.post_processing = Some(PostProcessing3D { bloom: 0.35, ..Default::default() });
 ```
 
-- Light above white is kept, up to about nine times white, until the end of the frame. Bloom then comes from what is truly bright, in its own color, as a round glow; lens blur keeps a bright lamp bright; screen reflections and the planar mirror show a lamp in its color. The planar mirror keeps light up to about seven times white, so a lamp far above that looks a little paler in it.
+- Light above white is kept, up to about nine times white, until the end of the frame. Bloom then comes from what is truly bright, in its own color, as a round glow; lens blur keeps a bright lamp bright; screen reflections, the planar mirror and the reflection cube (`ReflectionProbe`) show a lamp in its color; for water of your own see [Hide horizontal mirror during occlusion](#hide-horizontal-mirror-during-occlusion). The planar mirror and the cube keep light up to about seven times white, so a lamp far above that looks a little paler in them.
 - Exposure works on light: two stops darker turns a white wall gray and leaves the lamp shining. The curve to screen colors runs once, at the end; contrast, saturation and the color table come after it.
 - With no effect on, the picture is the one without HDR, to one step in 255 (with MSAA, edges between bright and dark differ a little).
 - Exposure and balance other than their defaults give another picture than without HDR, because they now work on light. Tune them with HDR on.
@@ -943,6 +943,20 @@ Mask filters renderer work. App simulation, custom shader logic, handmade precip
 ### Hide horizontal mirror during occlusion
 
 Apps decide when water is hidden. Configure height with Rust `world.mirror_y = Some(-4.5)` or C# `view.MirrorY = -4.5f`. Size of capture is picture size divided by Rust `world.mirror_divisor` or C# `view.MirrorDivisor`: 3 by default, 1 is sharpest, 10 gives soft blur for choppy water and costs less. Mark opaque materials using Rust `material.reflected = true` or C# `world.SetReflected(index)` during build. Instances sharing material share this choice. Capture supplies `planarMap` to custom water shaders. Standard materials do not automatically become water.
+
+In an HDR frame `planarMap` holds colors after the tone curve, where a strong lamp is nearly white. `reflectedOver` mixes them over your water as light, so a neon sign keeps its color:
+
+```glsl
+#ifdef WORLD_HDR
+//!include world/range.sksl
+//!include world/reflected_light.sksl
+#endif
+// in main: `mirrored` from planarMap, `water` your color as shown on screen, `share` how much is mirrored
+#ifdef WORLD_HDR
+    mirrored.rgb=reflectedOver(mirrored.rgb,water,share);
+#endif
+    outputColor=vec4(mix(water,mirrored.rgb,share),1.);
+```
 
 ```csharp
 // Keep other exclusions intact. Use SkiaWorld3D or direct World3DGl on render thread.

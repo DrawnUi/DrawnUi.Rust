@@ -228,6 +228,31 @@ pub(crate) fn neon(samples: u32, mirror: bool) -> World3D {
     world
 }
 
+/// The signs of `neon` in the moving reflection cube of a metal plate that replaces the road.
+pub(crate) fn neon_cube(samples: u32) -> World3D {
+    let mut world = neon(samples, false);
+    world.screen_reflections = None;
+    let mut plate = Material3D { metallic: 1., ..lit(0.9) };
+    plate.roughness = 0.1;
+    plate.reflectivity = 1.;
+    plate.set_probe_strength(1.);
+    world.materials[0] = plate;
+    let mut probe = ReflectionProbe::new(Vec3::new(0., 0.5, 1.5), 9., 256, 6).unwrap();
+    [1, 2].into_iter().for_each(|n| probe.include(NodeId(n)));
+    world.set_reflection_probe(Some(probe));
+    world
+}
+
+/// The signs of `neon` in the sea mirror (`World3D::mirror_y`), read by a water shader as an app writes it.
+pub(crate) fn neon_sea(samples: u32) -> World3D {
+    let mut world = neon(samples, false);
+    world.screen_reflections = None;
+    world.mirror_y = Some(0.);
+    world.materials.iter_mut().skip(1).for_each(|m| m.reflected = true);
+    world.materials[0] = Material3D { fragment: Some(include_str!("sea_mirror_test.frag")), shading: Shading::Unlit, ..lit(0.05) };
+    world
+}
+
 /// A mirrored lamp keeps its color (`neon`).
 pub(crate) fn check_neon(samples: u32, mut shoot: impl FnMut(&mut World3D, &str) -> Vec<u8>) {
     for (mirror, name) in [(true, "neon-mirror"), (false, "neon-screen")] {
@@ -249,6 +274,19 @@ pub(crate) fn check_neon(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
             println!("{samples}x {name} sign {half}: {r} {g} {b}");
             assert!(r > 200 && g + 12 < r && g + 8 < b, "{name}: sign {half} keeps its pink in the road: {r} {g} {b}");
         }
+    }
+    // The same signs in the moving cube of a shiny metal plate, and in water of the app's own.
+    for (name, mut world) in [("neon-cube", neon_cube(samples)), ("neon-sea", neon_sea(samples))] {
+        let picture = shoot(&mut world, name);
+        let (mut sum, mut count) = ([0u32; 3], 0);
+        for p in picture[370 * 960 * 4..].chunks_exact(4).filter(|p| p[0] > 120) {
+            count += 1;
+            sum.iter_mut().zip(p).for_each(|(s, v)| *s += *v as u32);
+        }
+        assert!(count > 2000, "{name}: the signs are mirrored: {count} pixels");
+        let [r, g, b] = sum.map(|s| s / count);
+        println!("{samples}x {name}: {r} {g} {b}");
+        assert!(g + 12 < r && g + 8 < b, "{name}: the signs keep their pink: {r} {g} {b}");
     }
     // A grainy road: the lines stay whole and bright.
     let picture = shoot(&mut neon_lines(samples, true), "neon-lines");
