@@ -109,7 +109,6 @@ pub(crate) static MASK: Key = (
     "#version 330 core\nout vec4 frag; void main(){frag=vec4(1.);}",
 );
 
-#[cfg(any(test, not(world_metal)))]
 pub(crate) fn keep_planar_target(w: &World3D) -> bool {
     w.feature_enabled(WorldFeatures3D::SSR | WorldFeatures3D::PLANAR) && w.screen_reflections.is_some() && w.planar_reflection.is_some()
 }
