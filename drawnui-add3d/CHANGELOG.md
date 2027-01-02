@@ -7,6 +7,7 @@
 - In HDR scenes lamps and neon keep their color in reflections
 - Lit smoke and spray get darker in the shadow of the sun
 - Heat haze bends the picture cleanly right up to the objects in front of it, and two places of hot air blend where they meet
+- A new sky panorama replaces the old one in one step: the old one stays until the new one is read
 - Calmer reflections on rough ground
 - Pages in the browser stay smooth while 3D models load and their shaders are prepared
 

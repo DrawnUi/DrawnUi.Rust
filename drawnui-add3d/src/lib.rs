@@ -739,8 +739,10 @@ pub struct SkiaModel3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
-    /// Drawn without its environment, still being read: drawn again once it is.
+    /// Its environment is still being read: drawn again once it is.
     env_waiting: Cell<bool>,
+    /// The last environment that was read: shown until the one set after it is.
+    env_read: RefCell<Option<Environment>>,
     /// Its last render, shown again while nothing it draws changed.
     last: LastImage,
     /// Redraws it once those programs are built.
@@ -917,6 +919,7 @@ impl SkiaModel3D {
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
             env_waiting: Cell::new(false),
+            env_read: RefCell::default(),
             last: LastImage::default(),
             waker: None,
             app_lights: None,
@@ -1544,7 +1547,7 @@ impl SkiaModel3D {
     /// model under a parent that repaints), else a new one.
     fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
         // The environment read since the last render (its reader woke this control).
-        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
+        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready() || e.image.failed()) {
             self.last.stale();
         }
         self.last.get(gpu, size, scale, antialias_samples(self.antialias, self.hdr()), |gpu| self.render(gpu, size, scale))
@@ -1569,8 +1572,8 @@ impl SkiaModel3D {
             let own = field.transform_vector3(Vec3::from(render::OWN_LIGHT));
             render::shadows(&self.shaders.lights, own, moved_bounds(field, scene.bounds), self.shadows.soft, self.shadows.samples, self.shadows.ground, field.inverse(), size, (self.shadows.reach > 0.0).then_some((view_proj, self.shadows.reach)))
         });
-        let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
-        self.env_waiting.set(self.environment.is_some() && environment.is_none());
+        let (environment, waiting) = render::Env::of(self.environment.as_ref(), &self.env_read, self.id, self.waker.as_ref());
+        self.env_waiting.set(waiting);
         let mut style = render::Style { shown: &shown, fragment: self.fragment.map(|source| (source, self.params)), look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (scene.bounds.1 - scene.bounds.0).length())), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, field.inverse(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.map(|m| render::mirror_of(m, moved_bounds(field, scene.bounds), field.inverse())), environment, before: None, outline_target: None, outline: self.outline.0 * scale, outline_color: outline_color(self.outline.1), samples: antialias(self.antialias, self.hdr()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: None };
         // An environment lights from all around in place of the lights' sky.
         let sky_off = style.environment.as_ref().map(|_| render::without_sky(&style.shaders));

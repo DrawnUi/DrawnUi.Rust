@@ -137,6 +137,7 @@ pub(crate) fn check_haze(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
     });
     let leaked = moved[0].chunks_exact(4).zip(moved[1].chunks_exact(4)).filter(|(a, b)| a[0] <= 2 && b[0] > 8).count();
     println!("{samples}x haze-moving: {leaked} red pixels beside the box");
+    assert!(leaked == 0, "haze-moving: the box gives the air no color, {leaked} pixels");
     (world.camera.eye, world.camera.target, world.time) = (eye, target, time);
     world.heat_haze = [None; 2];
     assert!(shoot(&mut world, "haze-off-again") == plain, "without the air the picture is the first one again");

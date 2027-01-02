@@ -86,8 +86,10 @@ pub struct SkiaScene3D {
     gpu_ready: Cell<bool>,
     /// The last frame left objects out: their programs were still being built off the UI thread.
     left_out: Cell<bool>,
-    /// Drawn without its environment, still being read: drawn again once it is.
+    /// Its environment is still being read: drawn again once it is.
     env_waiting: Cell<bool>,
+    /// The last environment that was read: shown until the one set after it is.
+    env_read: RefCell<Option<super::Environment>>,
     /// Its last render, shown again while nothing it draws changed.
     last: super::LastImage,
     /// Redraws it once those programs are built.
@@ -178,6 +180,7 @@ impl SkiaScene3D {
             gpu_ready: Cell::new(false),
             left_out: Cell::new(false),
             env_waiting: Cell::new(false),
+            env_read: RefCell::default(),
             last: super::LastImage::default(),
             waker: None,
             app_lights: None,
@@ -842,7 +845,7 @@ impl SkiaScene3D {
     /// The visible objects at `size` pixels: the last render again while nothing it draws changed.
     fn image(&self, gpu: &mut Gpu, size: ISize, scale: f32) -> Option<drawnui::skia::Image> {
         // The environment read since the last render (its reader woke this control).
-        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready()) {
+        if self.env_waiting.get() && self.environment.as_ref().is_some_and(|e| e.image.ready() || e.image.failed()) {
             self.last.stale();
         }
         self.last.get(gpu, size, scale, super::antialias_samples(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), |gpu| self.render(gpu, size, scale))
@@ -873,8 +876,8 @@ impl SkiaScene3D {
         let pick = self.picks.next((size.width as f32, size.height as f32));
         let shown = self.last.shown.borrow();
         let shadows = self.shadows_of(&visible, size, view_proj);
-        let environment = render::Env::of(self.environment.as_ref(), self.id, self.waker.as_ref());
-        self.env_waiting.set(self.environment.is_some() && environment.is_none());
+        let (environment, waiting) = render::Env::of(self.environment.as_ref(), &self.env_read, self.id, self.waker.as_ref());
+        self.env_waiting.set(waiting);
         let (outline_target, width, color) = self.outline_style();
         let mut style = render::Style { shown: &shown, fragment: None, look: self.look, tone: self.tone, fog: self.fog, bloom: self.bloom, motion_blur: self.motion_blur, ambient_occlusion: self.ambient_occlusion.map(|a| (a, a.radius * (size.width as f32).hypot(size.height as f32) / scale)), light_shafts: self.light_shafts.map(|s| render::shafts_of(s, &self.shaders.lights, self.lights_to_world(), view_proj)), depth_of_field: self.depth_of_field, post_shader: self.post_shader.as_deref(), post_chain: self.post_chain.as_ref(), mirror: self.mirror_floor.and_then(|m| self.ground_bounds(&visible).map(|b| render::mirror_of(m, b, self.ground_to_world()))), environment, before: before.as_ref().map(|b| b.0), outline_target, outline: width * scale, outline_color: super::outline_color(color), samples: super::antialias(self.antialias, self.bloom.is_some() || self.depth_of_field.is_some() || (self.post_shader.is_some() || self.post_chain.is_some()) || self.motion_blur.is_some() || self.ambient_occlusion.is_some() || self.light_shafts.is_some()), shaders: self.shaders.inputs(), pick, shadows, lod: self.lod, blobs: self.blobs_of(&visible, view_proj) };
         // An environment lights from all around in place of the lights' sky.

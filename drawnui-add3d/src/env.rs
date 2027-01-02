@@ -650,3 +650,34 @@ mod tests {
         assert_eq!(&rgb[..3], &[0.5, 1.0, 0.25]);
     }
 }
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_panorama_stays_until_the_next_is_read() {
+        let image = || EnvironmentImage(Arc::new(Shared { state: Mutex::new(State::Thread(Vec::new())) }));
+        let data = |id| EnvData { id, levels: Vec::new(), rough_mip: 0, rough: (0, 0, Vec::new()), sh: [[0.0; 4]; 9] };
+        let read = std::cell::RefCell::default();
+        let control = ControlId::from_bits(1);
+        let show = |e: Option<&EnvironmentImage>| {
+            let e = e.map(|i| Environment::new(i.clone()));
+            let (env, waiting) = crate::render::Env::of(e.as_ref(), &read, control, None);
+            (env.map(|e| e.data.id), waiting)
+        };
+        let (a, b, broken) = (image(), image(), image());
+        assert_eq!(show(Some(&a)), (None, true), "nothing to show before the first one");
+        finish(&a.0, Ok(data(1)));
+        assert_eq!(show(Some(&a)), (Some(1), false));
+        assert_eq!(show(Some(&b)), (Some(1), true), "the first one stays while the second is read");
+        finish(&b.0, Ok(data(2)));
+        assert_eq!(show(Some(&b)), (Some(2), false));
+        assert_eq!(show(Some(&broken)), (Some(2), true));
+        finish(&broken.0, Err("broken".into()));
+        assert_eq!(show(Some(&broken)), (None, false), "one that cannot be read shows the lights' sky, as before");
+        assert_eq!(show(Some(&a)), (Some(1), false));
+        assert_eq!(show(None), (None, false), "none set, none shown");
+        assert_eq!(show(Some(&image())), (None, true));
+    }
+}

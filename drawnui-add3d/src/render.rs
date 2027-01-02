@@ -207,10 +207,17 @@ pub(super) struct Env {
 }
 
 impl Env {
-    /// The control's environment once its panorama is read (`control` redrawn when it is).
-    pub(super) fn of(e: Option<&crate::Environment>, control: drawnui::ControlId, waker: Option<&drawnui::Waker>) -> Option<Env> {
-        let e = e?;
-        Some(Env { data: e.image.data(control, waker)?, intensity: e.intensity.max(0.0), rotation: e.rotation, background: e.background })
+    /// The control's environment, and whether its panorama is still being read (`control` is redrawn
+    /// when it is). Until then `read`, the last one that was, stays.
+    pub(super) fn of(e: Option<&crate::Environment>, read: &std::cell::RefCell<Option<crate::Environment>>, control: drawnui::ControlId, waker: Option<&drawnui::Waker>) -> (Option<Env>, bool) {
+        let data = e.and_then(|e| e.image.data(control, waker));
+        let waiting = data.is_none() && e.is_some_and(|e| !e.image.failed());
+        let mut read = read.borrow_mut();
+        if !waiting {
+            *read = e.filter(|_| data.is_some()).cloned();
+        }
+        let env = read.as_ref().and_then(|e| Some(Env { data: e.image.peek()?, intensity: e.intensity.max(0.0), rotation: e.rotation, background: e.background }));
+        (env, waiting)
     }
 
     /// The shaders' `u_env_look`: intensity, the turn's cosine and sine, the level 64 wide.
