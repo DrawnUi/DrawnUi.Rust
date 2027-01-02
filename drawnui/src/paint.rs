@@ -1369,6 +1369,17 @@ pub(crate) fn create_gradient(g: &SkiaGradient, rect: Rect, angles: (f32, f32)) 
     }
 }
 
+/// A gradient that paints every pixel of its shape fully opaque: every color at alpha 255, an
+/// opacity of 1 or more, a tile mode other than Decal, and not Conical (a two-point conical
+/// gradient can leave parts of the shape unpainted). Its shape casts the shadow of a solid fill.
+pub(crate) fn gradient_is_opaque(g: &SkiaGradient) -> bool {
+    g.opacity >= 1.0
+        && g.tile_mode != skia_safe::TileMode::Decal
+        && !matches!(g.gradient_type, GradientType::Conical | GradientType::None)
+        && !g.colors.is_empty()
+        && g.colors.iter().all(|c| c.a() == 255)
+}
+
 /// The paint of a control's background over `rect` (DrawnUI SetupBackgroundPaint): its
 /// `fill_gradient`, else its `background_color`. `None` when there is nothing to fill.
 /// `angles`: see `create_gradient`.
@@ -1476,5 +1487,32 @@ impl Tree {
             children.iter().rev().find_map(pick)
         };
         hit.or((inside && counts(id)).then_some(id))
+    }
+}
+
+#[cfg(test)]
+mod opaque_gradient_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_gradient_that_paints_its_whole_shape_opaque_counts_as_solid() {
+        let (red, blue) = (Color::from_rgb(255, 51, 102), Color::from_rgb(51, 102, 255));
+        let opaque = SkiaGradient { end_x_ratio: 1.0, colors: vec![red, blue], ..SkiaGradient::default() };
+        assert!(gradient_is_opaque(&opaque));
+        for gradient_type in [GradientType::Linear, GradientType::Circular, GradientType::Oval, GradientType::Sweep] {
+            assert!(gradient_is_opaque(&SkiaGradient { gradient_type, ..opaque.clone() }), "{gradient_type:?}");
+        }
+        assert!(gradient_is_opaque(&SkiaGradient { opacity: 1.5, ..opaque.clone() }));
+        assert!(gradient_is_opaque(&SkiaGradient { tile_mode: skia_safe::TileMode::Mirror, ..opaque.clone() }));
+        let filter = [
+            ("alpha 254", SkiaGradient { colors: vec![red, blue.with_a(254)], ..opaque.clone() }),
+            ("opacity 0.99", SkiaGradient { opacity: 0.99, ..opaque.clone() }),
+            ("decal", SkiaGradient { tile_mode: skia_safe::TileMode::Decal, ..opaque.clone() }),
+            ("conical", SkiaGradient { gradient_type: GradientType::Conical, ..opaque.clone() }),
+            ("no colors", SkiaGradient { colors: vec![], ..opaque.clone() }),
+        ];
+        for (name, gradient) in filter {
+            assert!(!gradient_is_opaque(&gradient), "{name}");
+        }
     }
 }

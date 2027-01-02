@@ -596,10 +596,12 @@ impl Control for SkiaShape {
             // As upstream, the fill is drawn once per shadow, its shadow under it. A solid fill takes
             // a blurred copy of its shape (a mask filter, Skia's fast path for rects and rounded
             // rects); the drop-shadow image filter gives the same pixels but blurs a whole layer
-            // the size of the shape. Gradient, blend-mode and color-filter fills keep the image
-            // filter: their shadow follows the fill's alpha (C# 5eb55954e).
+            // the size of the shape. A fully opaque gradient covers its shape as a solid fill
+            // does, so it takes the same shadow. Other gradients, blend-mode and color-filter
+            // fills keep the image filter: their shadow follows the fill's alpha (C# 5eb55954e).
             Some(cache) if !cache.shadows.is_empty() => {
-                let solid = paint.shader().is_none()
+                let opaque_gradient = cx.base().p.fill_gradient.as_deref().is_some_and(paint::gradient_is_opaque);
+                let solid = (paint.shader().is_none() || opaque_gradient)
                     && paint.as_blend_mode().is_none_or(|b| b == BlendMode::SrcOver)
                     && paint.color_filter().is_none();
                 let clip = self.p.clip_background_color;
@@ -625,6 +627,7 @@ impl Control for SkiaShape {
                     let color = paint::shadow_color(shadow);
                     let alpha = (color.a() as f32 * paint.alpha() as f32 / 255.0).round() as u8;
                     let mut under = paint.clone();
+                    under.set_shader(None);
                     under.set_color(color.with_a(alpha));
                     let sigma = shadow.blur * scale;
                     if sigma > 0.0 {

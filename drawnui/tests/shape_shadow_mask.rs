@@ -1,7 +1,8 @@
-//! A solid-filled shape draws its shadow as a blurred copy of its shape (a mask filter); a gradient
-//! fill keeps the drop-shadow image filter. A gradient of one color is the same fill, so both look
-//! the same (C# ShapeShadowMaskTests): the mask is a true Gaussian, the filter a box-blur
-//! approximation, a small blur's soft edge may differ by a few levels, never more than 12.
+//! A solid-filled shape, or one filled with a fully opaque gradient, draws its shadow as a blurred
+//! copy of its shape (a mask filter); other gradient fills keep the drop-shadow image filter. A
+//! Decal gradient of one color is the same fill on the filter, so both look the same (C#
+//! ShapeShadowMaskTests): the mask is a true Gaussian, the filter a box-blur approximation, a small
+//! blur's soft edge may differ by a few levels, never more than 12.
 
 use drawnui::prelude::*;
 use drawnui::testing::Headless;
@@ -12,7 +13,16 @@ struct App;
 const W: i32 = 260;
 const H: i32 = 220;
 
+/// A Decal gradient of one color: the fill of `fill`, kept on the image filter.
+fn on_filter(fill: Color) -> SkiaGradient {
+    SkiaGradient { end_x_ratio: 1.0, colors: vec![fill, fill], tile_mode: TileMode::Decal, ..SkiaGradient::default() }
+}
+
 fn draw(shape_type: ShapeType, fill: Color, gradient: bool, clip_background: bool, shadows: &[SkiaShadow]) -> Vec<Color> {
+    draw_with(shape_type, fill, gradient.then(|| on_filter(fill)), clip_background, shadows)
+}
+
+fn draw_with(shape_type: ShapeType, fill: Color, gradient: Option<SkiaGradient>, clip_background: bool, shadows: &[SkiaShadow]) -> Vec<Color> {
     let shadows = shadows.to_vec();
     let ui = Ui::new(App, move |_| {
         let mut shape = SkiaShape::new()
@@ -32,9 +42,9 @@ fn draw(shape_type: ShapeType, fill: Color, gradient: bool, clip_background: boo
                 .collect();
             shape = shape.points(star);
         }
-        shape = match gradient {
-            true => shape.fill_gradient(SkiaGradient { end_x_ratio: 1.0, colors: vec![fill, fill], ..SkiaGradient::default() }),
-            false => shape.background_color(fill),
+        shape = match gradient.clone() {
+            Some(gradient) => shape.fill_gradient(gradient),
+            None => shape.background_color(fill),
         };
         SkiaLayout::new().fill().children((shape,))
     });
@@ -82,4 +92,54 @@ fn a_solid_fill_shadow_matches_the_drop_shadow_filter() {
         let (max, over) = (diffs.iter().copied().max().unwrap_or(0), diffs.iter().filter(|d| **d > 12).count());
         assert_eq!(over, 0, "{shape_type:?} fill {fill:?} clip {clip} set {set}: {over} pixels differ by more than 12, max {max}");
     }
+}
+
+fn max_diff(a: &[Color], b: &[Color], inside: bool) -> i32 {
+    let channel = |a: u8, b: u8| (a as i32 - b as i32).abs();
+    (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        // Well inside the shape (165 x 120 pixels around the center), away from its soft edge.
+        .filter(|(x, y)| !inside || ((60..200).contains(x) && (60..160).contains(y)))
+        .map(|(x, y)| (y * W + x) as usize)
+        .map(|i| channel(a[i].r(), b[i].r()).max(channel(a[i].g(), b[i].g())).max(channel(a[i].b(), b[i].b())))
+        .max()
+        .unwrap_or(0)
+}
+
+fn linear(colors: Vec<Color>) -> SkiaGradient {
+    SkiaGradient { end_x_ratio: 1.0, colors, ..SkiaGradient::default() }
+}
+
+#[test]
+fn an_opaque_gradient_casts_the_shadow_of_a_solid_fill() {
+    let (red, blue) = (Color::from_rgb(0xFF, 0x33, 0x66), Color::from_rgb(0x33, 0x66, 0xFF));
+    let only = [SkiaShadow { shadow_only: true, ..shadow(4.0, 6.0, 10.0, Color::BLACK, 0.5) }];
+    let solid = draw_with(ShapeType::Rectangle, red, None, false, &only);
+    // The same blurred copy of the shape: pixel for pixel.
+    for gradient in [
+        linear(vec![red, blue]),
+        SkiaGradient { gradient_type: GradientType::Circular, ..linear(vec![red, blue]) },
+        SkiaGradient { gradient_type: GradientType::Sweep, tile_mode: TileMode::Repeat, ..linear(vec![red, blue]) },
+    ] {
+        let kind = gradient.gradient_type;
+        assert_eq!(max_diff(&draw_with(ShapeType::Rectangle, red, Some(gradient), false, &only), &solid, false), 0, "{kind:?}");
+    }
+    // A Decal gradient that paints only the left half stays on the image filter: its shadow follows
+    // the painted half, where the mask would shade the whole shape.
+    let half = SkiaGradient { tile_mode: TileMode::Decal, end_x_ratio: 0.5, ..linear(vec![red, blue]) };
+    let follows = draw_with(ShapeType::Rectangle, red, Some(half), false, &only);
+    assert!(max_diff(&follows, &solid, false) > 40, "a half-painted Decal gradient casts the shadow of its painted half");
+    // Against the image filter, within the tolerance of a solid fill.
+    let shadows = [shadow(2.0, 5.0, 10.0, Color::BLACK, 0.35), shadow(-3.0, 3.0, 2.0, Color::BLACK, 0.4)];
+    let fast = draw_with(ShapeType::Rectangle, red, Some(linear(vec![red, red])), false, &shadows);
+    let filter = draw_with(ShapeType::Rectangle, red, Some(on_filter(red)), false, &shadows);
+    assert!(max_diff(&fast, &filter, false) <= 12);
+}
+
+#[test]
+fn an_opaque_gradient_fill_is_unchanged_by_its_shadow() {
+    let gradient = linear(vec![Color::from_rgb(0xFF, 0x33, 0x66), Color::from_rgb(0x33, 0x66, 0xFF)]);
+    let plain = draw_with(ShapeType::Rectangle, Color::WHITE, Some(gradient.clone()), false, &[]);
+    let shadowed = draw_with(ShapeType::Rectangle, Color::WHITE, Some(gradient), false, &[shadow(3.0, 4.0, 8.0, Color::BLACK, 0.6)]);
+    assert_eq!(max_diff(&plain, &shadowed, true), 0);
 }

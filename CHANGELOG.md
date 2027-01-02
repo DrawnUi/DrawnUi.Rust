@@ -9,6 +9,7 @@ written for the version before it. Commits in parentheses.
 ### What's New
 
 - SkiaShell page events as in DrawnUI for .NET: `on_appearing`, `on_appeared`, `on_disappearing`, `on_disappeared` and `on_removed`, called in the same order, for pages, popups, modals and toasts.
+- Shadows under gradient fills draw faster.
 
 ## 1.8.19 (2027-01-01)
 
