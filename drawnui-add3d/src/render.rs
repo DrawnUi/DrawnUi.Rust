@@ -1408,6 +1408,11 @@ pub(super) const NOINST_VARIANT: u8 = 0x40;
 /// color: ANGLE (D3D11) builds a fragment shader for its first color target when it links, on its
 /// own threads; drawn into a frame without color it is built again inside that draw (seconds).
 pub(super) const DEPTH_VARIANT: u8 = 0x08;
+/// The bit in `Slots`' shadow count of a GL program that writes the second image alone: how far the
+/// surfaces moved, and their depth. For the same reason: ANGLE builds a fragment shader again inside
+/// the first draw into two color targets, so with motion blur the surfaces write their color there,
+/// and this image is drawn by itself.
+pub(super) const MOVES_VARIANT: u8 = 0x04;
 
 // The post pass text every backend builds the app's post shaders from (GL, Vulkan, Metal).
 /// SkSL's names in GLSL, for the slots: their text compiles as written. Each slot's own names
@@ -1795,7 +1800,9 @@ mod gl {
         second: u32,
         second_format: u32,
         /// The scene's depth buffer copied into a texture, from which `second` is filled in a frame
-        /// of its own (0 = the surfaces write it): (its frame, its texture, `second`'s frame).
+        /// of its own; with motion blur the depth the surfaces' moves are drawn with there
+        /// (`MOVES_VARIANT`). 0 = the surfaces write it with their color. (Its frame, its texture,
+        /// `second`'s frame.)
         from_depth: (u32, u32, u32),
         /// With motion blur: the scene blurred along the velocity.
         motion: Option<Motion>,
@@ -2008,14 +2015,21 @@ mod gl {
             // The velocity or the depth (two half floats), both (four).
             let second_format = super::second_format(motion, ao || shafts || dof || read_depth, RG16F, RGBA16F);
             // ANGLE builds a shader for its first target only (`DEPTH_VARIANT`): there the surfaces keep
-            // one, and the depth is read from the depth buffer after the scene. Motion blur needs
-            // the surfaces to write their move.
+            // one, and the depth is read from the depth buffer after the scene, or with motion blur
+            // drawn by itself with the surfaces' moves (`MOVES_VARIANT`).
             let mut from_depth = (0, 0, 0);
             let second = (second_format != 0).then(|| {
-                if !motion && angle_d3d() {
-                    let second = float_level(size, RG16F, RG);
+                if angle_d3d() {
+                    let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
                     let (frame, texture) = depth_copy(size);
                     from_depth = (frame, texture, second.frame);
+                    if motion {
+                        // SAFETY: as `shader`.
+                        unsafe {
+                            glBindFramebuffer(FRAMEBUFFER, second.frame);
+                            glFramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, texture, 0);
+                        }
+                    }
                     return second.texture;
                 }
                 let second = if second_format == RGBA16F { float_level(size, RGBA16F, RGBA) } else { float_level(size, RG16F, RG) };
@@ -3298,6 +3312,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let (vs, fs, decls) = slot_texts(slots);
         let fs = if slots.4 & super::MIRROR_VARIANT != 0 { fs } else { without_mirror(&fs) };
         let fs = if slots.4 & super::DEPTH_VARIANT != 0 { without_color(&fs) } else { fs };
+        let fs = if slots.4 & super::MOVES_VARIANT != 0 { moves_only(&fs) } else { fs };
         let instancing = slots.4 & super::NOINST_VARIANT == 0;
         (source(&vs, instancing).into_owned(), source(&fs, instancing).into_owned(), decls)
     }
@@ -3313,6 +3328,14 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         fs.replacen("layout(location=0) out vec4 o_color;", "vec4 o_color;", 1).replacen("layout(location=1) out vec4 o_velocity;", "vec4 o_velocity;", 1)
     }
 
+    /// `fs` writing the second image alone (`MOVES_VARIANT`). Cut surfaces keep their holes; the
+    /// compiler drops what comes after.
+    pub(super) fn moves_only(fs: &str) -> String {
+        fs.replacen("layout(location=0) out vec4 o_color;", "vec4 o_color;", 1)
+            .replacen("layout(location=1) out vec4 o_velocity;", "layout(location=0) out vec4 o_velocity;", 1)
+            .replacen("if (u_pick == 3) { o_color = vec4(0.0); return; }", "o_color = vec4(0.0); return;", 1)
+    }
+
     /// The GL ES vertex and fragment texts of these slots (none: the plain program), and the
     /// uniforms the slots declare. The Vulkan path draws from the same texts.
     pub(super) fn slot_texts(slots: &Slots) -> (String, String, Vec<shaders::Decl>) {
@@ -3321,7 +3344,7 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         let vs = with_slots(VS, &stage(&[Slot::Movement]), false, false, slots.3, &mut decls);
         let fs = with_slots(FS, &stage(&[Slot::Color, Slot::Alpha, Slot::Normal, Slot::Glow]), slots.1, slots.2, false, &mut decls);
         // The shadow maps it reads, before the shadow code (`shaders/shadow.glsl`).
-        let (vs, fs) = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::DEPTH_VARIANT | super::SHADOW_GRID_BITS) {
+        let (vs, fs) = match slots.4 & !(super::MIRROR_VARIANT | super::NOINST_VARIANT | super::DEPTH_VARIANT | super::MOVES_VARIANT | super::SHADOW_GRID_BITS) {
             0 => (vs, fs),
             n => {
                 let grid = ((slots.4 & super::SHADOW_GRID_BITS) >> 4) + 1;
@@ -3832,7 +3855,7 @@ void main() {
                 glActiveTexture(TEXTURE0 + unit);
                 glBindTexture(TEXTURE_2D, texture);
             };
-            if p.from_depth.0 != 0 {
+            if p.from_depth.0 != 0 && p.motion.is_none() {
                 let (prog, [depth]) = pp.depth;
                 glUseProgram(prog);
                 glBindFramebuffer(FRAMEBUFFER, p.from_depth.2);
@@ -4681,6 +4704,9 @@ void main() {
         }
         // On ANGLE shadow maps are drawn with programs of their own (`DEPTH_VARIANT`).
         let casting = angle_d3d() && style.shadows.as_ref().is_some_and(|s| !s.casters.is_empty());
+        // And how far surfaces moved is drawn by itself there (`MOVES_VARIANT`).
+        let apart = style.motion_blur.is_some() && angle_d3d() && !NO_HALF_FLOAT.get();
+        let mirror_moves = super::MOVES_VARIANT | super::MIRROR_VARIANT;
         // Programs this frame had no time to ask for; objects whose model or pictures are not all there.
         let mut unasked = false;
         let mut missing = vec![false; items.len()];
@@ -4703,7 +4729,8 @@ void main() {
             let slots = style.shaders.slots;
             // Each program in the variants drawn: skinned meshes, the shadow maps read.
             let skins: &[bool] = if items.iter().any(|i| !i.scene.skins.is_empty()) { &[false, true] } else { &[false] };
-            let variants = [Some(maps), style.mirror.is_some().then_some(maps | super::MIRROR_VARIANT), casting.then_some(super::DEPTH_VARIANT)];
+            let variants = [Some(maps), style.mirror.is_some().then_some(maps | super::MIRROR_VARIANT), casting.then_some(super::DEPTH_VARIANT),
+                apart.then_some(super::MOVES_VARIANT), (apart && style.mirror.is_some()).then_some(mirror_moves)];
             for &skinned in skins {
                 // Legacy GL fragment override uses standard vertex interface.
                 if let Some((source, _)) = style.fragment {
@@ -4782,7 +4809,8 @@ void main() {
             let context = context.as_ref().expect("made above");
             // Objects whose programs the worker is still building are left out until they are.
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots) || unasked && !slots.is_empty() && !context.slotted.contains_key(slots);
-            let building = |slots: &Slots, skinned: bool| building(&slots.variant(skinned, maps)) || casting && building(&slots.variant(skinned, super::DEPTH_VARIANT));
+            let building = |slots: &Slots, skinned: bool| building(&slots.variant(skinned, maps)) || casting && building(&slots.variant(skinned, super::DEPTH_VARIANT))
+                || apart && building(&slots.variant(skinned, super::MOVES_VARIANT));
             let all_wait = building(style.shaders.slots, false);
             let skin_wait = building(style.shaders.slots, true);
             items
@@ -4817,11 +4845,13 @@ void main() {
         if let Some(p) = target.as_mut().and_then(|t| t.post.as_mut()) {
             prepare_levels(p, style.post_chain);
         }
+        let apart = apart && post.is_some();
         let second = post.map_or(0, |p| p.2);
         let motion = post.is_some_and(|p| p.1);
         // What the surfaces write into the second target (`DEPTH_OUT`): the depth for ambient
         // occlusion and light shafts.
         let second_out = if second == 0 { 0 } else { super::second_out(motion, post.is_some() && (ao || shafts || dof || custom)) };
+        let moves_out = super::second_out(true, ao || shafts || dof || custom);
         let post = post.map(|p| p.0);
         ensure_depth(target, post.is_none());
         let resolved = post.unwrap_or(output);
@@ -4842,10 +4872,12 @@ void main() {
             let building = |slots: &Slots| !context.building.is_empty() && context.building.contains_key(slots) || unasked && !slots.is_empty() && !context.slotted.contains_key(slots);
             // The mirror floor's programs still building: the frame without the reflection asks
             // for another one, so a still control draws it once they are ready.
-            let mirror_wait = style.mirror.is_some()
-                && (building(&shaders.slots.variant(false, mirror_maps))
-                    || building(&shaders.slots.variant(true, mirror_maps))
-                    || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| building(&k.variant(false, mirror_maps)) || building(&k.variant(true, mirror_maps)))));
+            let wait = |maps: u8| {
+                building(&shaders.slots.variant(false, maps))
+                    || building(&shaders.slots.variant(true, maps))
+                    || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| building(&k.variant(false, maps)) || building(&k.variant(true, maps))))
+            };
+            let mirror_wait = style.mirror.is_some() && (wait(mirror_maps) || apart && wait(mirror_moves));
             WAITING.set(waiting.contains(&true) || mirror_wait);
             // Per object, per material: the program of its slots (a material's over the control's)
             // and its cut. Empty when every surface takes the control's program.
@@ -4881,8 +4913,20 @@ void main() {
                 programs_of(depth | one).into_iter().zip(plain).map(|(d, p)| (d.0.or(p.0), d.1.or(p.1), d.2)).collect()
             };
             let (programs_depth, programs_one_depth) = (depths_of(0, &programs), depths_of(single, &programs_one));
+            // The surfaces' moves by themselves, in the camera's view and the mirror floor's.
+            let moves_of = |maps: u8, plain: (Option<_>, Option<_>), own: &[(Option<_>, Option<_>, f32)]| {
+                if !apart {
+                    return (plain, Vec::new());
+                }
+                let base = (slotted(&shaders.slots.variant(false, maps)).or(plain.0), slotted(&shaders.slots.variant(true, maps)).or(plain.1));
+                (base, programs_of(maps).into_iter().zip(own).map(|(m, p)| (m.0.or(p.0), m.1.or(p.1), m.2)).collect())
+            };
+            let programs_moves = moves_of(super::MOVES_VARIANT, base, &programs);
+            let programs_one_moves = moves_of(super::MOVES_VARIANT | single, base_one, &programs_one);
+            let programs_mirror_moves = moves_of(mirror_moves, base_mirror, &programs_mirror);
+            let programs_one_mirror_moves = moves_of(mirror_moves | single, base_one_mirror, &programs_one_mirror);
             // The mirror pass waits for its own programs (the plain ones have no fade and no cut).
-            let mirror_ready = base_mirror.0.is_some() && (!any_skins || base_mirror.1.is_some()) && programs_mirror.iter().all(|p| p.0.is_some() && (!any_skins || p.1.is_some()));
+            let mirror_ready = !(apart && mirror_wait) && base_mirror.0.is_some() && (!any_skins || base_mirror.1.is_some()) && programs_mirror.iter().all(|p| p.0.is_some() && (!any_skins || p.1.is_some()));
             let starts = own.as_ref().map(|(_, s)| s);
             // Texture units for children only when a slot draws.
             let slotted_draw = !shaders.slots.is_empty() || own.as_ref().is_some_and(|(keys, _)| keys.iter().any(|(k, _)| !k.is_empty()));
@@ -4955,9 +4999,18 @@ void main() {
                 // floor, the camera before mirrored too, the fade on.
                 // The bias of the shadow map being drawn, 0 outside a shadow map's pass.
                 let shadow_bias = std::cell::Cell::new(0.0f32);
+                // The second image is being drawn by itself (`MOVES_VARIANT`).
+                let moves = std::cell::Cell::new(false);
                 let run = |vp: Mat4, pick: i32, ids: &mut Vec<(u32, usize, usize)>, mirror: Option<&super::Mirror>| {
                 let (base, programs) = if mirror.is_some() { (base_mirror, &programs_mirror) } else if pick == 3 { (base_depth, &programs_depth) } else { (base, &programs) };
                 let (base_one, programs_one) = if mirror.is_some() { (base_one_mirror, &programs_one_mirror) } else if pick == 3 { (base_one_depth, &programs_one_depth) } else { (base_one, &programs_one) };
+                let moves = moves.get();
+                let (base, programs, base_one, programs_one) = match (moves, mirror.is_some()) {
+                    (false, _) => (base, programs, base_one, programs_one),
+                    (true, false) => (programs_moves.0, &programs_moves.1, programs_one_moves.0, &programs_one_moves.1),
+                    (true, true) => (programs_mirror_moves.0, &programs_mirror_moves.1, programs_one_mirror_moves.0, &programs_one_mirror_moves.1),
+                };
+                let (motion, second_out) = (motion && apart == moves, if moves { moves_out } else { second_out });
                 let planes = super::frustum(vp);
                 let camera_before = style.before.map(|b| mirror.map_or(b, |m| b * m.matrix));
                 let mut primed: Vec<u32> = Vec::new();
@@ -5023,7 +5076,9 @@ void main() {
                 // The frame behind seen-through surfaces is copied once a frame.
                 let mut behind_copied = false;
                 // The outline first (back faces pushed out), then opaque, then blended, each in tree order.
-                let passes: &[(bool, bool)] = if pick == 3 {
+                let passes: &[(bool, bool)] = if moves {
+                    if style.outline > 0.0 { &[(true, false), (false, false)] } else { &[(false, false)] }
+                } else if pick == 3 {
                     // A shadow map: what blocks the light, opaque surfaces only.
                     &[(false, false)]
                 } else if style.outline > 0.0 && pick == 0 { &[(true, false), (false, false), (false, true)] } else { &[(false, false), (false, true)] };
@@ -5059,7 +5114,7 @@ void main() {
                         HashMap::new()
                     };
                     // A custom fragment stage does not know the depth step: lit at once.
-                    let depth_first = pick == 0 && !outline_pass && !pass_blend && mirror.is_none() && style.fragment.is_none() && prepass();
+                    let depth_first = pick == 0 && !moves && !outline_pass && !pass_blend && mirror.is_none() && style.fragment.is_none() && prepass();
                     for depth_only in [true, false] {
                     if depth_only && !depth_first {
                         continue;
@@ -5124,7 +5179,7 @@ void main() {
                                     program
                                 };
                                 // Keep picking, depth shadows and outlines on built-in programs.
-                                let program = if let (Some((source, _)), 0, false) = (style.fragment, pick, outline_pass) {
+                                let program = if let (Some((source, _)), 0, false) = (style.fragment.filter(|_| !moves), pick, outline_pass) {
                                     let skinned = skin.is_some() && !p.joints.is_empty();
                                     context.fragments.get(&(source, skinned)).and_then(|p| p.as_ref().ok()).or(program)
                                 } else { program };
@@ -5138,7 +5193,7 @@ void main() {
                                     seen = Seen::default();
                                 }
                                 // Many lights: this surface's own (the program's first ones were the control's).
-                                if let (true, Some(sp)) = (many && pick == 0 && !depth_only, program) {
+                                if let (true, Some(sp)) = (many && pick == 0 && !depth_only && !moves, program) {
                                     let values = picks.borrow_mut().surface(shaders.lights, casters, item, item.pose[i], scene.sphere(m, pi));
                                     if lights_set.as_ref().is_none_or(|v| !Rc::ptr_eq(v, &values)) {
                                         write_values(sp, &values.uniforms);
@@ -5384,6 +5439,20 @@ void main() {
                     glActiveTexture(TEXTURE0);
                 }
                 timer_pass("scene");
+                if let (true, Some(p)) = (apart, target.as_ref().and_then(|t| t.post.as_ref())) {
+                    // The same surfaces at the same places, the nearest one's move and depth.
+                    glBindFramebuffer(FRAMEBUFFER, p.from_depth.2);
+                    glClear(0x4000 | 0x0100);
+                    moves.set(true);
+                    if let Some((m, vp)) = style.mirror.as_ref().filter(|_| mirror_ready).and_then(|m| m.view_proj(view_proj).map(|vp| (m, vp))) {
+                        glFrontFace(CW);
+                        run(vp, 0, &mut Vec::new(), Some(m));
+                        glFrontFace(CCW);
+                    }
+                    run(view_proj, 0, &mut Vec::new(), None);
+                    moves.set(false);
+                    glBindFramebuffer(FRAMEBUFFER, frame);
+                }
                 // The mirror floor first: the scene mirrored across the floor (its turn flips the
                 // triangles' winding), faded, over nothing; the camera above the floor sees it
                 // behind everything that stands on the floor.
@@ -5528,7 +5597,7 @@ void main() {
                 glDisable(CULL_FACE);
                 glDisable(BLEND);
                 glDepthMask(1);
-                if let Some(p) = target.post.as_ref().filter(|p| p.from_depth.0 != 0) {
+                if let Some(p) = target.post.as_ref().filter(|p| p.from_depth.0 != 0 && p.motion.is_none()) {
                     glBindFramebuffer(READ_FRAMEBUFFER, frame);
                     glBindFramebuffer(DRAW_FRAMEBUFFER, p.from_depth.0);
                     glBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, DEPTH_BUFFER_BIT, NEAREST);
@@ -6049,6 +6118,16 @@ mod vk_tests {
         }
         s.1 = lights;
         s
+    }
+
+    /// The program that draws the surfaces' moves alone has one output, and leaves right after the cut.
+    #[test]
+    fn the_moves_program_writes_the_second_image_alone() {
+        let (_, fs, _) = super::gl::slot_texts(&slots(&[], false));
+        let moves = super::gl::moves_only(&fs);
+        assert!(moves.contains("layout(location=0) out vec4 o_velocity;") && !moves.contains("out vec4 o_color;") && !moves.contains("layout(location=1)"));
+        let (cut, leaves) = (moves.find("if (c.a < u_cut) discard;").unwrap(), moves.find("    o_color = vec4(0.0); return;").unwrap());
+        assert!(cut < leaves);
     }
 
     /// A slot's children, `iMaterialImage` and the environment never share a texture unit: 6
