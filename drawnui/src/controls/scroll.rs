@@ -645,6 +645,9 @@ pub struct SkiaScroll {
     refresh_due: bool,
     /// Height of the refresh indicator, points.
     indicator_height: f32,
+    /// Pixels from the start of the viewport where the refresh indicator's area starts: the size
+    /// of a sticky header that is not behind the content, else 0 (C# 9e8b82431).
+    indicator_inset: f32,
     /// The frame animator of this scroll is registered.
     ticking: bool,
     /// This scroll holds new picture loads back: it flings faster than `velocity_image_loader_lock`.
@@ -1905,13 +1908,15 @@ impl Control for SkiaScroll {
         for bar in self.bars.into_iter().flatten() {
             cx.arrange_child(bar, viewport);
         }
-        // At the start of the viewport; it shows only, as the upstream RefreshIndicator.
+        // At the start of the viewport, right after a sticky header drawn over the content; it
+        // shows only, as the upstream RefreshIndicator.
         let indicator = visible(cx, self.slots.indicator);
+        self.indicator_inset = if self.p.header_sticky && !self.p.header_behind { header_size } else { 0.0 };
         if let Some(indicator) = indicator {
-            let size = measured(cx, indicator);
+            let (size, inset) = (measured(cx, indicator), self.indicator_inset);
             let (along, rect) = match self.refresh_horizontal() {
-                true => (true, Rect::from_xywh(viewport.left, viewport.top, size.width, viewport.height())),
-                false => (false, Rect::from_xywh(viewport.left, viewport.top, viewport.width(), size.height)),
+                true => (true, Rect::from_xywh(viewport.left + inset, viewport.top, size.width, viewport.height())),
+                false => (false, Rect::from_xywh(viewport.left, viewport.top + inset, viewport.width(), size.height)),
             };
             cx.arrange_child(indicator, rect);
             let arranged = cx.child_base(indicator).rect;
@@ -1955,8 +1960,22 @@ impl Control for SkiaScroll {
         }
         // The refresh indicator and the bars stay on the viewport: the offset that moves the
         // content does not move them.
-        for over in child(self.slots.indicator).into_iter().chain(self.bars.into_iter().flatten()) {
-            paint::render(cx, over);
+        // The indicator slides in from under a sticky header: cut to the area after it.
+        if let Some(indicator) = child(self.slots.indicator) {
+            cx.canvas.save();
+            if self.indicator_inset > 0.0 {
+                let mut area = cx.rect;
+                match self.refresh_horizontal() {
+                    true => area.left += self.indicator_inset,
+                    false => area.top += self.indicator_inset,
+                }
+                cx.canvas.clip_rect(area, ClipOp::Intersect, crate::paint::clip_antialiased(cx.canvas));
+            }
+            paint::render(cx, indicator);
+            cx.canvas.restore();
+        }
+        for bar in self.bars.into_iter().flatten() {
+            paint::render(cx, bar);
         }
         cx.canvas.restore();
     }
