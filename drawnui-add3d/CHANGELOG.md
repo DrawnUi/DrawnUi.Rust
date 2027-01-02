@@ -4,6 +4,7 @@
 
 ### What's New
 
+- Worlds with many models in the distance draw up to a third more frames
 - In HDR scenes lamps and neon keep their color in reflections
 - Lit smoke and spray get darker in the shadow of the sun
 - Heat haze bends the picture cleanly right up to the objects in front of it, and two places of hot air blend where they meet
