@@ -124,6 +124,24 @@ fn an_opaque_gradient_casts_the_shadow_of_a_solid_fill() {
         let kind = gradient.gradient_type;
         assert_eq!(max_diff(&draw_with(ShapeType::Rectangle, red, Some(gradient), false, &only), &solid, false), 0, "{kind:?}");
     }
+    // The two paths differ by a level or two in the shadow's soft edge: outside the shape, a fully
+    // painting one-color gradient matches the solid fill's mask bit for bit, the same gradient with
+    // Decal (on the image filter) does not.
+    let probe = [shadow(2.0, 5.0, 10.0, Color::BLACK, 0.35)];
+    let probe_only = [SkiaShadow { shadow_only: true, ..probe[0] }];
+    for shadows in [&probe[..], &probe_only[..]] {
+        let solid = draw_with(ShapeType::Rectangle, red, None, false, shadows);
+        let gradient = draw_with(ShapeType::Rectangle, red, Some(linear(vec![red, red])), false, shadows);
+        let decal = draw_with(ShapeType::Rectangle, red, Some(on_filter(red)), false, shadows);
+        // Outside the shape (165 x 120 pixels around the center): the shadow alone.
+        let outside = |i: usize| {
+            let (x, y) = ((i as i32) % W, (i as i32) / W);
+            !((46..215).contains(&x) && (48..173).contains(&y))
+        };
+        let differing = |a: &[Color], b: &[Color]| a.iter().zip(b).enumerate().filter(|(i, (a, b))| outside(*i) && a != b).count();
+        assert_eq!(differing(&gradient, &solid), 0, "an opaque gradient takes the mask");
+        assert!(differing(&decal, &solid) > 1000, "a Decal gradient takes the image filter");
+    }
     // A Decal gradient that paints only the left half stays on the image filter: its shadow follows
     // the painted half, where the mask would shade the whole shape.
     let half = SkiaGradient { tile_mode: TileMode::Decal, end_x_ratio: 0.5, ..linear(vec![red, blue]) };
