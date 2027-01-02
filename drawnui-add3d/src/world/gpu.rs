@@ -29,6 +29,8 @@ mod near;
 mod warmup;
 #[cfg(not(world_metal))]
 mod ahead;
+#[cfg(windows)]
+mod kept;
 use probe_selection::Selection;
 #[cfg(not(world_metal))]
 use probe_capture::Capture;
@@ -662,8 +664,13 @@ pub(crate) fn fragment_variant(source: &str, receive: bool) -> std::borrow::Cow<
 #[cfg(not(world_metal))]
 unsafe fn submit_program(g:&Context,key:Key,receive:bool)->Result<gl::Program,String>{
     unsafe {
+        let sources = program_sources(g, key, receive);
+        #[cfg(windows)]
+        if let Some(p) = kept::file(g, &sources).and_then(|f| kept::load(g, &f)) {
+            return Ok(p);
+        }
         let p = g.create_program()?;
-        for (stage, src) in program_sources(g, key, receive) {
+        for (stage, src) in sources {
             let s = g.create_shader(stage).inspect_err(|_|g.delete_program(p))?;
             g.shader_source(s, &src);
             g.compile_shader(s);
@@ -712,6 +719,10 @@ unsafe fn finish_program(g:&Context,p:gl::Program,key:Key,receive:bool)->Result<
             let e = format!("{}{}", g.get_program_info_log(p).trim(), compile_logs(g, key, receive));
             g.delete_program(p);
             return Err(e);
+        }
+        #[cfg(windows)]
+        if let Some(f) = kept::file(g, &program_sources(g, key, receive)) {
+            kept::save(g, f, p);
         }
         let mut u = Uniforms::default();
         for i in 0..g.get_active_uniforms(p) {

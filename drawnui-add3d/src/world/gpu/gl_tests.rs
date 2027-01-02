@@ -141,3 +141,36 @@ fn effects_on_opengl() {
         effect_scenes::check_hooks(samples, |w, name| shoot(&mut r, w, name));
     }
 }
+
+#[test]
+fn a_kept_program_comes_back_the_same() {
+    let Some((_window, r)) = context() else { return };
+    let g = &r.ctx;
+    let v = g.version();
+    // SAFETY: the context is current; program binaries are part of OpenGL from 4.1 on.
+    if (v.major, v.minor) < (4, 1) || unsafe { g.get_parameter_i32(gl::NUM_PROGRAM_BINARY_FORMATS) } < 1 {
+        return;
+    }
+    let file = std::env::temp_dir().join(format!("drawnui-add3d-{}", std::process::id())).join("one.program");
+    let w = effect_scenes::corner(4);
+    unsafe {
+        for (key, probe) in warmup::variants(&w) {
+            let (built, uniforms) = finish_program(g, submit_program(g, key, probe).unwrap(), key, probe).unwrap();
+            kept::save(g, file.clone(), built);
+            let started = std::time::Instant::now();
+            while !file.exists() {
+                assert!(started.elapsed().as_secs() < 20, "the program is not written");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let back = kept::load(g, &file).expect("the driver takes its own program");
+            let (_, again) = finish_program(g, back, key, probe).unwrap();
+            let names = |u: &Uniforms| u.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(names(&uniforms), names(&again));
+            // Damaged: dropped, and built again.
+            std::fs::write(&file, b"not a program").unwrap();
+            assert!(kept::load(g, &file).is_none() && !file.exists());
+        }
+        assert_eq!(g.get_error(), 0);
+    }
+    let _ = std::fs::remove_dir(file.parent().unwrap());
+}
