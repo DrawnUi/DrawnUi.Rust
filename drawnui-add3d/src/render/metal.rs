@@ -1764,6 +1764,9 @@ struct Context {
     models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
     /// Images put on materials from code (`set_material_image`), by their pixels' address.
     images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Texture)>,
+    /// Models and pictures on their way to the GPU, a few pieces a frame.
+    models_coming: HashMap<usize, super::Coming<Context>>,
+    images_coming: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Option<(Texture, u32)>)>,
 }
 
 thread_local! {
@@ -1880,14 +1883,31 @@ fn upload_rgba(device: &Device, queue: Option<&ProtocolObject<dyn MTLCommandQueu
     if rgba.len() < w * h * 4 {
         return None;
     }
+    let t = empty_texture(device, w, h)?;
+    put_rows(&t, rgba, w, 0, h)?;
+    make_mipmaps(&t, queue);
+    Some(t)
+}
+
+/// A mipmapped texture for RGBA pixels from the CPU.
+fn empty_texture(device: &Device, w: usize, h: usize) -> Option<Texture> {
     // SAFETY: a valid format and a size above zero.
     let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::RGBA8Unorm, w, h, true) };
     d.setUsage(MTLTextureUsage::ShaderRead);
     d.setStorageMode(cpu_storage());
-    let t = device.newTextureWithDescriptor(&d)?;
-    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
-    // SAFETY: `rgba` holds w x h RGBA pixels, rows of 4 x w bytes.
-    unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(rgba.as_ptr() as *mut c_void)?, 4 * w) };
+    device.newTextureWithDescriptor(&d)
+}
+
+/// `rows` rows from `row` on of `rgba`, `w` pixels wide, into the texture's first level.
+fn put_rows(t: &Texture, rgba: &[u8], w: usize, row: usize, rows: usize) -> Option<()> {
+    let data = rgba.get(4 * w * row..4 * w * (row + rows))?;
+    let region = MTLRegion { origin: MTLOrigin { x: 0, y: row, z: 0 }, size: MTLSize { width: w, height: rows, depth: 1 } };
+    // SAFETY: `data` holds these rows, each of 4 x w bytes.
+    unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(data.as_ptr() as *mut c_void)?, 4 * w) };
+    Some(())
+}
+
+fn make_mipmaps(t: &Texture, queue: Option<&ProtocolObject<dyn MTLCommandQueue>>) {
     // A 1 x 1 image has one level, and asking for mipmaps of a single-level texture is an error
     // Metal only reports with the validation layer on.
     if t.mipmapLevelCount() > 1
@@ -1895,11 +1915,10 @@ fn upload_rgba(device: &Device, queue: Option<&ProtocolObject<dyn MTLCommandQueu
         && let Some(commands) = queue.commandBuffer()
         && let Some(blit) = commands.blitCommandEncoder()
     {
-        blit.generateMipmapsForTexture(&t);
+        blit.generateMipmapsForTexture(t);
         blit.endEncoding();
         commands.commit();
     }
-    Some(t)
 }
 
 /// A texture the control draws into, `samples` > 1 multisampled; GPU memory only.
@@ -2009,6 +2028,8 @@ impl Context {
             color_textures: HashMap::new(),
             models: HashMap::new(),
             images: HashMap::new(),
+            models_coming: HashMap::new(),
+            images_coming: HashMap::new(),
         })
     }
 
@@ -2067,80 +2088,66 @@ impl Context {
         self.color_textures.insert(key, t);
     }
 
-    /// The scene's model on this context, uploaded the first time any control draws it.
-    fn model(&mut self, scene: &Rc<Scene>) -> Rc<Model> {
+    /// The scene's model on this context, uploaded the first time any control draws it as far as
+    /// this frame has time; `None` until it is all there.
+    fn model(&mut self, scene: &Rc<Scene>) -> Option<Rc<Model>> {
         let key = Rc::as_ptr(scene) as usize;
         if let Some((weak, model)) = self.models.get(&key)
             && weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))
         {
-            return model.clone();
+            return Some(model.clone());
         }
-        let model = Rc::new(self.upload(scene));
+        let mut coming = super::coming(&mut self.models_coming, scene);
+        if !super::in_portions(|| coming.piece(scene, self)) {
+            self.models_coming.insert(key, coming);
+            return None;
+        }
+        let model = Rc::new(Model { meshes: coming.meshes, textures: coming.textures, morphs: coming.morphs });
         self.models.retain(|_, (weak, _)| weak.strong_count() > 0);
         self.models.insert(key, (Rc::downgrade(scene), model.clone()));
-        model
+        self.models_coming.retain(|_, c| c.scene.strong_count() > 0);
+        self.images_coming.retain(|_, (weak, _)| weak.strong_count() > 0);
+        Some(model)
     }
 
-    fn upload(&self, scene: &Scene) -> Model {
-        let device = self.device();
-        let textures = scene.images.iter().map(|i| texture(device, &self.queue, i).unwrap_or_else(|| self.blank.clone())).collect();
-        let meshes = scene
-            .meshes
-            .iter()
-            .map(|primitives| {
-                primitives
-                    .iter()
-                    .map(|p| {
-                        let n = p.positions.len();
-                        if n == 0 || p.indices.is_empty() {
-                            return None;
-                        }
-                        // Missing attributes get the WebGL2 defaults: no normal, texture point 0,
-                        // no joints, all weight on the first.
-                        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
-                        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
-                        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
-                        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
-                        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
-                        let outline = super::outline_normals(p);
-                        // No tangents: w 0, the normal map's frame then comes from the screen.
-                        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
-                        let vertices = [
-                            buffer(device, bytes(&p.positions))?,
-                            buffer(device, &normals)?,
-                            buffer(device, &uvs)?,
-                            buffer(device, &joints)?,
-                            buffer(device, &weights)?,
-                            buffer(device, bytes(&outline))?,
-                            buffer(device, &tangents)?,
-                        ];
-                        // Vertex colors and map points: white and 0 where only the other is in the file.
-                        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
-                            None
-                        } else {
-                            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
-                            Some([buffer(device, &four(&p.colors, [1.0; 4]))?, buffer(device, &four(&p.map_uvs[0], [0.0; 4]))?, buffer(device, &four(&p.map_uvs[1], [0.0; 4]))?])
-                        };
-                        Some(Primitive { vertices, extra, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
-                    })
-                    .collect()
-            })
-            .collect();
-        let morphs = scene.morphs.surfaces.iter().filter_map(|(&key, data)| Some((key, buffer(device, bytes(data))?))).collect();
-        Model { meshes, textures, morphs }
-    }
-
-    /// The texture of an image put on a material, uploaded the first time it is drawn.
-    fn image(&mut self, image: &Texture3D) {
+    /// The texture of an image put on a material, uploaded the first time it is drawn as far as
+    /// this frame has time. True = it can be drawn.
+    fn image(&mut self, image: &Texture3D) -> bool {
         let key = Rc::as_ptr(&image.0) as usize;
         if let Some((weak, _)) = self.images.get(&key)
             && weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))
         {
-            return;
+            return true;
         }
-        let Some(t) = texture(self.device(), &self.queue, &image.0) else { return };
+        let mut part = self.images_coming.remove(&key).filter(|(weak, _)| weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))).and_then(|(_, part)| part);
+        let mut made = None;
+        if !super::in_portions(|| {
+            made = self.rows(&image.0, &mut part);
+            made.is_some()
+        }) {
+            self.images_coming.insert(key, (Rc::downgrade(&image.0), part));
+            return false;
+        }
+        let Some(t) = made.flatten() else { return true };
         self.images.retain(|_, (weak, _)| weak.strong_count() > 0);
         self.images.insert(key, (Rc::downgrade(&image.0), t));
+        true
+    }
+
+    /// The next rows of a picture; `None` = more are to come, `Some(None)` = it cannot be made.
+    fn rows(&self, (rgba, w, h): &(Vec<u8>, u32, u32), part: &mut Option<(Texture, u32)>) -> Option<Option<Texture>> {
+        let (w, h) = ((*w).max(1), (*h).max(1));
+        let Some((t, row)) = part.take().or_else(|| Some((empty_texture(self.device(), w as usize, h as usize)?, 0))) else { return Some(None) };
+        let rows = super::rows_a_piece(w).min(h - row);
+        if put_rows(&t, rgba, w as usize, row as usize, rows as usize).is_none() {
+            return Some(None);
+        }
+        if row + rows < h {
+            *part = Some((t, row + rows));
+            return None;
+        }
+        make_mipmaps(&t, Some(&self.queue));
+        Some(Some(t))
     }
 
     /// The control's frame at `size` with `samples` a pixel for this context, made again when any
@@ -3027,11 +3034,16 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             return None;
         }
         context.program()?;
-        for image in items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref())) {
-            context.image(image);
+        // What the whole frame needs, and each object, as far as it is on the GPU.
+        let mut late = false;
+        let mut missing = vec![false; items.len()];
+        for (item, missing) in items.iter().zip(&mut missing) {
+            for image in item.materials.iter().filter_map(|m| m.image.as_ref()) {
+                *missing |= !context.image(image);
+            }
         }
         for (_, image) in style.shaders.images {
-            context.image(image);
+            late |= !context.image(image);
         }
         // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the colour they draw.
         let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
@@ -3045,25 +3057,45 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
         }
         // The panorama's levels and rough bands, uploaded once, while the context can still take
         // them: `env` is None until the reader has the image, and the lights' sky draws instead.
-        let env_ready = style.environment.as_ref().is_some_and(|e| context.env_textures(&e.data).is_some());
-        if style.environment.is_some() && !env_ready {
+        let env_late = style.environment.as_ref().is_some_and(|e| !context.envs.contains_key(&e.data.id)) && !super::upload_left();
+        late |= env_late;
+        let env_ready = !env_late && style.environment.as_ref().is_some_and(|e| {
+            let new = !context.envs.contains_key(&e.data.id);
+            let ready = context.env_textures(&e.data).is_some();
+            if new {
+                super::upload_done();
+            }
+            ready
+        });
+        if style.environment.is_some() && !env_ready && !env_late {
             // Once: the scene is lit with the sky instead, which would otherwise pass unnoticed.
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 fail!("SkiaModel3D env: the panorama could not be put on the GPU; lit with the sky instead");
             }
         }
-        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect();
+        let empty = Rc::new(Model { meshes: Vec::new(), textures: Vec::new(), morphs: HashMap::new() });
+        let models: Vec<Rc<Model>> = items
+            .iter()
+            .zip(&mut missing)
+            .map(|(item, missing)| {
+                context.model(item.scene).unwrap_or_else(|| {
+                    *missing = true;
+                    empty.clone()
+                })
+            })
+            .collect();
         let context = &*context;
         let program = context.program()?;
-        // Objects whose programs the worker is still building are left out until they are, so a
+        // Objects whose model is on its way are left out until it is there. Objects whose programs
+        // the worker is still building are left out until they are, so a
         // surface is never drawn plain for a frame or two and then with its slots.
         let building = |s: &Slots| !context.building.is_empty() && context.building.contains_key(s);
         let all_wait = building(&slots);
         let mut waiting: Vec<bool> = items
             .iter()
             .enumerate()
-            .map(|(n, item)| all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
+            .map(|(n, item)| missing[n] || all_wait || own.as_ref().is_some_and(|(keys, starts)| keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|(k, _)| !k.is_empty() && building(k))))
             .collect();
         let env = style.environment.as_ref().filter(|_| env_ready);
         let samples = super::msaa_level(style.samples.0, context.max as i32) as usize;
@@ -3091,7 +3123,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             };
             waiting[n] = waiting[n] || !surfaces_soon(&context.device, item, model, &of, frame_key, (item.casts && casting, style.pick.is_some(), style.mirror.is_some()), &mut last);
         }
-        if super::keeps(style.shown, style.pick.is_some(), !all, items, &waiting) {
+        if super::keeps(style.shown, style.pick.is_some(), late || !all, items, &waiting) {
             return None;
         }
         let glass = super::has_glass(items);
@@ -4115,6 +4147,57 @@ impl Context {
         let rough = half_float_texture(device, std::slice::from_ref(&data.rough))?;
         self.envs.insert(data.id, (levels, rough));
         Some(())
+    }
+}
+
+impl super::Upload for Context {
+    type Picture = Texture;
+    type Surface = Option<Primitive>;
+    type Morph = Buffer;
+    /// The texture, and how many rows it has.
+    type Part = (Texture, u32);
+
+    fn picture(&mut self, image: &(Vec<u8>, u32, u32), part: &mut Option<(Texture, u32)>) -> Option<Texture> {
+        Some(self.rows(image, part)?.unwrap_or_else(|| self.blank.clone()))
+    }
+
+    fn surface(&mut self, p: &crate::scene::Primitive) -> Option<Primitive> {
+        let device = self.device();
+        let n = p.positions.len();
+        if n == 0 || p.indices.is_empty() {
+            return None;
+        }
+        // Missing attributes get the WebGL2 defaults: no normal, texture point 0,
+        // no joints, all weight on the first.
+        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
+        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
+        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
+        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
+        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
+        let outline = super::outline_normals(p);
+        // No tangents: w 0, the normal map's frame then comes from the screen.
+        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
+        let vertices = [
+            buffer(device, bytes(&p.positions))?,
+            buffer(device, &normals)?,
+            buffer(device, &uvs)?,
+            buffer(device, &joints)?,
+            buffer(device, &weights)?,
+            buffer(device, bytes(&outline))?,
+            buffer(device, &tangents)?,
+        ];
+        // Vertex colors and map points: white and 0 where only the other is in the file.
+        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
+            None
+        } else {
+            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
+            Some([buffer(device, &four(&p.colors, [1.0; 4]))?, buffer(device, &four(&p.map_uvs[0], [0.0; 4]))?, buffer(device, &four(&p.map_uvs[1], [0.0; 4]))?])
+        };
+        Some(Primitive { vertices, extra, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
+    }
+
+    fn morph(&mut self, deltas: &Vec<[f32; 4]>) -> Option<Buffer> {
+        buffer(self.device(), bytes(deltas))
     }
 }
 

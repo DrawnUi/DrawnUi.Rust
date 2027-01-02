@@ -3,7 +3,8 @@
 //! OpenGL (WebGL2 in the browser; desktop GL and GL ES on Windows, Linux and Android on GL),
 //! Vulkan (Android, its default) and Metal (macOS, iOS).
 
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use glam::Mat4;
 #[allow(unused_imports)]
@@ -652,6 +653,11 @@ thread_local! {
 /// One more piece of what the GPU gets for the first time (a picture's rows, a surface, a program)
 /// goes into this frame: about 3 ms for all views together, the rest goes into the next ones.
 fn upload_left() -> bool {
+    // Tests look at the first frame: everything goes into it, unless one asks for the pieces.
+    #[cfg(test)]
+    if !IN_PIECES.get() {
+        return true;
+    }
     // 120 frames a second leave 8.3 ms; a pause of 4 tells the next frame from the next view.
     let now = std::time::Instant::now();
     match UPLOADS.get() {
@@ -661,6 +667,167 @@ fn upload_left() -> bool {
             true
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static IN_PIECES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `piece` as far as this frame has time; true = it said it was the last.
+fn in_portions(mut piece: impl FnMut() -> bool) -> bool {
+    while upload_left() {
+        let last = piece();
+        upload_done();
+        if last {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+
+    /// Notes what it is given; takes pictures two rows at a time and refuses one morph.
+    #[derive(Default)]
+    struct Notes(Vec<String>);
+
+    impl Upload for Notes {
+        type Picture = u32;
+        type Surface = usize;
+        type Morph = usize;
+        type Part = u32;
+        fn picture(&mut self, (_, _, h): &(Vec<u8>, u32, u32), part: &mut Option<u32>) -> Option<u32> {
+            let row = part.take().unwrap_or(0);
+            self.0.push(format!("row {row} of {h}"));
+            if row + 2 < *h {
+                *part = Some(row + 2);
+                return None;
+            }
+            Some(*h)
+        }
+        fn surface(&mut self, p: &crate::scene::Primitive) -> usize {
+            self.0.push("surface".into());
+            p.indices.len()
+        }
+        fn morph(&mut self, deltas: &Vec<[f32; 4]>) -> Option<usize> {
+            self.0.push("morph".into());
+            (deltas.len() > 1).then_some(deltas.len())
+        }
+    }
+
+    /// Every picture, surface and shape goes over once, a mesh without surfaces is passed, and a
+    /// shape the GPU refuses does not hold the model up; another frame goes on where this one ended.
+    #[test]
+    fn a_model_goes_over_piece_by_piece() {
+        let mut scene = crate::shapes::Model3D::new().part("a", crate::shapes::Mesh3D::sphere(1.0), drawnui::prelude::Color::WHITE).part("b", crate::shapes::Mesh3D::cylinder(0.3, 1.0), drawnui::prelude::Color::WHITE).to_scene();
+        scene.meshes.insert(1, Vec::new());
+        scene.meshes.push(Vec::new());
+        scene.images = vec![(vec![0; 4 * 5], 1, 5), (vec![0; 4], 1, 1)];
+        scene.morphs.surfaces.insert((0, 0), vec![[0.0; 4]; 3]);
+        scene.morphs.surfaces.insert((2, 0), vec![[0.0; 4]]);
+        let (scene, mut gpu) = (Rc::new(scene), Notes::default());
+        let mut all = HashMap::new();
+        for pieces in 1.. {
+            let mut c = coming(&mut all, &scene);
+            if c.piece(&scene, &mut gpu) {
+                assert_eq!(pieces, 4 + 2 + 2 + 1);
+                assert_eq!(c.textures, [5, 1]);
+                assert_eq!(c.meshes.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 1, 0]);
+                assert_eq!(c.morphs.into_iter().collect::<Vec<_>>(), [((0, 0), 3)]);
+                break;
+            }
+            all.insert(Rc::as_ptr(&scene) as usize, c);
+        }
+        assert_eq!(gpu.0[..4], ["row 0 of 5", "row 2 of 5", "row 4 of 5", "row 0 of 1"]);
+    }
+
+    /// A frame takes pieces for about 3 ms, a later one goes on.
+    #[test]
+    fn a_frame_takes_pieces_for_a_few_milliseconds() {
+        IN_PIECES.set(true);
+        let mut left = 12;
+        let mut frames = 1;
+        while !in_portions(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            left -= 1;
+            left == 0
+        }) {
+            frames += 1;
+            std::thread::sleep(std::time::Duration::from_millis(6));
+        }
+        IN_PIECES.set(false);
+        assert!((4..=12).contains(&frames), "{frames} frames");
+    }
+}
+
+/// How many rows of a picture `w` pixels wide are one piece: 2 MB, about a millisecond on a phone.
+fn rows_a_piece(w: u32) -> u32 {
+    ((1 << 21) / (w.max(1) * 4)).max(1)
+}
+
+/// How a GPU API takes the pieces of a model (`Coming`).
+trait Upload {
+    type Picture;
+    type Surface;
+    type Morph;
+    /// A picture under way.
+    type Part;
+    /// The next rows of a picture; `None` = more are to come.
+    fn picture(&mut self, image: &(Vec<u8>, u32, u32), part: &mut Option<Self::Part>) -> Option<Self::Picture>;
+    fn surface(&mut self, p: &super::scene::Primitive) -> Self::Surface;
+    /// A shape's deltas; `None` = the GPU did not take them.
+    fn morph(&mut self, deltas: &Vec<[f32; 4]>) -> Option<Self::Morph>;
+}
+
+/// A model on its way to the GPU: its pictures in order, the one under way by rows, then its
+/// surfaces, then its morphs.
+struct Coming<U: Upload> {
+    scene: Weak<Scene>,
+    textures: Vec<U::Picture>,
+    part: Option<U::Part>,
+    meshes: Vec<Vec<U::Surface>>,
+    morphs: HashMap<(usize, usize), U::Morph>,
+    /// How many of the scene's morphs went over (`morphs` has those the GPU took).
+    morphs_done: usize,
+}
+
+impl<U: Upload> Coming<U> {
+    fn new(scene: &Rc<Scene>) -> Self {
+        Self { scene: Rc::downgrade(scene), textures: Vec::new(), part: None, meshes: Vec::new(), morphs: HashMap::new(), morphs_done: 0 }
+    }
+
+    /// Uploads the next piece; true = there was none left.
+    fn piece(&mut self, scene: &Scene, gpu: &mut U) -> bool {
+        if let Some(image) = scene.images.get(self.textures.len()) {
+            self.textures.extend(gpu.picture(image, &mut self.part));
+            return false;
+        }
+        loop {
+            // The mesh under way is the last one started.
+            if let Some(done) = self.meshes.len().checked_sub(1)
+                && let Some(p) = scene.meshes[done].get(self.meshes[done].len())
+            {
+                self.meshes[done].push(gpu.surface(p));
+                return false;
+            }
+            if self.meshes.len() == scene.meshes.len() {
+                break;
+            }
+            self.meshes.push(Vec::new());
+        }
+        let Some((&key, deltas)) = scene.morphs.surfaces.iter().nth(self.morphs_done) else { return true };
+        self.morphs_done += 1;
+        self.morphs.extend(gpu.morph(deltas).map(|m| (key, m)));
+        false
+    }
+}
+
+/// The model of `scene` under way in `coming`, or a new one.
+fn coming<U: Upload>(all: &mut HashMap<usize, Coming<U>>, scene: &Rc<Scene>) -> Coming<U> {
+    all.remove(&(Rc::as_ptr(scene) as usize)).filter(|c| c.scene.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))).unwrap_or_else(|| Coming::new(scene))
 }
 
 /// A piece went over.
@@ -732,7 +899,7 @@ pub(super) fn msaa_level(asked: u32, max: i32) -> i32 {
 
 /// One normal per position, the average of the normals there: an outline pushed along them
 /// stays closed at hard edges (a coin's rim, a box's corner).
-fn outline_normals(p: &super::scene::Primitive) -> Vec<[f32; 3]> {
+pub(super) fn outline_normals(p: &super::scene::Primitive) -> Vec<[f32; 3]> {
     if !p.outline_normals.is_empty() {
         return p.outline_normals.clone();
     }
@@ -2850,8 +3017,8 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         /// Images put on materials from code (`set_material_image`), by their pixels' address.
         images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, u32)>,
         /// Models and images only a part of which is on the GPU, by the same keys; an image's texture and next row.
-        models_coming: HashMap<usize, Coming>,
-        images_coming: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, u32, u32)>,
+        models_coming: HashMap<usize, super::Coming<Pieces>>,
+        images_coming: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Option<(u32, u32)>)>,
         /// How slots sample their children, as 2D effects do: linear, no mipmaps, clamped
         /// (a texture shared with a material keeps its own mipmaps and repeat).
         child_sampler: u32,
@@ -4109,107 +4276,75 @@ void main() {
         }
     }
 
-    /// The next rows of a picture (2 MB, about a millisecond on a phone) into `texture` (made at
-    /// the first ones); true = it is all there.
-    fn texture_rows(image: &(Vec<u8>, u32, u32), texture_id: &mut u32, row: &mut u32) -> bool {
-        let (rgba, w, h) = image;
-        let rows = ((1 << 21) / (w.max(&1) * 4)).max(1);
-        if *h <= rows {
-            *texture_id = texture(image);
-            return true;
-        }
-        // SAFETY: as `shader`; the rows are inside the image's pixels.
-        unsafe {
-            glPixelStorei(UNPACK_ALIGNMENT, 4);
-            if *texture_id == 0 {
-                glGenTextures(1, texture_id);
-                glBindTexture(TEXTURE_2D, *texture_id);
-                glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, *w as i32, *h as i32, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
-            } else {
-                glBindTexture(TEXTURE_2D, *texture_id);
+    /// The model pieces of this API (`super::Coming`).
+    struct Pieces;
+
+    impl super::Upload for Pieces {
+        type Picture = u32;
+        type Surface = (u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>);
+        type Morph = u32;
+        /// The texture, made at the first rows, and how many it has.
+        type Part = (u32, u32);
+
+        fn picture(&mut self, image: &(Vec<u8>, u32, u32), part: &mut Option<(u32, u32)>) -> Option<u32> {
+            let (rgba, w, h) = image;
+            let rows = super::rows_a_piece(*w);
+            if *h <= rows {
+                return Some(texture(image));
             }
-            let n = rows.min(h - *row);
-            let at = *row as usize * *w as usize * 4;
-            glTexSubImage2D(TEXTURE_2D, 0, 0, *row as i32, *w as i32, n as i32, RGBA, UNSIGNED_BYTE, rgba[at..].as_ptr());
-            *row += n;
-            if *row < *h {
-                return false;
+            let (mut id, row) = part.take().unwrap_or_default();
+            // SAFETY: as `shader`; the rows are inside the image's pixels.
+            unsafe {
+                glPixelStorei(UNPACK_ALIGNMENT, 4);
+                if id == 0 {
+                    glGenTextures(1, &mut id);
+                    glBindTexture(TEXTURE_2D, id);
+                    glTexImage2D(TEXTURE_2D, 0, RGBA8 as i32, *w as i32, *h as i32, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
+                } else {
+                    glBindTexture(TEXTURE_2D, id);
+                }
+                let n = rows.min(h - row);
+                let at = row as usize * *w as usize * 4;
+                glTexSubImage2D(TEXTURE_2D, 0, 0, row as i32, *w as i32, n as i32, RGBA, UNSIGNED_BYTE, rgba[at..].as_ptr());
+                if row + n < *h {
+                    *part = Some((id, row + n));
+                    return None;
+                }
+                texture_sampling();
             }
-            texture_sampling();
+            Some(id)
         }
-        true
+
+        fn surface(&mut self, p: &super::super::scene::Primitive) -> Self::Surface {
+            surface(p)
+        }
+
+        fn morph(&mut self, deltas: &Vec<[f32; 4]>) -> Option<u32> {
+            Some(morph_texture(deltas))
+        }
     }
 
-    /// The texture of an image put on a material, uploaded the first time it is drawn; with `soon`
-    /// as far as this frame has time. True = it can be drawn.
+    /// The texture of an image put on a material, uploaded the first time it is drawn as far as
+    /// this frame has time. True = it can be drawn.
     // ponytail: like models, a texture whose image is gone is deleted only when the context goes.
-    fn image_texture(context: &mut Context, image: &super::super::scene::Texture3D, soon: bool) -> bool {
+    fn image_texture(context: &mut Context, image: &super::super::scene::Texture3D) -> bool {
         let key = Rc::as_ptr(&image.0) as usize;
-        if context.images.get(&key).is_some_and(|(weak, _)| weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))) {
+        let same = |weak: &Weak<(Vec<u8>, u32, u32)>| weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0));
+        if context.images.get(&key).is_some_and(|(weak, _)| same(weak)) {
             return true;
         }
-        let (mut texture_id, mut row) = match context.images_coming.remove(&key) {
-            Some((weak, t, row)) if weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0)) => (t, row),
-            _ => (0, 0),
-        };
-        loop {
-            if soon && !super::upload_left() {
-                context.images_coming.insert(key, (Rc::downgrade(&image.0), texture_id, row));
-                return false;
-            }
-            let all = texture_rows(&image.0, &mut texture_id, &mut row);
-            super::upload_done();
-            if all {
-                break;
-            }
+        let mut part = context.images_coming.remove(&key).filter(|(weak, _)| same(weak)).and_then(|(_, part)| part);
+        let mut made = None;
+        if !super::in_portions(|| {
+            made = super::Upload::picture(&mut Pieces, &image.0, &mut part);
+            made.is_some()
+        }) {
+            context.images_coming.insert(key, (Rc::downgrade(&image.0), part));
+            return false;
         }
         context.images.retain(|_, (weak, _)| weak.strong_count() > 0);
-        context.images.insert(key, (Rc::downgrade(&image.0), texture_id));
+        context.images.extend(made.map(|t| (key, (Rc::downgrade(&image.0), t))));
         true
-    }
-
-    /// A model on its way to the GPU: its pictures in order, the one under way by rows, then its
-    /// surfaces, then its morphs.
-    struct Coming {
-        scene: Weak<Scene>,
-        model: Model,
-        row: u32,
-        texture: u32,
-    }
-
-    impl Coming {
-        fn new(scene: &Rc<Scene>) -> Self {
-            let model = Model { meshes: Vec::new(), textures: Vec::new(), morphs: HashMap::new() };
-            Self { scene: Rc::downgrade(scene), model, row: 0, texture: 0 }
-        }
-
-        /// Uploads the next piece; true = that was the last.
-        fn piece(&mut self, scene: &Scene) -> bool {
-            let model = &mut self.model;
-            if let Some(image) = scene.images.get(model.textures.len()) {
-                if texture_rows(image, &mut self.texture, &mut self.row) {
-                    model.textures.push(self.texture);
-                    (self.texture, self.row) = (0, 0);
-                }
-                return false;
-            }
-            // The mesh under way is the last one started.
-            if model.meshes.last().zip(scene.meshes.get(model.meshes.len().wrapping_sub(1))).is_none_or(|(done, all)| done.len() == all.len()) && model.meshes.len() < scene.meshes.len() {
-                model.meshes.push(Vec::new());
-            }
-            if let Some((mesh, done)) = scene.meshes.get(model.meshes.len().wrapping_sub(1)).zip(model.meshes.last_mut())
-                && let Some(p) = mesh.get(done.len())
-            {
-                done.push(surface(p));
-                return false;
-            }
-            if model.meshes.len() < scene.meshes.len() {
-                return false;
-            }
-            let Some((&key, data)) = scene.morphs.surfaces.iter().find(|(key, _)| !model.morphs.contains_key(key)) else { return true };
-            model.morphs.insert(key, morph_texture(data));
-            false
-        }
     }
 
     fn surface(p: &super::super::scene::Primitive) -> (u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>) {
@@ -4255,28 +4390,21 @@ void main() {
         tex
     }
 
-    /// The scene's model on this context, uploaded the first time any control draws it; with `soon`
-    /// as far as this frame has time, `None` until it is all there.
-    fn model(context: &mut Context, scene: &Rc<Scene>, soon: bool) -> Option<Rc<Model>> {
+    /// The scene's model on this context, uploaded the first time any control draws it as far as
+    /// this frame has time; `None` until it is all there.
+    fn model(context: &mut Context, scene: &Rc<Scene>) -> Option<Rc<Model>> {
         let key = Rc::as_ptr(scene) as usize;
         if let Some((weak, model)) = context.models.get(&key)
             && weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))
         {
             return Some(model.clone());
         }
-        let mut coming = context.models_coming.remove(&key).filter(|c| c.scene.upgrade().is_some_and(|s| Rc::ptr_eq(&s, scene))).unwrap_or_else(|| Coming::new(scene));
-        loop {
-            if soon && !super::upload_left() {
-                context.models_coming.insert(key, coming);
-                return None;
-            }
-            let all = coming.piece(scene);
-            super::upload_done();
-            if all {
-                break;
-            }
+        let mut coming = super::coming(&mut context.models_coming, scene);
+        if !super::in_portions(|| coming.piece(scene, &mut Pieces)) {
+            context.models_coming.insert(key, coming);
+            return None;
         }
-        let model = Rc::new(coming.model);
+        let model = Rc::new(Model { meshes: coming.meshes, textures: coming.textures, morphs: coming.morphs });
         context.models.retain(|_, (weak, old)| {
             if weak.strong_count() > 0 { return true; }
             // Only release in owning context, never on a context-loss Drop.
@@ -4558,11 +4686,11 @@ void main() {
                 }
             }
             for (_, image) in style.shaders.images {
-                late |= !image_texture(context, image, soon);
+                late |= !image_texture(context, image);
             }
             for (item, missing) in items.iter().zip(&mut missing) {
                 for image in item.materials.iter().filter_map(|m| m.image.as_ref()) {
-                    *missing |= !image_texture(context, image, soon);
+                    *missing |= !image_texture(context, image);
                 }
             }
             // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
@@ -4598,7 +4726,7 @@ void main() {
             }
             if let Some(e) = &style.environment {
                 if !context.envs.contains_key(&e.data.id) {
-                    if soon && !super::upload_left() {
+                    if !super::upload_left() {
                         late = true;
                     } else {
                         context.envs.insert(e.data.id, env_texture(&e.data));
@@ -4611,7 +4739,7 @@ void main() {
                 .iter()
                 .zip(&mut missing)
                 .map(|(item, missing)| {
-                    model(context, item.scene, soon).unwrap_or_else(|| {
+                    model(context, item.scene).unwrap_or_else(|| {
                         *missing = true;
                         empty.clone()
                     })

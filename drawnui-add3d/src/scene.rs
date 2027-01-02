@@ -659,6 +659,11 @@ impl OpenGltf {
                         if primitive.joints.len() != n || primitive.weights.len() != n {
                             (primitive.joints, primitive.weights) = (Vec::new(), Vec::new());
                         }
+                        // Made here, on the reading thread: a big surface takes milliseconds.
+                        // The browser reads on the page's own thread and makes them at the upload.
+                        if viewer && !cfg!(target_os = "emscripten") {
+                            primitive.outline_normals = super::render::outline_normals(&primitive);
+                        }
                         Some(primitive)
                     })
                     .collect()

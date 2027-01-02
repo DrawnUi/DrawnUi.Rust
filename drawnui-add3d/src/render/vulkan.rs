@@ -595,9 +595,15 @@ struct Context {
     // other paths.
     models: HashMap<usize, (Weak<Scene>, Rc<Model>)>,
     images: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Img)>,
+    /// Models and pictures on their way to the GPU, a few pieces a frame.
+    models_coming: HashMap<usize, super::Coming<Context>>,
+    images_coming: HashMap<usize, (Weak<(Vec<u8>, u32, u32)>, Option<(Buffer, u32)>)>,
     /// 1 x 1 textures of material colors, for `iMaterialImage` on surfaces without a texture.
     color_textures: HashMap<[u8; 4], Img>,
     retired: Retired,
+    /// The frame being recorded, and the uploads' command buffers by the frame they went with.
+    serial: u64,
+    spent: RefCell<Vec<(u64, vk::CommandBuffer)>>,
     /// The bytes of a draw's uniforms before they go to its slot (kept: no allocation per frame).
     staging: Vec<u8>,
     gpu_times: super::GpuTimes,
@@ -681,6 +687,10 @@ impl Context {
             models: HashMap::new(),
             images: HashMap::new(),
             color_textures: HashMap::new(),
+            models_coming: HashMap::new(),
+            images_coming: HashMap::new(),
+            serial: 0,
+            spent: RefCell::default(),
             retired: Rc::new(RefCell::new(Vec::new())),
             staging: Vec::new(),
             gpu_times: super::GpuTimes::default(),
@@ -774,15 +784,29 @@ impl Context {
 
     /// Records `record` into a new command buffer, submits it and waits for it (uploads only).
     fn once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Option<()> {
+        self.submit(true, record)
+    }
+
+    /// `wait`: until the GPU has done it. Without, what it reads stays until this frame is done
+    /// (`free_retired`): later work on the queue sees the result through the barriers.
+    fn submit(&self, wait: bool, record: impl FnOnce(vk::CommandBuffer)) -> Option<()> {
         let device = self.device();
         unsafe {
             let commands = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).ok()?[0];
             device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok()?;
             record(commands);
             device.end_command_buffer(commands).ok()?;
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
             let list = [commands];
             let submit = [vk::SubmitInfo::default().command_buffers(&list)];
+            if !wait {
+                if device.queue_submit(self.prep.queue, &submit, vk::Fence::null()).is_err() {
+                    device.free_command_buffers(self.pool, &list);
+                    return None;
+                }
+                self.spent.borrow_mut().push((self.serial, commands));
+                return Some(());
+            }
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
             if device.queue_submit(self.prep.queue, &submit, fence).is_err() {
                 device.destroy_fence(fence, None);
                 device.free_command_buffers(self.pool, &list);
@@ -822,14 +846,14 @@ impl Context {
         let copy = [vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
             .image_extent(vk::Extent3D { width, height, depth: 1 })];
-        let uploaded = self.once(|commands| {
+        let uploaded = self.submit(false, |commands| {
             let transfer = vk::PipelineStageFlags::TRANSFER;
             barrier(commands, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
             // SAFETY: the staging buffer holds exactly width x height texels.
             unsafe { device.cmd_copy_buffer_to_image(commands, staging.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy) };
             barrier(commands, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::VERTEX_SHADER);
         });
-        self.free_buffer(&staging);
+        self.retire(Vec::new(), vec![staging]);
         if uploaded.is_none() {
             self.free_image(&img);
             return None;
@@ -847,6 +871,16 @@ impl Context {
         if rgba.len() < (w * h * 4 * layers) as usize {
             return None;
         }
+        let all = if packed { 32 - w.max(h).leading_zeros() } else { 1 };
+        let size = (0..all).map(|l| (w >> l).max(1) as usize * (h >> l).max(1) as usize * 4 * layers as usize).sum();
+        let staging = self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, rgba.get(..size)?)?;
+        let img = self.levels_from(&staging, w, h, layers, packed, true);
+        self.free_buffer(&staging);
+        img
+    }
+
+    /// The texture of the pixels in `staging`; `wait` as `submit`.
+    fn levels_from(&self, staging: &Buffer, w: u32, h: u32, layers: u32, packed: bool, wait: bool) -> Option<Img> {
         let levels = 32 - w.max(h).leading_zeros();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let img = self.layered_image(COLOR_FORMAT, ISize::new(w as i32, h as i32), levels, vk::SampleCountFlags::TYPE_1, usage, vk::ImageAspectFlags::COLOR,layers)?;
@@ -861,10 +895,6 @@ impl Context {
                 .image_extent(vk::Extent3D { width, height, depth: 1 }));
             offset += width as usize * height as usize * 4 * layers as usize;
         }
-        let Some(staging) = rgba.get(..offset).and_then(|data| self.buffer_with(vk::BufferUsageFlags::TRANSFER_SRC, data)) else {
-            self.free_image(&img);
-            return None;
-        };
         let image = img.image;
         let device = self.device();
         let barrier = |commands, level: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags, src_stage, dst_stage| {
@@ -881,7 +911,7 @@ impl Context {
             // SAFETY: recording into `commands`.
             unsafe { device.cmd_pipeline_barrier(commands, src_stage, dst_stage, vk::DependencyFlags::empty(), &[], &[], &b) };
         };
-        let uploaded = self.once(|commands| {
+        let uploaded = self.submit(wait, |commands| {
             let transfer = vk::PipelineStageFlags::TRANSFER;
             barrier(commands, 0, levels, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, transfer);
             // SAFETY: disjoint mip regions cover exactly the checked staging slice.
@@ -902,14 +932,12 @@ impl Context {
             }
             barrier(commands, levels - 1, 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, transfer, vk::PipelineStageFlags::FRAGMENT_SHADER);
         });
-        self.free_buffer(&staging);
         if uploaded.is_none() {
             self.free_image(&img);
             return None;
         }
         Some(img)
     }
-
 
     /// A panorama's textures: half floats, its levels and its rough bands as they were made (env.rs).
     fn env_textures(&self, data: &crate::env::EnvData) -> Option<(Img, Img)> {
@@ -1018,7 +1046,8 @@ impl Context {
         Some(img)
     }
 
-    /// The scene's model on this context, uploaded the first time any control draws it.
+    /// The scene's model on this context, uploaded the first time any control draws it as far as
+    /// this frame has time; `None` until it is all there.
     fn model(&mut self, scene: &Rc<Scene>) -> Option<Rc<Model>> {
         let key = Rc::as_ptr(scene) as usize;
         if let Some((weak, model)) = self.models.get(&key)
@@ -1026,77 +1055,67 @@ impl Context {
         {
             return Some(model.clone());
         }
-        let textures = scene.images.iter().map(|i| self.texture(i)).collect();
-        let vertex = vk::BufferUsageFlags::VERTEX_BUFFER;
-        let meshes = scene
-            .meshes
-            .iter()
-            .map(|primitives| {
-                primitives
-                    .iter()
-                    .map(|p| {
-                        let n = p.positions.len();
-                        if n == 0 || p.indices.is_empty() {
-                            return None;
-                        }
-                        // Missing attributes get GL's defaults: no normal, texture point 0, no
-                        // joints, all weight on the first, no tangent.
-                        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
-                        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
-                        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
-                        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
-                        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
-                        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
-                        let outline = super::outline_normals(p);
-                        let vertices = [
-                            self.buffer_with(vertex, bytes(&p.positions))?,
-                            self.buffer_with(vertex, &normals)?,
-                            self.buffer_with(vertex, &uvs)?,
-                            self.buffer_with(vertex, &joints)?,
-                            self.buffer_with(vertex, &weights)?,
-                            self.buffer_with(vertex, bytes(&outline))?,
-                            self.buffer_with(vertex, &tangents)?,
-                        ];
-                        // Vertex colors and map coordinates: white and 0 where only the other is in the file.
-                        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
-                            None
-                        } else {
-                            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
-                            Some([
-                                self.buffer_with(vertex, &four(&p.colors, [1.0; 4]))?,
-                                self.buffer_with(vertex, &four(&p.map_uvs[0], [0.0; 4]))?,
-                                self.buffer_with(vertex, &four(&p.map_uvs[1], [0.0; 4]))?,
-                            ])
-                        };
-                        Some(Primitive { vertices, extra, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut morphs = HashMap::new();
-        for (&key, data) in &scene.morphs.surfaces {
-            let width = data.len().clamp(1, 2048);
-            let mut rows = data.clone();
-            rows.resize(width * data.len().div_ceil(width).max(1), [0.0; 4]);
-            if let Some(img) = self.upload_floats(&rows, width as u32) {
-                morphs.insert(key, img);
-            }
+        let mut coming = super::coming(&mut self.models_coming, scene);
+        if !super::in_portions(|| coming.piece(scene, self)) {
+            self.models_coming.insert(key, coming);
+            return None;
         }
-        let model = Rc::new(Model { meshes, textures, morphs });
+        let model = Rc::new(Model { meshes: coming.meshes, textures: coming.textures, morphs: coming.morphs });
         self.models.retain(|_, (weak, _)| weak.strong_count() > 0);
         self.models.insert(key, (Rc::downgrade(scene), model.clone()));
+        self.forget_gone();
         Some(model)
     }
 
-    /// The texture of an image put on a material or given to a slot, uploaded the first time it is drawn.
-    fn image_texture(&mut self, image: &Texture3D) {
+    /// Frees images and buffers once the GPU is done with this frame.
+    fn retire(&self, images: Vec<Img>, buffers: Vec<Buffer>) {
+        self.retired.borrow_mut().push((self.serial, images, Vec::new(), buffers));
+    }
+
+    /// Models and pictures whose owner went while they were under way.
+    fn forget_gone(&mut self) {
+        let gone: Vec<usize> = self.models_coming.iter().filter(|(_, c)| c.scene.strong_count() == 0).map(|(k, _)| *k).collect();
+        for c in gone.iter().filter_map(|k| self.models_coming.remove(k)).collect::<Vec<_>>() {
+            let mut buffers: Vec<Buffer> = c.part.into_iter().map(|p| p.0).collect();
+            for p in c.meshes.into_iter().flatten().flatten() {
+                buffers.extend(p.vertices.into_iter().chain(p.extra.into_iter().flatten()).chain([p.indices]));
+            }
+            self.retire(c.textures.into_iter().flatten().chain(c.morphs.into_values()).collect(), buffers);
+        }
+        let gone: Vec<usize> = self.images_coming.iter().filter(|(_, (weak, _))| weak.strong_count() == 0).map(|(k, _)| *k).collect();
+        for k in gone {
+            if let Some((_, Some((staging, _)))) = self.images_coming.remove(&k) {
+                self.retire(Vec::new(), vec![staging]);
+            }
+        }
+    }
+
+    /// The texture of an image put on a material or given to a slot, uploaded the first time it is
+    /// drawn as far as this frame has time. True = it can be drawn.
+    fn image_texture(&mut self, image: &Texture3D) -> bool {
         let key = Rc::as_ptr(&image.0) as usize;
         if let Some((weak, _)) = self.images.get(&key)
             && weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0))
         {
-            return;
+            return true;
         }
-        let Some(t) = self.texture(&image.0) else { return };
+        let mut part = match self.images_coming.remove(&key) {
+            Some((weak, part)) if weak.upgrade().is_some_and(|i| Rc::ptr_eq(&i, &image.0)) => part,
+            Some((_, Some((staging, _)))) => {
+                self.retire(Vec::new(), vec![staging]);
+                None
+            }
+            _ => None,
+        };
+        let mut made = None;
+        if !super::in_portions(|| {
+            made = super::Upload::picture(self, &image.0, &mut part);
+            made.is_some()
+        }) {
+            self.images_coming.insert(key, (Rc::downgrade(&image.0), part));
+            return false;
+        }
+        let Some(t) = made.flatten() else { return true };
         let gone: Vec<usize> = self.images.iter().filter(|(_, (weak, _))| weak.strong_count() == 0).map(|(k, _)| *k).collect();
         for k in gone {
             // ponytail: freed at once; an image dropped this frame was not drawn by a frame in flight
@@ -1106,6 +1125,7 @@ impl Context {
             }
         }
         self.images.insert(key, (Rc::downgrade(&image.0), t));
+        true
     }
 
     /// Frees what the GPU finished with: replaced or dropped frames up to `completed`.
@@ -1120,6 +1140,13 @@ impl Context {
             *list = keep;
             done
         };
+        self.spent.borrow_mut().retain(|(serial, commands)| {
+            let keep = *serial > completed;
+            if !keep {
+                unsafe { self.device().free_command_buffers(self.pool, &[*commands]) };
+            }
+            keep
+        });
         for (_, images, frames, buffers) in &done {
             for f in frames {
                 unsafe { self.device().destroy_framebuffer(*f, None) };
@@ -2241,12 +2268,89 @@ fn prepared(handles: drawnui::VulkanHandles) -> Option<Prepared> {
     }
 }
 
+impl super::Upload for Context {
+    type Picture = Option<Img>;
+    type Surface = Option<Primitive>;
+    type Morph = Img;
+    /// The pixels the GPU copies from, and how many rows are in them.
+    type Part = (Buffer, u32);
+
+    fn picture(&mut self, (rgba, w, h): &(Vec<u8>, u32, u32), part: &mut Option<(Buffer, u32)>) -> Option<Option<Img>> {
+        let (w, h) = ((*w).max(1), (*h).max(1));
+        let line = w as usize * 4;
+        if rgba.len() < line * h as usize {
+            return Some(None);
+        }
+        let Some((staging, row)) = part.take().or_else(|| Some((self.buffer(vk::BufferUsageFlags::TRANSFER_SRC, (line * h as usize) as u64)?, 0))) else { return Some(None) };
+        let rows = super::rows_a_piece(w).min(h - row);
+        let (at, size) = (line * row as usize, line * rows as usize);
+        // SAFETY: the mapping holds `h` rows; `rgba` was checked to.
+        unsafe { std::ptr::copy_nonoverlapping(rgba[at..at + size].as_ptr(), staging.mapped.add(at), size) };
+        if row + rows < h {
+            *part = Some((staging, row + rows));
+            return None;
+        }
+        let img = self.levels_from(&staging, w, h, 1, false, false);
+        self.retire(Vec::new(), vec![staging]);
+        Some(img)
+    }
+
+    fn surface(&mut self, p: &crate::scene::Primitive) -> Option<Primitive> {
+        let vertex = vk::BufferUsageFlags::VERTEX_BUFFER;
+        let n = p.positions.len();
+        if n == 0 || p.indices.is_empty() {
+            return None;
+        }
+        // Missing attributes get GL's defaults: no normal, texture point 0, no
+        // joints, all weight on the first, no tangent.
+        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
+        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
+        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
+        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
+        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
+        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
+        let outline = super::outline_normals(p);
+        let vertices = [
+            self.buffer_with(vertex, bytes(&p.positions))?,
+            self.buffer_with(vertex, &normals)?,
+            self.buffer_with(vertex, &uvs)?,
+            self.buffer_with(vertex, &joints)?,
+            self.buffer_with(vertex, &weights)?,
+            self.buffer_with(vertex, bytes(&outline))?,
+            self.buffer_with(vertex, &tangents)?,
+        ];
+        // Vertex colors and map coordinates: white and 0 where only the other is in the file.
+        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
+            None
+        } else {
+            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
+            Some([
+                self.buffer_with(vertex, &four(&p.colors, [1.0; 4]))?,
+                self.buffer_with(vertex, &four(&p.map_uvs[0], [0.0; 4]))?,
+                self.buffer_with(vertex, &four(&p.map_uvs[1], [0.0; 4]))?,
+            ])
+        };
+        Some(Primitive { vertices, extra, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
+    }
+
+    fn morph(&mut self, deltas: &Vec<[f32; 4]>) -> Option<Img> {
+        let width = deltas.len().clamp(1, 2048);
+        let mut rows = deltas.clone();
+        rows.resize(width * deltas.len().div_ceil(width).max(1), [0.0; 4]);
+        self.upload_floats(&rows, width as u32)
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: nothing of this context is used after it goes; the device finishes first.
         unsafe {
             let device = self.prep.dev.device.clone();
             let _ = device.device_wait_idle();
+            // What is still under way goes as if its owner had.
+            self.models_coming.values_mut().for_each(|c| c.scene = Weak::new());
+            self.images_coming.values_mut().for_each(|c| c.0 = Weak::new());
+            self.forget_gone();
             for (_, world) in std::mem::take(&mut self.worlds) { world.free(self); }
             let retired: Vec<_> = self.retired.borrow_mut().drain(..).collect();
             for (_, images, frames, buffers) in &retired {
@@ -2743,6 +2847,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             *slot = Context::made(gpu, epoch);
         }
         let context = slot.as_mut()?;
+        context.serial = serial;
         context.free_retired(completed);
         context.poll();
         let shaders = &style.shaders;
@@ -2759,8 +2864,16 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 context.request(&keys[1]);
             }
         }
-        for image in shaders.images.iter().map(|(_, i)| i).chain(items.iter().flat_map(|item| item.materials.iter().filter_map(|m| m.image.as_ref()))) {
-            context.image_texture(image);
+        // What the whole frame needs, and each object, as far as it is on the GPU.
+        let mut late = false;
+        let mut missing = vec![false; items.len()];
+        for (_, image) in shaders.images {
+            late |= !context.image_texture(image);
+        }
+        for (item, missing) in items.iter().zip(&mut missing) {
+            for image in item.materials.iter().filter_map(|m| m.image.as_ref()) {
+                *missing |= !context.image_texture(image);
+            }
         }
         // `iMaterialImage` on surfaces without a texture: a 1 x 1 of the color they draw.
         let reads_image = |s: &Slots| s.0.iter().flatten().any(|t| t.contains("iMaterialImage"));
@@ -2777,7 +2890,30 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
         }
-        let models: Vec<Rc<Model>> = items.iter().map(|item| context.model(item.scene)).collect::<Option<_>>()?;
+        // The environment's panorama, uploaded the first time a control draws with it.
+        if let Some(e) = &style.environment
+            && !context.envs.contains_key(&e.data.id)
+        {
+            if !super::upload_left() {
+                late = true;
+            } else {
+                if let Some(t) = context.env_textures(&e.data) {
+                    context.envs.insert(e.data.id, t);
+                }
+                super::upload_done();
+            }
+        }
+        let empty = Rc::new(Model { meshes: Vec::new(), textures: Vec::new(), morphs: HashMap::new() });
+        let models: Vec<Rc<Model>> = items
+            .iter()
+            .zip(&mut missing)
+            .map(|(item, missing)| {
+                context.model(item.scene).unwrap_or_else(|| {
+                    *missing = true;
+                    empty.clone()
+                })
+            })
+            .collect();
         // Surfaces with shapes, vertex colors or map coordinates: the variants they draw with
         // (asked for only here, for the bit combinations the drawn models have).
         let mut bits_used = [false; 4];
@@ -2798,7 +2934,8 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 }
             }
         }
-        // Objects whose programs are still being built are left out until they are.
+        // Objects whose model is on its way or whose programs are still being built are left out
+        // until they are there.
         let building = |s: &Slots| !s.is_empty() && context.building.contains_key(s);
         let all_wait = building(&base_keys[0]);
         let skin_wait = building(&base_keys[1]);
@@ -2807,20 +2944,14 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             .enumerate()
             .map(|(n, item)| {
                 let skins = !item.scene.skins.is_empty();
-                all_wait
+                missing[n]
+                    || all_wait
                     || (skins && skin_wait)
                     || own.as_ref().is_some_and(|(_, starts)| own_keys[starts[n]..starts[n] + item.scene.materials.len()].iter().any(|k| building(&k[0]) || (skins && building(&k[1]))))
             })
             .collect();
-        if super::keeps(style.shown, style.pick.is_some(), false, items, &waiting) {
+        if super::keeps(style.shown, style.pick.is_some(), late, items, &waiting) {
             return None;
-        }
-        // The environment's panorama, uploaded the first time a control draws with it.
-        if let Some(e) = &style.environment
-            && !context.envs.contains_key(&e.data.id)
-            && let Some(t) = context.env_textures(&e.data)
-        {
-            context.envs.insert(e.data.id, t);
         }
         let env = style.environment.as_ref().and_then(|e| context.envs.get(&e.data.id).map(|t| (e, t.0.view, t.1.view)));
         let env_background = env.filter(|e| e.0.background).and_then(|_| context.env_background());
