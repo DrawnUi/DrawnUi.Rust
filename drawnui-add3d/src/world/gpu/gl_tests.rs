@@ -96,6 +96,24 @@ fn context() -> Option<(Window, Renderer)> {
     }
 }
 
+/// The world's next frame, 960 x 640 RGBA, top row first.
+fn frame(r: &mut Renderer, w: &World3D, name: &str) -> Vec<u8> {
+    let size = ISize::new(960, 640);
+    // SAFETY: the context made in `context` is current.
+    unsafe {
+        let id = r.frame(w, size, 1.5, &mut Stats::default()).unwrap();
+        let g = &r.ctx;
+        reset_after_frame(g);
+        let mut rows = vec![0; 960 * 640 * 4];
+        g.pixel_store_i32(gl::PACK_ALIGNMENT, 1);
+        g.bind_texture(gl::TEXTURE_2D, std::num::NonZeroU32::new(id).map(gl::NativeTexture));
+        g.get_tex_image(gl::TEXTURE_2D, 0, gl::RGBA, gl::UNSIGNED_BYTE, gl::PixelPackData::Slice(Some(&mut rows)));
+        g.bind_texture(gl::TEXTURE_2D, None);
+        assert_eq!(g.get_error(), 0, "{name}");
+        rows.chunks_exact(960 * 4).rev().flatten().copied().collect::<Vec<u8>>()
+    }
+}
+
 /// A world's second frame as rows of RGBA, top row first.
 fn shoot(r: &mut Renderer, w: &mut World3D, name: &str) -> Vec<u8> {
     let size = ISize::new(960, 640);
@@ -108,19 +126,7 @@ fn shoot(r: &mut Renderer, w: &mut World3D, name: &str) -> Vec<u8> {
         assert!(started.elapsed().as_secs() < 120, "{name}: the warm-up never ends");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let mut frame = || unsafe {
-        let id = r.frame(w, size, 1.5, &mut Stats::default()).unwrap();
-        let g = &r.ctx;
-        reset_after_frame(g);
-        let mut rows = vec![0; 960 * 640 * 4];
-        g.pixel_store_i32(gl::PACK_ALIGNMENT, 1);
-        g.bind_texture(gl::TEXTURE_2D, std::num::NonZeroU32::new(id).map(gl::NativeTexture));
-        g.get_tex_image(gl::TEXTURE_2D, 0, gl::RGBA, gl::UNSIGNED_BYTE, gl::PixelPackData::Slice(Some(&mut rows)));
-        g.bind_texture(gl::TEXTURE_2D, None);
-        assert_eq!(g.get_error(), 0, "{name}");
-        rows.chunks_exact(960 * 4).rev().flatten().copied().collect::<Vec<u8>>()
-    };
-    let (first, second) = (frame(), frame());
+    let (first, second) = (frame(r, w, name), frame(r, w, name));
     assert!(first == second, "{name}: two still frames are the same");
     assert!(!w.refused.any(), "{name}: the driver took every shader");
     if let Some(dir) = std::env::var_os("ADD3D_SHOTS") {
@@ -141,4 +147,19 @@ fn effects_on_opengl() {
         effect_scenes::check_hooks(samples, |w, name| shoot(&mut r, w, name));
         effect_scenes::check_neon(samples, |w, name| shoot(&mut r, w, name));
     }
+}
+
+/// A lamp mirrored in grainy asphalt stays calm while the camera moves.
+#[test]
+fn mirrored_neon_does_not_sparkle() {
+    let Some((_window, mut r)) = context() else { return };
+    let mut w = effect_scenes::neon_lines(4, true);
+    let mut frames = vec![shoot(&mut r, &mut w, "neon-lines")];
+    for i in 1..10 {
+        effect_scenes::neon_step(&mut w, i);
+        frames.push(frame(&mut r, &w, "neon-lines"));
+    }
+    let sparkle = effect_scenes::sparkle(&frames);
+    println!("sparkle {sparkle:.3}");
+    assert!(sparkle < 0.25, "the mirrored lines sparkle: {sparkle}");
 }

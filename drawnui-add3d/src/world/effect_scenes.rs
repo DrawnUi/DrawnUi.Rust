@@ -207,4 +207,67 @@ pub(crate) fn check_neon(samples: u32, mut shoot: impl FnMut(&mut World3D, &str)
             assert!(r > 200 && g + 12 < r && g + 8 < b, "{name}: sign {half} keeps its pink in the road: {r} {g} {b}");
         }
     }
+    // A grainy road: the lines stay whole and bright.
+    let picture = shoot(&mut neon_lines(samples, true), "neon-lines");
+    let bright = picture[150 * 960 * 4..].chunks_exact(4).filter(|p| p[0] > 200).count();
+    println!("{samples}x neon-lines: {bright} bright pixels");
+    assert!(bright > 3000, "the lines are in the road: {bright} pixels");
+}
+
+/// Thin neon lines over a wet road with the grain of asphalt, seen from a camera that moves a few
+/// pixels a frame (`neon_step`).
+pub(crate) fn neon_lines(samples: u32, mirror: bool) -> World3D {
+    let mut world = neon(samples, mirror);
+    world.materials.iter_mut().for_each(|m| m.emissive = Vec3::ZERO);
+    let noise = |x: usize, y: usize| {
+        let h = (x as u32 % 1024).wrapping_mul(374761393) ^ (y as u32 % 1024).wrapping_mul(668265263);
+        ((h ^ (h >> 13)).wrapping_mul(1274126177) >> 24) as f32 / 255. - 0.5
+    };
+    let bump = |x: usize, y: usize| {
+        let wide: f32 = (0..16).map(|i| noise(x / 8 + i % 4, y / 8 + i / 4)).sum();
+        (127.5 + 90. * (wide / 4. + 0.5 * noise(x, y))) as u8
+    };
+    let grain = (0..1024 * 1024).flat_map(|i| {
+        let (x, y) = (i % 1024, i / 1024);
+        [bump(x, y), bump(x + 77, y + 31), 230, 255]
+    });
+    let normal = world.texture(Texture::rgba(1024, 1024, grain.collect(), true));
+    let mut road = Material3D { roughness: 0.12, screen_reflection: 0.8, planar_receiver: mirror, screen_normal_strength: 1.2, ..lit(0.1) };
+    road.textures.insert("normalMap".into(), normal);
+    let (mesh, road) = (world.mesh(crate::Mesh3D::cuboid(1., 1., 1.)), world.material(road));
+    let boxed = |size: Vec3, at: Vec3| Mat4::from_scale_rotation_translation(size, glam::Quat::IDENTITY, at);
+    world.add(None, mesh, road, boxed(Vec3::new(10., 0.2, 10.), Vec3::new(0., -0.05, 2.)));
+    let mut plane = PlanarReflection::new(0.05, 2).unwrap();
+    let (pink, warm) = (Vec3::new(7., 1.5, 2.), Vec3::new(7., 5.5, 2.5));
+    for (light, x, y, w, h) in [(pink, -0.9, 1.2, 0.09, 1.2), (pink, -0.5, 1.2, 0.6, 0.09), (warm, 0.4, 1.2, 0.09, 1.4), (warm, 1., 1.9, 1.2, 0.09), (warm, 1.6, 1.2, 0.09, 1.4)] {
+        let line = world.material(Material3D { emissive: light, ..lit(0.) });
+        plane.include(world.add(None, mesh, line, boxed(Vec3::new(w, h, 0.05), Vec3::new(x, y, -1.))));
+    }
+    world.set_planar_reflection(mirror.then_some(plane));
+    neon_step(&mut world, 0);
+    world
+}
+
+pub(crate) fn neon_step(world: &mut World3D, frame: usize) {
+    let t = frame as f32;
+    world.camera.eye = Vec3::new(0.013 * t, 4., 3.2 - 0.021 * t);
+    world.camera.target = Vec3::new(0.013 * t, 0., 0.5 - 0.021 * t);
+}
+
+/// Frames of `neon_lines` (960 x 640 RGBA, top row first): how far a pixel of the mirrored lines
+/// stands out from the frame before and the frame after, as a share of their light.
+pub(crate) fn sparkle(frames: &[Vec<u8>]) -> f32 {
+    let top = |f: &[u8], i: usize| f[i * 4..][..3].iter().copied().max().unwrap() as f32;
+    let (mut bright, mut jump) = (0f32, 0f32);
+    for three in frames.windows(3) {
+        // The road, without the signs above it.
+        for i in 150 * 960..640 * 960 {
+            let [a, b, c] = [0, 1, 2].map(|k| top(&three[k], i));
+            // The dark road shows about 15.
+            bright += (b - 15.).max(0.);
+            jump += if (b - a) * (b - c) > 0. { (b - a).abs().min((b - c).abs()) } else { 0. };
+        }
+    }
+    assert!(bright > 0., "the lines are in the road");
+    jump / bright
 }
