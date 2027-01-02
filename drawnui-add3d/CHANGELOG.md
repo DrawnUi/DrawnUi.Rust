@@ -5,6 +5,7 @@
 ### What's New
 
 - In HDR scenes lamps and neon keep their color in reflections
+- Lit smoke and spray get darker in the shadow of the sun
 - Calmer reflections on rough ground
 - Pages in the browser stay smooth while 3D models load and their shaders are prepared
 
