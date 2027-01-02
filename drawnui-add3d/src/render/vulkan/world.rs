@@ -1791,7 +1791,7 @@ impl Resources {
                     state.post = false;
                     state.test = false;
                     state.write = false;
-                    state.blend = if key.1 == gpu::ssr::KEY.1 {
+                    state.blend = if key.1 == gpu::ssr::key(w).1 {
                         4
                     } else {
                         0
@@ -2077,7 +2077,7 @@ impl Resources {
                             ),
                         ];
                         emit(
-                            gpu::ssr::KEY,
+                            gpu::ssr::key(w),
                             &args,
                             Some(first.mat.0),
                             first.mesh.0,

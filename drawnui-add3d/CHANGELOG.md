@@ -1,5 +1,12 @@
 # Changelog
 
+## Next
+
+### What's New
+
+- In HDR scenes lamps and neon keep their color in reflections
+- Calmer reflections on rough ground
+
 ## 1.1.1 alpha (2027-01-01)
 
 Works with `drawnui` 1.8.18 and later 1.8.x versions. Projects set `drawnui-add3d = "1.1"`.

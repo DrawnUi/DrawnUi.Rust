@@ -113,6 +113,10 @@ pub(crate) fn world_fragment(src: &str) -> std::borrow::Cow<'_, str> {
         let body = include_str!("haze.sksl").replace("float4", "vec4").replace("float3", "vec3").replace("float2", "vec2");
         out = out.replace("//!include world/haze.sksl", &body).into();
     }
+    if out.contains("//!include world/reflected_light.sksl") {
+        let body = include_str!("reflected_light.sksl").replace("float4", "vec4").replace("float3", "vec3");
+        out = out.replace("//!include world/reflected_light.sksl", &body).into();
+    }
     if out.contains("//!include world/range.sksl") {
         out = out.replace("//!include world/range.sksl", &include_str!("range.sksl").replace("float3", "vec3")).into();
     }

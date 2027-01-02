@@ -1,0 +1,8 @@
+// Reflections in an HDR frame (World3D::hdr) are mixed as light: a lamp keeps its color in a dark
+// road. Stored colors come after the tone curve, where every strong color is nearly white.
+// `stored` over what the surface shows, as the color for a blend with `share`. Once per pixel,
+// after the blur: converting every sample costs phones a quarter of the frame.
+float3 reflectedOver(float3 stored, float3 under, float share) {
+    float3 light = mix(worldReal(pow(max(under, float3(0.0)), float3(2.2))), worldReal(pow(max(stored, float3(0.0)), float3(2.2))), share);
+    return max((pow(worldWide(light), float3(1.0 / 2.2)) - under * (1.0 - share)) / max(share, 0.001), float3(0.0));
+}

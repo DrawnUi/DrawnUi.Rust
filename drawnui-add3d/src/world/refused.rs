@@ -53,7 +53,7 @@ fn pass_features(key: Key) -> WorldFeatures3D {
         features::CAMERA_BLUR | F::SSR | F::OBJECT_MOTION
     } else if is(gpu::object_motion::KEY) {
         F::OBJECT_MOTION
-    } else if [gpu::ssr::KEY, gpu::ssr::MASK, gpu::ssr::DEPTH_MASK].iter().any(|k| is(*k)) {
+    } else if text("sampler2D selectedMirror") || [gpu::ssr::MASK, gpu::ssr::DEPTH_MASK].iter().any(|k| is(*k)) {
         F::SSR
     } else if is(gpu::ambient::shade()) || is(gpu::ambient::BLUR) {
         F::AMBIENT_OCCLUSION
@@ -100,6 +100,7 @@ mod tests {
             (gpu::object_motion::KEY, F::OBJECT_MOTION),
             (gpu::skinned(gpu::object_motion::KEY, true), F::OBJECT_MOTION),
             (gpu::ssr::KEY, F::SSR),
+            (gpu::ssr::key(&w), F::SSR),
             (gpu::ssr::MASK, F::SSR),
             (gpu::ssr::DEPTH_MASK, F::SSR),
             (gpu::ambient::shade(), F::AMBIENT_OCCLUSION),

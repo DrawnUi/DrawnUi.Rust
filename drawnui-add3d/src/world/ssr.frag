@@ -47,6 +47,10 @@ float hitConfidence(vec3 lo,inout vec3 hi,vec3 path){
 }
 uniform int matchDepth;
 //!include world/receiver_depth.sksl
+#ifdef WORLD_HDR
+//!include world/range.sksl
+//!include world/reflected_light.sksl
+#endif
 void main(){
     if(matchDepth!=0 && !sameReceiver(gl_FragCoord.z,texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r)) discard;
     frag=vec4(0.);
@@ -63,7 +67,12 @@ void main(){
         vec3 u=cross(dy,normal),v=cross(normal,dx);
         vec3 T=u*a.x+v*b.x,B=u*a.y+v*b.y;
         float inv=inversesqrt(max(1e-18,max(dot(T,T),dot(B,B))));
+#ifdef WORLD_HDR
+        // Two levels coarser: grain as fine as a pixel tears a bright lamp into sparkling dots.
+        vec3 bump=texture(normalMap,UV*bumpParams.xy,2.).xyz*2.-1.;
+#else
         vec3 bump=texture(normalMap,UV*bumpParams.xy).xyz*2.-1.;
+#endif
         float slope=worldRaySlope(bumpParams.z,mask,wetParams.w,blur);
         normal=normalize(normal*max(bump.z,.25)+(T*bump.x+B*bump.y)*inv*slope);
     }
@@ -90,6 +99,9 @@ void main(){
         if(layer.a>.001){
             float f=worldHitWeight(dot(-incident,normal),0.,1.);
             frag=vec4(layer.rgb/layer.a,strength*mask*f*(1.-.28*blur)*layer.a);
+#ifdef WORLD_HDR
+            frag.rgb=reflectedOver(frag.rgb,texelFetch(sceneColor,ivec2(gl_FragCoord.xy),0).rgb,frag.a);
+#endif
             return;
         }
     }
@@ -126,6 +138,9 @@ void main(){
             color+=0.1*(sceneTap(hi.xy+tap,source.rgb)+sceneTap(hi.xy-tap,source.rgb));
         }
         frag=vec4(color,strength*confidence*mask*weight*(1.-0.28*blur));
+#ifdef WORLD_HDR
+        frag.rgb=reflectedOver(frag.rgb,texelFetch(sceneColor,ivec2(gl_FragCoord.xy),0).rgb,frag.a);
+#endif
         return;
     }
 }

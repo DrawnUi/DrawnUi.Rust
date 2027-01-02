@@ -42,12 +42,12 @@ pub(super) fn variants(w: &World3D) -> Vec<Variant> {
         && material_uses(w).any(|(m, ..)| ssr::receiver(m))
     {
         add(ssr::MASK, false);
-        add(ssr::KEY, false);
+        add(ssr::key(w), false);
         if material_uses(w).any(|(.., skin)| skin) {
             add(skinned(ssr::MASK, true), false);
         }
         if material_uses(w).any(|(m, _, skin)| skin && ssr::receiver(m)) {
-            add(skinned(ssr::KEY, true), false);
+            add(skinned(ssr::key(w), true), false);
         }
     }
     if w.active_ambient().is_some() {

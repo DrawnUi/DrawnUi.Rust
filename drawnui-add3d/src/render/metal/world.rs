@@ -1265,7 +1265,7 @@ impl Renderer {
                 } else if pass == Mask && m.is_some() {
                     Mode::Mask
                 } else if pass == Overlay && m.is_some() {
-                    if key.1 == gpu::ssr::KEY.1 {
+                    if key.1 == gpu::ssr::key(w).1 {
                         Mode::Ssr
                     } else {
                         Mode::Object
@@ -1627,7 +1627,7 @@ impl Renderer {
                                 ),
                             ];
                             emit(
-                                gpu::ssr::KEY,
+                                gpu::ssr::key(w),
                                 &args,
                                 Some(first.mat.0),
                                 first.mesh.0,
@@ -2233,6 +2233,7 @@ mod tests {
             effect_scenes::check_corner(samples, shoot);
             effect_scenes::check_haze(samples, shoot);
             effect_scenes::check_hooks(samples, shoot);
+            effect_scenes::check_neon(samples, shoot);
         }
     }
 
@@ -2607,6 +2608,7 @@ mod tests {
             .unwrap();
         for (key, mode, receive) in [
             (gpu::ssr::KEY, Mode::Ssr, false),
+            ((vertex, gpu::variant(gpu::ssr::KEY.1, 2, gpu::HDR)), Mode::Ssr, false),
             (gpu::ssr::DEPTH_MASK, Mode::Mask, false),
             (gpu::object_motion::KEY, Mode::Object, false),
             (gpu::volume_pass::RAY, Mode::Post, false),
@@ -2726,6 +2728,8 @@ impl Renderer {
         let depth = ssr || moving || fog || w.hazes() || fx.is_some_and(|f| f.blur_pixels > 0.)
             || w.materials.iter().any(|m| gpu::fades(m) != 0);
         let secondary = w.mirror_y.is_some() || ssr || w.active_probe().is_some();
+        // The planar mirror keeps eight bits in an HDR frame, with the main image's samples.
+        let mirrored = float != 0 && samples != 1 && gpu::ssr::keep_planar_target(w);
         let receives = |m: &crate::world::Material3D| {
             w.active_probe().is_some()
                 && m.probe_strength > 0.
@@ -2747,6 +2751,9 @@ impl Renderer {
                 if secondary && main != 1 {
                     build(key, mat.blend.into(), 1, false);
                 }
+                if mirrored {
+                    build(key, mat.blend.into(), samples, false);
+                }
             }
             let shadow = gpu::skinned(gpu::material_key(w, mat, true), skinned);
             if casts_shadow {
@@ -2766,11 +2773,14 @@ impl Renderer {
             if secondary && main != 1 {
                 build(key, Mode::Fade, 1, false);
             }
+            if mirrored {
+                build(key, Mode::Fade, samples, false);
+            }
         }
         let skins: &[bool] = if w.skins.is_empty() { &[false] } else { &[false, true] };
         if ssr {
             for skinned in skins {
-                build(gpu::skinned(gpu::ssr::KEY, *skinned), Mode::Ssr, 1 | float, false);
+                build(gpu::skinned(gpu::ssr::key(w), *skinned), Mode::Ssr, 1 | float, false);
                 build(gpu::skinned(gpu::ssr::DEPTH_MASK, *skinned), Mode::Mask, 1 | float, false);
             }
         }
