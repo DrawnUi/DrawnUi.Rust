@@ -1,7 +1,7 @@
-//! Levels of detail: simpler index lists of a model's primitives for when it is small on screen,
+//! Levels of detail: simpler versions of a model's primitives for when it is small on screen,
 //! made off the frame when the model loads (on a thread; on the web, one primitive between frames).
-//! A level keeps the primitive's vertices and drops triangles (meshoptimizer's simplifier), so it
-//! draws from the same vertex buffers with its own indices.
+//! A level keeps some of the primitive's triangles (meshoptimizer's simplifier) and goes to the
+//! GPU with the vertices they use (`surface`).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -12,6 +12,45 @@ use crate::scene::Primitive;
 pub(crate) struct Level {
     pub(crate) indices: Vec<u32>,
     pub(crate) error: f32,
+}
+
+impl Level {
+    /// The level as a surface of its own: only the vertices it uses, in the order it uses them. GPUs
+    /// shade vertices in blocks of neighbours: a few picked out of the full mesh's shade most of the
+    /// others for nothing (Mali-G57: 2000 barrels in 19 ms instead of 31).
+    pub(crate) fn surface(&self, p: &Primitive) -> Primitive {
+        let mut at = vec![u32::MAX; p.positions.len()];
+        let mut used = Vec::new();
+        let indices = self
+            .indices
+            .iter()
+            .map(|&v| {
+                let new = &mut at[v as usize];
+                if *new == u32::MAX {
+                    *new = used.len() as u32;
+                    used.push(v as usize);
+                }
+                *new
+            })
+            .collect();
+        fn of<T: Copy>(data: &[T], used: &[usize]) -> Vec<T> {
+            if data.is_empty() { Vec::new() } else { used.iter().map(|&v| data[v]).collect() }
+        }
+        Primitive {
+            positions: of(&p.positions, &used),
+            normals: of(&p.normals, &used),
+            outline_normals: of(&p.outline_normals, &used),
+            uvs: of(&p.uvs, &used),
+            map_uvs: [of(&p.map_uvs[0], &used), of(&p.map_uvs[1], &used)],
+            uv2: Vec::new(),
+            tangents: of(&p.tangents, &used),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            colors: of(&p.colors, &used),
+            indices,
+            material: p.material,
+        }
+    }
 }
 
 /// Levels per primitive, each about half the triangles of the one before.
@@ -245,6 +284,35 @@ mod tests {
         // Level 2 at 0.9 px: kept when drawn, not taken from level 1 (needs under 0.8).
         assert_eq!(choose(&levels, 45.0, 2), 2);
         assert_eq!(choose(&levels, 45.0, 1), 1);
+    }
+
+    /// A level on the GPU has the vertices its triangles use, in their order, and nothing else.
+    #[test]
+    fn a_level_brings_only_its_own_vertices() {
+        let n = 8;
+        let p = Primitive {
+            positions: (0..n).map(|i| [i as f32, 0.0, 1.0]).collect(),
+            normals: (0..n).map(|i| [0.0, i as f32, 0.0]).collect(),
+            outline_normals: Vec::new(),
+            uvs: (0..n).map(|i| [i as f32, -1.0]).collect(),
+            map_uvs: Default::default(),
+            uv2: Vec::new(),
+            tangents: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            colors: (0..n).map(|i| [i as f32; 4]).collect(),
+            indices: (0..n as u32).collect(),
+            material: Some(3),
+        };
+        let l = Level { indices: vec![7, 2, 5, 5, 2, 0], error: 0.1 };
+        let s = l.surface(&p);
+        assert_eq!(s.indices, [0, 1, 2, 2, 1, 3]);
+        assert_eq!(s.positions.len(), 4);
+        for (new, old) in s.indices.iter().zip(&l.indices) {
+            let (new, old) = (*new as usize, *old as usize);
+            assert!(s.positions[new] == p.positions[old] && s.normals[new] == p.normals[old] && s.uvs[new] == p.uvs[old] && s.colors[new] == p.colors[old]);
+        }
+        assert!(s.tangents.is_empty() && s.material == Some(3));
     }
 
     #[test]

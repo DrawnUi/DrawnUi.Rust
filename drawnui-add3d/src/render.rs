@@ -650,11 +650,33 @@ thread_local! {
 thread_local! {
     /// When this frame's pieces began, and when the last one ended (`upload_left`).
     static UPLOADS: std::cell::Cell<Option<(std::time::Instant, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// The same for levels of detail, apart from the models: a crowd is drawn in them from its first picture on.
+    static LEVELS: std::cell::Cell<Option<(std::time::Instant, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// A level had to wait in this picture (`level_now`).
+    static LEVELS_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One more piece of what the GPU gets for the first time (a picture's rows, a surface, a program)
 /// goes into this frame: about 3 ms for all views together, the rest goes into the next ones.
 fn upload_left() -> bool {
+    time_left(&UPLOADS)
+}
+
+/// Makes the levels of detail of one more surface for the GPU, as far as this picture has time. Once
+/// some had to wait, all others wait too: every pass of a picture draws a surface in the same level.
+fn level_now<'a, T>(slot: &'a std::cell::OnceCell<T>, make: impl FnOnce() -> T) -> Option<&'a T> {
+    if slot.get().is_none() {
+        if LEVELS_WAIT.get() || !time_left(&LEVELS) {
+            LEVELS_WAIT.set(true);
+            return None;
+        }
+        let _ = slot.set(make());
+        LEVELS.set(LEVELS.get().map(|(start, _)| (start, std::time::Instant::now())));
+    }
+    slot.get()
+}
+
+fn time_left(pieces: &'static std::thread::LocalKey<std::cell::Cell<Option<(std::time::Instant, std::time::Instant)>>>) -> bool {
     // Tests look at the first frame: everything goes into it, unless one asks for the pieces.
     #[cfg(test)]
     if !IN_PIECES.get() {
@@ -662,10 +684,10 @@ fn upload_left() -> bool {
     }
     // 120 frames a second leave 8.3 ms; a pause of 4 tells the next frame from the next view.
     let now = std::time::Instant::now();
-    match UPLOADS.get() {
+    match pieces.get() {
         Some((start, last)) if (now - last).as_micros() <= 4000 => (now - start).as_micros() < 3000,
         _ => {
-            UPLOADS.set(Some((now, now)));
+            pieces.set(Some((now, now)));
             true
         }
     }
@@ -1103,6 +1125,7 @@ pub(super) fn start_program() {
 /// the first image came (a cold start: programs built, pipelines made, textures read).
 pub(super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], style: &Style, view_proj: Mat4, size: ISize) -> Option<Image> {
     KEPT.set(false);
+    LEVELS_WAIT.set(false);
     let image = backend_draw(target, gpu, items, style, view_proj, size);
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if image.is_some() && debug_flag("firstlog") && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1110,6 +1133,69 @@ pub(super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: &[Item], s
         measure!("SkiaModel3D: first 3D image {ms:.0} ms after the first 3D control");
     }
     image
+}
+
+/// A surface's streams as the GPU reads them (positions, normals, texture points, joints, weights,
+/// outline normals, tangents), and glTF COLOR_0 and the maps' own texture points where it has any.
+/// Missing ones get GL's defaults: no normal, texture point 0, no joints, all weight on the first, no
+/// tangent (the normal map's frame then comes from the screen), white.
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
+fn streams(p: &super::scene::Primitive) -> ([Vec<u8>; 7], Option<[Vec<u8>; 3]>) {
+    fn all<T: Copy>(v: &[T], n: usize, default: T) -> Vec<u8> {
+        let fill;
+        let v = if v.is_empty() {
+            fill = vec![default; n];
+            &fill
+        } else {
+            v
+        };
+        // SAFETY: plain f32 arrays.
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }.to_vec()
+    }
+    let n = p.positions.len();
+    let own = [
+        all(&p.positions, n, [0f32; 3]),
+        all(&p.normals, n, [0f32; 3]),
+        all(&p.uvs, n, [0f32; 2]),
+        all(&p.joints, n, [0f32; 4]),
+        all(&p.weights, n, [1f32, 0.0, 0.0, 0.0]),
+        all(&outline_normals(p), n, [0f32; 3]),
+        all(&p.tangents, n, [0f32; 4]),
+    ];
+    let extra = !p.colors.is_empty() || !p.map_uvs[0].is_empty();
+    (own, extra.then(|| [all(&p.colors, n, [1f32; 4]), all(&p.map_uvs[0], n, [0f32; 4]), all(&p.map_uvs[1], n, [0f32; 4])]))
+}
+
+/// Where a level of detail lies in the one buffer its surface's levels share: its streams (`streams`,
+/// with `extra` after them), its first index and how many it has.
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
+#[derive(Default)]
+struct LevelAt {
+    streams: [usize; 10],
+    first: usize,
+    count: usize,
+}
+
+/// The levels of detail of `p` in one buffer, and where each lies in it.
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
+fn level_bytes(p: &super::scene::Primitive, levels: &[crate::lod::Level]) -> (Vec<u8>, Vec<LevelAt>) {
+    let mut all: Vec<u8> = Vec::new();
+    let at = levels.iter().map(|l| {
+        let surface = l.surface(p);
+        let (own, extra) = streams(&surface);
+        let mut at = LevelAt { count: surface.indices.len(), ..Default::default() };
+        for (to, data) in at.streams.iter_mut().zip(own.iter().chain(extra.iter().flatten())) {
+            *to = all.len();
+            all.extend_from_slice(data);
+            all.resize(all.len().next_multiple_of(16), 0);
+        }
+        at.first = all.len() / 4;
+        all.extend(surface.indices.iter().flat_map(|i| i.to_ne_bytes()));
+        all.resize(all.len().next_multiple_of(16), 0);
+        at
+    });
+    let at = at.collect();
+    (all, at)
 }
 
 #[cfg(target_os = "android")]
@@ -2945,12 +3031,14 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         (images as u32).min(fit)
     }
 
-    /// One model on the GPU: per mesh, per primitive its vertex array, index count and buffer, and
-    /// its levels of detail (`lod`: one index buffer, per level its byte offset and count), uploaded
-    /// the first time one is drawn; its textures.
+    /// A surface on the GPU: its vertex array and index count, and those of its levels of detail
+    /// (`lod`), uploaded the first time one is drawn.
+    type Surface = (u32, i32, std::cell::OnceCell<Vec<(u32, i32)>>);
+
+    /// One model on the GPU: per mesh its surfaces; its textures.
     struct Model {
         morphs: HashMap<(usize,usize),u32>,
-        meshes: Vec<Vec<(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>)>>,
+        meshes: Vec<Vec<Surface>>,
         textures: Vec<u32>,
     }
 
@@ -2989,36 +3077,15 @@ vec2 unpackHalf2x16(uint p) { return vec2(dui_unhalf(p & 0xFFFFu), dui_unhalf(p 
         })
     }
 
-    /// Binds the index buffer of a primitive's level (its vertex array bound) and gives the
-    /// level's byte offset and index count. A primitive with levels binds its buffer every draw:
-    /// the vertex array keeps the last one bound.
-    unsafe fn level_indices(scene: &Scene, mesh: usize, prim: usize, gl: &(u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>), level: u8) -> (usize, i32) {
-        let levels = scene.lods.of(mesh, prim);
-        if levels.is_empty() {
-            return (0, gl.1);
+    /// The vertex array and index count a primitive draws with at its level, uploaded the first time.
+    fn level_surface(scene: &Scene, mesh: usize, prim: usize, gl: &Surface, level: u8) -> (u32, i32) {
+        let full = (gl.0, gl.1);
+        if level == 0 {
+            return full;
         }
-        let (buffer, ranges) = gl.3.get_or_init(|| {
-            let mut all: Vec<u32> = Vec::new();
-            let mut ranges = Vec::new();
-            for l in levels {
-                ranges.push((all.len() * 4, l.indices.len() as i32));
-                all.extend_from_slice(&l.indices);
-            }
-            (buffer(ELEMENT_ARRAY_BUFFER, bytes(&all)), ranges)
-        });
-        // SAFETY: GL calls on the current context.
-        unsafe {
-            match ranges.get((level as usize).wrapping_sub(1)) {
-                Some(&range) => {
-                    glBindBuffer(ELEMENT_ARRAY_BUFFER, *buffer);
-                    range
-                }
-                None => {
-                    glBindBuffer(ELEMENT_ARRAY_BUFFER, gl.2);
-                    (0, gl.1)
-                }
-            }
-        }
+        let p = &scene.meshes[mesh][prim];
+        let made = super::level_now(&gl.2, || scene.lods.of(mesh, prim).iter().map(|l| surface(&l.surface(p))).map(|s| (s.0, s.1)).collect());
+        made.and_then(|l| l.get(level as usize - 1)).copied().unwrap_or(full)
     }
 
     /// A program with SkSL slots, and where its SkSL's inputs are (-1: not declared).
@@ -4336,7 +4403,7 @@ void main() {
 
     impl super::Upload for Pieces {
         type Picture = u32;
-        type Surface = (u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>);
+        type Surface = Surface;
         type Morph = u32;
         /// The texture, made at the first rows, and how many it has.
         type Part = (u32, u32);
@@ -4402,7 +4469,7 @@ void main() {
         true
     }
 
-    fn surface(p: &super::super::scene::Primitive) -> (u32, i32, u32, std::cell::OnceCell<(u32, Vec<(usize, i32)>)>) {
+    fn surface(p: &super::super::scene::Primitive) -> Surface {
         let mut vao = 0;
         // SAFETY: as `shader`.
         unsafe {
@@ -4418,9 +4485,9 @@ void main() {
             attribute(7, bytes(&p.colors), 4);
             attribute(8, bytes(&p.map_uvs[0]), 4);
             attribute(9, bytes(&p.map_uvs[1]), 4);
-            let indices = buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
+            buffer(ELEMENT_ARRAY_BUFFER, bytes(&p.indices));
             glBindVertexArray(0);
-            (vao, p.indices.len() as i32, indices, std::cell::OnceCell::new())
+            (vao, p.indices.len() as i32, std::cell::OnceCell::new())
         }
     }
 
@@ -5154,7 +5221,6 @@ void main() {
                             // when a surface after it takes another program).
                             let mut node_set = false;
                             for (pi, (p, prim_gl)) in scene.meshes[m].iter().zip(vaos).enumerate() {
-                                let vao = &prim_gl.0;
                                 let material = p.material.and_then(|i| scene.materials.get(i));
                                 let changed = p.material.and_then(|i| item.materials.get(i));
                                 let (plain, skinned, cut) = p.material.and_then(|m| programs.get(first + m)).copied().unwrap_or((base.0, base.1, 0.0));
@@ -5325,13 +5391,17 @@ void main() {
                                     glUniform4fv(u.morph_weights, 2, crate::morph::eight(weights).as_ptr());
 
                                 }
-                                let new_vao = seen.vao != Some(*vao);
-                                if new_vao { seen.vao = Some(*vao); glBindVertexArray(*vao); }
                                 let level = match lead {
                                     Some(Some((_, _, level))) => level,
                                     _ => super::lod_level(lod_on, item, i, m, pi, (view_proj, size), shadow_bias.get()),
                                 };
-                                let (offset, count) = level_indices(scene, m, pi, prim_gl, level);
+                                if level > 0 && prim_gl.2.get().is_none() {
+                                    // Uploading its levels unbinds the current vertex array.
+                                    seen.vao = None;
+                                }
+                                let (vao, count) = level_surface(scene, m, pi, prim_gl, level);
+                                let new_vao = seen.vao != Some(vao);
+                                if new_vao { seen.vao = Some(vao); glBindVertexArray(vao); }
                                 if p.colors.is_empty() && !seen.white {
                                     seen.white = true;
                                     glVertexAttrib4f(7, 1.0, 1.0, 1.0, 1.0);
@@ -5366,7 +5436,7 @@ void main() {
                                             glVertexAttribPointer(at, 4, FLOAT, 0, INSTANCE_FLOATS as i32 * 4, (start * INSTANCE_FLOATS + offset) * 4);
                                             glVertexAttribDivisor(at, 1);
                                         }
-                                        glDrawElementsInstanced(TRIANGLES, count, UNSIGNED_INT, offset, copies as i32);
+                                        glDrawElementsInstanced(TRIANGLES, count, UNSIGNED_INT, 0, copies as i32);
                                         for at in 7..16u32 {
                                             glDisableVertexAttribArray(at);
                                         }
@@ -5375,7 +5445,7 @@ void main() {
                                         seen.vao = None;
                                         seen.white = false;
                                     }
-                                    _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, offset),
+                                    _ => glDrawElements(TRIANGLES, count, UNSIGNED_INT, 0),
                                 }
                                 if item.morphs.contains_key(&i) { glUniform1i(u.morph_count, 0); }
                             }

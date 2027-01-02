@@ -1697,9 +1697,9 @@ struct Primitive {
     extra: Option<[Buffer; 3]>,
     indices: Buffer,
     count: usize,
-    /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
-    /// the first time a level other than the full one is drawn.
-    lods: std::cell::OnceCell<Option<(Buffer, Vec<(usize, usize)>)>>,
+    /// Its levels of detail (`lod`) in one buffer, and where each lies in it; made the first time a
+    /// level other than the full one is drawn (`None`: could not be).
+    lods: std::cell::OnceCell<Option<(Buffer, Vec<super::LevelAt>)>>,
 }
 
 /// One model on the GPU: per mesh its primitives; its textures.
@@ -2546,29 +2546,19 @@ impl<'a> Pass<'a> {
         self.uniform_bytes.iter().find(|(at, _)| std::ptr::eq(*at, program)).map_or(&[][..], |(_, v)| v.as_slice())
     }
 
-    /// The indices surface `prim` of mesh `mesh` on `item`'s node `node` draws with at its level of
-    /// detail (`lod_level`): the buffer, its first index and count.
-    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, bias: f32) -> (&'p Buffer, usize, usize) {
+    /// The level of detail surface `prim` of mesh `mesh` on `item`'s node `node` draws in
+    /// (`lod_level`): its buffer and where it lies in it; `None` = in full.
+    fn level<'p>(&self, item: &Item, gpu_p: &'p Primitive, node: usize, mesh: usize, prim: usize, bias: f32) -> Option<(&'p Buffer, &'p super::LevelAt)> {
         let (on, vp, size) = self.lod;
         let level = super::lod_level(on, item, node, mesh, prim, (vp, size), bias) as usize;
-        let levels = item.scene.lods.of(mesh, prim);
-        if level == 0 || level > levels.len() {
-            return (&gpu_p.indices, 0, gpu_p.count);
+        if level == 0 {
+            return None;
         }
-        let made = gpu_p.lods.get_or_init(|| {
-            let all: Vec<u32> = levels.iter().flat_map(|l| l.indices.iter().copied()).collect();
-            let mut ranges = Vec::with_capacity(levels.len());
-            let mut first = 0;
-            for l in levels {
-                ranges.push((first, l.indices.len()));
-                first += l.indices.len();
-            }
-            buffer(self.context.device(), bytes(&all)).map(|b| (b, ranges))
+        let made = super::level_now(&gpu_p.lods, || {
+            let (all, at) = super::level_bytes(&item.scene.meshes[mesh][prim], item.scene.lods.of(mesh, prim));
+            buffer(self.context.device(), &all).map(|b| (b, at))
         });
-        match made {
-            Some((b, ranges)) => (b, ranges[level - 1].0, ranges[level - 1].1),
-            None => (&gpu_p.indices, 0, gpu_p.count),
-        }
+        made.and_then(Option::as_ref).and_then(|(b, at)| Some((b, at.get(level - 1)?)))
     }
 
     /// The image the app gave for a child, or transparent black where it gave none, which is what
@@ -2894,9 +2884,11 @@ impl<'a> Pass<'a> {
                         }
                         // SAFETY: as above; the index buffer holds `count` u32 indices.
                         unsafe {
+                            let lod = self.level(item, gpu_p, i, m, pi, self.shadow.get().0);
                             for (index, b) in gpu_p.vertices.iter().enumerate() {
+                                let (b, at) = lod.map_or((b, 0), |(b, at)| (b, at.streams[index]));
                                 // The tangents go after the stage's other buffers.
-                                encoder.setVertexBuffer_offset_atIndex(Some(b), 0, if index == 6 { TANGENTS } else { index });
+                                encoder.setVertexBuffer_offset_atIndex(Some(b), at, if index == 6 { TANGENTS } else { index });
                             }
                             encoder.setFragmentTexture_atIndex(Some(texture.unwrap_or(&context.blank)), 0);
                             for (unit, t) in map_textures.iter().enumerate() {
@@ -2915,8 +2907,9 @@ impl<'a> Pass<'a> {
                                 }
                             };
                             if let Some(extra) = &gpu_p.extra {
-                                for (b, index) in extra.iter().zip([12, 13, 16]) {
-                                    encoder.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                                for (k, (b, index)) in extra.iter().zip([12, 13, 16]).enumerate() {
+                                    let (b, at) = lod.map_or((b, 0), |(b, at)| (b, at.streams[7 + k]));
+                                    encoder.setVertexBuffer_offset_atIndex(Some(b), at, index);
                                 }
                             }
                             if let Some((weights, data)) = morph {
@@ -2935,7 +2928,7 @@ impl<'a> Pass<'a> {
                                 (None, Some(ptr)) => encoder.setVertexBytes_length_atIndex(ptr, row_bytes.len(), ROWS),
                                 (None, None) => {}
                             }
-                            let (indices, first, count) = self.level(item, gpu_p, i, m, pi, self.shadow.get().0);
+                            let (indices, first, count) = lod.map_or((&gpu_p.indices, 0, gpu_p.count), |(b, at)| (b, at.first, at.count));
                             encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(MTLPrimitiveType::Triangle, count, MTLIndexType::UInt32, indices, first * 4, rows.len() / ROW_FLOATS);
                         }
                     }
@@ -4167,31 +4160,15 @@ impl super::Upload for Context {
         if n == 0 || p.indices.is_empty() {
             return None;
         }
-        // Missing attributes get the WebGL2 defaults: no normal, texture point 0,
-        // no joints, all weight on the first.
-        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
-        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
-        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
-        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
-        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
-        let outline = super::outline_normals(p);
-        // No tangents: w 0, the normal map's frame then comes from the screen.
-        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
-        let vertices = [
-            buffer(device, bytes(&p.positions))?,
-            buffer(device, &normals)?,
-            buffer(device, &uvs)?,
-            buffer(device, &joints)?,
-            buffer(device, &weights)?,
-            buffer(device, bytes(&outline))?,
-            buffer(device, &tangents)?,
-        ];
-        // Vertex colors and map points: white and 0 where only the other is in the file.
-        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
-            None
-        } else {
-            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
-            Some([buffer(device, &four(&p.colors, [1.0; 4]))?, buffer(device, &four(&p.map_uvs[0], [0.0; 4]))?, buffer(device, &four(&p.map_uvs[1], [0.0; 4]))?])
+        let (own, extra) = super::streams(p);
+        let make = |data: Vec<u8>| buffer(device, &data);
+        let vertices = {
+            let [a, b, c, d, e, f, g] = own;
+            [make(a)?, make(b)?, make(c)?, make(d)?, make(e)?, make(f)?, make(g)?]
+        };
+        let extra = match extra {
+            Some([a, b, c]) => Some([make(a)?, make(b)?, make(c)?]),
+            None => None,
         };
         Some(Primitive { vertices, extra, indices: buffer(device, bytes(&p.indices))?, count: p.indices.len(), lods: Default::default() })
     }

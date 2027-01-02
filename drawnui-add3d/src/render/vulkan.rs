@@ -114,9 +114,9 @@ struct Primitive {
     extra: Option<[Buffer; 3]>,
     indices: Buffer,
     count: u32,
-    /// Its levels of detail (`lod`): one index buffer, per level its first index and count; made
-    /// the first time one is drawn (`None`: could not be).
-    lods: std::cell::OnceCell<Option<(Buffer, Vec<(u32, u32)>)>>,
+    /// Its levels of detail (`lod`) in one buffer, and where each lies in it; made the first time one
+    /// is drawn (`None`: could not be).
+    lods: std::cell::OnceCell<Option<(Buffer, Vec<super::LevelAt>)>>,
 }
 
 /// One model on the GPU: per mesh its primitives; its textures (index = the scene's image).
@@ -2301,34 +2301,15 @@ impl super::Upload for Context {
         if n == 0 || p.indices.is_empty() {
             return None;
         }
-        // Missing attributes get GL's defaults: no normal, texture point 0, no
-        // joints, all weight on the first, no tangent.
-        let or = |v: &[u8], default: Vec<u8>| if v.is_empty() { default } else { v.to_vec() };
-        let normals = or(bytes(&p.normals), bytes(&vec![[0f32; 3]; n]).to_vec());
-        let uvs = or(bytes(&p.uvs), bytes(&vec![[0f32; 2]; n]).to_vec());
-        let joints = or(bytes(&p.joints), bytes(&vec![[0f32; 4]; n]).to_vec());
-        let weights = or(bytes(&p.weights), bytes(&vec![[1f32, 0.0, 0.0, 0.0]; n]).to_vec());
-        let tangents = or(bytes(&p.tangents), bytes(&vec![[0f32; 4]; n]).to_vec());
-        let outline = super::outline_normals(p);
-        let vertices = [
-            self.buffer_with(vertex, bytes(&p.positions))?,
-            self.buffer_with(vertex, &normals)?,
-            self.buffer_with(vertex, &uvs)?,
-            self.buffer_with(vertex, &joints)?,
-            self.buffer_with(vertex, &weights)?,
-            self.buffer_with(vertex, bytes(&outline))?,
-            self.buffer_with(vertex, &tangents)?,
-        ];
-        // Vertex colors and map coordinates: white and 0 where only the other is in the file.
-        let extra = if p.colors.is_empty() && p.map_uvs[0].is_empty() {
-            None
-        } else {
-            let four = |v: &[[f32; 4]], default: [f32; 4]| if v.is_empty() { bytes(&vec![default; n]).to_vec() } else { bytes(v).to_vec() };
-            Some([
-                self.buffer_with(vertex, &four(&p.colors, [1.0; 4]))?,
-                self.buffer_with(vertex, &four(&p.map_uvs[0], [0.0; 4]))?,
-                self.buffer_with(vertex, &four(&p.map_uvs[1], [0.0; 4]))?,
-            ])
+        let (own, extra) = super::streams(p);
+        let make = |data: Vec<u8>| self.buffer_with(vertex, &data);
+        let vertices = {
+            let [a, b, c, d, e, f, g] = own;
+            [make(a)?, make(b)?, make(c)?, make(d)?, make(e)?, make(f)?, make(g)?]
+        };
+        let extra = match extra {
+            Some([a, b, c]) => Some([make(a)?, make(b)?, make(c)?]),
+            None => None,
         };
         Some(Primitive { vertices, extra, indices: self.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&p.indices))?, count: p.indices.len() as u32, lods: Default::default() })
     }
@@ -2556,6 +2537,8 @@ struct Draw<'a> {
     instances: (u32, u32),
     /// The indices it draws (its level of detail's): buffer, first index, count.
     indices: (vk::Buffer, u32, u32),
+    /// Where its level of detail's vertices lie in that buffer (`None` = the full mesh's own buffers).
+    lod: Option<&'a super::LevelAt>,
     /// A cut surface (its fragments can be discarded): no depth pre-pass.
     cut: bool,
     /// A depth pre-pass draw: the draw it repeats (its texture set).
@@ -2720,8 +2703,17 @@ fn record(context: &mut Context, t: &Target, draws: &[Draw], post: &[PostDraw], 
                 }
                 match d.mesh {
                     Some(p) => {
-                        match (d.program.extra, &p.extra) {
-                            (true, Some(extra)) => {
+                        match (d.lod, d.program.extra, &p.extra) {
+                            (Some(at), own, _) => {
+                                let mut buffers = [d.indices.0; STREAMS + 3];
+                                let mut offsets = at.streams.map(|o| o as u64);
+                                if !own {
+                                    (buffers[STREAMS], offsets[STREAMS]) = (slot.uniforms.buffer, d.instances.0 as u64);
+                                }
+                                let n = if own { STREAMS + 3 } else { STREAMS + 1 };
+                                device.cmd_bind_vertex_buffers(commands, 0, &buffers[..n], &offsets[..n]);
+                            }
+                            (None, true, Some(extra)) => {
                                 let buffers: Vec<vk::Buffer> = p.vertices.iter().chain(extra).map(|b| b.buffer).collect();
                                 device.cmd_bind_vertex_buffers(commands, 0, &buffers, &[0u64; STREAMS + 3]);
                             }
@@ -3246,28 +3238,17 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                         // As GL: unskinned surfaces sharing all but place and color, in the frame or a
                         // shadow map (a pick numbers each surface; many lights pick per surface).
                         let instanced = instancing && skin.is_none() && bits == 0 && !many && matches!(render.pick, 0 | 3);
-                        // Its level of detail: the same indices for every object it is drawn with.
+                        // Its level of detail: the same one for every object it is drawn with.
                         let level = super::lod_level(lod_on, item, i, m, pi, (view_proj, size), render.map.map_or(0.0, |k| casters[k].bias));
-                        let levels = scene.lods.of(m, pi);
-                        let lod_buffer = (level > 0).then(|| {
-                            gpu_p.lods.get_or_init(|| {
-                                let all: Vec<u32> = levels.iter().flat_map(|l| l.indices.iter().copied()).collect();
-                                let mut first = 0;
-                                let ranges = levels
-                                    .iter()
-                                    .map(|l| {
-                                        let count = l.indices.len() as u32;
-                                        first += count;
-                                        (first - count, count)
-                                    })
-                                    .collect();
-                                context.buffer_with(vk::BufferUsageFlags::INDEX_BUFFER, bytes(&all)).map(|b| (b, ranges))
+                        let made = (level > 0).then(|| {
+                            super::level_now(&gpu_p.lods, || {
+                                let (all, at) = super::level_bytes(prim, scene.lods.of(m, pi));
+                                context.buffer_with(vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER, &all).map(|b| (b, at))
                             })
                         });
-                        let indices = match lod_buffer.and_then(Option::as_ref) {
-                            Some((b, ranges)) => (b.buffer, ranges[level as usize - 1].0, ranges[level as usize - 1].1),
-                            None => (gpu_p.indices.buffer, 0, gpu_p.count),
-                        };
+                        let made = made.flatten().and_then(Option::as_ref).and_then(|(b, at)| Some((b, at.get(level as usize - 1)?)));
+                        let lod = made.map(|m| m.1);
+                        let indices = made.map_or((gpu_p.indices.buffer, 0, gpu_p.count), |(b, at)| (b.buffer, at.first as u32, at.count as u32));
                         let group = instanced.then(|| InstanceKey {
                             program: Rc::as_ptr(&program) as usize,
                             model: Rc::as_ptr(gpu_model) as usize,
@@ -3431,7 +3412,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                             row(&mut data);
                             groups.insert(g, (draws.len(), data));
                         }
-                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, mirrored: render.mirror, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices, cut: cut > 0.0, twin: None });
+                        draws.push(Draw { program, map: render.map, pick, pass, blend, cull, mirrored: render.mirror, offsets, textures: start..images.len(), mesh: Some(gpu_p), corners: 0, instances: (one_row, 1), indices, lod, cut: cut > 0.0, twin: None });
                     }
                 }
             }
@@ -3480,7 +3461,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().image_view(shadow_view(k)).image_layout(read_only_depth));
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.shadow_sampler));
             }
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), lod: None, cut: false, twin: None });
         }
         // Blob shadows, as the floor: over what is drawn, under nothing that stands on them.
         if let Some(b) = style.blobs.as_ref().filter(|b| !b.strip.is_empty()) {
@@ -3492,7 +3473,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
             let offsets = push_blocks(&mut staging, &v, no_joints, align_to);
             let corners = push(&mut staging, bytes(&b.strip), 16);
             let start = images.len();
-            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.push(Draw { program: g, map: None, pick: 0, pass: Pass::Ground(samples.as_raw(), kind), blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..start, mesh: None, corners, instances: (0, (b.strip.len() / 3) as u32), indices: (vk::Buffer::null(), 0, 0), lod: None, cut: false, twin: None });
         }
         // The environment behind everything: first in the frame, no depth written.
         if let (Some(b), Some((e, view, _))) = (env_background, env) {
@@ -3511,7 +3492,7 @@ pub(in super::super) fn draw(target: &mut Option<Target>, gpu: &mut Gpu, items: 
                 images.push(vk::DescriptorImageInfo::default().sampler(context.prep.env_sampler));
             }
             let pass = if mirror_end > 0 { Pass::Under(samples.as_raw(), kind) } else { Pass::Ground(samples.as_raw(), kind) };
-            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), cut: false, twin: None });
+            draws.insert(mirror_end, Draw { program: b, map: None, pick: 0, pass, blend: true, cull: vk::CullModeFlags::NONE, mirrored: false, offsets, textures: start..images.len(), mesh: None, corners, instances: (0, 4), indices: (vk::Buffer::null(), 0, 0), lod: None, cut: false, twin: None });
             if let Some(k) = glass_from.as_mut() {
                 *k += 1;
             }
