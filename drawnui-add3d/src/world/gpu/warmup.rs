@@ -162,8 +162,42 @@ impl Renderer {
         });
         // SAFETY: only called on owning GL thread while renderer context is current.
         unsafe {
+            let mut i = 0;
+            let mut budget = 4;
+            while i < q.pending.len() && budget > 0 {
+                if q.progress.parallel
+                    && g.get_program_parameter_i32(q.pending[i].1, COMPLETE) == 0
+                {
+                    i += 1;
+                    continue;
+                }
+                let ((key, probe), p) = q.pending.swap_remove(i);
+                let cache = if probe {
+                    &mut r.probe_programs
+                } else {
+                    &mut r.programs
+                };
+                match finish_program(g, p, key, probe) {
+                    Ok(program) => {
+                        cache.insert(key.into(), program);
+                        q.progress.ready += 1;
+                    }
+                    Err(e) if g.get_error() == super::CONTEXT_LOST => {
+                        q.discard(g);
+                        return Err(e);
+                    }
+                    // What it belongs to is left out of the picture; the others go on.
+                    Err(e) => {
+                        let _ = w.refused.add(key, probe, &e);
+                        q.progress.ready += 1;
+                    }
+                }
+                budget -= 1;
+            }
             let mut submitted = false;
-            while let Some((k, probe)) = q.todo.pop() {
+            let at_once = if q.progress.parallel { r.ahead.at_once() } else { 1 };
+            while q.pending.len() < at_once {
+                let Some((k, probe)) = q.todo.pop() else { break };
                 match submit_program(g, k, probe) {
                     Ok(p) => q.pending.push(((k, probe), p)),
                     Err(e) => {
@@ -172,45 +206,9 @@ impl Renderer {
                     }
                 }
                 submitted = true;
-                if !q.progress.parallel {
-                    break;
-                }
             }
             if submitted && q.progress.parallel {
                 g.flush();
-            } else {
-                let mut i = 0;
-                let mut budget = 4;
-                while i < q.pending.len() && budget > 0 {
-                    if q.progress.parallel
-                        && g.get_program_parameter_i32(q.pending[i].1, COMPLETE) == 0
-                    {
-                        i += 1;
-                        continue;
-                    }
-                    let ((key, probe), p) = q.pending.swap_remove(i);
-                    let cache = if probe {
-                        &mut r.probe_programs
-                    } else {
-                        &mut r.programs
-                    };
-                    match finish_program(g, p, key, probe) {
-                        Ok(program) => {
-                            cache.insert(key.into(), program);
-                            q.progress.ready += 1;
-                        }
-                        Err(e) if g.get_error() == super::CONTEXT_LOST => {
-                            q.discard(g);
-                            return Err(e);
-                        }
-                        // What it belongs to is left out of the picture; the others go on.
-                        Err(e) => {
-                            let _ = w.refused.add(key, probe, &e);
-                            q.progress.ready += 1;
-                        }
-                    }
-                    budget -= 1;
-                }
             }
         }
         let mut status = q.progress;

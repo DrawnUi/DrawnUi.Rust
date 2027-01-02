@@ -34,6 +34,7 @@ enum Job {
 
 #[derive(Default)]
 pub(super) struct Ahead {
+    at_once: std::cell::OnceCell<usize>,
     /// How programs compile off the frame; `None` until the first frame asks.
     mode: Option<Mode>,
     /// The state being built and its programs.
@@ -60,6 +61,27 @@ impl Spec {
 }
 
 impl Ahead {
+    /// Programs given to a GL that builds on its own threads at a time. Safari answers no question
+    /// about a program before all it was given are built: the first picture, and with it the loading
+    /// screen, would wait for them (iPhone 16 Pro, 11 programs: 2.3 s, with four at a time 1.3 s,
+    /// all ready 0.6 s later). Chromium on Direct3D gains nothing by it.
+    pub(super) fn at_once(&self) -> usize {
+        *self.at_once.get_or_init(|| {
+            #[cfg(target_os = "emscripten")]
+            {
+                unsafe extern "C" {
+                    // src/web.c
+                    fn dui_add3d_webkit() -> i32;
+                }
+                // SAFETY: no arguments, no state.
+                if unsafe { dui_add3d_webkit() } != 0 {
+                    return 4;
+                }
+            }
+            usize::MAX
+        })
+    }
+
     pub(super) fn spec_on(&self, w: &World3D) -> bool {
         w.specialized_shaders && (self.mode == Some(Mode::Sync) || self.spec.frames > Spec::AFTER)
     }
@@ -113,13 +135,6 @@ impl Job {
         unsafe {
             match self {
                 Job::Parallel { todo, pending } => {
-                    if !todo.is_empty() {
-                        while let Some(v) = todo.pop() {
-                            pending.push((v, submit_program(g, v.0, v.1)?));
-                        }
-                        g.flush();
-                        return Ok(false);
-                    }
                     let mut i = 0;
                     let mut budget = 4;
                     while i < pending.len() && budget > 0 {
@@ -130,6 +145,15 @@ impl Job {
                         let (v, p) = pending.swap_remove(i);
                         keep(g, r, v, p).or_else(|e| refuse(g, w, v, e))?;
                         budget -= 1;
+                    }
+                    let mut submitted = false;
+                    while pending.len() < r.ahead.at_once() {
+                        let Some(v) = todo.pop() else { break };
+                        pending.push((v, submit_program(g, v.0, v.1)?));
+                        submitted = true;
+                    }
+                    if submitted {
+                        g.flush();
                     }
                     Ok(pending.is_empty())
                 }

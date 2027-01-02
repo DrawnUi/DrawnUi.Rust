@@ -14,6 +14,9 @@ EM_JS(int, dui_js_add3d_ios, (void), {
   return /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 1 : 0;
 });
 
+// Safari's engine: Safari, and every browser on an iPhone or iPad.
+EM_JS(int, dui_js_add3d_webkit, (void), { return String(navigator.vendor).indexOf('Apple') === 0 ? 1 : 0; });
+
 // WebGL masks GL_RENDERER: the browser's unmasked renderer says Direct3D for ANGLE on Direct3D,
 // asked from a context of its own.
 EM_JS(int, dui_js_add3d_angle_d3d, (void), {
@@ -82,5 +85,6 @@ EM_JS(int, dui_js_add3d_decode, (int job, int image, const unsigned char* file, 
 
 int dui_add3d_mobile(void) { return dui_js_add3d_mobile(); }
 int dui_add3d_ios(void) { return dui_js_add3d_ios(); }
+int dui_add3d_webkit(void) { return dui_js_add3d_webkit(); }
 int dui_add3d_angle_d3d(void) { return dui_js_add3d_angle_d3d(); }
 int dui_add3d_decode(int job, int image, const unsigned char* file, int length) { return dui_js_add3d_decode(job, image, file, length); }
